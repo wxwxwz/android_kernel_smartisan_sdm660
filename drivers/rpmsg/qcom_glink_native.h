@@ -12,14 +12,8 @@
 #define GLINK_FEATURE_MIGRATION		BIT(1)
 #define GLINK_FEATURE_TRACER_PKT	BIT(2)
 
-struct qcom_glink_pipe_cursors {
-	u32 head;
-	u32 tail;
-};
-
 struct qcom_glink_pipe {
 	size_t length;
-	struct qcom_glink_pipe_cursors (*cursors)(struct qcom_glink_pipe *pipe);
 
 	size_t (*avail)(struct qcom_glink_pipe *glink_pipe);
 
@@ -31,7 +25,6 @@ struct qcom_glink_pipe {
 		      const void *hdr, size_t hlen,
 		      const void *data, size_t dlen);
 	void (*kick)(struct qcom_glink_pipe *glink_pipe);
-	void (*report_stall)(struct qcom_glink_pipe *glink_pipe);
 };
 
 struct device;

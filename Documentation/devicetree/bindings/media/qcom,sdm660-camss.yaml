@@ -66,12 +66,6 @@ properties:
       - const: vfe_ahb
       - const: vfe_axi
 
-  interconnects:
-    maxItems: 1
-
-  interconnect-names:
-    const: vfe-mem
-
   interrupts:
     minItems: 10
     maxItems: 10
@@ -100,11 +94,9 @@ properties:
     maxItems: 4
 
   power-domains:
-    minItems: 2
     items:
       - description: VFE0 GDSC - Video Front End, Global Distributed Switch Controller.
       - description: VFE1 GDSC - Video Front End, Global Distributed Switch Controller.
-      - description: CAMSS TOP GDSC for the shared camera receiver and interface logic.
 
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
@@ -125,12 +117,6 @@ properties:
             unevaluatedProperties: false
 
             properties:
-              qcom,hs-settle-count:
-                $ref: /schemas/types.yaml#/definitions/uint32
-                description: Receiver HS settle count calibrated at a 269333333 Hz PHY timer rate.
-                minimum: 1
-                maximum: 255
-
               data-lanes:
                 minItems: 1
                 maxItems: 4
@@ -155,12 +141,6 @@ properties:
             unevaluatedProperties: false
 
             properties:
-              qcom,hs-settle-count:
-                $ref: /schemas/types.yaml#/definitions/uint32
-                description: Receiver HS settle count calibrated at a 269333333 Hz PHY timer rate.
-                minimum: 1
-                maximum: 255
-
               data-lanes:
                 minItems: 1
                 maxItems: 4
@@ -185,12 +165,6 @@ properties:
             unevaluatedProperties: false
 
             properties:
-              qcom,hs-settle-count:
-                $ref: /schemas/types.yaml#/definitions/uint32
-                description: Receiver HS settle count calibrated at a 269333333 Hz PHY timer rate.
-                minimum: 1
-                maximum: 255
-
               data-lanes:
                 minItems: 1
                 maxItems: 4
@@ -389,8 +363,7 @@ examples:
         <&mmss_smmu 0xc03>;
 
       power-domains = <&mmcc CAMSS_VFE0_GDSC>,
-        <&mmcc CAMSS_VFE1_GDSC>,
-        <&mmcc CAMSS_TOP_GDSC>;
+        <&mmcc CAMSS_VFE1_GDSC>;
 
       reg = <0x0ca00020 0x10>,
         <0x0ca30000 0x100>,

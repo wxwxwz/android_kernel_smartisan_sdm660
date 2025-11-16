@@ -516,7 +516,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 	int ret;
 	__le16 buf[3];
 
-	lockdep_assert_held(&chip->conversion_lock);
+	mutex_lock(&chip->conversion_lock);
 
 	switch (chan_address) {
 	case RR_ADC_BATT_ID:
@@ -524,7 +524,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		if (ret < 0) {
 			dev_err(chip->dev, "Battery ID conversion failed:%d\n",
 				ret);
-			return ret;
+			goto unlock_out;
 		}
 		break;
 
@@ -534,7 +534,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		if (ret < 0) {
 			dev_err(chip->dev,
 				"Error reading in continuous mode:%d\n", ret);
-			return ret;
+			goto unlock_out;
 		}
 		break;
 	default:
@@ -547,7 +547,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 			dev_dbg(chip->dev, "channel '%s' is not ready\n",
 				iio_chan->extend_name);
 			ret = -ENODATA;
-			return ret;
+			goto unlock_out;
 		}
 		break;
 	}
@@ -555,7 +555,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 	ret = rradc_read(chip, chan->lsb, buf, chan->size);
 	if (ret) {
 		dev_err(chip->dev, "read data failed\n");
-		return ret;
+		goto unlock_out;
 	}
 
 	/*
@@ -571,7 +571,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 			dev_err(chip->dev,
 				"Invalid batt_id values with all zeros\n");
 			ret = -EINVAL;
-			return ret;
+			goto unlock_out;
 		}
 
 		if (batt_id_150 <= RR_ADC_BATT_ID_RANGE) {
@@ -592,6 +592,8 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		*data = le16_to_cpu(buf[0]);
 	}
 
+unlock_out:
+	mutex_unlock(&chip->conversion_lock);
 
 	return ret;
 }
@@ -737,7 +739,6 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 		return -EINVAL;
 	}
 
-	guard(mutex)(&chip->conversion_lock);
 	switch (mask) {
 	case IIO_CHAN_INFO_SCALE:
 		return rradc_read_scale(chip, chan_spec->address, val, val2);
@@ -758,8 +759,8 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 		if (ret < 0)
 			return ret;
 
-		ret = chan->scale_fn(chip, adc_code, val);
-		return ret ?: IIO_VAL_INT;
+		*val = chan->scale_fn(chip, adc_code, val);
+		return IIO_VAL_INT;
 	default:
 		return -EINVAL;
 	}
@@ -848,8 +849,7 @@ static const struct rradc_channel rradc_chans[RR_ADC_CHAN_MAX] = {
 static const struct iio_chan_spec rradc_iio_chans[RR_ADC_CHAN_MAX] = {
 	{
 		.type = IIO_RESISTANCE,
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
-				      BIT(IIO_CHAN_INFO_PROCESSED),
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
 		.address = RR_ADC_BATT_ID,
 		.channel = 0,
 		.indexed = 1,

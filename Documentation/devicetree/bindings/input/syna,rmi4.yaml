@@ -210,9 +210,6 @@ allOf:
             const: syna,rmi4-i2c
     then:
       properties:
-        panel:
-          $ref: /schemas/types.yaml#/definitions/phandle
-          description: Panel that controls power and reset of the integrated touchscreen.
         spi-rx-delay-us: false
         spi-tx-delay-us: false
     else:

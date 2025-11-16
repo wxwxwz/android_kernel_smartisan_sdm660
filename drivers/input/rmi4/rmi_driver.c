@@ -972,24 +972,6 @@ int rmi_driver_resume(struct rmi_device *rmi_dev, bool clear_wake)
 }
 EXPORT_SYMBOL_GPL(rmi_driver_resume);
 
-/* Restore functions and interrupt masks after the panel reset the sensor. */
-int rmi_driver_reset_resume(struct rmi_device *rmi_dev)
-{
-	int error;
-
-	error = rmi_resume_functions(rmi_dev);
-	if (error)
-		return error;
-
-	error = rmi_driver_reset_handler(rmi_dev);
-	if (error)
-		return error;
-
-	rmi_enable_irq(rmi_dev, false);
-	return 0;
-}
-EXPORT_SYMBOL_GPL(rmi_driver_reset_resume);
-
 static int rmi_driver_remove(struct device *dev)
 {
 	struct rmi_device *rmi_dev = to_rmi_device(dev);
@@ -1175,12 +1157,9 @@ static int rmi_driver_probe(struct device *dev)
 	 * and leave the customer's device unusable.  So we warn them, and
 	 * continue processing.
 	 */
-	/* A panel-integrated sensor was reset by the panel power sequence. */
-	if (!device_property_present(rmi_dev->xport->dev, "panel")) {
-		retval = rmi_scan_pdt(rmi_dev, NULL, rmi_initial_reset);
-		if (retval < 0)
-			dev_warn(dev, "RMI initial reset failed! Continuing in spite of this.\n");
-	}
+	retval = rmi_scan_pdt(rmi_dev, NULL, rmi_initial_reset);
+	if (retval < 0)
+		dev_warn(dev, "RMI initial reset failed! Continuing in spite of this.\n");
 
 	retval = rmi_read(rmi_dev, PDT_PROPERTIES_LOCATION, &data->pdt_props);
 	if (retval < 0) {

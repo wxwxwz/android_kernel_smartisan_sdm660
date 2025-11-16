@@ -35,12 +35,6 @@ menuconfig VIDEO_CAMERA_SENSOR
 
 if VIDEO_CAMERA_SENSOR
 
-config VIDEO_OSBORN_CAMERAS
-	tristate "Smartisan OS105 IMX386, S5K4E8 and S5K3P8SP sensors"
-	select V4L2_CCI_I2C
-	help
-	  Support the three fixed CSI-2 camera modules fitted to the OS105.
-
 config VIDEO_APTINA_PLL
 	tristate
 
@@ -828,13 +822,6 @@ config VIDEO_AK7375
 	  AK7375 is a 12 bit DAC with 120mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
-
-config VIDEO_LC898214_OSBORN
-	tristate "ON Semiconductor LC898214XC lens on Smartisan OS105"
-	depends on NVMEM
-	select V4L2_CCI_I2C
-	help
-	  Use the rear IMX386 module calibration to drive its focus actuator.
 
 config VIDEO_DW9714
 	tristate "DW9714 lens voice coil support"

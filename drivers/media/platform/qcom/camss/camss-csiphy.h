@@ -40,7 +40,6 @@ struct csiphy_lanes_cfg {
 
 struct csiphy_csi2_cfg {
 	struct csiphy_lanes_cfg lane_cfg;
-	u32 hs_settle_count;
 };
 
 struct csiphy_config {

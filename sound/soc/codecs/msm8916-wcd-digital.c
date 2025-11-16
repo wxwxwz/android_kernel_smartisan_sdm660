@@ -7,7 +7,6 @@
 #include <linux/delay.h>
 #include <linux/types.h>
 #include <linux/clk.h>
-#include <linux/pinctrl/consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -827,8 +826,7 @@ static int msm8916_wcd_digital_get_clks(struct platform_device *pdev,
 {
 	struct device *dev = &pdev->dev;
 
-	if (!of_device_is_compatible(dev->of_node, "qcom,sdm660-wcd-digital-codec"))
-		priv->ahbclk = devm_clk_get(dev, "ahbix-clk");
+	priv->ahbclk = devm_clk_get(dev, "ahbix-clk");
 	if (IS_ERR(priv->ahbclk)) {
 		dev_err(dev, "failed to get ahbix clk\n");
 		return PTR_ERR(priv->ahbclk);
@@ -1203,15 +1201,6 @@ static int msm8916_wcd_digital_probe(struct platform_device *pdev)
 	if (ret < 0) {
 		dev_err(dev, "failed to enable mclk %d\n", ret);
 		goto err_clk;
-	}
-
-	if (of_device_is_compatible(dev->of_node, "qcom,sdm660-wcd-digital-codec")) {
-		struct pinctrl *pins = devm_pinctrl_get_select(dev, "pdm");
-
-		if (IS_ERR(pins)) {
-			ret = PTR_ERR(pins);
-			goto err_mclk;
-		}
 	}
 
 	dev_set_drvdata(dev, priv);

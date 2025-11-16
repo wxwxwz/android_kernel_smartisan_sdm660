@@ -75,12 +75,9 @@
 #define CCI_RES_MAX	6
 
 #define CCI_I2C_SET_PARAM	1
-#define CCI_I2C_LOCK		6
-#define CCI_I2C_UNLOCK		7
 #define CCI_I2C_REPORT		8
 #define CCI_I2C_WRITE		9
 #define CCI_I2C_READ		10
-#define CCI_I2C_WRITE_NO_STOP	11
 
 #define CCI_I2C_REPORT_IRQ_EN	BIT(8)
 
@@ -115,14 +112,12 @@ struct cci_master {
 	u16 master;
 	u8 mode;
 	int status;
-	u32 error_irq;
 	struct completion irq_complete;
 	struct cci *cci;
 };
 
 struct cci_data {
 	unsigned int num_masters;
-	bool combined_reg_read;
 	struct i2c_adapter_quirks quirks;
 	u16 queue_size[NUM_QUEUES];
 	struct hw_params params[3];
@@ -185,7 +180,6 @@ static irqreturn_t cci_isr(int irq, void *dev)
 		writel(reset, cci->base + CCI_RESET_CMD);
 
 	if (unlikely(val & CCI_IRQ_STATUS_0_I2C_M0_ERROR)) {
-		WRITE_ONCE(cci->master[0].error_irq, val);
 		if (val & CCI_IRQ_STATUS_0_I2C_M0_Q0_NACK_ERR ||
 			val & CCI_IRQ_STATUS_0_I2C_M0_Q1_NACK_ERR)
 			cci->master[0].status = -ENXIO;
@@ -197,7 +191,6 @@ static irqreturn_t cci_isr(int irq, void *dev)
 	}
 
 	if (unlikely(val & CCI_IRQ_STATUS_0_I2C_M1_ERROR)) {
-		WRITE_ONCE(cci->master[1].error_irq, val);
 		if (val & CCI_IRQ_STATUS_0_I2C_M1_Q0_NACK_ERR ||
 			val & CCI_IRQ_STATUS_0_I2C_M1_Q1_NACK_ERR)
 			cci->master[1].status = -ENXIO;
@@ -306,18 +299,13 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 	writel(val, cci->base + CCI_I2C_Mm_Qn_EXEC_WORD_CNT(master, queue));
 
 	reinit_completion(&cci->master[master].irq_complete);
-	WRITE_ONCE(cci->master[master].error_irq, 0);
 	val = BIT(master * 2 + queue);
 	writel(val, cci->base + CCI_QUEUE_START);
 
 	if (!wait_for_completion_timeout(&cci->master[master].irq_complete,
 					 CCI_TIMEOUT)) {
-		dev_err(cci->dev, "master %d queue %d timeout, error_irq=%#x irq=%#x cmd=%#x words=%u fifo=%u\n",
-			master, queue, READ_ONCE(cci->master[master].error_irq),
-			readl(cci->base + CCI_IRQ_STATUS_0),
-			readl(cci->base + CCI_I2C_Mm_Qn_CUR_CMD(master, queue)),
-			readl(cci->base + CCI_I2C_Mm_Qn_CUR_WORD_CNT(master, queue)),
-			readl(cci->base + CCI_I2C_Mm_READ_BUF_LEVEL(master)));
+		dev_err(cci->dev, "master %d queue %d timeout\n",
+			master, queue);
 		cci_reset(cci);
 		cci_init(cci);
 		return -ETIMEDOUT;
@@ -344,8 +332,7 @@ static int cci_validate_queue(struct cci *cci, u8 master, u8 queue)
 }
 
 static int cci_i2c_read(struct cci *cci, u16 master,
-			u16 addr, u8 *buf, u16 len,
-			const struct i2c_msg *reg)
+			u16 addr, u8 *buf, u16 len)
 {
 	u32 val, words_read, words_exp;
 	u8 queue = QUEUE_1;
@@ -361,22 +348,10 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 		return ret;
 
 	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
-	if (reg)
-		val |= 3 << 16; /* Address retries used by the SDM660 camera stack */
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
-
-	if (reg) {
-		writel(CCI_I2C_LOCK, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
-		val = CCI_I2C_WRITE_NO_STOP | reg->len << 4;
-		for (i = 0; i < reg->len; i++)
-			val |= (u32)reg->buf[i] << (8 * (i + 1));
-		writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
-	}
 
 	val = CCI_I2C_READ | len << 4;
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
-	if (reg)
-		writel(CCI_I2C_UNLOCK, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
 	ret = cci_run_queue(cci, master, queue);
 	if (ret < 0)
@@ -458,22 +433,10 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 		goto err;
 
 	for (i = 0; i < num; i++) {
-		const struct i2c_msg *reg = NULL;
-
-		/* Register pointers up to three bytes fit in one CCI command.
-		 * Keep the bus between the pointer write and its paired read.
-		 */
-		if (cci->data->combined_reg_read && i + 1 < num &&
-		    msgs[i].len && msgs[i].len <= 3 &&
-		    !(msgs[i].flags & ~I2C_M_DMA_SAFE) &&
-		    (msgs[i + 1].flags & ~I2C_M_DMA_SAFE) == I2C_M_RD &&
-		    msgs[i].addr == msgs[i + 1].addr)
-			reg = &msgs[i++];
-
 		if (msgs[i].flags & I2C_M_RD)
 			ret = cci_i2c_read(cci, cci_master->master,
 					   msgs[i].addr, msgs[i].buf,
-					   msgs[i].len, reg);
+					   msgs[i].len);
 		else
 			ret = cci_i2c_write(cci, cci_master->master,
 					    msgs[i].addr, msgs[i].buf,
@@ -777,7 +740,6 @@ static const struct cci_data cci_v1_5_data = {
 
 static const struct cci_data cci_v2_data = {
 	.num_masters = 2,
-	.combined_reg_read = true,
 	.queue_size = { 64, 16 },
 	.quirks = {
 		.max_write_len = 11,

@@ -485,13 +485,6 @@ config INPUT_CM109
 	  To compile this driver as a module, choose M here: the module will be
 	  called cm109.
 
-config INPUT_OSBORN_HAPTICS
-	tristate "Smartisan osborn PM660 timed vibrator"
-	depends on MFD_SPMI_PMIC
-	help
-	  Expose bounded vibration pulses on the Android timed_output
-	  interface used by osborn recovery.
-
 config INPUT_REGULATOR_HAPTIC
 	tristate "Regulator haptics support"
 	depends on REGULATOR
@@ -998,12 +991,5 @@ config INPUT_STPMIC1_ONKEY
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
-
-config INPUT_FPC1020_OSBORN
-	bool "Smartisan Osborn FPC1020 fingerprint board control"
-	depends on ARCH_QCOM && OF && GPIOLIB && PINCTRL && REGULATOR
-	help
-	  Provide reset, power and IRQ notification for the fingerprint reader
-	  selected by Osborn's bootloader. SPI transfers are handled in the TEE.
 
 endif

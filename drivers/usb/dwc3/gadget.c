@@ -430,10 +430,6 @@ int dwc3_send_gadget_ep_cmd(struct dwc3_ep *dep, unsigned int cmd,
 	if (timeout == 0) {
 		ret = -ETIMEDOUT;
 		cmd_status = -ETIMEDOUT;
-		dwc->ep_cmd_timeout_cnt++;
-		/* 原厂仅对 ENDTRANSFER 之外的命令重建当前 USB 会话。 */
-		if (DWC3_DEPCMD_CMD(cmd) != DWC3_DEPCMD_ENDTRANSFER)
-			dwc3_ep_cmd_timeout(dwc, cmd);
 	}
 
 skip_status:

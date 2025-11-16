@@ -4,7 +4,6 @@
 #
 
 # When adding new entries keep the list in alphabetical order
-obj-$(CONFIG_NXU8010) += nxu8010.o
 obj-$(CONFIG_ACPI_ALS)		+= acpi-als.o
 obj-$(CONFIG_ADJD_S311)		+= adjd_s311.o
 obj-$(CONFIG_ADUX1020)		+= adux1020.o

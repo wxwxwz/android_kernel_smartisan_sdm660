@@ -20,8 +20,6 @@
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
-#include <linux/mutex.h>
-#include <linux/workqueue.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
 #include "core.h"
@@ -38,10 +36,6 @@
 #define PIPE_UTMI_CLK_SEL			BIT(0)
 #define PIPE3_PHYSTATUS_SW			BIT(3)
 #define PIPE_UTMI_CLK_DIS			BIT(8)
-
-/* U3ProKernel dwc3-msm.c 的 AHB2PHY 桥配置独立于 QSCRATCH。 */
-#define AHB2PHY_TOP_CFG				0x10
-#define AHB2PHY_ONE_READ_WRITE_WAIT		0x11
 
 #define PWR_EVNT_LPM_IN_L2_MASK			BIT(4)
 #define PWR_EVNT_LPM_OUT_L2_MASK		BIT(5)
@@ -79,10 +73,8 @@ struct dwc3_qcom_port {
 struct dwc3_qcom {
 	struct device		*dev;
 	void __iomem		*qscratch_base;
-	void __iomem		*ahb2phy_base;
 	struct platform_device	*dwc3;
 	struct clk		**clks;
-	struct clk		*ahb2phy_clk;
 	int			num_clocks;
 	struct reset_control	*resets;
 	struct dwc3_qcom_port	ports[DWC3_QCOM_MAX_PORTS];
@@ -96,15 +88,6 @@ struct dwc3_qcom {
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
-	bool			vbus_active;
-	bool			removing;
-	/* 串行化 USB 会话恢复与父控制器的挂起/恢复。 */
-	struct mutex	restart_lock;
-	struct work_struct restart_usb_work;
-	atomic_t		restart_usb_pending;
-	/* 串行恢复期间忽略由断开/重连路径再次产生的超时通知。 */
-	atomic_t		restart_usb_running;
-	atomic_t		restart_usb_blocked;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 };
@@ -133,30 +116,6 @@ static inline void dwc3_qcom_clrbits(void __iomem *base, u32 offset, u32 val)
 	readl(base + offset);
 }
 
-static int dwc3_qcom_configure_ahb2phy(struct dwc3_qcom *qcom)
-{
-	void __iomem *cfg;
-	int ret;
-
-	if (!qcom->ahb2phy_base)
-		return 0;
-
-	/* genpd 已打开 USB_30_GDSC，配置时钟只需覆盖这次桥访问。 */
-	ret = clk_prepare_enable(qcom->ahb2phy_clk);
-	if (ret)
-		return ret;
-
-	cfg = qcom->ahb2phy_base + AHB2PHY_TOP_CFG;
-	if (readl_relaxed(cfg) != AHB2PHY_ONE_READ_WRITE_WAIT) {
-		writel_relaxed(AHB2PHY_ONE_READ_WRITE_WAIT, cfg);
-		/* 原厂在关闭配置时钟、继续访问 PHY 前完成本次写入。 */
-		mb();
-	}
-	clk_disable_unprepare(qcom->ahb2phy_clk);
-
-	return 0;
-}
-
 static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 {
 	if (enable) {
@@ -179,8 +138,7 @@ static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
 
 	/* enable vbus override for device mode */
 	dwc3_qcom_vbus_override_enable(qcom, event);
-	WRITE_ONCE(qcom->vbus_active, event);
-	WRITE_ONCE(qcom->mode, event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST);
+	qcom->mode = event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST;
 
 	return NOTIFY_DONE;
 }
@@ -192,8 +150,7 @@ static int dwc3_qcom_host_notifier(struct notifier_block *nb,
 
 	/* disable vbus override in host mode */
 	dwc3_qcom_vbus_override_enable(qcom, !event);
-	WRITE_ONCE(qcom->vbus_active, !event);
-	WRITE_ONCE(qcom->mode, event ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL);
+	qcom->mode = event ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
 
 	return NOTIFY_DONE;
 }
@@ -466,75 +423,6 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
 		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
 }
 
-static void dwc3_qcom_restart_usb_work(struct work_struct *work)
-{
-	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom,
-					      restart_usb_work);
-	struct dwc3 *dwc;
-	int ret;
-
-	if (atomic_xchg(&qcom->restart_usb_running, 1))
-		return;
-
-	if (!atomic_xchg(&qcom->restart_usb_pending, 0))
-		goto out_running;
-
-	mutex_lock(&qcom->restart_lock);
-	if (atomic_read(&qcom->restart_usb_blocked) || qcom->removing ||
-	    READ_ONCE(qcom->mode) != USB_DR_MODE_PERIPHERAL ||
-	    !READ_ONCE(qcom->vbus_active) || !qcom->dwc3 ||
-	    qcom->is_suspended)
-		goto out_unlock;
-
-	dwc = platform_get_drvdata(qcom->dwc3);
-	if (!dwc || !dwc->gadget)
-		goto out_unlock;
-
-	/* 原厂 restart_usb_work 先断开再重新连接当前外设会话。 */
-	ret = dwc3_gadget_suspend(dwc);
-	if (ret) {
-		dev_warn(qcom->dev,
-			 "USB session suspend after EP command timeout failed: %d\n",
-			 ret);
-		goto out_unlock;
-	}
-
-	if (!atomic_read(&qcom->restart_usb_blocked) &&
-	    !qcom->removing && READ_ONCE(qcom->mode) == USB_DR_MODE_PERIPHERAL &&
-	    READ_ONCE(qcom->vbus_active)) {
-		ret = dwc3_gadget_resume(dwc);
-		if (ret)
-			dev_warn(qcom->dev,
-				 "USB session resume after EP command timeout failed: %d\n",
-				 ret);
-	}
-
-out_unlock:
-	mutex_unlock(&qcom->restart_lock);
-out_running:
-	atomic_set(&qcom->restart_usb_running, 0);
-}
-
-static void dwc3_qcom_ep_cmd_timeout(struct dwc3 *dwc, unsigned int cmd)
-{
-	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
-
-	(void)cmd;
-
-	if (!qcom || atomic_read(&qcom->restart_usb_blocked) ||
-	    atomic_read(&qcom->restart_usb_running) ||
-	    READ_ONCE(qcom->mode) != USB_DR_MODE_PERIPHERAL ||
-	    !READ_ONCE(qcom->vbus_active))
-		return;
-
-	if (!atomic_xchg(&qcom->restart_usb_pending, 1))
-		schedule_work(&qcom->restart_usb_work);
-}
-
-static const struct dwc3_glue_ops osborn_glue_ops = {
-	.ep_cmd_timeout = dwc3_qcom_ep_cmd_timeout,
-};
-
 static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 {
 	u32 val;
@@ -578,11 +466,6 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 
 	if (!qcom->is_suspended)
 		return 0;
-
-	/* 父设备恢复先于 DWC3 子设备重新初始化 PHY 和事件缓冲。 */
-	ret = dwc3_qcom_configure_ahb2phy(qcom);
-	if (ret)
-		return dev_err_probe(qcom->dev, ret, "failed to restore AHB2PHY wait states\n");
 
 	if (dwc3_qcom_is_host(qcom) && wakeup)
 		dwc3_qcom_disable_interrupts(qcom);
@@ -777,23 +660,12 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 	int			i;
 
 	if (!np || !count)
-		return qcom->ahb2phy_base ? -EINVAL : 0;
+		return 0;
 
 	if (count < 0)
 		return count;
 
 	qcom->num_clocks = count;
-
-	/* SDM660 的可选桥占用第二段资源，绑定将其专用时钟放在最后。 */
-	if (qcom->ahb2phy_base) {
-		if (of_property_match_string(np, "clock-names", "cfg_ahb") != count - 1)
-			return -EINVAL;
-
-		qcom->ahb2phy_clk = devm_clk_get(dev, "cfg_ahb");
-		if (IS_ERR(qcom->ahb2phy_clk))
-			return PTR_ERR(qcom->ahb2phy_clk);
-		qcom->num_clocks--;
-	}
 
 	qcom->clks = devm_kcalloc(dev, qcom->num_clocks,
 				  sizeof(struct clk *), GFP_KERNEL);
@@ -863,7 +735,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	struct device_node	*np = pdev->dev.of_node;
 	struct device		*dev = &pdev->dev;
 	struct dwc3_qcom	*qcom;
-	struct dwc3		*dwc;
 	int			ret, i;
 	bool			ignore_pipe_clk;
 	bool			wakeup_source;
@@ -874,18 +745,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
-	mutex_init(&qcom->restart_lock);
-	INIT_WORK(&qcom->restart_usb_work, dwc3_qcom_restart_usb_work);
-	atomic_set(&qcom->restart_usb_pending, 0);
-	atomic_set(&qcom->restart_usb_running, 0);
-	atomic_set(&qcom->restart_usb_blocked, 0);
-
-	if (of_device_is_compatible(np, "qcom,sdm660-dwc3") &&
-	    platform_get_resource(pdev, IORESOURCE_MEM, 1)) {
-		qcom->ahb2phy_base = devm_platform_ioremap_resource(pdev, 1);
-		if (IS_ERR(qcom->ahb2phy_base))
-			return PTR_ERR(qcom->ahb2phy_base);
-	}
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
@@ -919,12 +778,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto clk_disable;
 	}
 
-	ret = dwc3_qcom_configure_ahb2phy(qcom);
-	if (ret) {
-		dev_err_probe(dev, ret, "failed to configure AHB2PHY wait states\n");
-		goto clk_disable;
-	}
-
 	ret = dwc3_qcom_setup_irq(pdev);
 	if (ret) {
 		dev_err(dev, "failed to setup IRQs, err=%d\n", ret);
@@ -951,13 +804,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto depopulate;
 
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
-	qcom->vbus_active = qcom->mode == USB_DR_MODE_PERIPHERAL;
-	if (of_machine_is_compatible("smartisan,osborn")) {
-		dwc = platform_get_drvdata(qcom->dwc3);
-
-		if (dwc)
-			dwc->glue_ops = &osborn_glue_ops;
-	}
 
 	/* enable vbus override for device mode */
 	if (qcom->mode != USB_DR_MODE_HOST)
@@ -999,21 +845,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 {
 	struct dwc3_qcom *qcom = platform_get_drvdata(pdev);
 	struct device *dev = &pdev->dev;
-	struct dwc3 *dwc;
 	int i;
-
-	WRITE_ONCE(qcom->removing, true);
-	atomic_set(&qcom->restart_usb_blocked, 1);
-	cancel_work_sync(&qcom->restart_usb_work);
-	mutex_lock(&qcom->restart_lock);
-	if (qcom->dwc3) {
-		dwc = platform_get_drvdata(qcom->dwc3);
-
-		if (dwc)
-			dwc->glue_ops = NULL;
-	}
-	mutex_unlock(&qcom->restart_lock);
-	cancel_work_sync(&qcom->restart_usb_work);
 
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
@@ -1037,15 +869,9 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
-	atomic_set(&qcom->restart_usb_blocked, 1);
-	cancel_work_sync(&qcom->restart_usb_work);
-	mutex_lock(&qcom->restart_lock);
 	ret = dwc3_qcom_suspend(qcom, wakeup);
-	mutex_unlock(&qcom->restart_lock);
-	if (ret) {
-		atomic_set(&qcom->restart_usb_blocked, 0);
+	if (ret)
 		return ret;
-	}
 
 	qcom->pm_suspended = true;
 
@@ -1058,11 +884,7 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
-	mutex_lock(&qcom->restart_lock);
 	ret = dwc3_qcom_resume(qcom, wakeup);
-	if (!ret)
-		atomic_set(&qcom->restart_usb_blocked, 0);
-	mutex_unlock(&qcom->restart_lock);
 	if (ret)
 		return ret;
 
@@ -1074,31 +896,15 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 static int __maybe_unused dwc3_qcom_runtime_suspend(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
-	int ret;
 
-	atomic_set(&qcom->restart_usb_blocked, 1);
-	cancel_work_sync(&qcom->restart_usb_work);
-	mutex_lock(&qcom->restart_lock);
-	ret = dwc3_qcom_suspend(qcom, true);
-	mutex_unlock(&qcom->restart_lock);
-	if (ret)
-		atomic_set(&qcom->restart_usb_blocked, 0);
-
-	return ret;
+	return dwc3_qcom_suspend(qcom, true);
 }
 
 static int __maybe_unused dwc3_qcom_runtime_resume(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
-	int ret;
 
-	mutex_lock(&qcom->restart_lock);
-	ret = dwc3_qcom_resume(qcom, true);
-	if (!ret)
-		atomic_set(&qcom->restart_usb_blocked, 0);
-	mutex_unlock(&qcom->restart_lock);
-
-	return ret;
+	return dwc3_qcom_resume(qcom, true);
 }
 
 static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {

@@ -28,7 +28,6 @@ properties:
       - qcom,wcn6750-bt
       - qcom,wcn6855-bt
       - qcom,wcn7850-bt
-      - smartisan,osborn-wcn3990-bt
 
   enable-gpios:
     maxItems: 1
@@ -54,9 +53,6 @@ properties:
 
   vddch0-supply:
     description: VDD_CH0 supply regulator handle
-
-  vddchippwd-supply:
-    description: Chip power-down control via a PM660L BOB pin voltage vote
 
   vddch1-supply:
     description: VDD_CH1 supply regulator handle
@@ -126,20 +122,6 @@ additionalProperties: false
 allOf:
   - $ref: bluetooth-controller.yaml#
   - $ref: /schemas/serial/serial-peripheral-props.yaml#
-  - if:
-      properties:
-        compatible:
-          const: smartisan,osborn-wcn3990-bt
-    then:
-      required:
-        - vddxo-supply
-        - vddrf-supply
-        - vddch0-supply
-        - vddchippwd-supply
-        - clocks
-    else:
-      properties:
-        vddchippwd-supply: false
   - if:
       properties:
         compatible:

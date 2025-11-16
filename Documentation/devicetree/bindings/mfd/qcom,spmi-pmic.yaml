@@ -144,10 +144,6 @@ patternProperties:
     oneOf:
       - $ref: /schemas/power/supply/qcom,pm8916-bms-vm.yaml#
 
-  "^fuel-gauge@[0-9a-f]+$":
-    type: object
-    $ref: /schemas/power/supply/qcom,pm660-fg.yaml#
-
   "^charger@[0-9a-f]+$":
     type: object
     oneOf:

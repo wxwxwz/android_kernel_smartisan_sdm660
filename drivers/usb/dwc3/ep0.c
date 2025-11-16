@@ -198,8 +198,6 @@ int dwc3_gadget_ep0_queue(struct usb_ep *ep, struct usb_request *request,
 	unsigned long			flags;
 
 	int				ret;
-	enum dwc3_link_state		link_state;
-	u32				reg;
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	if (!dep->endpoint.desc || !dwc->pullups_connected || !dwc->connected) {
@@ -213,22 +211,6 @@ int dwc3_gadget_ep0_queue(struct usb_ep *ep, struct usb_request *request,
 	if (!list_empty(&dep->pending_list)) {
 		ret = -EBUSY;
 		goto out;
-	}
-
-	/*
-	 * 原厂 osborn 在高速设备处于 U2/L1 时，先请求链路恢复，再
-	 * 排队 EP0 请求。这里使用 6.18 的寄存器访问接口，保持
-	 * 原厂 EP0 路径直接设置 ULSTCHNG_RECOVERY 的时序。
-	 */
-	if (dwc->speed != DWC3_DSTS_SUPERSPEED &&
-	    dwc->speed != DWC3_DSTS_SUPERSPEED_PLUS) {
-		link_state = dwc3_gadget_get_link_state(dwc);
-		if (link_state == DWC3_LINK_STATE_U2) {
-			dwc->l1_remote_wakeup_cnt++;
-			reg = dwc3_readl(dwc, DWC3_DCTL);
-			reg |= DWC3_DCTL_ULSTCHNG_RECOVERY;
-			dwc3_writel(dwc, DWC3_DCTL, reg);
-		}
 	}
 
 	ret = __dwc3_gadget_ep0_queue(dep, req);

@@ -340,8 +340,8 @@ static int qcom_scm_call_atomic(struct device *dev,
 	}
 }
 
-static bool qcom_scm_is_owner_call_available(struct device *dev, u32 owner,
-					     u32 svc_id, u32 cmd_id)
+static bool __qcom_scm_is_call_available(struct device *dev, u32 svc_id,
+					 u32 cmd_id)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
@@ -356,11 +356,9 @@ static bool qcom_scm_is_owner_call_available(struct device *dev, u32 owner,
 	case SMC_CONVENTION_ARM_32:
 	case SMC_CONVENTION_ARM_64:
 		desc.args[0] = SCM_SMC_FNID(svc_id, cmd_id) |
-				(owner << ARM_SMCCC_OWNER_SHIFT);
+				(ARM_SMCCC_OWNER_SIP << ARM_SMCCC_OWNER_SHIFT);
 		break;
 	case SMC_CONVENTION_LEGACY:
-		if (owner != ARM_SMCCC_OWNER_SIP)
-			return false;
 		desc.args[0] = SCM_LEGACY_FNID(svc_id, cmd_id);
 		break;
 	default:
@@ -371,12 +369,6 @@ static bool qcom_scm_is_owner_call_available(struct device *dev, u32 owner,
 	ret = qcom_scm_call(dev, &desc, &res);
 
 	return ret ? false : !!res.result[0];
-}
-
-static bool __qcom_scm_is_call_available(struct device *dev, u32 svc_id,
-					 u32 cmd_id)
-{
-	return qcom_scm_is_owner_call_available(dev, ARM_SMCCC_OWNER_SIP, svc_id, cmd_id);
 }
 
 static int qcom_scm_set_boot_addr(void *entry, const u8 *cpu_bits)
@@ -1884,20 +1876,6 @@ static int qcom_scm_qseecom_get_version(u32 *version)
 	*version = res.result;
 	return 0;
 }
-
-/**
- * qcom_scm_qseecom_app_lookup_available() - Check for the QSEE OS name lookup.
- *
- * Return: true if secure firmware advertises APP_LOOKUP.
- */
-bool qcom_scm_qseecom_app_lookup_available(void)
-{
-	return qcom_scm_is_available() &&
-	       qcom_scm_is_owner_call_available(__scm->dev, QSEECOM_TZ_OWNER_QSEE_OS,
-					        QSEECOM_TZ_SVC_APP_MGR,
-					        QSEECOM_TZ_CMD_APP_LOOKUP);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_lookup_available);
 
 /**
  * qcom_scm_qseecom_app_get_id() - Query the app ID for a given QSEE app name.

@@ -933,17 +933,7 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 	u8 val;
 	int i;
 
-	if (csiphy->camss->res->version == CAMSS_660 &&
-	    cfg->csi2->hs_settle_count && csiphy->timer_clk_rate) {
-		/* The SDM660 module calibration is specified at the maximum
-		 * timer rate. Match the vendor driver's integer clock ratio.
-		 */
-		u32 ratio = max(1U, 269333333U / csiphy->timer_clk_rate);
-
-		settle_cnt = cfg->csi2->hs_settle_count / ratio;
-	} else {
-		settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
-	}
+	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
 
 	val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
 	for (i = 0; i < c->num_data; i++)

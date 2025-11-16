@@ -1007,12 +1007,10 @@ struct dwc3_scratchpad_array {
  *				need to be passed on to glue layer
  * @pre_set_role: Notify glue of role switch notifications
  * @pre_run_stop: Notify run stop enable/disable information to glue
- * @ep_cmd_timeout: Notify glue after an endpoint command timeout
  */
 struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
-	void	(*ep_cmd_timeout)(struct dwc3 *dwc, unsigned int cmd);
 };
 
 /**
@@ -1431,11 +1429,8 @@ struct dwc3 {
 	struct dentry		*debug_root;
 	u32			gsbuscfg0_reqinfo;
 	u32			wakeup_pending_funcs;
-	/* 原厂 osborn EP0 在 HS U2/L1 恢复时累计的唤醒次数。 */
-	ANDROID_KABI_USE(1, unsigned long l1_remote_wakeup_cnt);
-	/* 原厂在端点命令超时后累计的恢复诊断计数。 */
-	ANDROID_KABI_USE(2, unsigned long ep_cmd_timeout_cnt);
 
+	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
@@ -1663,12 +1658,6 @@ static inline void dwc3_pre_run_stop(struct dwc3 *dwc, bool is_on)
 {
 	if (dwc->glue_ops && dwc->glue_ops->pre_run_stop)
 		dwc->glue_ops->pre_run_stop(dwc, is_on);
-}
-
-static inline void dwc3_ep_cmd_timeout(struct dwc3 *dwc, unsigned int cmd)
-{
-	if (dwc->glue_ops && dwc->glue_ops->ep_cmd_timeout)
-		dwc->glue_ops->ep_cmd_timeout(dwc, cmd);
 }
 
 #if IS_ENABLED(CONFIG_USB_DWC3_HOST) || IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)

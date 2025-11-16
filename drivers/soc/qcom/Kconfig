@@ -149,16 +149,6 @@ config QCOM_RMTFS_MEM
 
 	  Say y here if you intend to boot the modem remoteproc.
 
-config QCOM_OSBORN_MEMSHARE
-	tristate "Smartisan OS105 modem memshare service"
-	depends on ARCH_QCOM || COMPILE_TEST
-	depends on DMA_SHARED_BUFFER
-	select QCOM_QMI_HELPERS
-	select QCOM_SCM
-	help
-	  Register the OS105 QMI service 0x34 and provide the physically
-	  contiguous shared buffers requested by the modem.
-
 config QCOM_RPM_MASTER_STATS
 	tristate "Qualcomm RPM Master stats"
 	depends on ARCH_QCOM || COMPILE_TEST

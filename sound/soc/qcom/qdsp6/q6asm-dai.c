@@ -17,14 +17,10 @@
 #include <asm/div64.h>
 #include <asm/dma.h>
 #include <linux/dma-mapping.h>
-#include <linux/completion.h>
 #include <sound/pcm_params.h>
 #include "q6asm.h"
 #include "q6routing.h"
 #include "q6dsp-errno.h"
-
-#define Q6ASM_EOS_MIN_TIMEOUT_LENGTH 50
-#define Q6ASM_EOS_TIMEOUT_MULTIPLIER (HZ * 50)
 
 #define DRV_NAME	"q6asm-fe-dai"
 
@@ -75,8 +71,6 @@ struct q6asm_dai_rtd {
 	uint32_t stream_id;
 	uint16_t session_id;
 	enum stream_state state;
-	struct completion eos_done;
-	atomic_t eos_pending;
 	uint32_t initial_samples_drop;
 	uint32_t trailing_samples_drop;
 	bool notify_on_drain;
@@ -193,8 +187,6 @@ static void event_handler(uint32_t opcode, uint32_t token,
 				   prtd->pcm_count, 0, 0, 0);
 		break;
 	case ASM_CLIENT_EVENT_CMD_EOS_DONE:
-		if (atomic_xchg(&prtd->eos_pending, 0))
-			complete(&prtd->eos_done);
 		break;
 	case ASM_CLIENT_EVENT_DATA_WRITE_DONE: {
 		prtd->pcm_irq_pos += prtd->pcm_count;
@@ -341,14 +333,8 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 				       0, 0, 0);
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
-		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
-			reinit_completion(&prtd->eos_done);
-			atomic_set(&prtd->eos_pending, 1);
-		}
 		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
 				       CMD_EOS);
-		if (ret && substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
-			atomic_set(&prtd->eos_pending, 0);
 		break;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
@@ -388,8 +374,6 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		return -ENOMEM;
 
 	prtd->substream = substream;
-	init_completion(&prtd->eos_done);
-	atomic_set(&prtd->eos_pending, 0);
 	prtd->audio_client = q6asm_audio_client_alloc(dev,
 				(q6asm_cb)event_handler, prtd, stream_id,
 				LEGACY_PCM_MODE);
@@ -459,29 +443,9 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct snd_soc_pcm_runtime *soc_prtd = snd_soc_substream_to_rtd(substream);
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
-	unsigned long timeout;
 
 	if (prtd->audio_client) {
 		if (prtd->state == Q6ASM_STREAM_RUNNING) {
-			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
-			    atomic_read(&prtd->eos_pending)) {
-				if (!runtime->frame_bits || !runtime->rate) {
-					timeout = Q6ASM_EOS_MIN_TIMEOUT_LENGTH;
-				} else {
-					timeout = (runtime->period_size *
-						Q6ASM_EOS_TIMEOUT_MULTIPLIER) /
-						((runtime->frame_bits / 8) *
-						runtime->rate);
-					if (timeout < Q6ASM_EOS_MIN_TIMEOUT_LENGTH)
-						timeout = Q6ASM_EOS_MIN_TIMEOUT_LENGTH;
-				}
-
-				if (!wait_for_completion_timeout(&prtd->eos_done,
-						timeout))
-					dev_warn(component->dev,
-						 "CMD_EOS timed out, closing stream\n");
-			}
-
 			q6asm_cmd(prtd->audio_client, prtd->stream_id,
 				  CMD_CLOSE);
 			q6asm_unmap_memory_regions(substream->stream,

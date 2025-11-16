@@ -162,37 +162,41 @@ static void fill_raw_fmts(struct hfi_plat_caps *cap, const void *fmts,
 }
 
 static int
-parse_raw_formats(struct venus_core *core, u32 codecs, u32 domain, void *data,
-		  u32 remaining)
+parse_raw_formats(struct venus_core *core, u32 codecs, u32 domain, void *data)
 {
 	struct hfi_uncompressed_format_supported *fmt = data;
 	struct hfi_uncompressed_plane_info *pinfo = &fmt->plane_info;
+	struct hfi_uncompressed_plane_constraints *constr;
 	struct raw_formats rawfmts[MAX_FMT_ENTRIES] = {};
-	u32 consumed = offsetof(struct hfi_uncompressed_format_supported, plane_info);
-	u32 header = offsetof(struct hfi_uncompressed_plane_info, plane_constraints);
-	u32 i, entry_size;
+	u32 entries = fmt->format_entries;
+	unsigned int i = 0;
+	u32 num_planes = 0;
+	u32 size;
 
-	if (fmt->format_entries > ARRAY_SIZE(rawfmts))
-		return -EINVAL;
-
-	for (i = 0; i < fmt->format_entries; i++) {
-		if (remaining - consumed < header || pinfo->num_planes > MAX_PLANES)
-			return -EINVAL;
-
-		entry_size = header + pinfo->num_planes * sizeof(pinfo->plane_constraints);
-		if (remaining - consumed < entry_size)
-			return -EINVAL;
+	while (entries) {
+		num_planes = pinfo->num_planes;
 
 		rawfmts[i].fmt = pinfo->format;
 		rawfmts[i].buftype = fmt->buffer_type;
-		consumed += entry_size;
-		pinfo = (void *)pinfo + entry_size;
+		i++;
+
+		if (i >= MAX_FMT_ENTRIES)
+			return -EINVAL;
+
+		if (pinfo->num_planes > MAX_PLANES)
+			break;
+
+		pinfo = (void *)pinfo + sizeof(*constr) * num_planes +
+			2 * sizeof(u32);
+		entries--;
 	}
 
 	for_each_codec(core->caps, ARRAY_SIZE(core->caps), codecs, domain,
 		       fill_raw_fmts, rawfmts, i);
+	size = fmt->format_entries * (sizeof(*constr) * num_planes + 2 * sizeof(u32))
+		+ 2 * sizeof(u32);
 
-	return consumed;
+	return size;
 }
 
 static int parse_codecs(struct venus_core *core, void *data)
@@ -342,14 +346,10 @@ u32 hfi_parser(struct venus_core *core, struct venus_inst *inst, void *buf,
 			ret = parse_codecs_mask(&codecs, &domain, payload);
 			break;
 		case HFI_PROPERTY_PARAM_UNCOMPRESSED_FORMAT_SUPPORTED:
-			if (rem_bytes < sizeof(*words) +
-			    offsetof(struct hfi_uncompressed_format_supported, plane_info))
+			if (rem_bytes <= sizeof(struct hfi_uncompressed_format_supported))
 				return HFI_ERR_SYS_INSUFFICIENT_RESOURCES;
 
-			ret = parse_raw_formats(core, codecs, domain, payload,
-						rem_bytes - sizeof(*words));
-			if (ret >= 0)
-				ret += sizeof(*words);
+			ret = parse_raw_formats(core, codecs, domain, payload);
 			break;
 		case HFI_PROPERTY_PARAM_CAPABILITY_SUPPORTED:
 			if (rem_bytes <= sizeof(struct hfi_capabilities))

@@ -72,10 +72,8 @@ properties:
       - const: qcom,dwc3
 
   reg:
-    minItems: 1
-    items:
-      - description: QSCRATCH wrapper registers
-      - description: SDM660 AHB-to-PHY bridge configuration registers
+    description: Offset and length of register set for QSCRATCH wrapper
+    maxItems: 1
 
   "#address-cells":
     enum: [ 1, 2 ]
@@ -333,45 +331,23 @@ allOf:
             enum:
               - qcom,sdm660-dwc3
     then:
-      if:
-        properties:
-          reg:
-            minItems: 2
-      then:
-        properties:
-          clocks:
-            minItems: 6
-            maxItems: 6
-          clock-names:
-            items:
-              - const: cfg_noc
-              - const: core
-              - const: iface
-              - const: sleep
-              - const: mock_utmi
-              - const: cfg_ahb
-      else:
-        properties:
-          clocks:
-            minItems: 4
-            maxItems: 5
-          clock-names:
-            oneOf:
-              - items:
-                  - const: cfg_noc
-                  - const: core
-                  - const: iface
-                  - const: sleep
-                  - const: mock_utmi
-              - items:
-                  - const: cfg_noc
-                  - const: core
-                  - const: sleep
-                  - const: mock_utmi
-    else:
       properties:
-        reg:
-          maxItems: 1
+        clocks:
+          minItems: 4
+          maxItems: 5
+        clock-names:
+          oneOf:
+            - items:
+                - const: cfg_noc
+                - const: core
+                - const: iface
+                - const: sleep
+                - const: mock_utmi
+            - items:
+                - const: cfg_noc
+                - const: core
+                - const: sleep
+                - const: mock_utmi
 
   - if:
       properties:

@@ -22,7 +22,6 @@
 #include <linux/file.h>
 #include <linux/device.h>
 #include <linux/miscdevice.h>
-#include <linux/rwsem.h>
 
 #include <linux/hid.h>
 #include <linux/hiddev.h>
@@ -53,8 +52,6 @@
 #define MAX_HID_DEVICES 32
 
 struct acc_hid_dev {
-	struct kref kref;
-	struct work_struct destroy_work;
 	struct list_head list;
 	struct hid_device *hid;
 	struct acc_dev *dev;
@@ -111,14 +108,6 @@ struct acc_dev {
 	wait_queue_head_t write_wq;
 	struct usb_request *rx_req[RX_REQ_MAX];
 	int rx_done;
-	/* File operations may hold USB requests while copying to userspace. */
-	struct rw_semaphore io_sem;
-	struct mutex read_lock;
-	spinlock_t io_lock;
-	unsigned int io_generation;
-	unsigned int rx_generation;
-	bool rx_pending;
-	bool unbinding;
 
 	/* delayed work for handling ACCESSORY_START */
 	struct delayed_work start_work;
@@ -279,39 +268,54 @@ static struct usb_gadget_strings *acc_strings[] = {
 	NULL,
 };
 
-/* Serialize misc registration and shutdown in process context. */
-static DEFINE_MUTEX(acc_instance_mutex);
 static DEFINE_SPINLOCK(acc_dev_instance_lock);
 static struct acc_dev *acc_dev_instance;
 
 struct acc_instance {
-	struct acc_dev *dev;
 	struct usb_function_instance func_inst;
 	const char *name;
 };
 
 static struct acc_dev *get_acc_dev(void)
 {
-	struct acc_dev *dev;
 	unsigned long flags;
 
 	spin_lock_irqsave(&acc_dev_instance_lock, flags);
-	dev = acc_dev_instance;
-	if (dev)
-		kref_get(&dev->kref);
+	if (acc_dev_instance)
+		kref_get(&acc_dev_instance->kref);
 	spin_unlock_irqrestore(&acc_dev_instance_lock, flags);
 
-	return dev;
+	return acc_dev_instance;
 }
 
-static void acc_dev_release(struct kref *ref)
+static void __acc_dev_instance_release(struct kref *kref)
 {
-	kfree(container_of(ref, struct acc_dev, kref));
+	struct acc_dev *dev = container_of(kref, struct acc_dev, kref);
+
+	acc_dev_instance = NULL;
+
+	/* Cancel any async work */
+	cancel_delayed_work_sync(&dev->start_work);
+	cancel_work_sync(&dev->getprotocol_work);
+	cancel_work_sync(&dev->sendstring_work);
+	cancel_work_sync(&dev->hid_work);
+
+	kfree(dev);
 }
 
 static void put_acc_dev(struct acc_dev *dev)
 {
-	kref_put(&dev->kref, acc_dev_release);
+	unsigned long flags;
+
+	/*
+	 * This is not best engineering practice, and does cause coupling with
+	 * kref internal structure. It might cause an issue if kref internal
+	 * refcount structure is changed. We will remove this implementation
+	 * in the next kernel version.
+	 */
+	if (refcount_dec_and_lock_irqsave(&acc_dev_instance->kref.refcount,
+		&acc_dev_instance_lock, &flags))
+		__acc_dev_instance_release(&acc_dev_instance->kref);
 }
 
 static inline struct acc_dev *func_to_dev(struct usb_function *f)
@@ -387,42 +391,48 @@ static void acc_free_all_requests(struct acc_dev *dev)
 
 static void acc_complete_in(struct usb_ep *ep, struct usb_request *req)
 {
-	struct acc_dev *dev = req->context;
+	struct acc_dev *dev = get_acc_dev();
+
+	if (!dev)
+		return;
 
 	if (req->status == -ESHUTDOWN) {
 		pr_debug("set disconnected\n");
-		WRITE_ONCE(dev->disconnected, true);
+		dev->disconnected = true;
 	}
 
 	req_put(dev, &dev->tx_idle, req);
 
 	wake_up(&dev->write_wq);
+	put_acc_dev(dev);
 }
 
 static void acc_complete_out(struct usb_ep *ep, struct usb_request *req)
 {
-	struct acc_dev *dev = req->context;
+	struct acc_dev *dev = get_acc_dev();
 
+	if (!dev)
+		return;
+
+	dev->rx_done = 1;
 	if (req->status == -ESHUTDOWN) {
 		pr_debug("set disconnected\n");
-		WRITE_ONCE(dev->disconnected, true);
+		dev->disconnected = true;
 	}
 
-	smp_store_release(&dev->rx_done, 1);
 	wake_up(&dev->read_wq);
+	put_acc_dev(dev);
 }
-
-static void acc_hid_put(struct acc_hid_dev *hid);
 
 static void acc_complete_set_string(struct usb_ep *ep, struct usb_request *req)
 {
-	struct acc_dev *dev = req->context;
+	struct acc_dev *dev = ep->driver_data;
 	char *string_dest = NULL;
 	int length = req->actual;
 
 	if (req->status != 0) {
 		pr_err("err %d\n", req->status);
-		goto out;
+		return;
 	}
 
 	switch (dev->string_index) {
@@ -460,8 +470,6 @@ static void acc_complete_set_string(struct usb_ep *ep, struct usb_request *req)
 		pr_err("unknown accessory string index %d\n",
 			dev->string_index);
 	}
-out:
-	put_acc_dev(dev);
 }
 
 static void acc_complete_set_hid_report_desc(struct usb_ep *ep,
@@ -473,7 +481,7 @@ static void acc_complete_set_hid_report_desc(struct usb_ep *ep,
 
 	if (req->status != 0) {
 		pr_err("err %d\n", req->status);
-		goto out;
+		return;
 	}
 
 	memcpy(hid->report_desc + hid->report_desc_offset, req->buf, length);
@@ -484,8 +492,6 @@ static void acc_complete_set_hid_report_desc(struct usb_ep *ep,
 		 */
 		schedule_work(&dev->hid_work);
 	}
-out:
-	acc_hid_put(hid);
 }
 
 static void acc_complete_send_hid_event(struct usb_ep *ep,
@@ -496,13 +502,10 @@ static void acc_complete_send_hid_event(struct usb_ep *ep,
 
 	if (req->status != 0) {
 		pr_err("err %d\n", req->status);
-		goto out;
+		return;
 	}
 
-	hid_safe_input_report(hid->hid, HID_INPUT_REPORT, req->buf,
-			      USB_COMP_EP0_BUFSIZ, length, 1);
-out:
-	acc_hid_put(hid);
+	__hid_report_raw_event(hid->hid, HID_INPUT_REPORT, req->buf, length, length, 1);
 }
 
 static int acc_hid_parse(struct hid_device *hid)
@@ -551,32 +554,6 @@ static struct hid_ll_driver acc_hid_ll_driver = {
 	.max_buffer_size = USB_COMP_EP0_BUFSIZ,
 };
 
-/* EP0 owns its HID reference through completion, including after disconnect.
- * HID destruction may sleep and a final put can come from the UDC IRQ.
- */
-static void acc_hid_destroy_work(struct work_struct *work)
-{
-	struct acc_hid_dev *hid = container_of(work, struct acc_hid_dev, destroy_work);
-
-	if (hid->hid)
-		hid_destroy_device(hid->hid);
-	put_acc_dev(hid->dev);
-	kfree(hid->report_desc);
-	kfree(hid);
-}
-
-static void acc_hid_release(struct kref *ref)
-{
-	struct acc_hid_dev *hid = container_of(ref, struct acc_hid_dev, kref);
-
-	schedule_work(&hid->destroy_work);
-}
-
-static void acc_hid_put(struct acc_hid_dev *hid)
-{
-	kref_put(&hid->kref, acc_hid_release);
-}
-
 static struct acc_hid_dev *acc_hid_new(struct acc_dev *dev,
 		int id, int desc_len)
 {
@@ -590,9 +567,6 @@ static struct acc_hid_dev *acc_hid_new(struct acc_dev *dev,
 		kfree(hdev);
 		return NULL;
 	}
-	kref_get(&dev->kref);
-	kref_init(&hdev->kref);
-	INIT_WORK(&hdev->destroy_work, acc_hid_destroy_work);
 	hdev->dev = dev;
 	hdev->id = id;
 	hdev->report_desc_len = desc_len;
@@ -709,14 +683,11 @@ static int create_bulk_endpoints(struct acc_dev *dev,
 	ep->driver_data = dev;		/* claim the endpoint */
 	dev->ep_out = ep;
 
-	/* The bound function owns dev until all endpoints are disabled
-	 * and unbind has reclaimed its allocation-time requests.
-	 */
+	/* now allocate requests for our endpoints */
 	for (i = 0; i < TX_REQ_MAX; i++) {
 		req = acc_request_new(dev->ep_in, BULK_BUFFER_SIZE);
 		if (!req)
 			goto fail;
-		req->context = dev;
 		req->complete = acc_complete_in;
 		req_put(dev, &dev->tx_idle, req);
 	}
@@ -724,7 +695,6 @@ static int create_bulk_endpoints(struct acc_dev *dev,
 		req = acc_request_new(dev->ep_out, BULK_BUFFER_SIZE);
 		if (!req)
 			goto fail;
-		req->context = dev;
 		req->complete = acc_complete_out;
 		dev->rx_req[i] = req;
 	}
@@ -738,162 +708,165 @@ fail:
 	return -1;
 }
 
-static bool acc_io_stopped(struct acc_dev *dev, unsigned int generation)
-{
-	return READ_ONCE(dev->unbinding) || READ_ONCE(dev->disconnected) ||
-	       READ_ONCE(dev->io_generation) != generation;
-}
-
-/* Prevent new submissions before disabling the endpoints or freeing requests. */
-static void acc_io_stop(struct acc_dev *dev, bool unbind)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&dev->io_lock, flags);
-	if (unbind)
-		WRITE_ONCE(dev->unbinding, true);
-	WRITE_ONCE(dev->io_generation, dev->io_generation + 1);
-	WRITE_ONCE(dev->online, false);
-	WRITE_ONCE(dev->disconnected, true);
-	spin_unlock_irqrestore(&dev->io_lock, flags);
-
-	wake_up_all(&dev->read_wq);
-	wake_up_all(&dev->write_wq);
-}
-
-static void acc_io_unbind(struct acc_dev *dev)
-{
-	acc_io_stop(dev, true);
-}
-
-static int acc_queue_bulk(struct acc_dev *dev, struct usb_ep *ep,
-			  struct usb_request *req, unsigned int len, bool last,
-			  unsigned int generation)
-{
-	guard(spinlock_irqsave)(&dev->io_lock);
-
-	if (!dev->online || acc_io_stopped(dev, generation))
-		return -ENODEV;
-
-	if (ep == dev->ep_out) {
-		req->length = roundup(len, ep->maxpacket);
-	} else {
-		req->length = len;
-		req->zero = last && !(len % ep->maxpacket);
-	}
-	return usb_ep_queue(ep, req, GFP_ATOMIC);
-}
-
 static ssize_t acc_read(struct file *fp, char __user *buf,
-			size_t count, loff_t *pos)
+	size_t count, loff_t *pos)
 {
 	struct acc_dev *dev = fp->private_data;
-	unsigned int generation = READ_ONCE(dev->io_generation);
 	struct usb_request *req;
-	int ret;
+	ssize_t r = count;
+	ssize_t data_length;
+	unsigned int xfer;
+	int ret = 0;
 
-	guard(rwsem_read)(&dev->io_sem);
-	ret = mutex_lock_interruptible(&dev->read_lock);
-	if (ret)
-		return ret;
-
-	ret = wait_event_interruptible(dev->read_wq,
-			READ_ONCE(dev->online) || acc_io_stopped(dev, generation));
-	if (ret)
-		goto out;
-	if (acc_io_stopped(dev, generation)) {
-		ret = -ENODEV;
-		goto out;
+	if (dev->disconnected) {
+		pr_debug("disconnected\n");
+		return -ENODEV;
 	}
 
-	count = min_t(size_t, count, BULK_BUFFER_SIZE);
-	if (!count)
-		goto out;
+	if (count > BULK_BUFFER_SIZE)
+		count = BULK_BUFFER_SIZE;
+
+	/* we will block until we're online */
+	pr_debug("waiting for online\n");
+	ret = wait_event_interruptible(dev->read_wq, dev->online);
+	if (ret < 0) {
+		r = ret;
+		goto done;
+	}
+
+	if (!dev->rx_req[0]) {
+		pr_debug("USB request already handled/freed\n");
+		r = -EINVAL;
+		goto done;
+	}
+
+	/*
+	 * Calculate the data length by considering termination character.
+	 * Then compansite the difference of rounding up to
+	 * integer multiple of maxpacket size.
+	 */
+	data_length = count;
+	data_length += dev->ep_out->maxpacket - 1;
+	data_length -= data_length % dev->ep_out->maxpacket;
+
+	if (dev->rx_done) {
+		// last req cancelled. try to get it.
+		req = dev->rx_req[0];
+		goto copy_data;
+	}
+
+requeue_req:
+	/* queue a request */
 	req = dev->rx_req[0];
-
-	for (;;) {
-		if (!dev->rx_pending) {
-			WRITE_ONCE(dev->rx_done, 0);
-			ret = acc_queue_bulk(dev, dev->ep_out, req, count, false,
-					     generation);
-			if (ret)
-				break;
-			dev->rx_generation = generation;
-			dev->rx_pending = true;
-		}
-		ret = wait_event_interruptible(dev->read_wq,
-				smp_load_acquire(&dev->rx_done) ||
-				acc_io_stopped(dev, generation));
-		if (ret || acc_io_stopped(dev, generation)) {
-			/* Dequeue may complete later. The next reader must wait
-			 * for giveback before it can submit this request again.
-			 */
-			scoped_guard(spinlock_irqsave, &dev->io_lock) {
-				if (dev->online && !smp_load_acquire(&dev->rx_done))
-					usb_ep_dequeue(dev->ep_out, req);
-			}
-			if (!ret)
-				ret = -ENODEV;
-			break;
-		}
-
-		dev->rx_pending = false;
-		if (dev->rx_generation != generation || req->status == -ECONNRESET)
-			continue;
-		if (req->status) {
-			ret = req->status;
-			break;
-		}
-		if (!req->actual)
-			continue;
-
-		ret = min_t(size_t, count, req->actual);
-		if (copy_to_user(buf, req->buf, ret))
-			ret = -EFAULT;
-		break;
+	req->length = data_length;
+	dev->rx_done = 0;
+	ret = usb_ep_queue(dev->ep_out, req, GFP_KERNEL);
+	if (ret < 0) {
+		r = -EIO;
+		goto done;
+	} else {
+		pr_debug("rx %p queue\n", req);
 	}
-out:
-	mutex_unlock(&dev->read_lock);
-	return ret;
+
+	/* wait for a request to complete */
+	ret = wait_event_interruptible(dev->read_wq, dev->rx_done);
+	if (ret < 0) {
+		r = ret;
+		ret = usb_ep_dequeue(dev->ep_out, req);
+		if (ret != 0) {
+			// cancel failed. There can be a data already received.
+			// it will be retrieved in the next read.
+			pr_debug("cancelling failed %d\n", ret);
+		}
+		goto done;
+	}
+
+copy_data:
+	dev->rx_done = 0;
+	if (dev->online) {
+		/* If we got a 0-len packet, throw it back and try again. */
+		if (req->actual == 0)
+			goto requeue_req;
+
+		pr_debug("rx %p %u\n", req, req->actual);
+		xfer = (req->actual < count) ? req->actual : count;
+		r = xfer;
+		if (copy_to_user(buf, req->buf, xfer))
+			r = -EFAULT;
+	} else
+		r = -EIO;
+
+done:
+	pr_debug("returning %zd\n", r);
+	return r;
 }
 
 static ssize_t acc_write(struct file *fp, const char __user *buf,
-			 size_t count, loff_t *pos)
+	size_t count, loff_t *pos)
 {
 	struct acc_dev *dev = fp->private_data;
-	unsigned int generation = READ_ONCE(dev->io_generation);
-	struct usb_request *req;
-	size_t written = 0;
+	struct usb_request *req = 0;
+	ssize_t r = count;
 	unsigned int xfer;
 	int ret;
 
-	guard(rwsem_read)(&dev->io_sem);
-	if (!READ_ONCE(dev->online) || acc_io_stopped(dev, generation))
+	if (!dev->online || dev->disconnected) {
+		pr_debug("disconnected or not online\n");
 		return -ENODEV;
-
-	while (written < count) {
-		req = NULL;
-		ret = wait_event_interruptible(dev->write_wq,
-				acc_io_stopped(dev, generation) ||
-				(req = req_get(dev, &dev->tx_idle)));
-		if (ret)
-			return written ? (ssize_t)written : ret;
-		if (!req)
-			return written ? (ssize_t)written : -ENODEV;
-		xfer = min_t(size_t, count - written, BULK_BUFFER_SIZE);
-		if (copy_from_user(req->buf, buf + written, xfer))
-			ret = -EFAULT;
-		else
-			ret = acc_queue_bulk(dev, dev->ep_in, req, xfer,
-					     written + xfer == count, generation);
-		if (ret) {
-			req_put(dev, &dev->tx_idle, req);
-			wake_up(&dev->write_wq);
-			return written ? (ssize_t)written : ret;
-		}
-		written += xfer;
 	}
-	return written;
+
+	while (count > 0) {
+		/* get an idle tx request to use */
+		req = 0;
+		ret = wait_event_interruptible(dev->write_wq,
+			((req = req_get(dev, &dev->tx_idle)) || !dev->online));
+		if (!dev->online || dev->disconnected) {
+			pr_debug("dev->error\n");
+			r = -EIO;
+			break;
+		}
+
+		if (!req) {
+			r = ret;
+			break;
+		}
+
+		if (count > BULK_BUFFER_SIZE) {
+			xfer = BULK_BUFFER_SIZE;
+			/* ZLP, They will be more TX requests so not yet. */
+			req->zero = 0;
+		} else {
+			xfer = count;
+			/* If the data length is a multiple of the
+			 * maxpacket size then send a zero length packet(ZLP).
+			 */
+			req->zero = ((xfer % dev->ep_in->maxpacket) == 0);
+		}
+		if (copy_from_user(req->buf, buf, xfer)) {
+			r = -EFAULT;
+			break;
+		}
+
+		req->length = xfer;
+		ret = usb_ep_queue(dev->ep_in, req, GFP_KERNEL);
+		if (ret < 0) {
+			pr_debug("xfer error %d\n", ret);
+			r = -EIO;
+			break;
+		}
+
+		buf += xfer;
+		count -= xfer;
+
+		/* zero this so we don't try to free it on error exit */
+		req = 0;
+	}
+
+	if (req)
+		req_put(dev, &dev->tx_idle, req);
+
+	pr_debug("returning %zd\n", r);
+	return r;
 }
 
 static long acc_ioctl(struct file *fp, unsigned int code, unsigned long value)
@@ -942,7 +915,7 @@ static int acc_open(struct inode *ip, struct file *fp)
 	if (!dev)
 		return -ENODEV;
 
-	WRITE_ONCE(dev->disconnected, false);
+	dev->disconnected = false;
 	fp->private_data = dev;
 	return 0;
 }
@@ -957,12 +930,7 @@ static int acc_release(struct inode *ip, struct file *fp)
 	/* indicate that we are disconnected
 	 * still could be online so don't touch online flag
 	 */
-	scoped_guard(spinlock_irqsave, &dev->io_lock) {
-		WRITE_ONCE(dev->disconnected, true);
-		WRITE_ONCE(dev->io_generation, dev->io_generation + 1);
-	}
-	wake_up_all(&dev->read_wq);
-	wake_up_all(&dev->write_wq);
+	dev->disconnected = true;
 
 	fp->private_data = NULL;
 	put_acc_dev(dev);
@@ -1073,7 +1041,6 @@ static int __acc_function_bind(struct usb_configuration *c,
 		return ret;
 	}
 
-	WRITE_ONCE(dev->unbinding, false);
 	DBG(cdev, "%s speed %s: IN/%s, OUT/%s\n",
 			gadget_is_dualspeed(c->cdev->gadget) ? "dual" : "full",
 			f->name, dev->ep_in->name, dev->ep_out->name);
@@ -1087,25 +1054,32 @@ static int acc_function_bind_configfs(struct usb_configuration *c,
 	return __acc_function_bind(c, f, true);
 }
 
-static void acc_move_hids_to_dead(struct acc_dev *dev)
+static void kill_all_hid_devices(struct acc_dev *dev)
 {
+	struct acc_hid_dev *hid;
+	struct list_head *entry, *temp;
 	unsigned long flags;
 
 	spin_lock_irqsave(&dev->lock, flags);
-	list_splice_init(&dev->hid_list, &dev->dead_hid_list);
-	list_splice_init(&dev->new_hid_list, &dev->dead_hid_list);
+	list_for_each_safe(entry, temp, &dev->hid_list) {
+		hid = list_entry(entry, struct acc_hid_dev, list);
+		list_del(&hid->list);
+		list_add(&hid->list, &dev->dead_hid_list);
+	}
+	list_for_each_safe(entry, temp, &dev->new_hid_list) {
+		hid = list_entry(entry, struct acc_hid_dev, list);
+		list_del(&hid->list);
+		list_add(&hid->list, &dev->dead_hid_list);
+	}
 	spin_unlock_irqrestore(&dev->lock, flags);
-}
 
-static void acc_hid_work(struct work_struct *data);
+	schedule_work(&dev->hid_work);
+}
 
 static void acc_hid_unbind(struct acc_dev *dev)
 {
-	disable_work_sync(&dev->hid_work);
-	acc_move_hids_to_dead(dev);
-	acc_hid_work(&dev->hid_work);
 	hid_unregister_driver(&acc_hid_driver);
-	enable_work(&dev->hid_work);
+	kill_all_hid_devices(dev);
 }
 
 static void acc_function_unbind(struct usb_configuration *c,
@@ -1113,11 +1087,11 @@ static void acc_function_unbind(struct usb_configuration *c,
 {
 	struct acc_dev *dev = func_to_dev(f);
 
-	acc_io_unbind(dev);
-	scoped_guard(rwsem_write, &dev->io_sem) {
-		acc_free_all_requests(dev);
-		dev->rx_pending = false;
-	}
+	dev->online = false;		/* clear online flag */
+	wake_up(&dev->read_wq);		/* unblock reads on closure */
+	wake_up(&dev->write_wq);	/* likewise for writes */
+
+	acc_free_all_requests(dev);
 
 	acc_hid_unbind(dev);
 }
@@ -1170,16 +1144,24 @@ static int acc_hid_init(struct acc_hid_dev *hdev)
 	return 0;
 }
 
+static void acc_hid_delete(struct acc_hid_dev *hid)
+{
+	kfree(hid->report_desc);
+	kfree(hid);
+}
+
 static void acc_hid_work(struct work_struct *data)
 {
-	struct acc_dev *dev = container_of(data, struct acc_dev, hid_work);
+	struct acc_dev *dev = get_acc_dev();
 	struct list_head *entry, *temp;
 	struct acc_hid_dev *hid;
 	struct list_head new_list, dead_list;
 	unsigned long flags;
 
+	if (!dev)
+		return;
+
 	INIT_LIST_HEAD(&new_list);
-	INIT_LIST_HEAD(&dead_list);
 
 	spin_lock_irqsave(&dev->lock, flags);
 
@@ -1190,7 +1172,16 @@ static void acc_hid_work(struct work_struct *data)
 			list_move(&hid->list, &new_list);
 	}
 
-	list_splice_init(&dev->dead_hid_list, &dead_list);
+	if (list_empty(&dev->dead_hid_list)) {
+		INIT_LIST_HEAD(&dead_list);
+	} else {
+		/* move all of dev->dead_hid_list to dead_list */
+		dead_list.prev = dev->dead_hid_list.prev;
+		dead_list.next = dev->dead_hid_list.next;
+		dead_list.next->prev = &dead_list;
+		dead_list.prev->next = &dead_list;
+		INIT_LIST_HEAD(&dev->dead_hid_list);
+	}
 
 	spin_unlock_irqrestore(&dev->lock, flags);
 
@@ -1199,8 +1190,7 @@ static void acc_hid_work(struct work_struct *data)
 		hid = list_entry(entry, struct acc_hid_dev, list);
 		if (acc_hid_init(hid)) {
 			pr_err("can't add HID device %p\n", hid);
-			list_del_init(&hid->list);
-			acc_hid_put(hid);
+			acc_hid_delete(hid);
 		} else {
 			spin_lock_irqsave(&dev->lock, flags);
 			list_move(&hid->list, &dev->hid_list);
@@ -1212,8 +1202,12 @@ static void acc_hid_work(struct work_struct *data)
 	list_for_each_safe(entry, temp, &dead_list) {
 		hid = list_entry(entry, struct acc_hid_dev, list);
 		list_del(&hid->list);
-		acc_hid_put(hid);
+		if (hid->hid)
+			hid_destroy_device(hid->hid);
+		acc_hid_delete(hid);
 	}
+
+	put_acc_dev(dev);
 }
 
 static int acc_function_set_alt(struct usb_function *f,
@@ -1234,10 +1228,8 @@ static int acc_function_set_alt(struct usb_function *f,
 		return ret;
 
 	ret = config_ep_by_speed(cdev->gadget, f, dev->ep_out);
-	if (ret) {
-		usb_ep_disable(dev->ep_in);
+	if (ret)
 		return ret;
-	}
 
 	ret = usb_ep_enable(dev->ep_out);
 	if (ret) {
@@ -1245,10 +1237,8 @@ static int acc_function_set_alt(struct usb_function *f,
 		return ret;
 	}
 
-	scoped_guard(spinlock_irqsave, &dev->io_lock) {
-		WRITE_ONCE(dev->disconnected, false);
-		WRITE_ONCE(dev->online, true);
-	}
+	dev->online = true;
+	dev->disconnected = false; /* if online then not disconnected */
 
 	/* readers may be blocked waiting for us to go online */
 	wake_up(&dev->read_wq);
@@ -1260,36 +1250,37 @@ static void acc_function_disable(struct usb_function *f)
 	struct acc_dev *dev = func_to_dev(f);
 	struct usb_composite_dev *cdev = dev->cdev;
 
-	acc_io_stop(dev, false);
+	dev->disconnected = true;
+	dev->online = false; /* so now need to clear online flag here too */
 	usb_ep_disable(dev->ep_in);
 	usb_ep_disable(dev->ep_out);
+
+	/* readers may be blocked waiting for us to go online */
+	wake_up(&dev->read_wq);
 
 	DBG(cdev, "%s disabled\n", dev->function.name);
 }
 
-static int acc_init(struct acc_instance *instance)
+static int acc_init(void)
 {
 	struct acc_dev *dev;
 	int ret;
 	unsigned long flags;
 
-	mutex_lock(&acc_instance_mutex);
+	spin_lock_irqsave(&acc_dev_instance_lock, flags);
 	if (acc_dev_instance) {
-		ret = -EBUSY;
-		goto unlock;
+		spin_unlock_irqrestore(&acc_dev_instance_lock, flags);
+		return -EBUSY;
 	}
-	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	dev = kzalloc(sizeof(*dev), GFP_ATOMIC);
 	if (!dev) {
-		ret = -ENOMEM;
-		goto unlock;
+		spin_unlock_irqrestore(&acc_dev_instance_lock, flags);
+		return -ENOMEM;
 	}
 
 	spin_lock_init(&dev->lock);
 	init_waitqueue_head(&dev->read_wq);
 	init_waitqueue_head(&dev->write_wq);
-	init_rwsem(&dev->io_sem);
-	mutex_init(&dev->read_lock);
-	spin_lock_init(&dev->io_lock);
 	INIT_LIST_HEAD(&dev->tx_idle);
 	INIT_LIST_HEAD(&dev->hid_list);
 	INIT_LIST_HEAD(&dev->new_hid_list);
@@ -1300,63 +1291,49 @@ static int acc_init(struct acc_instance *instance)
 	INIT_WORK(&dev->sendstring_work, acc_sendstring_work);
 
 	kref_init(&dev->kref);
-	ret = misc_register(&acc_device);
-	if (ret) {
-		put_acc_dev(dev);
-		goto unlock;
-	}
-
-	instance->dev = dev;
-	spin_lock_irqsave(&acc_dev_instance_lock, flags);
 	acc_dev_instance = dev;
 	spin_unlock_irqrestore(&acc_dev_instance_lock, flags);
-unlock:
-	mutex_unlock(&acc_instance_mutex);
+
+	ret = misc_register(&acc_device);
+	if (ret)
+		goto err_free_dev;
+
+	return 0;
+
+err_free_dev:
+	/*
+	 * Multiple threads might try to access the acc_dev_instance
+	 * therefore protect the failure path with spinlock to avoid race
+	 * conditions.
+	 */
+	spin_lock_irqsave(&acc_dev_instance_lock, flags);
+	acc_dev_instance = NULL;
+	spin_unlock_irqrestore(&acc_dev_instance_lock, flags);
+	kfree(dev);
+	pr_err("USB accessory gadget driver failed to initialize\n");
 	return ret;
 }
 
 void android_acc_disconnect(void)
 {
-	struct acc_dev *dev;
+	struct acc_dev *dev = get_acc_dev();
 
-	rcu_read_lock();
-	dev = get_acc_dev();
-	if (dev) {
-		acc_move_hids_to_dead(dev);
-		schedule_work(&dev->hid_work);
-		put_acc_dev(dev);
-	}
-	rcu_read_unlock();
-}
+	if (!dev)
+		return;
 
-static void acc_cleanup(struct acc_dev *dev)
-{
-	unsigned long flags;
-
-	mutex_lock(&acc_instance_mutex);
-	spin_lock_irqsave(&acc_dev_instance_lock, flags);
-	acc_dev_instance = NULL;
-	spin_unlock_irqrestore(&acc_dev_instance_lock, flags);
-
-	acc_io_unbind(dev);
-	/* Composite can negotiate AOA even when the function isn't linked.
-	 * Wait for producers that found this instance before unpublishing.
-	 */
-	synchronize_rcu();
-	disable_delayed_work_sync(&dev->start_work);
-	disable_work_sync(&dev->getprotocol_work);
-	disable_work_sync(&dev->sendstring_work);
-	disable_work_sync(&dev->hid_work);
-	/* The worker has returned any in-progress registrations to hid_list.
-	 * Drain both lists even when the function was never bound to a UDC.
-	 */
-	acc_move_hids_to_dead(dev);
-	acc_hid_work(&dev->hid_work);
-	misc_deregister(&acc_device);
-	mutex_unlock(&acc_instance_mutex);
+	/* unregister all HID devices if USB is disconnected */
+	kill_all_hid_devices(dev);
 	put_acc_dev(dev);
 }
 
+static void acc_cleanup(void)
+{
+	struct acc_dev *dev = get_acc_dev();
+
+	misc_deregister(&acc_device);
+	put_acc_dev(dev);
+	put_acc_dev(dev); /* Pairs with kref_init() in acc_init() */
+}
 static struct acc_instance *to_acc_instance(struct config_item *item)
 {
 	return container_of(to_config_group(item), struct acc_instance,
@@ -1410,8 +1387,7 @@ static void acc_free_inst(struct usb_function_instance *fi)
 
 	fi_acc = to_fi_acc(fi);
 	kfree(fi_acc->name);
-	acc_cleanup(fi_acc->dev);
-	kfree(fi_acc);
+	acc_cleanup();
 }
 
 static struct usb_function_instance *acc_alloc_inst(void)
@@ -1425,7 +1401,7 @@ static struct usb_function_instance *acc_alloc_inst(void)
 	fi_acc->func_inst.set_inst_name = acc_set_inst_name;
 	fi_acc->func_inst.free_func_inst = acc_free_inst;
 
-	err = acc_init(fi_acc);
+	err = acc_init();
 	if (err) {
 		kfree(fi_acc);
 		return ERR_PTR(err);
@@ -1494,9 +1470,9 @@ bool android_acc_req_match_composite(struct usb_composite_dev *cdev,
 static int __acc_setup(struct usb_composite_dev *cdev,
 		const struct usb_ctrlrequest *ctrl)
 {
-	struct acc_dev *dev;
+	struct acc_dev *dev = get_acc_dev();
 	int value = -EOPNOTSUPP;
-	struct acc_hid_dev *hid = NULL;
+	struct acc_hid_dev *hid;
 	int offset;
 	u8 bRequestType = ctrl->bRequestType;
 	u8 bRequest = ctrl->bRequest;
@@ -1509,12 +1485,8 @@ static int __acc_setup(struct usb_composite_dev *cdev,
 	 * If instance is not created which is the case in power off charging
 	 * mode, dev will be NULL. Hence return error if it is the case.
 	 */
-	rcu_read_lock();
-	dev = get_acc_dev();
-	if (!dev) {
-		rcu_read_unlock();
+	if (!dev)
 		return -ENODEV;
-	}
 
 	if (bRequestType == (USB_DIR_OUT | USB_TYPE_VENDOR)) {
 		if (bRequest == ACCESSORY_START) {
@@ -1526,8 +1498,7 @@ static int __acc_setup(struct usb_composite_dev *cdev,
 		} else if (bRequest == ACCESSORY_SEND_STRING) {
 			schedule_work(&dev->sendstring_work);
 			dev->string_index = wIndex;
-			kref_get(&dev->kref);
-			cdev->req->context = dev;
+			cdev->gadget->ep0->driver_data = dev;
 			cdev->req->complete = acc_complete_set_string;
 			value = wLength;
 		} else if (bRequest == ACCESSORY_SET_AUDIO_MODE &&
@@ -1544,8 +1515,6 @@ static int __acc_setup(struct usb_composite_dev *cdev,
 		} else if (bRequest == ACCESSORY_SET_HID_REPORT_DESC) {
 			spin_lock_irqsave(&dev->lock, flags);
 			hid = acc_hid_get_locked(&dev->new_hid_list, wValue);
-			if (hid)
-				kref_get(&hid->kref);
 			spin_unlock_irqrestore(&dev->lock, flags);
 			if (!hid) {
 				value = -EINVAL;
@@ -1563,8 +1532,6 @@ static int __acc_setup(struct usb_composite_dev *cdev,
 		} else if (bRequest == ACCESSORY_SEND_HID_EVENT) {
 			spin_lock_irqsave(&dev->lock, flags);
 			hid = acc_hid_get_locked(&dev->hid_list, wValue);
-			if (hid)
-				kref_get(&hid->kref);
 			spin_unlock_irqrestore(&dev->lock, flags);
 			if (!hid) {
 				value = -EINVAL;
@@ -1597,23 +1564,17 @@ static int __acc_setup(struct usb_composite_dev *cdev,
 		cdev->req->zero = 0;
 		cdev->req->length = value;
 		value = usb_ep_queue(cdev->gadget->ep0, cdev->req, GFP_ATOMIC);
-		if (value < 0) {
+		if (value < 0)
 			ERROR(cdev, "setup response queue error\n");
-			if (cdev->req->complete == acc_complete_set_string)
-				put_acc_dev(dev);
-		}
 	}
 
 err:
-	if (hid && value < 0)
-		acc_hid_put(hid);
 	if (value == -EOPNOTSUPP)
 		DBG(cdev,
 		"unknown class-specific ctrl req %02x.%02x v%04x i%04x l%u\n",
 			ctrl->bRequestType, ctrl->bRequest,
 			wValue, wIndex, wLength);
 	put_acc_dev(dev);
-	rcu_read_unlock();
 	return value;
 }
 
@@ -1650,9 +1611,7 @@ static int acc_setup(struct usb_function *f,
 
 static struct usb_function *acc_alloc(struct usb_function_instance *fi)
 {
-	struct acc_dev *dev = to_fi_acc(fi)->dev;
-
-	kref_get(&dev->kref);
+	struct acc_dev *dev = get_acc_dev();
 
 	dev->function.name = "accessory";
 	dev->function.strings = acc_strings;

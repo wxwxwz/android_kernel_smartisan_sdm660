@@ -153,9 +153,6 @@ struct vfe_device {
 	struct completion halt_complete;
 	struct mutex power_lock;
 	int power_count;
-	struct icc_path *mem_path;
-	struct clk *core_clk;
-	unsigned long mem_lines;
 	struct mutex stream_lock;
 	int stream_count;
 	spinlock_t output_lock;

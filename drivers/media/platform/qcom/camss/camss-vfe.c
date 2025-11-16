@@ -10,7 +10,6 @@
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/interrupt.h>
-#include <linux/interconnect.h>
 #include <linux/iommu.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -32,9 +31,6 @@
 #define VFE_RESET_TIMEOUT_MS 50
 
 #define SCALER_RATIO_MAX 16
-
-/* VFE48 msm_isp48.c min_ab and min_ib, expressed in kB/s. */
-#define VFE48_MEM_FLOOR 100000
 
 #define VFE_HW_VERSION		0x0
 #define		HW_VERSION_STEPPING	0
@@ -1096,21 +1092,14 @@ int vfe_get(struct vfe_device *vfe)
 		if (ret < 0)
 			goto error_domain_off;
 
-		ret = icc_set_bw(vfe->mem_path, VFE48_MEM_FLOOR, VFE48_MEM_FLOOR);
-		if (ret)
-			goto error_pm_runtime_get;
-
 		ret = vfe_set_clock_rates(vfe);
 		if (ret < 0)
-			goto error_bw;
+			goto error_pm_runtime_get;
 
 		ret = camss_enable_clocks(vfe->nclocks, vfe->clock,
 					  vfe->camss->dev);
 		if (ret < 0)
-			goto error_bw;
-
-		if (vfe->camss->res->version == CAMSS_660)
-			enable_irq(vfe->irq);
+			goto error_pm_runtime_get;
 
 		ret = vfe_reset(vfe);
 		if (ret < 0)
@@ -1133,12 +1122,8 @@ int vfe_get(struct vfe_device *vfe)
 	return 0;
 
 error_reset:
-	if (vfe->camss->res->version == CAMSS_660)
-		disable_irq(vfe->irq);
 	camss_disable_clocks(vfe->nclocks, vfe->clock);
 
-error_bw:
-	icc_set_bw(vfe->mem_path, 0, 0);
 error_pm_runtime_get:
 	pm_runtime_put_sync(vfe->camss->dev);
 error_domain_off:
@@ -1166,11 +1151,7 @@ void vfe_put(struct vfe_device *vfe)
 			vfe->was_streaming = 0;
 			vfe->res->hw_ops->vfe_halt(vfe);
 		}
-		if (vfe->camss->res->version == CAMSS_660)
-			disable_irq(vfe->irq);
 		camss_disable_clocks(vfe->nclocks, vfe->clock);
-		vfe->mem_lines = 0;
-		icc_set_bw(vfe->mem_path, 0, 0);
 		pm_runtime_put_sync(vfe->camss->dev);
 		vfe->res->hw_ops->pm_domain_off(vfe);
 	}
@@ -1245,36 +1226,6 @@ static int vfe_set_power(struct v4l2_subdev *sd, int on)
 	return 0;
 }
 
-/* VFE48 RDI votes use the active VFE clock and the bus bits per pixel. */
-static int vfe_vote_rdi(struct vfe_line *line, bool enable)
-{
-	struct vfe_device *vfe = to_vfe(line);
-	unsigned long lines;
-	u64 bytes_per_sec = 0;
-	u32 kbps;
-	int i, ret;
-
-	if (!vfe->mem_path)
-		return 0;
-
-	mutex_lock(&vfe->power_lock);
-	lines = vfe->mem_lines;
-	__assign_bit(line->id, &lines, enable);
-	for_each_set_bit(i, &lines, vfe->res->line_num) {
-		struct vfe_line *active = &vfe->line[i];
-		u32 code = active->fmt[MSM_VFE_PAD_SINK].code;
-		u8 bpp = camss_format_get_bpp(active->formats, active->nformats, code);
-
-		bytes_per_sec += (u64)(clk_get_rate(vfe->core_clk) / 8) * bpp;
-	}
-	kbps = VFE48_MEM_FLOOR + DIV_ROUND_UP_ULL(bytes_per_sec, 1000);
-	ret = icc_set_bw(vfe->mem_path, kbps, kbps);
-	if (!ret)
-		vfe->mem_lines = lines;
-	mutex_unlock(&vfe->power_lock);
-	return ret;
-}
-
 /*
  * vfe_set_stream - Enable/disable streaming on VFE module
  * @sd: VFE V4L2 subdevice
@@ -1291,22 +1242,13 @@ static int vfe_set_stream(struct v4l2_subdev *sd, int enable)
 	int ret;
 
 	if (enable) {
-		ret = vfe_vote_rdi(line, true);
-		if (ret)
-			return ret;
 		line->output.state = VFE_OUTPUT_RESERVED;
 		ret = vfe->res->hw_ops->vfe_enable(line);
-		if (ret < 0) {
-			vfe_vote_rdi(line, false);
-			dev_err(vfe->camss->dev, "Failed to enable vfe outputs\n");
-		}
+		if (ret < 0)
+			dev_err(vfe->camss->dev,
+				"Failed to enable vfe outputs\n");
 	} else {
-		int vote_ret;
-
 		ret = vfe->res->hw_ops->vfe_disable(line);
-		vote_ret = vfe_vote_rdi(line, false);
-		if (!ret)
-			ret = vote_ret;
 		if (ret < 0)
 			dev_err(vfe->camss->dev,
 				"Failed to disable vfe outputs\n");
@@ -1846,15 +1788,8 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	if (!res->vfe.line_num)
 		return -EINVAL;
 
-	vfe->id = id;
 	vfe->res = &res->vfe;
 	vfe->res->hw_ops->subdev_init(dev, vfe);
-
-	if (camss->res->version == CAMSS_660) {
-		vfe->mem_path = devm_of_icc_get(dev, "vfe-mem");
-		if (IS_ERR(vfe->mem_path))
-			return dev_err_probe(dev, PTR_ERR(vfe->mem_path), "VFE memory path\n");
-	}
 
 	/* Power domain */
 
@@ -1902,8 +1837,7 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	snprintf(vfe->irq_name, sizeof(vfe->irq_name), "%s_%s%d",
 		 dev_name(dev), MSM_VFE_NAME, id);
 	ret = devm_request_irq(dev, vfe->irq, vfe->res->hw_ops->isr,
-			       IRQF_TRIGGER_RISING | (camss->res->version == CAMSS_660 ?
-			       IRQF_NO_AUTOEN : 0), vfe->irq_name, vfe);
+			       IRQF_TRIGGER_RISING, vfe->irq_name, vfe);
 	if (ret < 0) {
 		dev_err(dev, "request_irq failed: %d\n", ret);
 		return ret;
@@ -1928,8 +1862,6 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 			return PTR_ERR(clock->clk);
 
 		clock->name = res->clock[i];
-		if (vfe->mem_path && vfe_match_clock_names(vfe, clock))
-			vfe->core_clk = clock->clk;
 
 		clock->nfreqs = 0;
 		while (res->clock_rate[i][clock->nfreqs])
@@ -1960,6 +1892,7 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	spin_lock_init(&vfe->output_lock);
 
 	vfe->camss = camss;
+	vfe->id = id;
 	vfe->reg_update = 0;
 
 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {

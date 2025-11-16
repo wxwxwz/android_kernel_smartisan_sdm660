@@ -91,7 +91,6 @@ config DRM_MSM_MDP4
 
 config DRM_MSM_MDP5
 	bool "Enable MDP5 support in MSM DRM driver"
-	select CRC32
 	depends on DRM_MSM
 	select DRM_MSM_MDSS
 	select DRM_MSM_KMS

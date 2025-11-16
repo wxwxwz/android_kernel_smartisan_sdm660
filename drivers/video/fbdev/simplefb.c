@@ -536,7 +536,6 @@ static int simplefb_probe(struct platform_device *pdev)
 	struct fb_info *info;
 	struct simplefb_par *par;
 	struct resource *res, *mem;
-	resource_size_t fb_size;
 
 	if (fb_get_options("simplefb", NULL))
 		return -ENODEV;
@@ -560,19 +559,7 @@ static int simplefb_probe(struct platform_device *pdev)
 		res = &params.memory;
 	}
 
-	fb_size = resource_size(res);
-	if (of_machine_is_compatible("smartisan,osborn")) {
-		u64 visible = (u64)params.stride * params.height;
-
-		/* The ABL splash reservation also contains firmware metadata. */
-		if (!visible || visible > fb_size || visible > U32_MAX)
-			return dev_err_probe(&pdev->dev, -EINVAL,
-					     "invalid Osborn scanout size\n");
-
-		fb_size = visible;
-	}
-
-	mem = request_mem_region(res->start, fb_size, "simplefb");
+	mem = request_mem_region(res->start, resource_size(res), "simplefb");
 	if (!mem) {
 		/*
 		 * We cannot make this fatal. Sometimes this comes from magic
@@ -594,7 +581,7 @@ static int simplefb_probe(struct platform_device *pdev)
 
 	info->fix = simplefb_fix;
 	info->fix.smem_start = mem->start;
-	info->fix.smem_len = fb_size;
+	info->fix.smem_len = resource_size(mem);
 	info->fix.line_length = params.stride;
 
 	info->var = simplefb_var;

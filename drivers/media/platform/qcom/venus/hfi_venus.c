@@ -402,17 +402,6 @@ static int venus_iface_cmdq_write_nolock(struct venus_hfi_device *hdev,
 
 	cmd_packet = (struct hfi_pkt_hdr *)pkt;
 	hdev->last_packet_type = cmd_packet->pkt_type;
-	if (cmd_packet->pkt_type == HFI_CMD_SYS_SESSION_INIT) {
-		struct hfi_queue_header *cmd = hdev->queues[IFACEQ_CMD_IDX].qhdr;
-		struct hfi_queue_header *msg = hdev->queues[IFACEQ_MSG_IDX].qhdr;
-
-		dev_info(dev, "HFI session init, command %u/%u req %u, response %u/%u req %u, status %x cpu %x irq %x\n",
-			 cmd->read_idx, cmd->write_idx, cmd->rx_req, msg->read_idx,
-			 msg->write_idx, msg->rx_req,
-			 readl(hdev->core->cpu_cs_base + CPU_CS_SCIACMDARG0),
-			 readl(hdev->core->wrapper_base + WRAPPER_CPU_STATUS),
-			 readl(hdev->core->wrapper_base + WRAPPER_INTR_STATUS));
-	}
 
 	queue = &hdev->queues[IFACEQ_CMD_IDX];
 
@@ -1007,10 +996,7 @@ static void venus_flush_debug_queue(struct venus_hfi_device *hdev)
 		if (pkt->hdr.pkt_type != HFI_MSG_SYS_COV) {
 			struct hfi_msg_sys_debug_pkt *pkt = packet;
 
-			if (pkt->hdr.size > sizeof(*pkt))
-				dev_info_ratelimited(dev, "HFI firmware %.*s",
-					(int)min_t(size_t, pkt->msg_size, pkt->hdr.size - sizeof(*pkt)),
-					pkt->msg_data);
+			dev_dbg(dev, VDBGFW "%s", pkt->msg_data);
 		}
 	}
 }
@@ -1116,9 +1102,6 @@ static irqreturn_t venus_isr_thread(struct venus_core *core)
 
 
 	while (!venus_iface_msgq_read(hdev, pkt)) {
-		dev_info_ratelimited(core->dev, "HFI received %x size %u\n",
-				     ((struct hfi_pkt_hdr *)pkt)->pkt_type,
-				     ((struct hfi_pkt_hdr *)pkt)->size);
 		msg_ret = hfi_process_msg_packet(core, pkt);
 		switch (msg_ret) {
 		case HFI_MSG_EVENT_NOTIFY:

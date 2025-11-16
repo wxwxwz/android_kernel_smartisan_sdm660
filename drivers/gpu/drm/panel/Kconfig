@@ -67,13 +67,6 @@ config DRM_PANEL_BOE_HIMAX8279D
 	  24 bit RGB per pixel. It provides a MIPI DSI interface to
 	  the host and has a built-in LED backlight.
 
-config DRM_PANEL_BOE_TD4310_OSBORN
-	tristate "BOE TD4310 panel for Smartisan osborn"
-	depends on OF && DRM_MIPI_DSI && BACKLIGHT_CLASS_DEVICE
-	help
-	  Enable the BOE 1080x2160 video mode panel with a Synaptics
-	  TD4310 controller found in the Smartisan OS105.
-
 config DRM_PANEL_BOE_TD4320
 	tristate "BOE TD4320 DSI panel"
 	depends on OF

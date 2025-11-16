@@ -21,7 +21,6 @@
 #include <linux/delay.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
-#include <linux/unaligned.h>
 #include <linux/list.h>
 
 #include <linux/rpmsg/qcom_glink.h>
@@ -48,14 +47,6 @@ struct qcom_glink_smem {
 	u32 remote_pid;
 };
 
-/* Header metadata for the last 64 AP writes on the OS105 LPASS edge. */
-struct glink_smem_tx_record {
-	u16 start;
-	u16 length;
-	u16 cmd;
-	u16 param1;
-};
-
 struct glink_smem_pipe {
 	struct qcom_glink_pipe native;
 
@@ -64,23 +55,10 @@ struct glink_smem_pipe {
 
 	void *fifo;
 
-	struct glink_smem_tx_record *records;
-	unsigned int nr_writes;
-
 	struct qcom_glink_smem *smem;
 };
 
 #define to_smem_pipe(p) container_of(p, struct glink_smem_pipe, native)
-
-static struct qcom_glink_pipe_cursors glink_smem_cursors(struct qcom_glink_pipe *np)
-{
-	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-
-	return (struct qcom_glink_pipe_cursors) {
-		.head = le32_to_cpu(READ_ONCE(*pipe->head)),
-		.tail = le32_to_cpu(READ_ONCE(*pipe->tail)),
-	};
-}
 
 static size_t glink_smem_rx_avail(struct qcom_glink_pipe *np)
 {
@@ -223,54 +201,6 @@ static void glink_smem_tx_kick(struct qcom_glink_pipe *glink_pipe)
 	mbox_client_txdone(smem->mbox_chan, 0);
 }
 
-static void osborn_glink_smem_tx_write(struct qcom_glink_pipe *np,
-				      const void *hdr, size_t hlen,
-				      const void *data, size_t dlen)
-{
-	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-	struct glink_smem_tx_record record = {
-		.start = le32_to_cpu(READ_ONCE(*pipe->head)),
-		.length = ALIGN(hlen + dlen, 8),
-		.cmd = get_unaligned_le16(hdr),
-		.param1 = get_unaligned_le16((const u8 *)hdr + 2),
-	};
-
-	WRITE_ONCE(pipe->records[pipe->nr_writes++ % 64], record);
-	glink_smem_tx_write(np, hdr, hlen, data, dlen);
-}
-
-static void osborn_glink_smem_tx_kick(struct qcom_glink_pipe *np)
-{
-	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-
-	/* The stock LPASS transport drains its SMEM write before ringing APCS. */
-	(void)READ_ONCE(*pipe->head);
-	wmb();
-	glink_smem_tx_kick(np);
-}
-
-static void osborn_glink_smem_report_stall(struct qcom_glink_pipe *np)
-{
-	struct glink_smem_pipe *pipe = to_smem_pipe(np);
-	u32 tail = le32_to_cpu(READ_ONCE(*pipe->tail));
-	unsigned int i;
-
-	if (tail == le32_to_cpu(READ_ONCE(*pipe->head)))
-		return;
-
-	for (i = 0; i < 64; i++) {
-		struct glink_smem_tx_record record = READ_ONCE(pipe->records[i]);
-		u32 offset = (tail + np->length - record.start) % np->length;
-
-		if (offset < record.length) {
-			dev_err(&pipe->smem->dev,
-				"SMEM stalled at TX command %u parameter %u, byte %u/%u\n",
-				record.cmd, record.param1, offset, record.length);
-			break;
-		}
-	}
-}
-
 static irqreturn_t qcom_glink_smem_intr(int irq, void *data)
 {
 	struct qcom_glink_smem *smem = data;
@@ -393,28 +323,14 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 	}
 
 	rx_pipe->smem = smem;
-	rx_pipe->native.cursors = glink_smem_cursors;
 	rx_pipe->native.avail = glink_smem_rx_avail;
 	rx_pipe->native.peek = glink_smem_rx_peek;
 	rx_pipe->native.advance = glink_smem_rx_advance;
 
 	tx_pipe->smem = smem;
-	tx_pipe->native.cursors = glink_smem_cursors;
 	tx_pipe->native.avail = glink_smem_tx_avail;
 	tx_pipe->native.write = glink_smem_tx_write;
 	tx_pipe->native.kick = glink_smem_tx_kick;
-
-	if (of_device_is_compatible(node->parent, "smartisan,osborn-adsp-pas")) {
-		tx_pipe->records = devm_kcalloc(dev, 64, sizeof(*tx_pipe->records),
-						GFP_KERNEL);
-		if (!tx_pipe->records) {
-			ret = -ENOMEM;
-			goto err_free_mbox;
-		}
-		tx_pipe->native.write = osborn_glink_smem_tx_write;
-		tx_pipe->native.kick = osborn_glink_smem_tx_kick;
-		tx_pipe->native.report_stall = osborn_glink_smem_report_stall;
-	}
 
 	*rx_pipe->tail = 0;
 	*tx_pipe->head = 0;
