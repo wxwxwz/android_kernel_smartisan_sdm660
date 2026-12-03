@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/pm_runtime.h>
 #include <soc/qcom/ocmem.h>
 #include "adreno_gpu.h"
 #include "a6xx_gpu.h"
@@ -694,16 +695,48 @@ struct msm_ringbuffer *adreno_active_ring(struct msm_gpu *gpu)
 	return gpu->rb[0];
 }
 
+/*
+ * GPU hang 恢复必须通过 runtime PM 核心完成一次完整的掉电和唤醒。
+ * 直接调用 pm_suspend/pm_resume 会绕过 usage_count 和待处理的
+ * runtime PM work，恢复线程返回后可能再次执行 suspend，造成重复关
+ * 时钟、重复关电源域，并让下一次合成拿到无效 fence。
+ */
+static int adreno_recover_power_cycle(struct msm_gpu *gpu)
+{
+	struct device *dev = &gpu->pdev->dev;
+	int ret;
+
+	lockdep_assert_held(&gpu->lock);
+
+	/* 先等待已有的 runtime PM 请求完成，避免与恢复并发。 */
+	pm_runtime_barrier(dev);
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret) {
+		dev_err(dev, "GPU recovery runtime suspend failed: %d\n", ret);
+		return ret;
+	}
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		dev_err(dev, "GPU recovery runtime resume failed: %d\n", ret);
+
+	return ret;
+}
+
 void adreno_recover(struct msm_gpu *gpu)
 {
 	struct drm_device *dev = gpu->dev;
 	int ret;
 
-	// XXX pm-runtime??  we *need* the device to be off after this
-	// so maybe continuing to call ->pm_suspend/resume() is better?
-
-	gpu->funcs->pm_suspend(gpu);
-	gpu->funcs->pm_resume(gpu);
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		ret = adreno_recover_power_cycle(gpu);
+		if (ret)
+			return;
+	} else {
+		gpu->funcs->pm_suspend(gpu);
+		gpu->funcs->pm_resume(gpu);
+	}
 
 	ret = msm_gpu_hw_init(gpu);
 	if (ret) {
