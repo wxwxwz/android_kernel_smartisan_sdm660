@@ -14,6 +14,7 @@
 //#include "adreno/adreno_gpu.h"
 
 #include <generated/utsrelease.h>
+#include <linux/of.h>
 #include <linux/string_helpers.h>
 #include <linux/devcoredump.h>
 #include <linux/sched/task.h>
@@ -1049,13 +1050,23 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	if (IS_ERR(gpu->ebi1_clk))
 		gpu->ebi1_clk = NULL;
 
-	/* Acquire regulators: */
-	gpu->gpu_reg = devm_regulator_get(&pdev->dev, "vdd");
+	/* Acquire regulators.
+	 * 原厂 SDM660 将 GPU 的 vdd/vddcx 表达为 GPUCC GDSC 电源域，
+	 * 6.18 通过 power-domains 管理它们，并不存在 regulator consumer。
+	 * 对 osborn 使用 optional API，避免把缺失的 supply 替换成 dummy
+	 * regulator。其他平台继续保留原有必选 consumer 行为。
+	 */
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		gpu->gpu_reg = devm_regulator_get_optional(&pdev->dev, "vdd");
+		gpu->gpu_cx = devm_regulator_get_optional(&pdev->dev, "vddcx");
+	} else {
+		gpu->gpu_reg = devm_regulator_get(&pdev->dev, "vdd");
+		gpu->gpu_cx = devm_regulator_get(&pdev->dev, "vddcx");
+	}
 	DBG("gpu_reg: %p", gpu->gpu_reg);
 	if (IS_ERR(gpu->gpu_reg))
 		gpu->gpu_reg = NULL;
 
-	gpu->gpu_cx = devm_regulator_get(&pdev->dev, "vddcx");
 	DBG("gpu_cx: %p", gpu->gpu_cx);
 	if (IS_ERR(gpu->gpu_cx))
 		gpu->gpu_cx = NULL;
