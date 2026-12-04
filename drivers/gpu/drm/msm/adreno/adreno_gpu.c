@@ -710,14 +710,22 @@ static int adreno_recover_power_cycle(struct msm_gpu *gpu)
 
 	/* 先等待已有的 runtime PM 请求完成，避免与恢复并发。 */
 	pm_runtime_barrier(dev);
+	/*
+	 * recover_worker() 已经持有一个 runtime PM 引用。额外引用保证
+	 * force_suspend() 设置 needs_force_resume，force_resume() 才会真正
+	 * 执行 runtime_resume，而不会把设备留在挂起状态。
+	 */
+	pm_runtime_get_noresume(dev);
 
 	ret = pm_runtime_force_suspend(dev);
 	if (ret) {
+		pm_runtime_put_noidle(dev);
 		dev_err(dev, "GPU recovery runtime suspend failed: %d\n", ret);
 		return ret;
 	}
 
 	ret = pm_runtime_force_resume(dev);
+	pm_runtime_put_noidle(dev);
 	if (ret)
 		dev_err(dev, "GPU recovery runtime resume failed: %d\n", ret);
 
