@@ -1274,7 +1274,10 @@ static int arm_smmu_map_pages(struct iommu_domain *domain, unsigned long iova,
 	if (!ops)
 		return -ENODEV;
 
-	arm_smmu_rpm_get(smmu);
+	ret = arm_smmu_rpm_get(smmu);
+	if (ret < 0)
+		return ret;
+
 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, gfp, mapped);
 	arm_smmu_rpm_put(smmu);
 
@@ -1287,12 +1290,16 @@ static size_t arm_smmu_unmap_pages(struct iommu_domain *domain, unsigned long io
 {
 	struct io_pgtable_ops *ops = to_smmu_domain(domain)->pgtbl_ops;
 	struct arm_smmu_device *smmu = to_smmu_domain(domain)->smmu;
+	int rpm_ret;
 	size_t ret;
 
 	if (!ops)
 		return 0;
 
-	arm_smmu_rpm_get(smmu);
+	rpm_ret = arm_smmu_rpm_get(smmu);
+	if (rpm_ret < 0)
+		return 0;
+
 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, iotlb_gather);
 	arm_smmu_rpm_put(smmu);
 
@@ -1305,7 +1312,9 @@ static void arm_smmu_flush_iotlb_all(struct iommu_domain *domain)
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 
 	if (smmu_domain->flush_ops) {
-		arm_smmu_rpm_get(smmu);
+		if (arm_smmu_rpm_get(smmu) < 0)
+			return;
+
 		smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
 		arm_smmu_rpm_put(smmu);
 	}
@@ -1320,7 +1329,9 @@ static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
 	if (!smmu)
 		return;
 
-	arm_smmu_rpm_get(smmu);
+	if (arm_smmu_rpm_get(smmu) < 0)
+		return;
+
 	if (smmu->version == ARM_SMMU_V2 ||
 	    smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
 		arm_smmu_tlb_sync_context(smmu_domain);
