@@ -1429,8 +1429,9 @@ struct dwc3 {
 	struct dentry		*debug_root;
 	u32			gsbuscfg0_reqinfo;
 	u32			wakeup_pending_funcs;
+	/* 原厂 osborn EP0 在 HS U2/L1 恢复时累计的唤醒次数。 */
+	ANDROID_KABI_USE(1, unsigned long l1_remote_wakeup_cnt);
 
-	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
