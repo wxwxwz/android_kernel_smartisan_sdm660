@@ -25,13 +25,14 @@ properties:
 
   interrupts:
     minItems: 1
-    maxItems: 5
+    maxItems: 6
 
   interrupt-names:
     minItems: 1
-    maxItems: 5
+    maxItems: 6
     items:
-      enum: [msoc-delta, batt-temp-delta, batt-missing, soc-update, soc-ready]
+      enum: [bsoc-delta, msoc-delta, batt-temp-delta, batt-missing, soc-update,
+             soc-ready]
     contains:
       const: msoc-delta
 
@@ -61,6 +62,33 @@ properties:
   qcom,fg-force-load-profile:
     type: boolean
     description: Replace an existing profile when its identification bytes differ.
+
+  qcom,hold-soc-while-full:
+    type: boolean
+    description:
+      Latch a full state of charge once charging terminates at 99% or more
+      and keep reporting 100% until the battery SOC drops to the recharge
+      threshold.
+
+  qcom,fg-auto-recharge-soc:
+    type: boolean
+    description:
+      Let the fuel gauge trigger recharge by state of charge instead of
+      battery voltage. The threshold follows the SOC at charge termination
+      while input power is present.
+
+  qcom,fg-recharge-soc-thr:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Recharge state-of-charge threshold in percent.
+    minimum: 0
+    maximum: 100
+
+  qcom,fg-recharge-voltage:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Recharge battery voltage threshold in millivolts. Used when
+      qcom,fg-auto-recharge-soc is not set.
+    exclusiveMinimum: 2000
 
   qcom,fg-jeita-thresholds:
     $ref: /schemas/types.yaml#/definitions/uint32-array
@@ -93,6 +121,24 @@ $defs:
         qcom,battery-type:
           $ref: /schemas/types.yaml#/definitions/string
           description: Manufacturer identification string.
+        qcom,max-voltage-uv:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Profile maximum battery voltage in microvolts.
+        qcom,fastchg-current-ma:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Profile fast-charge current in milliamperes.
+        qcom,nom-batt-capacity-mah:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Nominal pack capacity in milliampere-hours.
+        qcom,battery-beta:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Battery thermistor beta coefficient.
+        qcom,checksum:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Manufacturer profile checksum.
+        qcom,gui-version:
+          $ref: /schemas/types.yaml#/definitions/string
+          description: Version of the tool that generated the profile.
       required:
         - qcom,fg-profile-data
         - qcom,batt-id-kohm
