@@ -26,6 +26,7 @@
 #define FG_INFO_IRQ_STATUS	0x10
 #define FG_INFO_MISSING		BIT(3)
 #define FG_INFO_TEMP		0x50
+#define FG_INFO_THERM_C1	0x5c
 #define FG_JEITA_COLD		0x62
 #define FG_JEITA_COOL		0x63
 #define FG_JEITA_WARM		0x64
@@ -581,6 +582,26 @@ static struct attribute *pm660_fg_attrs[] = {
 };
 ATTRIBUTE_GROUPS(pm660_fg);
 
+static int pm660_configure_therm_coeffs(struct device *dev, struct pm660_fg *fg)
+{
+	const char *prop = "qcom,battery-thermal-coefficients";
+	u8 coeffs[3];
+	int ret;
+
+	/* 原厂 fg_hw_init() 只在有完整三字节且 C1 非零时更新 C1 至 C3。 */
+	if (device_property_count_u8(dev, prop) != ARRAY_SIZE(coeffs))
+		return 0;
+	ret = device_property_read_u8_array(dev, prop, coeffs, ARRAY_SIZE(coeffs));
+	if (ret) {
+		dev_warn(dev, "Cannot read battery thermal coefficients: %d\n", ret);
+		return 0;
+	}
+	if (!coeffs[0])
+		return 0;
+	return regmap_bulk_write(fg->map, fg->info_base + FG_INFO_THERM_C1,
+				 coeffs, sizeof(coeffs));
+}
+
 /* Keep tighter bootloader limits when applying the board's pack profile. */
 static int pm660_configure_jeita(struct device *dev, struct pm660_fg *fg)
 {
@@ -912,6 +933,9 @@ static int pm660_fg_probe(struct platform_device *pdev)
 		}
 	}
 
+	ret = pm660_configure_therm_coeffs(dev, fg);
+	if (ret)
+		return dev_err_probe(dev, ret, "Cannot program battery thermal coefficients\n");
 	ret = pm660_configure_jeita(dev, fg);
 	if (ret)
 		dev_err(dev, "JEITA profile not applied: %d\n", ret);
