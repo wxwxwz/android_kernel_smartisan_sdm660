@@ -20,6 +20,8 @@
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
 #include "core.h"
@@ -94,6 +96,13 @@ struct dwc3_qcom {
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
+	bool			vbus_active;
+	bool			removing;
+	/* 串行化 USB 会话恢复与父控制器的挂起/恢复。 */
+	struct mutex	restart_lock;
+	struct work_struct restart_usb_work;
+	atomic_t		restart_usb_pending;
+	atomic_t		restart_usb_blocked;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 };
@@ -168,7 +177,8 @@ static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
 
 	/* enable vbus override for device mode */
 	dwc3_qcom_vbus_override_enable(qcom, event);
-	qcom->mode = event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST;
+	WRITE_ONCE(qcom->vbus_active, event);
+	WRITE_ONCE(qcom->mode, event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST);
 
 	return NOTIFY_DONE;
 }
@@ -180,7 +190,8 @@ static int dwc3_qcom_host_notifier(struct notifier_block *nb,
 
 	/* disable vbus override in host mode */
 	dwc3_qcom_vbus_override_enable(qcom, !event);
-	qcom->mode = event ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
+	WRITE_ONCE(qcom->vbus_active, !event);
+	WRITE_ONCE(qcom->mode, event ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL);
 
 	return NOTIFY_DONE;
 }
@@ -452,6 +463,70 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
 	for (i = 0; i < qcom->num_ports; i++)
 		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
 }
+
+static void dwc3_qcom_restart_usb_work(struct work_struct *work)
+{
+	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom,
+					      restart_usb_work);
+	struct dwc3 *dwc;
+	int ret;
+
+	if (!atomic_xchg(&qcom->restart_usb_pending, 0))
+		return;
+
+	mutex_lock(&qcom->restart_lock);
+	if (atomic_read(&qcom->restart_usb_blocked) || qcom->removing ||
+	    READ_ONCE(qcom->mode) != USB_DR_MODE_PERIPHERAL ||
+	    !READ_ONCE(qcom->vbus_active) || !qcom->dwc3 ||
+	    qcom->is_suspended)
+		goto out_unlock;
+
+	dwc = platform_get_drvdata(qcom->dwc3);
+	if (!dwc || !dwc->gadget || !dwc->connected ||
+	    !dwc->pullups_connected)
+		goto out_unlock;
+
+	/* 原厂 restart_usb_work 先断开再重新连接当前外设会话。 */
+	ret = dwc3_gadget_suspend(dwc);
+	if (ret) {
+		dev_warn(qcom->dev,
+			 "USB session suspend after EP command timeout failed: %d\n",
+			 ret);
+		goto out_unlock;
+	}
+
+	if (!atomic_read(&qcom->restart_usb_blocked) &&
+	    !qcom->removing && READ_ONCE(qcom->mode) == USB_DR_MODE_PERIPHERAL &&
+	    READ_ONCE(qcom->vbus_active)) {
+		ret = dwc3_gadget_resume(dwc);
+		if (ret)
+			dev_warn(qcom->dev,
+				 "USB session resume after EP command timeout failed: %d\n",
+				 ret);
+	}
+
+out_unlock:
+	mutex_unlock(&qcom->restart_lock);
+}
+
+static void dwc3_qcom_ep_cmd_timeout(struct dwc3 *dwc, unsigned int cmd)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
+
+	(void)cmd;
+
+	if (!qcom || atomic_read(&qcom->restart_usb_blocked) ||
+	    READ_ONCE(qcom->mode) != USB_DR_MODE_PERIPHERAL ||
+	    !READ_ONCE(qcom->vbus_active))
+		return;
+
+	if (!atomic_xchg(&qcom->restart_usb_pending, 1))
+		schedule_work(&qcom->restart_usb_work);
+}
+
+static const struct dwc3_glue_ops osborn_glue_ops = {
+	.ep_cmd_timeout = dwc3_qcom_ep_cmd_timeout,
+};
 
 static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 {
@@ -781,6 +856,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	struct device_node	*np = pdev->dev.of_node;
 	struct device		*dev = &pdev->dev;
 	struct dwc3_qcom	*qcom;
+	struct dwc3		*dwc;
 	int			ret, i;
 	bool			ignore_pipe_clk;
 	bool			wakeup_source;
@@ -791,6 +867,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
+	mutex_init(&qcom->restart_lock);
+	INIT_WORK(&qcom->restart_usb_work, dwc3_qcom_restart_usb_work);
+	atomic_set(&qcom->restart_usb_pending, 0);
+	atomic_set(&qcom->restart_usb_blocked, 0);
 
 	if (of_device_is_compatible(np, "qcom,sdm660-dwc3") &&
 	    platform_get_resource(pdev, IORESOURCE_MEM, 1)) {
@@ -863,6 +943,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto depopulate;
 
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
+	qcom->vbus_active = qcom->mode == USB_DR_MODE_PERIPHERAL;
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		dwc = platform_get_drvdata(qcom->dwc3);
+
+		if (dwc)
+			dwc->glue_ops = &osborn_glue_ops;
+	}
 
 	/* enable vbus override for device mode */
 	if (qcom->mode != USB_DR_MODE_HOST)
@@ -904,7 +991,21 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 {
 	struct dwc3_qcom *qcom = platform_get_drvdata(pdev);
 	struct device *dev = &pdev->dev;
+	struct dwc3 *dwc;
 	int i;
+
+	WRITE_ONCE(qcom->removing, true);
+	atomic_set(&qcom->restart_usb_blocked, 1);
+	cancel_work_sync(&qcom->restart_usb_work);
+	mutex_lock(&qcom->restart_lock);
+	if (qcom->dwc3) {
+		dwc = platform_get_drvdata(qcom->dwc3);
+
+		if (dwc)
+			dwc->glue_ops = NULL;
+	}
+	mutex_unlock(&qcom->restart_lock);
+	cancel_work_sync(&qcom->restart_usb_work);
 
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
@@ -928,9 +1029,15 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	atomic_set(&qcom->restart_usb_blocked, 1);
+	cancel_work_sync(&qcom->restart_usb_work);
+	mutex_lock(&qcom->restart_lock);
 	ret = dwc3_qcom_suspend(qcom, wakeup);
-	if (ret)
+	mutex_unlock(&qcom->restart_lock);
+	if (ret) {
+		atomic_set(&qcom->restart_usb_blocked, 0);
 		return ret;
+	}
 
 	qcom->pm_suspended = true;
 
@@ -943,7 +1050,11 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
 
+	mutex_lock(&qcom->restart_lock);
 	ret = dwc3_qcom_resume(qcom, wakeup);
+	if (!ret)
+		atomic_set(&qcom->restart_usb_blocked, 0);
+	mutex_unlock(&qcom->restart_lock);
 	if (ret)
 		return ret;
 
@@ -955,15 +1066,31 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 static int __maybe_unused dwc3_qcom_runtime_suspend(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+	int ret;
 
-	return dwc3_qcom_suspend(qcom, true);
+	atomic_set(&qcom->restart_usb_blocked, 1);
+	cancel_work_sync(&qcom->restart_usb_work);
+	mutex_lock(&qcom->restart_lock);
+	ret = dwc3_qcom_suspend(qcom, true);
+	mutex_unlock(&qcom->restart_lock);
+	if (ret)
+		atomic_set(&qcom->restart_usb_blocked, 0);
+
+	return ret;
 }
 
 static int __maybe_unused dwc3_qcom_runtime_resume(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+	int ret;
 
-	return dwc3_qcom_resume(qcom, true);
+	mutex_lock(&qcom->restart_lock);
+	ret = dwc3_qcom_resume(qcom, true);
+	if (!ret)
+		atomic_set(&qcom->restart_usb_blocked, 0);
+	mutex_unlock(&qcom->restart_lock);
+
+	return ret;
 }
 
 static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {
