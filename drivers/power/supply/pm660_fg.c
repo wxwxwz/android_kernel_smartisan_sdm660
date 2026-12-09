@@ -13,6 +13,7 @@
 #include <linux/math64.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -38,6 +39,7 @@
 #define FG_INFO_CURRENT		0xa2
 
 struct pm660_fg {
+	struct power_supply_desc desc;
 	struct regmap *map;
 	u32 soc_base;
 	u32 info_base;
@@ -743,6 +745,16 @@ static int pm660_fg_capacity(struct pm660_fg *fg, int *capacity)
 	return -EINVAL;
 }
 
+static int pm660_fg_manufacturer(struct pm660_fg *fg, union power_supply_propval *val)
+{
+	guard(mutex)(&fg->pack_lock);
+	if (fg->id_ohms < 0)
+		return -EAGAIN;
+	/* SmartisanOS 4.1.0 用实测 ID 电阻区分电芯，单位为欧姆。 */
+	val->strval = fg->id_ohms >= 85000 ? "SCUD" : "ATL";
+	return 0;
+}
+
 static int pm660_fg_get_property(struct power_supply *psy,
 				 enum power_supply_property prop,
 				 union power_supply_propval *val)
@@ -753,6 +765,8 @@ static int pm660_fg_get_property(struct power_supply *psy,
 	int ret;
 
 	switch (prop) {
+	case POWER_SUPPLY_PROP_MANUFACTURER:
+		return pm660_fg_manufacturer(fg, val);
 	case POWER_SUPPLY_PROP_MODEL_NAME: {
 		guard(mutex)(&fg->pack_lock);
 		if (!fg->model)
@@ -842,13 +856,15 @@ static const enum power_supply_property pm660_fg_properties[] = {
 	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_MODEL_NAME, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_OCV, POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
+	/* 有 ID 通道的 osborn 电芯才提供末项。 */
+	POWER_SUPPLY_PROP_MANUFACTURER,
 };
 
 static const struct power_supply_desc pm660_fg_desc = {
 	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = pm660_fg_properties,
-	.num_properties = ARRAY_SIZE(pm660_fg_properties),
+	.num_properties = ARRAY_SIZE(pm660_fg_properties) - 1,
 	.get_property = pm660_fg_get_property,
 	.external_power_changed = power_supply_changed,
 };
@@ -940,7 +956,10 @@ static int pm660_fg_probe(struct platform_device *pdev)
 	if (ret)
 		dev_err(dev, "JEITA profile not applied: %d\n", ret);
 	cfg.drv_data = fg;
-	psy = devm_power_supply_register(dev, &pm660_fg_desc, &cfg);
+	fg->desc = pm660_fg_desc;
+	if (fg->id_channel && of_machine_is_compatible("smartisan,osborn"))
+		fg->desc.num_properties++;
+	psy = devm_power_supply_register(dev, &fg->desc, &cfg);
 	if (IS_ERR(psy))
 		return dev_err_probe(dev, PTR_ERR(psy), "Cannot register fuel gauge\n");
 
