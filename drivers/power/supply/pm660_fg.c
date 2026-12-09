@@ -910,6 +910,30 @@ static void pm660_fg_bsoc_irq_cleanup(void *data)
 		disable_irq(fg->bsoc_irq);
 }
 
+static void pm660_fg_irq_wake_cleanup(void *data)
+{
+	disable_irq_wake((int)(uintptr_t)data);
+}
+
+/*
+ * 原厂 fg_register_interrupts() 对 wakeable 中断调用 enable_irq_wake()，
+ * 失败时只记录不返回。这里同样容忍唤醒失败，仅在成功时登记 devm 清理，
+ * 清理先于 devm 释放中断执行。
+ */
+static int pm660_fg_irq_wake(struct device *dev, int irq, const char *name)
+{
+	int ret;
+
+	ret = enable_irq_wake(irq);
+	if (ret) {
+		dev_warn(dev, "Cannot enable %s IRQ wake: %d\n", name, ret);
+		return 0;
+	}
+
+	return devm_add_action_or_reset(dev, pm660_fg_irq_wake_cleanup,
+					(void *)(uintptr_t)irq);
+}
+
 /* 原厂只在 CHARGE_DONE 时启用 BSOC delta 中断，并同步设置唤醒。 */
 static void pm660_fg_set_bsoc_irq(struct pm660_fg *fg, bool enable)
 {
@@ -1312,6 +1336,9 @@ static int pm660_fg_probe(struct platform_device *pdev)
 					       "fg-soc-ready", &fg->soc_ready);
 			if (ret)
 				return ret;
+			ret = pm660_fg_irq_wake(dev, irq, "soc-ready");
+			if (ret)
+				return ret;
 			ret = devm_device_init_wakeup(dev);
 			if (ret)
 				return ret;
@@ -1344,6 +1371,9 @@ static int pm660_fg_probe(struct platform_device *pdev)
 						IRQF_ONESHOT, "batt-missing", fg);
 		if (ret)
 			return ret;
+		ret = pm660_fg_irq_wake(dev, irq, "batt-missing");
+		if (ret)
+			return ret;
 		mod_delayed_work(system_freezable_wq, &fg->pack_work, 0);
 	}
 
@@ -1353,6 +1383,9 @@ static int pm660_fg_probe(struct platform_device *pdev)
 	fg->msoc_irq = irq;
 	ret = devm_request_threaded_irq(dev, irq, NULL, pm660_fg_irq, IRQF_ONESHOT,
 					"msoc-delta", fg);
+	if (ret)
+		return ret;
+	ret = pm660_fg_irq_wake(dev, irq, "msoc-delta");
 	if (ret)
 		return ret;
 	irq = platform_get_irq_byname_optional(pdev, "bsoc-delta");
@@ -1376,6 +1409,9 @@ static int pm660_fg_probe(struct platform_device *pdev)
 			return irq;
 		ret = devm_request_threaded_irq(dev, irq, NULL, pm660_fg_irq, IRQF_ONESHOT,
 						"batt-temp-delta", fg);
+		if (ret)
+			return ret;
+		ret = pm660_fg_irq_wake(dev, irq, "batt-temp-delta");
 		if (ret)
 			return ret;
 	}
