@@ -825,12 +825,13 @@ static int pm660_fg_capacity(struct pm660_fg *fg, int *capacity)
 			return ret;
 		if (soc[0] == soc[1]) {
 			*capacity = pm660_fg_display_soc(soc[0]);
-			/* 原厂通过 charge_full 和 maint_soc 管理满电显示电量。 */
+			/*
+			 * 原厂 smart_fg_get_prop_capacity() 只在 charge_full 时返回 100，
+			 * 其余情况直接返回锤子显示曲线，不显示 maint_soc。
+			 */
 			mutex_lock(&fg->pack_lock);
 			if (fg->hold_soc_while_full && fg->charge_full)
 				*capacity = 100;
-			else if (fg->hold_soc_while_full && fg->delta_soc > 0)
-				*capacity = fg->maint_soc;
 			mutex_unlock(&fg->pack_lock);
 			return 0;
 		}
