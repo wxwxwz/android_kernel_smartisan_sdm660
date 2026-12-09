@@ -409,6 +409,7 @@ static enum power_supply_property smb_properties[] = {
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_CHARGE_DONE,
 };
 
 static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
@@ -517,6 +518,23 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 		*val = POWER_SUPPLY_STATUS_UNKNOWN;
 		return rc;
 	}
+}
+
+/* SmartisanOS exposes charge_done only for the terminated-charge state. */
+static int smb_get_prop_charge_done(struct smb_chip *chip, int *val)
+{
+	unsigned int stat;
+	int rc;
+
+	rc = regmap_read(chip->regmap,
+			 chip->base + BATTERY_CHARGER_STATUS_1, &stat);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't read charging status: %d\n", rc);
+		return rc;
+	}
+
+	*val = (stat & BATTERY_CHARGER_STATUS_MASK) == TERMINATE_CHARGE;
+	return 0;
 }
 
 static inline int smb_get_current_limit(struct smb_chip *chip,
@@ -680,6 +698,8 @@ static int smb_get_property(struct power_supply *psy,
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
 		return smb_apsd_get_charger_type(chip, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_DONE:
+		return smb_get_prop_charge_done(chip, &val->intval);
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;

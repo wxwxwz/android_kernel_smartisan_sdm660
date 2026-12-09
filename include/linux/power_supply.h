@@ -189,6 +189,8 @@ enum power_supply_property {
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_MANUFACTURER,
 	POWER_SUPPLY_PROP_SERIAL_NUMBER,
+	/* Downstream charger termination state consumed by the fuel gauge. */
+	POWER_SUPPLY_PROP_CHARGE_DONE,
 };
 
 enum power_supply_type {
