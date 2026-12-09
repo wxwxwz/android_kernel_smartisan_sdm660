@@ -54,6 +54,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Empty-battery cutoff voltage in millivolts.
 
+  qcom,fg-cc-cv-threshold-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Smartisan CC/CV transition voltage written to FG SRAM in millivolts.
+
   qcom,fg-force-load-profile:
     type: boolean
     description: Replace an existing profile when its identification bytes differ.
