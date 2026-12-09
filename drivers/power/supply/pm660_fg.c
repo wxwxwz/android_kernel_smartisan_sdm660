@@ -412,6 +412,27 @@ static int pm660_fg_write_bp_params(struct pm660_fg *fg, struct fwnode_handle *p
 	if (ret)
 		return ret;
 
+	/* 原厂 fg_hw_init() 在自动再充开启时写入默认 SRAM 再充门限。 */
+	if (fg->auto_recharge_soc && fg->recharge_soc_thr > 0 &&
+	    fg->recharge_soc_thr < 100) {
+		raw = div_u64((u64)fg->recharge_soc_thr * 256, 100);
+		data[0] = min_t(u32, raw, U8_MAX);
+		ret = pm660_ima_xfer(fg, FG_RECHARGE_SOC, data, 1, true);
+		if (ret)
+			return ret;
+	}
+
+	/* 原厂在非自动 SOC 模式下保留板级再充电压。 */
+	if (!fg->auto_recharge_soc && fg->recharge_voltage_mv > 0) {
+		if (fg->recharge_voltage_mv <= 2000)
+			return -ERANGE;
+		raw = div_u64((u64)(fg->recharge_voltage_mv - 2000) * 1000, 15625);
+		data[0] = min_t(u32, raw, U8_MAX);
+		ret = pm660_ima_xfer(fg, FG_RECHARGE_VBATT, data, 1, true);
+		if (ret)
+			return ret;
+	}
+
 	/* FLOAT_VOLT: (mV - 2000) * 1000 / 15625. */
 	raw = max_voltage_uv / 1000 > 2000 ?
 		div_u64((u64)(max_voltage_uv / 1000 - 2000) * 1000, 15625) : 0;
