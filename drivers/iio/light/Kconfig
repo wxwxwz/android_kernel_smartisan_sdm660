@@ -7,6 +7,12 @@
 
 menu "Light sensors"
 
+config NXU8010
+	tristate "NXU8010 RGBW sensor"
+	depends on I2C
+	help
+	  Support for the NXU8010 four-channel color sensor.
+
 config ACPI_ALS
 	tristate "ACPI Ambient Light Sensor"
 	depends on ACPI

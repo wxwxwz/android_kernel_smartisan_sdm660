@@ -157,6 +157,13 @@ config ARM_QCOM_CPUFREQ_NVMEM
 
 	  If in doubt, say N.
 
+config ARM_OSBORN_CPUFREQ
+	tristate "Smartisan OS105 SDM660 OSM handoff"
+	depends on ARCH_QCOM && OF && NVMEM
+	help
+	  Report the boot-time state of both SDM660 OSM clusters and use
+	  their frequency tables when already initialized for this speed bin.
+
 config ARM_QCOM_CPUFREQ_HW
 	tristate "QCOM CPUFreq HW driver"
 	depends on ARCH_QCOM || COMPILE_TEST

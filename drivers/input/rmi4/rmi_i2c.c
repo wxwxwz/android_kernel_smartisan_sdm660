@@ -4,7 +4,9 @@
  * Copyright (c) 2011 Unixphere
  */
 
+#include <drm/drm_panel.h>
 #include <linux/i2c.h>
+#include <linux/input/mt.h>
 #include <linux/rmi.h>
 #include <linux/of.h>
 #include <linux/delay.h>
@@ -27,6 +29,8 @@
  *
  * @supplies: Array of voltage regulators
  * @startup_delay: Milliseconds to pause after powering up the regulators
+ * @follower: Panel controlling the shared reset/power sequence, if present
+ * @panel_powered: Regulator references held by the panel callbacks
  */
 struct rmi_i2c_xport {
 	struct rmi_transport_dev xport;
@@ -40,6 +44,8 @@ struct rmi_i2c_xport {
 
 	struct regulator_bulk_data supplies[2];
 	u32 startup_delay;
+	struct drm_panel_follower follower;
+	bool panel_powered;
 };
 
 #define RMI_PAGE_SELECT_REGISTER 0xff
@@ -195,8 +201,115 @@ static void rmi_i2c_unregister_transport(void *data)
 {
 	struct rmi_i2c_xport *rmi_i2c = data;
 
-	rmi_unregister_transport_device(&rmi_i2c->xport);
+	if (rmi_i2c->xport.rmi_dev)
+		rmi_unregister_transport_device(&rmi_i2c->xport);
 }
+
+static int rmi_i2c_register_sensor(struct rmi_i2c_xport *rmi_i2c)
+{
+	struct i2c_client *client = rmi_i2c->client;
+	int error;
+
+	/*
+	 * Setting the page to zero will (a) make sure the PSR is in a
+	 * known state, and (b) make sure we can talk to the device.
+	 */
+	error = rmi_set_page(rmi_i2c, 0);
+	if (error) {
+		dev_err(&client->dev, "Failed to set page select to 0\n");
+		return error;
+	}
+
+	dev_info(&client->dev, "registering I2C-connected sensor\n");
+
+	error = rmi_register_transport_device(&rmi_i2c->xport);
+	if (error) {
+		rmi_i2c->xport.rmi_dev = NULL;
+		dev_err(&client->dev, "failed to register sensor: %d\n", error);
+	}
+	return error;
+}
+
+static int rmi_i2c_panel_enabled(struct drm_panel_follower *follower)
+{
+	struct rmi_i2c_xport *rmi_i2c = container_of(follower, struct rmi_i2c_xport,
+						     follower);
+	struct rmi_device *rmi_dev = rmi_i2c->xport.rmi_dev;
+	int error;
+
+	if (!follower->panel->prepared)
+		return -EIO;
+
+	error = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+				      rmi_i2c->supplies);
+	if (error)
+		return error;
+
+	msleep(rmi_i2c->startup_delay);
+	if (!rmi_dev) {
+		error = rmi_i2c_register_sensor(rmi_i2c);
+		if (!error) {
+			rmi_dev = rmi_i2c->xport.rmi_dev;
+			guard(device)(&rmi_dev->dev);
+			if (!device_is_bound(&rmi_dev->dev))
+				error = -ENODEV;
+		}
+		if (error && rmi_dev) {
+			rmi_unregister_transport_device(&rmi_i2c->xport);
+			rmi_i2c->xport.rmi_dev = NULL;
+		}
+	} else {
+		/* A panel reset also returns the I2C page selector to its default. */
+		scoped_guard(mutex, &rmi_i2c->page_mutex)
+			rmi_i2c->page = -1;
+
+		guard(device)(&rmi_dev->dev);
+		if (device_is_bound(&rmi_dev->dev))
+			error = rmi_driver_reset_resume(rmi_dev);
+		else
+			error = -ENODEV;
+	}
+
+	if (error)
+		rmi_i2c_regulator_bulk_disable(rmi_i2c);
+	else
+		rmi_i2c->panel_powered = true;
+
+	return error;
+}
+
+static int rmi_i2c_panel_disabling(struct drm_panel_follower *follower)
+{
+	struct rmi_i2c_xport *rmi_i2c = container_of(follower, struct rmi_i2c_xport,
+						     follower);
+	struct rmi_device *rmi_dev = rmi_i2c->xport.rmi_dev;
+	int error = 0;
+
+	if (!rmi_i2c->panel_powered)
+		return 0;
+
+	scoped_guard(device, &rmi_dev->dev) {
+		if (device_is_bound(&rmi_dev->dev)) {
+			struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+
+			error = rmi_driver_suspend(rmi_dev, false);
+			if (data->input && data->input->mt) {
+				input_mt_drop_unused(data->input);
+				input_mt_sync_frame(data->input);
+				input_sync(data->input);
+			}
+		}
+	}
+	rmi_i2c_regulator_bulk_disable(rmi_i2c);
+	rmi_i2c->panel_powered = false;
+
+	return error;
+}
+
+static const struct drm_panel_follower_funcs rmi_i2c_panel_funcs = {
+	.panel_enabled = rmi_i2c_panel_enabled,
+	.panel_disabling = rmi_i2c_panel_disabling,
+};
 
 static int rmi_i2c_probe(struct i2c_client *client)
 {
@@ -235,6 +348,29 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	if (error < 0)
 		return error;
 
+	of_property_read_u32(client->dev.of_node, "syna,startup-delay-ms",
+			     &rmi_i2c->startup_delay);
+
+	rmi_i2c->client = client;
+	mutex_init(&rmi_i2c->page_mutex);
+
+	rmi_i2c->xport.dev = &client->dev;
+	rmi_i2c->xport.proto_name = "i2c";
+	rmi_i2c->xport.ops = &rmi_i2c_ops;
+
+	i2c_set_clientdata(client, rmi_i2c);
+
+	if (drm_is_panel_follower(&client->dev)) {
+		/* Detach the follower before unregistering the RMI device. */
+		error = devm_add_action_or_reset(&client->dev, rmi_i2c_unregister_transport,
+						 rmi_i2c);
+		if (error)
+			return error;
+
+		rmi_i2c->follower.funcs = &rmi_i2c_panel_funcs;
+		return devm_drm_panel_add_follower(&client->dev, &rmi_i2c->follower);
+	}
+
 	error = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
 				       rmi_i2c->supplies);
 	if (error < 0)
@@ -246,37 +382,11 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	if (error)
 		return error;
 
-	of_property_read_u32(client->dev.of_node, "syna,startup-delay-ms",
-			     &rmi_i2c->startup_delay);
-
 	msleep(rmi_i2c->startup_delay);
 
-	rmi_i2c->client = client;
-	mutex_init(&rmi_i2c->page_mutex);
-
-	rmi_i2c->xport.dev = &client->dev;
-	rmi_i2c->xport.proto_name = "i2c";
-	rmi_i2c->xport.ops = &rmi_i2c_ops;
-
-	i2c_set_clientdata(client, rmi_i2c);
-
-	/*
-	 * Setting the page to zero will (a) make sure the PSR is in a
-	 * known state, and (b) make sure we can talk to the device.
-	 */
-	error = rmi_set_page(rmi_i2c, 0);
-	if (error) {
-		dev_err(&client->dev, "Failed to set page select to 0\n");
+	error = rmi_i2c_register_sensor(rmi_i2c);
+	if (error)
 		return error;
-	}
-
-	dev_info(&client->dev, "registering I2C-connected sensor\n");
-
-	error = rmi_register_transport_device(&rmi_i2c->xport);
-	if (error) {
-		dev_err(&client->dev, "failed to register sensor: %d\n", error);
-		return error;
-	}
 
 	error = devm_add_action_or_reset(&client->dev,
 					  rmi_i2c_unregister_transport,
@@ -293,6 +403,9 @@ static int rmi_i2c_suspend(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
+	if (rmi_i2c->follower.funcs)
+		return 0;
+
 	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, true);
 	if (ret)
 		dev_warn(dev, "Failed to resume device: %d\n", ret);
@@ -308,6 +421,9 @@ static int rmi_i2c_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
+
+	if (rmi_i2c->follower.funcs)
+		return 0;
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
 				    rmi_i2c->supplies);
@@ -329,6 +445,9 @@ static int rmi_i2c_runtime_suspend(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
+	if (rmi_i2c->follower.funcs)
+		return 0;
+
 	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, false);
 	if (ret)
 		dev_warn(dev, "Failed to resume device: %d\n", ret);
@@ -344,6 +463,9 @@ static int rmi_i2c_runtime_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
+
+	if (rmi_i2c->follower.funcs)
+		return 0;
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
 				    rmi_i2c->supplies);

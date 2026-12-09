@@ -439,6 +439,23 @@ static const struct qcom_pdm_domain_data *sdm630_domains[] = {
 	NULL,
 };
 
+/* OS105 modemr.jsn and modemuw.jsn advertise PDR on the root PD. */
+static const struct qcom_pdm_domain_data osborn_mpss_root_pd = {
+	.domain = "msm/modem/root_pd",
+	.instance_id = 180,
+	.services = { "tms/pdr_enabled", NULL },
+};
+
+static const struct qcom_pdm_domain_data *osborn_domains[] = {
+	&adsp_audio_pd,
+	&adsp_root_pd,
+	&adsp_sensor_pd,
+	&cdsp_root_pd,
+	&osborn_mpss_root_pd,
+	&mpss_wlan_pd,
+	NULL,
+};
+
 static const struct qcom_pdm_domain_data *sdm660_domains[] = {
 	&adsp_audio_pd,
 	&adsp_root_pd,
@@ -569,6 +586,7 @@ static const struct of_device_id qcom_pdm_domains[] __maybe_unused = {
 	{ .compatible = "qcom,sdm630", .data = sdm630_domains, },
 	{ .compatible = "qcom,sdm636", .data = sdm630_domains, },
 	{ .compatible = "qcom,sda660", .data = sdm660_domains, },
+	{ .compatible = "smartisan,osborn", .data = osborn_domains, },
 	{ .compatible = "qcom,sdm660", .data = sdm660_domains, },
 	{ .compatible = "qcom,sdm670", .data = sdm670_domains, },
 	{ .compatible = "qcom,sdm845", .data = sdm845_domains, },

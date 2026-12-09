@@ -299,19 +299,20 @@ static void wled_ovp_work(struct work_struct *work)
 
 static int wled_module_enable(struct wled *wled, int val)
 {
+	bool changed;
 	int rc;
 
 	if (wled->disabled_by_short)
 		return -ENXIO;
 
-	rc = regmap_update_bits(wled->regmap, wled->ctrl_addr +
-				WLED3_CTRL_REG_MOD_EN,
-				WLED3_CTRL_REG_MOD_EN_MASK,
-				val << WLED3_CTRL_REG_MOD_EN_SHIFT);
+	rc = regmap_update_bits_check(wled->regmap, wled->ctrl_addr + WLED3_CTRL_REG_MOD_EN,
+				      WLED3_CTRL_REG_MOD_EN_MASK,
+				      val << WLED3_CTRL_REG_MOD_EN_SHIFT, &changed);
 	if (rc < 0)
 		return rc;
 
-	if (wled->ovp_irq > 0) {
+	/* A bootloader-enabled backlight already has the OVP IRQ enabled. */
+	if (wled->ovp_irq > 0 && changed) {
 		if (val) {
 			/*
 			 * The hardware generates a storm of spurious OVP

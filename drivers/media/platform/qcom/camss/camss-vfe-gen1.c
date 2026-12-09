@@ -100,21 +100,42 @@ static int vfe_disable_output(struct vfe_line *line)
 int vfe_gen1_disable(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
+	int ret;
+	int halt_ret = 0;
+	bool last_stream;
 
-	vfe_disable_output(line);
+	ret = vfe_disable_output(line);
 
 	vfe_put_output(line);
 
 	mutex_lock(&vfe->stream_lock);
 
-	if (vfe->stream_count == 1)
+	last_stream = vfe->stream_count == 1;
+	if (last_stream)
 		vfe->ops_gen1->bus_enable_wr_if(vfe, 0);
 
-	vfe->stream_count--;
+	if (vfe->stream_count > 0)
+		vfe->stream_count--;
+
+	/*
+	 * vfe_put() normally performs this halt during power-down.  The
+	 * Gen1 output stop path can leave the bus bridge active, however,
+	 * especially after a stalled frame.  Halt it while the VFE clocks
+	 * and interrupt are still enabled, then let vfe_put() skip the
+	 * duplicate request.
+	 */
+	if (last_stream) {
+		halt_ret = vfe_gen1_halt(vfe);
+		if (!halt_ret)
+			vfe->was_streaming = 0;
+	}
 
 	mutex_unlock(&vfe->stream_lock);
 
-	return 0;
+	if (!ret)
+		ret = halt_ret;
+
+	return ret;
 }
 
 static void vfe_output_init_addrs(struct vfe_device *vfe,

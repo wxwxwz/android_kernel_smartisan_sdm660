@@ -63,12 +63,16 @@ struct mdp5_kms {
 	spinlock_t resource_lock;
 
 	bool rpm_enabled;
+	bool splash_seeded;
 
 	struct mdp_irq error_handler;
 
 	int enable_count;
 };
 #define to_mdp5_kms(x) container_of(x, struct mdp5_kms, base)
+
+void mdp5_seed_fbdev(struct msm_kms *kms, struct drm_framebuffer *fb,
+		     void *dst, size_t size);
 
 /* Global private object state for tracking resources that are shared across
  * multiple kms objects (planes/crtcs/etc).

@@ -454,6 +454,29 @@ static void pll_db_commit_14nm(struct dsi_pll_14nm *pll,
 	wmb();	/* make sure register committed */
 }
 
+static int pll_14nm_start(struct dsi_pll_14nm *pll_14nm)
+{
+	void __iomem *base = pll_14nm->phy->pll_base;
+	void __iomem *cmn_base = pll_14nm->phy->base;
+	bool locked;
+
+	writel(0x10, base + REG_DSI_14nm_PHY_PLL_VREF_CFG1);
+	writel(1, cmn_base + REG_DSI_14nm_PHY_CMN_PLL_CNTRL);
+
+	locked = pll_14nm_poll_for_ready(pll_14nm, POLL_MAX_READS,
+					 POLL_TIMEOUT_US);
+
+	if (unlikely(!locked)) {
+		DRM_DEV_ERROR(&pll_14nm->phy->pdev->dev, "DSI PLL lock failed\n");
+		return -EINVAL;
+	}
+
+	DBG("DSI PLL lock success");
+	pll_14nm->phy->pll_on = true;
+
+	return 0;
+}
+
 /*
  * VCO clock Callbacks
  */
@@ -487,6 +510,25 @@ static int dsi_pll_14nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 	}
 
 	pll_db_commit_14nm(pll_14nm, &conf);
+
+	/*
+	 * Programming this VCO stops the oscillator. An already prepared
+	 * clock will not get a second prepare callback from the clock core.
+	 */
+	if (pll_14nm->phy->cfg == &dsi_phy_14nm_660_cfgs &&
+	    pll_14nm->phy->usecase == MSM_DSI_PHY_STANDALONE &&
+	    clk_hw_is_prepared(hw)) {
+		int ret;
+
+		pll_14nm->phy->pll_on = false;
+		ret = pll_14nm_start(pll_14nm);
+		if (ret) {
+			writel(0, pll_14nm->phy->base + REG_DSI_14nm_PHY_CMN_PLL_CNTRL);
+			return ret;
+		}
+		dev_info(&pll_14nm->phy->pdev->dev, "Restored prepared DSI PLL at %lu Hz\n",
+			 rate);
+	}
 
 	return 0;
 }
@@ -534,11 +576,6 @@ static unsigned long dsi_pll_14nm_vco_recalc_rate(struct clk_hw *hw,
 static int dsi_pll_14nm_vco_prepare(struct clk_hw *hw)
 {
 	struct dsi_pll_14nm *pll_14nm = to_pll_14nm(hw);
-	void __iomem *base = pll_14nm->phy->pll_base;
-	void __iomem *cmn_base = pll_14nm->phy->base;
-	bool locked;
-
-	DBG("");
 
 	if (unlikely(pll_14nm->phy->pll_on))
 		return 0;
@@ -546,21 +583,7 @@ static int dsi_pll_14nm_vco_prepare(struct clk_hw *hw)
 	if (dsi_pll_14nm_vco_recalc_rate(hw, VCO_REF_CLK_RATE) == 0)
 		dsi_pll_14nm_vco_set_rate(hw, pll_14nm->phy->cfg->min_pll_rate, VCO_REF_CLK_RATE);
 
-	writel(0x10, base + REG_DSI_14nm_PHY_PLL_VREF_CFG1);
-	writel(1, cmn_base + REG_DSI_14nm_PHY_CMN_PLL_CNTRL);
-
-	locked = pll_14nm_poll_for_ready(pll_14nm, POLL_MAX_READS,
-					 POLL_TIMEOUT_US);
-
-	if (unlikely(!locked)) {
-		DRM_DEV_ERROR(&pll_14nm->phy->pdev->dev, "DSI PLL lock failed\n");
-		return -EINVAL;
-	}
-
-	DBG("DSI PLL lock success");
-	pll_14nm->phy->pll_on = true;
-
-	return 0;
+	return pll_14nm_start(pll_14nm);
 }
 
 static void dsi_pll_14nm_vco_unprepare(struct clk_hw *hw)
@@ -699,6 +722,11 @@ static void dsi_14nm_pll_save_state(struct msm_dsi_phy *phy)
 	    cached_state->n1postdiv, cached_state->n2postdiv);
 
 	cached_state->vco_rate = clk_hw_get_rate(phy->vco_hw);
+	/* Initial prepare may have programmed the minimum rate directly. */
+	if (phy->cfg == &dsi_phy_14nm_660_cfgs &&
+	    phy->usecase == MSM_DSI_PHY_STANDALONE && !cached_state->vco_rate)
+		cached_state->vco_rate = dsi_pll_14nm_vco_recalc_rate(phy->vco_hw,
+								      VCO_REF_CLK_RATE);
 }
 
 static int dsi_14nm_pll_restore_state(struct msm_dsi_phy *phy)

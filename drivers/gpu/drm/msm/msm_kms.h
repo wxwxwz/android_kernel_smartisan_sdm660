@@ -25,6 +25,9 @@
 struct msm_kms_funcs {
 	/* hw initialization: */
 	int (*hw_init)(struct msm_kms *kms);
+	/* Seed the first fbdev buffer from firmware scanout, when available. */
+	void (*seed_fbdev)(struct msm_kms *kms, struct drm_framebuffer *fb,
+			   void *dst, size_t size);
 	/* irq handling: */
 	void (*irq_preinstall)(struct msm_kms *kms);
 	int (*irq_postinstall)(struct msm_kms *kms);

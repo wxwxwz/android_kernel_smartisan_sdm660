@@ -820,6 +820,19 @@ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
 	return phy->cfg->ops.set_continuous_clock(phy, enable);
 }
 
+void msm_dsi_phy_pll_save_handoff(struct msm_dsi_phy *phy)
+{
+	/*
+	 * The SDM660 clock provider can already hold the VCO prepared when
+	 * the single DSI host first takes over. Preserve its rate and both
+	 * post-dividers before the host asserts PHY reset.
+	 */
+	if (!phy->state_saved && phy->vco_hw &&
+	    of_device_is_compatible(phy->pdev->dev.of_node, "qcom,dsi-phy-14nm-660") &&
+	    clk_hw_is_prepared(phy->vco_hw))
+		msm_dsi_phy_pll_save_state(phy);
+}
+
 void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
 {
 	if (phy->cfg->ops.save_pll_state) {

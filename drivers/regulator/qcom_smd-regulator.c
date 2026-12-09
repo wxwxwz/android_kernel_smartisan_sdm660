@@ -23,6 +23,7 @@ struct qcom_rpm_reg {
 	int is_enabled;
 	int uV;
 	u32 load;
+	u32 pin_idle_uV;
 
 	unsigned int enabled_updated:1;
 	unsigned int uv_updated:1;
@@ -38,6 +39,21 @@ struct rpm_regulator_req {
 #define RPM_KEY_SWEN	0x6e657773 /* "swen" */
 #define RPM_KEY_UV	0x00007675 /* "uv" */
 #define RPM_KEY_MA	0x0000616d /* "ma" */
+
+#define RPM_KEY_PCV1	0x31766370 /* "pcv1" */
+#define RPM_KEY_BOBM	0x6d626f62 /* "bobm" */
+
+static int rpm_write_key(struct qcom_rpm_reg *vreg, u32 key, u32 value)
+{
+	struct rpm_regulator_req req = {
+		.key = cpu_to_le32(key),
+		.nbytes = cpu_to_le32(sizeof(u32)),
+		.value = cpu_to_le32(value),
+	};
+
+	return qcom_rpm_smd_write(smd_vreg_rpm, QCOM_SMD_RPM_ACTIVE_STATE,
+				  vreg->type, vreg->id, &req, sizeof(req));
+}
 
 static int rpm_reg_write_active(struct qcom_rpm_reg *vreg)
 {
@@ -195,6 +211,36 @@ static const struct regulator_ops rpm_bob_ops = {
 
 	.get_voltage = rpm_reg_get_voltage,
 	.set_voltage = rpm_reg_set_voltage,
+};
+
+/* PIN1 owns the pcv1 vote. The BOB parent owns the shared swen vote. */
+static int rpm_bob_pin1_set(struct regulator_dev *rdev, bool enabled)
+{
+	struct qcom_rpm_reg *vreg = rdev_get_drvdata(rdev);
+	u32 uV = enabled ? vreg->uV : vreg->pin_idle_uV;
+	int ret;
+
+	ret = rpm_write_key(vreg, RPM_KEY_PCV1, uV);
+	if (!ret)
+		vreg->is_enabled = enabled;
+	return ret;
+}
+
+static int rpm_bob_pin1_enable(struct regulator_dev *rdev)
+{
+	return rpm_bob_pin1_set(rdev, true);
+}
+
+static int rpm_bob_pin1_disable(struct regulator_dev *rdev)
+{
+	return rpm_bob_pin1_set(rdev, false);
+}
+
+static const struct regulator_ops rpm_bob_pin1_ops = {
+	.enable = rpm_bob_pin1_enable,
+	.disable = rpm_bob_pin1_disable,
+	.is_enabled = rpm_reg_is_enabled,
+	.get_voltage = rpm_reg_get_voltage,
 };
 
 static const struct regulator_ops rpm_mp5496_ops = {
@@ -666,6 +712,11 @@ static const struct regulator_desc pm660l_bob = {
 	.ops = &rpm_bob_ops,
 };
 
+static const struct regulator_desc pm660l_bob_pin1 = {
+	.n_voltages = 1,
+	.ops = &rpm_bob_pin1_ops,
+};
+
 static const struct regulator_desc pm6125_ftsmps = {
 	.linear_ranges = (struct linear_range[]) {
 		REGULATOR_LINEAR_RANGE(300000, 0, 268, 4000),
@@ -910,6 +961,7 @@ static const struct rpm_regulator_data rpm_pm660l_regulators[] = {
 	{ "l9", QCOM_SMD_RPM_RWLC, 0, &pm660_ht_nldo, "vdd_l1_l9_l10" },
 	{ "l10", QCOM_SMD_RPM_RWLM, 0, &pm660_ht_nldo, "vdd_l1_l9_l10" },
 	{ "bob", QCOM_SMD_RPM_BOBB, 1, &pm660l_bob, "vdd_bob", },
+	{ "bob-pin1", QCOM_SMD_RPM_BOBB, 1, &pm660l_bob_pin1, "vdd-bob-pin1" },
 	{ }
 };
 
@@ -1416,6 +1468,27 @@ static int rpm_regulator_init_vreg(struct qcom_rpm_reg *vreg, struct device *dev
 	vreg->desc.owner = THIS_MODULE;
 	vreg->desc.type = REGULATOR_VOLTAGE;
 	vreg->desc.of_match = rpm_data->name;
+
+	if (rpm_data->desc == &pm660l_bob_pin1) {
+		u32 min_uV, max_uV;
+
+		if (of_property_read_u32(node, "regulator-min-microvolt", &min_uV) ||
+		    of_property_read_u32(node, "regulator-max-microvolt", &max_uV) ||
+		    of_property_read_u32(node, "qcom,pin-idle-microvolt", &vreg->pin_idle_uV) ||
+		    !vreg->pin_idle_uV || vreg->pin_idle_uV > min_uV || min_uV != max_uV)
+			return dev_err_probe(dev, -EINVAL, "invalid BOB PIN1 voltages\n");
+		vreg->uV = min_uV;
+		vreg->desc.fixed_uV = min_uV;
+	} else if (rpm_data->desc == &pm660l_bob &&
+		   of_property_present(node, "qcom,init-bob-mode")) {
+		u32 mode;
+
+		if (of_property_read_u32(node, "qcom,init-bob-mode", &mode) || mode > 3)
+			return -EINVAL;
+		ret = rpm_write_key(vreg, RPM_KEY_BOBM, mode);
+		if (ret)
+			return dev_err_probe(dev, ret, "initial BOB mode vote failed\n");
+	}
 
 	config.dev		= dev;
 	config.of_node		= node;

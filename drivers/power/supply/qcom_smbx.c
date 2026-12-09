@@ -8,6 +8,8 @@
  * hardware found in pmi8998 and related PMICs.
  */
 
+#include <linux/atomic.h>
+#include <linux/backlight.h>
 #include <linux/bits.h>
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
@@ -382,6 +384,20 @@ struct smb_init_register {
  * @usb_in_v_chan:	USB_IN voltage measurement channel
  * @chg_psy:		Charger power supply instance
  */
+/* Only values written by this connection's thermal policy may be restored. */
+struct pm660_limit {
+	unsigned int before, applied;
+	bool owned;
+};
+
+struct pm660_skin {
+	struct iio_channel *sensor;
+	u32 trips[7], clear[7], fcc[8], icl[5][11];
+	unsigned int level;
+	int source, generation;
+	atomic_t plug_events;
+	struct pm660_limit fcc_vote, icl_vote, enable_vote;
+};
 struct smb_chip {
 	struct device *dev;
 	const char *name;
@@ -397,6 +413,7 @@ struct smb_chip {
 	struct iio_channel *usb_in_v_chan;
 
 	struct power_supply *chg_psy;
+	struct pm660_skin *skin;
 };
 
 static enum power_supply_property smb_properties[] = {
@@ -462,6 +479,25 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 
 	stat &= APSD_RESULT_STATUS_MASK;
 
+	if (of_device_is_compatible(chip->dev->of_node, "smartisan,osborn-smb2")) {
+		switch (stat) {
+		case DCP_CHARGER_BIT:
+		case DCP_CHARGER_BIT | QC_2P0_BIT:
+		case DCP_CHARGER_BIT | QC_3P0_BIT:
+			*val = POWER_SUPPLY_USB_TYPE_DCP;
+			break;
+		case CDP_CHARGER_BIT:
+			*val = POWER_SUPPLY_USB_TYPE_CDP;
+			break;
+		case FLOAT_CHARGER_BIT: /* Board float-option=2, USB SDP fallback. */
+		case SDP_CHARGER_BIT:
+			*val = POWER_SUPPLY_USB_TYPE_SDP;
+			break;
+		default:
+			*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		}
+		return 0;
+	}
 	if (stat & CDP_CHARGER_BIT)
 		*val = POWER_SUPPLY_USB_TYPE_CDP;
 	else if (stat & (DCP_CHARGER_BIT | OCP_CHARGER_BIT | FLOAT_CHARGER_BIT))
@@ -471,6 +507,66 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 
 	return 0;
 }
+
+/* APSD detection reports the protocol. USBIN voltage is measured separately. */
+static const char *pm660_apsd_protocol(u8 status, u8 result)
+{
+	if (!(status & APSD_DTC_STATUS_DONE_BIT))
+		return "pending";
+	switch (result & APSD_RESULT_STATUS_MASK) {
+	case DCP_CHARGER_BIT | QC_3P0_BIT:
+		return (status & QC_CHARGER_BIT) ? "HVDCP3" : "pending";
+	case DCP_CHARGER_BIT | QC_2P0_BIT:
+		return (status & QC_CHARGER_BIT) ? "HVDCP2" : "pending";
+	case DCP_CHARGER_BIT:
+		return "DCP";
+	case CDP_CHARGER_BIT:
+		return "CDP";
+	case SDP_CHARGER_BIT:
+		return "SDP";
+	case OCP_CHARGER_BIT:
+		return "OCP";
+	case FLOAT_CHARGER_BIT:
+		return "FLOAT";
+	default:
+		return "unknown";
+	}
+}
+
+static ssize_t apsd_protocol_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+	u8 apsd[2];
+	int ret, online;
+
+	ret = smb_get_prop_usb_online(chip, &online);
+	if (ret)
+		return ret;
+	if (!online)
+		return sysfs_emit(buf, "offline\n");
+	ret = regmap_bulk_read(chip->regmap, chip->base + APSD_STATUS, apsd, sizeof(apsd));
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%s\n", pm660_apsd_protocol(apsd[0], apsd[1]));
+}
+static DEVICE_ATTR_RO(apsd_protocol);
+
+static ssize_t skin_thermal_level_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct smb_chip *chip = power_supply_get_drvdata(to_power_supply(dev));
+
+	if (!chip->skin)
+		return -ENODATA;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(chip->skin->level));
+}
+static DEVICE_ATTR_RO(skin_thermal_level);
+
+static struct attribute *pm660_attrs[] = {
+	&dev_attr_apsd_protocol.attr,
+	&dev_attr_skin_thermal_level.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(pm660);
 
 static int smb_get_prop_status(struct smb_chip *chip, int *val)
 {
@@ -635,6 +731,34 @@ static int smb_get_iio_chan(struct smb_chip *chip, struct iio_channel *chan,
 	return iio_read_channel_processed(chan, val);
 }
 
+/* The Osborn fuel gauge supplies cell voltage independently of SMB2. */
+static int pm660_check_battery_ov(struct smb_chip *chip, unsigned int *stat)
+{
+	struct power_supply *battery;
+	union power_supply_propval vbat;
+	unsigned int code;
+	int rc, float_uv;
+
+	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &code);
+	if (rc)
+		return rc;
+	/* PM660 FV range is 3.4875..4.920 V in 7.5 mV steps. */
+	if (code > 191)
+		return -ERANGE;
+	float_uv = 3487500 + code * 7500;
+	battery = power_supply_get_by_name("battery");
+	if (!battery)
+		return -ENODATA;
+	rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbat);
+	power_supply_put(battery);
+	if (rc)
+		return rc;
+	/* Ignore the latched OV bit below the factory 40 mV margin. */
+	if (vbat.intval < float_uv + 40000)
+		*stat &= ~CHARGER_ERROR_STATUS_BAT_OV_BIT;
+	return 0;
+}
+
 static int smb_get_prop_health(struct smb_chip *chip, int *val)
 {
 	int rc;
@@ -647,26 +771,26 @@ static int smb_get_prop_health(struct smb_chip *chip, int *val)
 		return rc;
 	}
 
-	switch (stat) {
-	case CHARGER_ERROR_STATUS_BAT_OV_BIT:
-		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
-		return 0;
-	case BAT_TEMP_STATUS_TOO_COLD_BIT:
-		*val = POWER_SUPPLY_HEALTH_COLD;
-		return 0;
-	case BAT_TEMP_STATUS_TOO_HOT_BIT:
-		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
-		return 0;
-	case BAT_TEMP_STATUS_COLD_SOFT_LIMIT_BIT:
-		*val = POWER_SUPPLY_HEALTH_COOL;
-		return 0;
-	case BAT_TEMP_STATUS_HOT_SOFT_LIMIT_BIT:
-		*val = POWER_SUPPLY_HEALTH_WARM;
-		return 0;
-	default:
-		*val = POWER_SUPPLY_HEALTH_GOOD;
-		return 0;
+	if ((stat & CHARGER_ERROR_STATUS_BAT_OV_BIT) &&
+	    of_device_is_compatible(chip->dev->of_node, "smartisan,osborn-smb2")) {
+		rc = pm660_check_battery_ov(chip, &stat);
+		if (rc)
+			return rc;
 	}
+	/* STATUS_2 contains independent flags, including input current limiting. */
+	if (stat & CHARGER_ERROR_STATUS_BAT_OV_BIT)
+		*val = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+	else if (stat & BAT_TEMP_STATUS_TOO_COLD_BIT)
+		*val = POWER_SUPPLY_HEALTH_COLD;
+	else if (stat & BAT_TEMP_STATUS_TOO_HOT_BIT)
+		*val = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (stat & BAT_TEMP_STATUS_COLD_SOFT_LIMIT_BIT)
+		*val = POWER_SUPPLY_HEALTH_COOL;
+	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_LIMIT_BIT)
+		*val = POWER_SUPPLY_HEALTH_WARM;
+	else
+		*val = POWER_SUPPLY_HEALTH_GOOD;
+	return 0;
 }
 
 static int smb_get_property(struct power_supply *psy,
@@ -944,11 +1068,398 @@ static int smb_init_irq(struct smb_chip *chip, int *irq, const char *name,
 	return 0;
 }
 
+static unsigned int pm660_heat_level(struct pm660_skin *skin, int mc)
+{
+	unsigned int level = skin->level;
+
+	while (level < ARRAY_SIZE(skin->trips) && mc >= (int)skin->trips[level])
+		level++;
+	while (level && mc <= (int)skin->clear[level - 1])
+		level--;
+	return level;
+}
+
+/* Return the detected sink type, zero while pending, or -ENOLINK offline. */
+static int pm660_input(struct smb_chip *chip)
+{
+	unsigned int plugin, cc;
+	u8 apsd[2];
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + INT_RT_STS, &plugin);
+	if (ret)
+		return ret;
+	if (!(plugin & USBIN_PLUGIN_RT_STS_BIT))
+		return -ENOLINK;
+	ret = regmap_read(chip->regmap, chip->base + TYPE_C_STATUS_4, &cc);
+	if (ret)
+		return ret;
+	if (cc & UFP_DFP_MODE_STATUS_BIT)
+		return -ENOLINK;
+	ret = regmap_bulk_read(chip->regmap, chip->base + APSD_STATUS, apsd, sizeof(apsd));
+	if (ret)
+		return ret;
+	if (!(apsd[0] & APSD_DTC_STATUS_DONE_BIT))
+		return 0;
+	switch (apsd[1] & APSD_RESULT_STATUS_MASK) {
+	case DCP_CHARGER_BIT | QC_3P0_BIT:
+	case DCP_CHARGER_BIT | QC_2P0_BIT:
+		if (!(apsd[0] & QC_CHARGER_BIT))
+			return 0;
+		fallthrough;
+	case DCP_CHARGER_BIT:
+	case CDP_CHARGER_BIT:
+	case SDP_CHARGER_BIT:
+	case OCP_CHARGER_BIT:
+	case FLOAT_CHARGER_BIT:
+		return apsd[1] & APSD_RESULT_STATUS_MASK;
+	default:
+		return 0;
+	}
+}
+
+static bool pm660_programmable_source(unsigned int source)
+{
+	return source == DCP_CHARGER_BIT ||
+	       source == (DCP_CHARGER_BIT | QC_2P0_BIT) ||
+	       source == (DCP_CHARGER_BIT | QC_3P0_BIT);
+}
+
+static int pm660_icl_row(unsigned int source, int uv)
+{
+	if (!source)
+		return 4;
+	if (source == (DCP_CHARGER_BIT | QC_3P0_BIT)) {
+		if (uv < 3600000)
+			return 4;
+		return clamp((uv - 4500000) / 1000000, 0, 4);
+	}
+	if (source == (DCP_CHARGER_BIT | QC_2P0_BIT))
+		return uv < 3600000 || uv / 1000 > 8000 ? 4 : 0;
+	return 0;
+}
+
+/* A register changed by another owner becomes the new, possibly lower ceiling. */
+static int pm660_thermal_vote(struct smb_chip *chip, struct pm660_limit *vote,
+			     unsigned int reg, unsigned int mask, unsigned int cap,
+			     unsigned int restore_cap)
+{
+	struct pm660_skin *skin = chip->skin;
+	unsigned int val, goal, before;
+	int ret;
+
+	if (!vote->owned && cap == mask)
+		return 0;
+	ret = regmap_read(chip->regmap, chip->base + reg, &val);
+	if (ret)
+		return ret;
+	val &= mask;
+	if (vote->owned && val != vote->applied)
+		vote->owned = false;
+	before = vote->owned ? vote->before : val;
+	if (!vote->owned && cap >= val)
+		return 0;
+	before = min(before, restore_cap);
+	goal = min(cap, before);
+	if (goal > val) {
+		/* A plug edge may precede (or race) an APSD result for the same type. */
+		ret = pm660_input(chip);
+		if (ret <= 0 || ret != skin->source ||
+		    atomic_read(&skin->plug_events) != skin->generation)
+			return ret < 0 ? ret : -EAGAIN;
+	}
+	if (goal != val) {
+		ret = regmap_update_bits(chip->regmap, chip->base + reg, mask, goal);
+		if (ret)
+			return ret;
+	}
+	vote->applied = goal;
+	vote->before = before;
+	vote->owned = goal < before;
+	return 0;
+}
+
+static int pm660_charge_gate(struct smb_chip *chip, bool inhibit)
+{
+	struct pm660_limit *vote = &chip->skin->enable_vote;
+	struct power_supply *battery;
+	union power_supply_propval present, temp, cold, hot;
+	unsigned int cfg;
+	int health, ret;
+
+	if (inhibit)
+		return pm660_thermal_vote(chip, vote, CHARGING_ENABLE_CMD,
+					  CHARGING_ENABLE_CMD_BIT, 0, CHARGING_ENABLE_CMD_BIT);
+	if (!vote->owned)
+		return 0;
+	ret = regmap_read(chip->regmap, chip->base + CHGR_CFG2, &cfg);
+	if (ret || (cfg & (CHG_EN_SRC_BIT | CHG_EN_POLARITY_BIT)))
+		return ret ?: -EAGAIN;
+	ret = regmap_read(chip->regmap, chip->base + JEITA_EN_CFG, &cfg);
+	if (ret || !(cfg & JEITA_EN_HARDLIMIT_BIT))
+		return ret ?: -EAGAIN;
+	ret = smb_get_prop_health(chip, &health);
+	if (ret || (health != POWER_SUPPLY_HEALTH_GOOD && health != POWER_SUPPLY_HEALTH_COOL &&
+		    health != POWER_SUPPLY_HEALTH_WARM))
+		return ret ?: -EAGAIN;
+	battery = power_supply_get_by_name("battery");
+	if (!battery)
+		return -ENODATA;
+	ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_PRESENT, &present);
+	if (!ret && !present.intval)
+		ret = -ENODATA;
+	if (!ret)
+		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_TEMP, &temp);
+	if (!ret)
+		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_TEMP_MIN, &cold);
+	if (!ret)
+		ret = power_supply_get_property(battery, POWER_SUPPLY_PROP_TEMP_MAX, &hot);
+	power_supply_put(battery);
+	if (ret)
+		return ret;
+	if (temp.intval <= cold.intval || temp.intval >= hot.intval)
+		return -EAGAIN;
+	return pm660_thermal_vote(chip, vote, CHARGING_ENABLE_CMD, CHARGING_ENABLE_CMD_BIT,
+				  CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT);
+}
+
+static void pm660_limit_parallel(bool active)
+{
+	struct power_supply *parallel = power_supply_get_by_name("parallel");
+	union power_supply_propval val = {
+		.intval = active ? POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+				   POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO,
+	};
+
+	if (parallel) {
+		power_supply_set_property(parallel, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR, &val);
+		power_supply_put(parallel);
+	}
+}
+
+static int pm660_apply_heat(struct smb_chip *chip, unsigned int level,
+			   bool lit, int uv, unsigned int source)
+{
+	static const u8 icl_index[] = { 0, 1, 2, 3, 5, 8, 9, 10 };
+	struct pm660_skin *skin = chip->skin;
+	unsigned int fcc = U8_MAX, icl = U8_MAX, settled, mode, load;
+	unsigned int icl_restore = U8_MAX;
+	int ret;
+
+	if (level && lit) {
+		if (level == ARRAY_SIZE(skin->trips))
+			return pm660_charge_gate(chip, true);
+		icl = skin->icl[pm660_icl_row(source, uv)][icl_index[level]] / 25;
+	} else if (level) {
+		fcc = skin->fcc[level] / 25;
+	}
+	if (icl != U8_MAX || skin->icl_vote.owned) {
+		ret = regmap_read(chip->regmap, chip->base + ICL_STATUS, &settled);
+		if (ret || !settled)
+			return ret ?: -EAGAIN;
+		/* Do not restore more than AICL allowed before our first vote. */
+		if (!skin->icl_vote.owned || settled < skin->icl_vote.applied)
+			icl_restore = settled;
+		if (!skin->icl_vote.owned && icl >= settled)
+			icl = U8_MAX;
+		if (icl < settled || skin->icl_vote.owned) {
+			ret = regmap_read(chip->regmap, chip->base + USBIN_ICL_OPTIONS, &mode);
+			if (ret)
+				return ret;
+			ret = regmap_read(chip->regmap, chip->base + USBIN_LOAD_CFG, &load);
+			if (ret)
+				return ret;
+			if (!pm660_programmable_source(source) || !(mode & USBIN_MODE_CHG_BIT) ||
+			    !(load & ICL_OVERRIDE_AFTER_APSD_BIT)) {
+				/* Enumeration or the hardware owns the live input ceiling. */
+				skin->icl_vote.owned = false;
+				if (icl < settled)
+					return pm660_charge_gate(chip, true);
+				icl = U8_MAX;
+			}
+		}
+	}
+	if (fcc != U8_MAX) {
+		ret = pm660_thermal_vote(chip, &skin->fcc_vote, FAST_CHARGE_CURRENT_CFG,
+					U8_MAX, fcc, U8_MAX);
+		if (ret)
+			return ret;
+	}
+	ret = pm660_thermal_vote(chip, &skin->icl_vote, USBIN_CURRENT_LIMIT_CFG,
+				U8_MAX, icl, icl_restore);
+	if (ret)
+		return ret;
+	if (fcc == U8_MAX) {
+		ret = pm660_thermal_vote(chip, &skin->fcc_vote, FAST_CHARGE_CURRENT_CFG,
+					U8_MAX, U8_MAX, U8_MAX);
+		if (ret)
+			return ret;
+	}
+	return pm660_charge_gate(chip, false);
+}
+
+static void pm660_skin_work(struct work_struct *work)
+{
+	struct smb_chip *chip = container_of(to_delayed_work(work), struct smb_chip,
+					    status_change_work);
+	struct pm660_skin *skin = chip->skin;
+	struct backlight_device *bl;
+	struct device_node *np;
+	unsigned int level;
+	bool lit = true;
+	int source, generation, ret, temp, uv = 0;
+
+	generation = atomic_read(&skin->plug_events);
+	source = pm660_input(chip);
+	if (((source >= 0 || source == -ENOLINK) && source != skin->source) ||
+	    generation != skin->generation) {
+		/* No increase on detach or a new contract: fresh limits belong to APSD/AICL. */
+		skin->icl_vote.owned = false;
+		skin->source = source;
+		skin->generation = generation;
+	}
+	if (source == -ENOLINK) {
+		pm660_limit_parallel(false);
+		return;
+	}
+
+	ret = iio_read_channel_processed(skin->sensor, &temp);
+	if (ret || temp < -40000 || temp > 125000) {
+		level = ARRAY_SIZE(skin->trips);
+		ret = ret ?: -ERANGE;
+	} else {
+		level = pm660_heat_level(skin, temp);
+		if (IS_REACHABLE(CONFIG_BACKLIGHT_CLASS_DEVICE)) {
+			np = of_parse_phandle(chip->dev->of_node, "backlight", 0);
+			bl = np ? of_find_backlight_by_node(np) : NULL;
+			of_node_put(np);
+			if (bl) {
+				lit = backlight_get_brightness(bl) > 0;
+				put_device(&bl->dev);
+			}
+		}
+	}
+	if (level != skin->level) {
+		dev_info(chip->dev, "skin thermal level %u -> %u\n", skin->level, level);
+		WRITE_ONCE(skin->level, level);
+	}
+	pm660_limit_parallel(level != 0);
+	if (!ret && source < 0)
+		ret = source;
+	if (!ret) {
+		if (lit && level && pm660_programmable_source(source) &&
+		    iio_read_channel_processed(chip->usb_in_v_chan, &uv))
+			uv = 0;
+		ret = pm660_apply_heat(chip, level, lit, uv, source);
+	}
+	if (ret) {
+		/* A missing hot sample or failed limiter cannot leave active charging unrestricted. */
+		if (level && pm660_charge_gate(chip, true))
+			dev_err_ratelimited(chip->dev, "Unable to inhibit charging\n");
+		dev_warn_ratelimited(chip->dev, "Skin charging policy pending: %d\n", ret);
+	}
+	queue_delayed_work(system_freezable_wq, &chip->status_change_work,
+			   msecs_to_jiffies(ret ? 1000 : 10000));
+}
+
+static void pm660_skin_stop(void *data)
+{
+	struct smb_chip *chip = data;
+
+	disable_delayed_work_sync(&chip->status_change_work);
+}
+
+static int pm660_skin_init(struct smb_chip *chip)
+{
+	static const char * const rows[] = {
+		"qcom,thermal-mitigation-usb-5v", "qcom,thermal-mitigation-usb-6v",
+		"qcom,thermal-mitigation-usb-7v", "qcom,thermal-mitigation-usb-8v",
+		"qcom,thermal-mitigation-usb-9v",
+	};
+	struct device *dev = chip->dev;
+	struct pm660_skin *s;
+	int ret, i, j;
+
+	if (!device_property_present(dev, "smartisan,skin-trips"))
+		return 0;
+	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	s->sensor = devm_iio_channel_get(dev, "quiet_therm");
+	if (IS_ERR(s->sensor))
+		return PTR_ERR(s->sensor);
+	ret = device_property_read_u32_array(dev, "smartisan,skin-trips", s->trips, 7);
+	if (ret)
+		return ret;
+	ret = device_property_read_u32_array(dev, "smartisan,skin-clear", s->clear, 7);
+	if (ret)
+		return ret;
+	for (i = 0; i < 7; i++)
+		if (s->clear[i] >= s->trips[i] || s->trips[i] > 125000 ||
+		    (i && (s->trips[i] <= s->trips[i - 1] || s->clear[i] <= s->clear[i - 1])))
+			return -EINVAL;
+	ret = device_property_read_u32_array(dev, "qcom,thermal-mitigation", s->fcc, 8);
+	if (ret)
+		return ret;
+	for (i = 0; i < 8; i++)
+		if (s->fcc[i] > 3400 || (i && s->fcc[i] > s->fcc[i - 1]))
+			return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		ret = device_property_read_u32_array(dev, rows[i], s->icl[i], 11);
+		if (ret)
+			return ret;
+		for (j = 0; j < 11; j++)
+			if (s->icl[i][j] > 3000 || (j && s->icl[i][j] > s->icl[i][j - 1]))
+				return -EINVAL;
+		if (s->icl[i][10])
+			return -EINVAL;
+	}
+	chip->skin = s;
+	INIT_DELAYED_WORK(&chip->status_change_work, pm660_skin_work);
+	disable_delayed_work_sync(&chip->status_change_work);
+	return 0;
+}
+
+static irqreturn_t pm660_thermal_irq(int irq, void *data)
+{
+	struct smb_chip *chip = data;
+
+	if (chip->skin) {
+		if (irq == chip->cable_irq)
+			atomic_inc(&chip->skin->plug_events);
+		mod_delayed_work(system_freezable_wq, &chip->status_change_work, 0);
+	}
+	power_supply_changed(chip->chg_psy);
+	return IRQ_HANDLED;
+}
+
+static int smb_monitor_irqs(struct platform_device *pdev, struct smb_chip *chip)
+{
+	static const char * const monitor_irqs[] = {
+		"chg-state-change", "bat-temp", "usbin-src-change", "usbin-icl-change",
+	};
+	int irq, ret, i;
+
+	ret = smb_init_irq(chip, &chip->cable_irq, "usb-plugin", pm660_thermal_irq);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(monitor_irqs); i++) {
+		if (of_property_match_string(chip->dev->of_node, "interrupt-names", monitor_irqs[i]) < 0)
+			continue;
+		ret = smb_init_irq(chip, &irq, monitor_irqs[i], pm660_thermal_irq);
+		if (ret)
+			return ret;
+	}
+	devm_device_init_wakeup(&pdev->dev);
+	return devm_pm_set_wake_irq(&pdev->dev, chip->cable_irq);
+}
+
 static int smb_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
 	struct power_supply_desc *desc;
 	struct smb_chip *chip;
+	bool monitor = of_device_is_compatible(pdev->dev.of_node, "smartisan,osborn-smb2");
 	int rc, irq;
 
 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
@@ -979,9 +1490,21 @@ static int smb_probe(struct platform_device *pdev)
 				     "Couldn't get usbin_i IIO channel\n");
 	}
 
-	rc = smb_init_hw(chip);
-	if (rc < 0)
-		return rc;
+	/* Preserve the negotiated input, FCC and FV inherited from firmware. */
+	if (monitor) {
+		rc = pm660_skin_init(chip);
+		if (rc)
+			return dev_err_probe(chip->dev, rc, "Skin thermal profile unavailable\n");
+		rc = regmap_set_bits(chip->regmap, chip->base + JEITA_EN_CFG,
+				     JEITA_EN_HARDLIMIT_BIT);
+		if (rc)
+			dev_err(chip->dev, "Could not arm hardware JEITA cutoff: %d\n", rc);
+		supply_config.attr_grp = pm660_groups;
+	} else {
+		rc = smb_init_hw(chip);
+		if (rc < 0)
+			return rc;
+	}
 
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
@@ -990,6 +1513,10 @@ static int smb_probe(struct platform_device *pdev)
 	if (!desc)
 		return -ENOMEM;
 	memcpy(desc, &smb_psy_desc, sizeof(smb_psy_desc));
+	if (monitor) {
+		desc->set_property = NULL;
+		desc->property_is_writeable = NULL;
+	}
 	desc->name =
 		devm_kasprintf(chip->dev, GFP_KERNEL, "%s-charger",
 			       (const char *)device_get_match_data(chip->dev));
@@ -1002,6 +1529,19 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
 				     "failed to register power supply\n");
 
+	if (monitor) {
+		if (chip->skin) {
+			rc = devm_add_action_or_reset(chip->dev, pm660_skin_stop, chip);
+			if (rc)
+				return rc;
+			enable_delayed_work(&chip->status_change_work);
+		}
+		rc = smb_monitor_irqs(pdev, chip);
+		if (!rc && chip->skin)
+			queue_delayed_work(system_freezable_wq, &chip->status_change_work, 0);
+		return rc;
+	}
+
 	rc = power_supply_get_battery_info(chip->chg_psy, &chip->batt_info);
 	if (rc)
 		return dev_err_probe(chip->dev, rc,
@@ -1013,7 +1553,10 @@ static int smb_probe(struct platform_device *pdev)
 		return dev_err_probe(chip->dev, rc,
 				     "Failed to init status change work\n");
 
-	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
+	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500;
+	/* PM660 selector zero represents 3.4875 V. */
+	if (!of_device_is_compatible(pdev->dev.of_node, "qcom,pm660-charger"))
+		rc++;
 	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
 				FLOAT_VOLTAGE_SETTING_MASK, rc);
 	if (rc < 0)
@@ -1051,6 +1594,7 @@ static int smb_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id smb_match_id_table[] = {
+	{ .compatible = "smartisan,osborn-smb2", .data = "pm660" },
 	{ .compatible = "qcom,pmi8998-charger", .data = "pmi8998" },
 	{ .compatible = "qcom,pm660-charger", .data = "pm660" },
 	{ /* sentinal */ }

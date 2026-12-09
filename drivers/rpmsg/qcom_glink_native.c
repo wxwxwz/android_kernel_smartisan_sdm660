@@ -497,6 +497,9 @@ static int qcom_glink_send_open_req(struct qcom_glink *glink,
 		return ret;
 
 	channel->lcid = ret;
+	if (glink->tx_pipe->report_stall)
+		dev_info(glink->dev, "LPASS channel %s local %u remote %u\n",
+			 channel->name, channel->lcid, channel->rcid);
 
 	req->cmd = cpu_to_le16(GLINK_CMD_OPEN);
 	req->param1 = cpu_to_le16(channel->lcid);
@@ -1258,12 +1261,18 @@ static struct glink_channel *qcom_glink_create_local(struct qcom_glink *glink,
 		goto release_channel;
 
 	ret = wait_for_completion_timeout(&channel->open_ack, 5 * HZ);
-	if (!ret)
+	if (!ret) {
+		dev_err(glink->dev, "%s: local OPEN timed out waiting for OPEN_ACK (lcid %u rcid %u)\n",
+			channel->name, channel->lcid, channel->rcid);
 		goto err_timeout;
+	}
 
 	ret = wait_for_completion_timeout(&channel->open_req, 5 * HZ);
-	if (!ret)
+	if (!ret) {
+		dev_err(glink->dev, "%s: local OPEN timed out waiting for remote OPEN (lcid %u rcid %u)\n",
+			channel->name, channel->lcid, channel->rcid);
 		goto err_timeout;
+	}
 
 	qcom_glink_send_open_ack(glink, channel);
 
@@ -1288,6 +1297,7 @@ release_channel:
 static int qcom_glink_create_remote(struct qcom_glink *glink,
 				    struct glink_channel *channel)
 {
+	struct qcom_glink_pipe_cursors open = {};
 	int ret;
 
 	qcom_glink_send_open_ack(glink, channel);
@@ -1296,8 +1306,13 @@ static int qcom_glink_create_remote(struct qcom_glink *glink,
 	if (ret)
 		goto close_link;
 
+	if (glink->tx_pipe->cursors)
+		open = glink->tx_pipe->cursors(glink->tx_pipe);
+
 	ret = wait_for_completion_timeout(&channel->open_ack, 5 * HZ);
 	if (!ret) {
+		dev_err(glink->dev, "%s: remote OPEN timed out waiting for OPEN_ACK (lcid %u rcid %u)\n",
+			channel->name, channel->lcid, channel->rcid);
 		ret = -ETIMEDOUT;
 		goto close_link;
 	}
@@ -1305,6 +1320,15 @@ static int qcom_glink_create_remote(struct qcom_glink *glink,
 	return 0;
 
 close_link:
+	if (ret == -ETIMEDOUT && glink->tx_pipe->cursors && glink->rx_pipe->cursors) {
+		struct qcom_glink_pipe_cursors tx = glink->tx_pipe->cursors(glink->tx_pipe);
+		struct qcom_glink_pipe_cursors rx = glink->rx_pipe->cursors(glink->rx_pipe);
+
+		dev_err(glink->dev,
+			"%s: SMEM OPEN tx head/tail %u/%u, timeout tx %u/%u rx %u/%u\n",
+			channel->name, open.head, open.tail, tx.head, tx.tail, rx.head, rx.tail);
+	}
+
 	/*
 	 * Send a close request to "undo" our open-ack. The close-ack will
 	 * release qcom_glink_send_open_req() reference and the last reference
@@ -1344,6 +1368,8 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
 			return NULL;
 	} else {
 		ret = qcom_glink_create_remote(glink, channel);
+		if (ret == -ETIMEDOUT && glink->tx_pipe->report_stall)
+			glink->tx_pipe->report_stall(glink->tx_pipe);
 		if (ret)
 			return NULL;
 	}

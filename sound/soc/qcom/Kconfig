@@ -167,6 +167,15 @@ config SND_SOC_MSM8996
 	  APQ8096 SoC-based systems.
 	  Say Y if you want to use audio device on this SoCs
 
+config SND_SOC_OSBORN
+	tristate "Smartisan Osborn speaker support"
+	depends on QCOM_APR && I2C
+	select SND_SOC_QDSP6
+	select SND_SOC_QCOM_COMMON
+	select SND_SOC_MAX98927
+	help
+	  Enable the MAX98927 speaker attached to secondary MI2S on the OS105.
+
 config SND_SOC_SDM845
 	tristate "SoC Machine driver for SDM845 boards"
 	depends on QCOM_APR && I2C && SOUNDWIRE
