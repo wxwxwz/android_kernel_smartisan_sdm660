@@ -59,6 +59,10 @@ struct pm660_fg {
 	atomic_t pack_events;
 	int pack_event;
 	bool pack_done;
+	bool auto_recharge_soc;
+	bool hold_soc_while_full;
+	u32 recharge_soc_thr;
+	u32 recharge_voltage_mv;
 	struct iio_channel *id_channel;
 	struct mutex pack_lock;
 	bool present;
@@ -94,6 +98,10 @@ struct pm660_fg {
 #define FG_PROFILE_LEN		224
 #define FG_PROFILE_COMPARE	148
 #define FG_PROFILE_MARK		(FG_PROFILE_START + FG_PROFILE_LEN - 1)
+#define FG_VBATT_FULL		(7 * 4)
+#define FG_RECHARGE_SOC		(14 * 4 + 1)
+#define FG_RECHARGE_VBATT	(16 * 4 + 1)
+#define FG_FLOAT_VOLT		(16 * 4 + 2)
 
 static int pm660_fg_present(struct pm660_fg *fg)
 {
@@ -374,6 +382,51 @@ static int pm660_profile_write(struct pm660_fg *fg, u8 *profile, u8 marker)
 	return ret;
 }
 
+/*
+ * qpnp-fg-gen3.c:fg_bp_params_config() programs these v2 SRAM fields after
+ * the profile is accepted. Keep the same fixed-point encodings used by the
+ * stock PARAM() table instead of relying on charger register defaults.
+ */
+static int pm660_fg_write_bp_params(struct pm660_fg *fg,
+					struct fwnode_handle *pack)
+{
+	u32 max_voltage_uv, raw, recharge_soc;
+	u8 data[2];
+	int ret;
+
+	if (!pack || !fg->auto_recharge_soc)
+		return 0;
+	ret = fwnode_property_read_u32(pack, "qcom,max-voltage-uv", &max_voltage_uv);
+	if (ret)
+		return ret;
+
+	/* VBATT_FULL: 2 bytes, 1000 / 244141, value in microvolts. */
+	raw = div_u64((u64)max_voltage_uv * 1000, 244141);
+	put_unaligned_le16(clamp_val(raw, 0U, U16_MAX), data);
+	ret = pm660_ima_xfer(fg, FG_VBATT_FULL, data, sizeof(data), true);
+	if (ret)
+		return ret;
+
+	/* RECHARGE_SOC_THR: one byte, 256 / 100. */
+	recharge_soc = clamp_val(fg->recharge_soc_thr, 0U, 100U);
+	data[0] = min_t(u32, div_u64(recharge_soc * 256, 100), U8_MAX);
+	ret = pm660_ima_xfer(fg, FG_RECHARGE_SOC, data, 1, true);
+	if (ret)
+		return ret;
+
+	/* RECHARGE_VBATT_THR and FLOAT_VOLT: (mV - 2000) * 1000 / 15625. */
+	raw = fg->recharge_voltage_mv > 2000 ?
+		div_u64((u64)(fg->recharge_voltage_mv - 2000) * 1000, 15625) : 0;
+	data[0] = min_t(u32, raw, U8_MAX);
+	ret = pm660_ima_xfer(fg, FG_RECHARGE_VBATT, data, 1, true);
+	if (ret)
+		return ret;
+	raw = max_voltage_uv / 1000 > 2000 ?
+		div_u64((u64)(max_voltage_uv / 1000 - 2000) * 1000, 15625) : 0;
+	data[0] = min_t(u32, raw, U8_MAX);
+	return pm660_ima_xfer(fg, FG_FLOAT_VOLT, data, 1, true);
+}
+
 static int pm660_fg_apply_profile(struct pm660_fg *fg, struct fwnode_handle *pack)
 {
 	u8 buffer[FG_PROFILE_LEN], profile[FG_PROFILE_LEN], marker;
@@ -534,6 +587,8 @@ static void pm660_fg_update_pack(struct work_struct *work)
 		pm_stay_awake(psy->dev.parent);
 		if (pack) {
 			ret = pm660_fg_apply_profile(fg, pack);
+			if (!ret)
+				ret = pm660_fg_write_bp_params(fg, pack);
 			if (!ret)
 				ret = pm660_fg_nominal_capacity(fg, &fg->nominal_uah);
 		} else {
@@ -741,6 +796,11 @@ static int pm660_fg_capacity(struct pm660_fg *fg, int *capacity)
 			return ret;
 		if (soc[0] == soc[1]) {
 			*capacity = pm660_fg_display_soc(soc[0]);
+			/* Stock hold-soc-while-full keeps a full pack at 100% while the
+			 * charger is still in its termination window. */
+			if (fg->hold_soc_while_full && fg->previous_capacity == 100 &&
+				soc[0] >= 240 && *capacity < 100)
+				*capacity = 100;
 			return 0;
 		}
 	}
@@ -929,6 +989,12 @@ static int pm660_fg_probe(struct platform_device *pdev)
 	}
 	mutex_init(&fg->pack_lock);
 	fg->id_ohms = -ENODATA;
+	fg->auto_recharge_soc = device_property_read_bool(dev, "qcom,fg-auto-recharge-soc");
+	fg->hold_soc_while_full = device_property_read_bool(dev, "qcom,hold-soc-while-full");
+	fg->recharge_soc_thr = 95;
+	fg->recharge_voltage_mv = 0;
+	device_property_read_u32(dev, "qcom,fg-recharge-soc-thr", &fg->recharge_soc_thr);
+	device_property_read_u32(dev, "qcom,fg-recharge-voltage", &fg->recharge_voltage_mv);
 	if (device_property_present(dev, "io-channels")) {
 		fg->id_channel = devm_iio_channel_get(dev, "batt_id");
 		if (IS_ERR(fg->id_channel))
