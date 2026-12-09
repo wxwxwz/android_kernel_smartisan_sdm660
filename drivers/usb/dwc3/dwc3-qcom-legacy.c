@@ -102,6 +102,8 @@ struct dwc3_qcom {
 	struct mutex	restart_lock;
 	struct work_struct restart_usb_work;
 	atomic_t		restart_usb_pending;
+	/* 串行恢复期间忽略由断开/重连路径再次产生的超时通知。 */
+	atomic_t		restart_usb_running;
 	atomic_t		restart_usb_blocked;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
@@ -471,8 +473,11 @@ static void dwc3_qcom_restart_usb_work(struct work_struct *work)
 	struct dwc3 *dwc;
 	int ret;
 
-	if (!atomic_xchg(&qcom->restart_usb_pending, 0))
+	if (atomic_xchg(&qcom->restart_usb_running, 1))
 		return;
+
+	if (!atomic_xchg(&qcom->restart_usb_pending, 0))
+		goto out_running;
 
 	mutex_lock(&qcom->restart_lock);
 	if (atomic_read(&qcom->restart_usb_blocked) || qcom->removing ||
@@ -507,6 +512,8 @@ static void dwc3_qcom_restart_usb_work(struct work_struct *work)
 
 out_unlock:
 	mutex_unlock(&qcom->restart_lock);
+out_running:
+	atomic_set(&qcom->restart_usb_running, 0);
 }
 
 static void dwc3_qcom_ep_cmd_timeout(struct dwc3 *dwc, unsigned int cmd)
@@ -516,6 +523,7 @@ static void dwc3_qcom_ep_cmd_timeout(struct dwc3 *dwc, unsigned int cmd)
 	(void)cmd;
 
 	if (!qcom || atomic_read(&qcom->restart_usb_blocked) ||
+	    atomic_read(&qcom->restart_usb_running) ||
 	    READ_ONCE(qcom->mode) != USB_DR_MODE_PERIPHERAL ||
 	    !READ_ONCE(qcom->vbus_active))
 		return;
@@ -870,6 +878,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	mutex_init(&qcom->restart_lock);
 	INIT_WORK(&qcom->restart_usb_work, dwc3_qcom_restart_usb_work);
 	atomic_set(&qcom->restart_usb_pending, 0);
+	atomic_set(&qcom->restart_usb_running, 0);
 	atomic_set(&qcom->restart_usb_blocked, 0);
 
 	if (of_device_is_compatible(np, "qcom,sdm660-dwc3") &&
