@@ -53,6 +53,8 @@ struct pm660_fg {
 	struct completion soc_ready;
 	struct completion soc_update;
 	struct delayed_work pack_work;
+	struct delayed_work soc_work;
+	int previous_capacity;
 	struct power_supply *psy;
 	atomic_t pack_events;
 	int pack_event;
@@ -745,6 +747,22 @@ static int pm660_fg_capacity(struct pm660_fg *fg, int *capacity)
 	return -EINVAL;
 }
 
+/* 4.1.0 qpnp-fg-gen3.c 的 update_soc_work 轮询上报给 Android 的电量百分比。 */
+static void pm660_fg_update_soc(struct work_struct *work)
+{
+	struct pm660_fg *fg = container_of(to_delayed_work(work), struct pm660_fg, soc_work);
+	int capacity, ret;
+
+	ret = pm660_fg_capacity(fg, &capacity);
+	if (ret) {
+		dev_err_ratelimited(&fg->psy->dev, "Cannot read battery capacity: %d\n", ret);
+	} else if (fg->previous_capacity != capacity) {
+		fg->previous_capacity = capacity;
+		power_supply_changed(fg->psy);
+	}
+	schedule_delayed_work(&fg->soc_work, msecs_to_jiffies(20000));
+}
+
 static int pm660_fg_manufacturer(struct pm660_fg *fg, union power_supply_propval *val)
 {
 	guard(mutex)(&fg->pack_lock);
@@ -986,13 +1004,46 @@ static int pm660_fg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	irq = platform_get_irq_byname_optional(pdev, "batt-temp-delta");
-	if (irq == -ENXIO)
-		return 0;
-	if (irq < 0)
-		return irq;
-	return devm_request_threaded_irq(dev, irq, NULL, pm660_fg_irq, IRQF_ONESHOT,
-					 "batt-temp-delta", psy);
+	if (irq != -ENXIO) {
+		if (irq < 0)
+			return irq;
+		ret = devm_request_threaded_irq(dev, irq, NULL, pm660_fg_irq, IRQF_ONESHOT,
+						"batt-temp-delta", psy);
+		if (ret)
+			return ret;
+	}
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		fg->psy = psy;
+		ret = devm_delayed_work_autocancel(dev, &fg->soc_work, pm660_fg_update_soc);
+		if (ret)
+			return ret;
+		platform_set_drvdata(pdev, fg);
+		schedule_delayed_work(&fg->soc_work, msecs_to_jiffies(1000));
+	}
+	return 0;
 }
+
+/* 量产驱动在挂起时取消任务，恢复后等待一秒。同步取消涵盖正在回调内重新排队的情况。 */
+static int pm660_fg_suspend(struct device *dev)
+{
+	struct pm660_fg *fg = dev_get_drvdata(dev);
+
+	if (fg)
+		cancel_delayed_work_sync(&fg->soc_work);
+	return 0;
+}
+
+static int pm660_fg_resume(struct device *dev)
+{
+	struct pm660_fg *fg = dev_get_drvdata(dev);
+
+	if (fg)
+		schedule_delayed_work(&fg->soc_work, msecs_to_jiffies(1000));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(pm660_fg_pm_ops, pm660_fg_suspend, pm660_fg_resume);
 
 static const struct of_device_id pm660_fg_of_match[] = {
 	{ .compatible = "qcom,pm660-fg" },
@@ -1005,6 +1056,7 @@ static struct platform_driver pm660_fg_driver = {
 	.driver = {
 		.name = "pm660-fg",
 		.of_match_table = pm660_fg_of_match,
+		.pm = pm_sleep_ptr(&pm660_fg_pm_ops),
 	},
 };
 module_platform_driver(pm660_fg_driver);
