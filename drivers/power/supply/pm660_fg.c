@@ -3,7 +3,10 @@
  * Qualcomm PM660 Gen3 fuel gauge telemetry.
  * Register layout and conversion factors from the Qualcomm downstream driver.
  */
+#include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
+#include <linux/workqueue.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/mutex.h>
@@ -35,12 +38,387 @@ struct pm660_fg {
 	struct regmap *map;
 	u32 soc_base;
 	u32 info_base;
+	u32 mem_base;
+	int update_irq;
+	bool force_profile;
+	bool ima_requested;
+	bool ima_clearing;
+	struct completion soc_ready;
+	struct completion soc_update;
+	struct delayed_work pack_work;
+	struct power_supply *psy;
+	atomic_t pack_events;
+	int pack_event;
+	bool pack_done;
 	struct iio_channel *id_channel;
 	struct mutex pack_lock;
 	bool present;
 	const char *model;
 	int id_ohms;
 };
+
+/*
+ * Gen3 single-word IMA and profile sequence from U3ProKernel fg-memif.c,
+ * fg-util.c and qpnp-fg-gen3.c, Copyright (c) 2016-2017 The Linux Foundation.
+ */
+#define FG_MEM_CFG	0x50
+#define FG_MEM_CTL	0x51
+#define FG_IMA_CFG	0x52
+#define FG_IMA_READY	0x54
+#define FG_IMA_EXC	0x55
+#define FG_IMA_HW	0x56
+#define FG_IMA_BEAT	0x57
+#define FG_BYTE_EN	0x60
+#define FG_ADDR		0x61
+#define FG_WR_DATA	0x63
+#define FG_RD_DATA	0x67
+#define FG_DMA_STS	0x70
+#define FG_DMA_CTL	0x71
+#define FG_REQUEST	(BIT(7) | BIT(5))
+#define FG_ERRORS	(BIT(7) | GENMASK(5, 3) | GENMASK(1, 0))
+#define FG_RESTART	0x48
+#define FG_PROFILE_START	(24 * 4)
+#define FG_PROFILE_LEN		224
+#define FG_PROFILE_COMPARE	148
+#define FG_PROFILE_MARK		(FG_PROFILE_START + FG_PROFILE_LEN - 1)
+
+static int pm660_fg_present(struct pm660_fg *fg)
+{
+	unsigned int status;
+	int ret;
+
+	if (atomic_read(&fg->pack_events) != fg->pack_event)
+		return -EAGAIN;
+	ret = regmap_read(fg->map, fg->info_base + FG_INFO_IRQ_STATUS, &status);
+	if (ret)
+		return ret;
+	return status & FG_INFO_MISSING ? -ENODEV : 0;
+}
+
+/* All accesses to this MEM_IF are serialized by pack_lock. */
+static int pm660_ima_request(struct pm660_fg *fg)
+{
+	int ret;
+
+	if (fg->ima_requested)
+		return 0;
+	ret = regmap_update_bits(fg->map, fg->mem_base + FG_MEM_CFG,
+				 FG_REQUEST, FG_REQUEST);
+	if (!ret)
+		fg->ima_requested = true;
+	return ret;
+}
+
+static int pm660_ima_release(struct pm660_fg *fg)
+{
+	bool clearing = fg->ima_clearing;
+	int ret;
+
+	if (clearing) {
+		ret = regmap_update_bits(fg->map, fg->mem_base + FG_IMA_CFG, BIT(2), 0);
+		if (ret)
+			return ret;
+		fg->ima_clearing = false;
+		udelay(5);
+	}
+	if (fg->ima_requested) {
+		ret = regmap_update_bits(fg->map, fg->mem_base + FG_MEM_CFG, FG_REQUEST, 0);
+		if (ret)
+			return ret;
+		fg->ima_requested = false;
+	}
+	if (clearing)
+		usleep_range(35, 40);
+	return 0;
+}
+
+static int pm660_ima_idle(struct pm660_fg *fg)
+{
+	unsigned int value;
+	int ret;
+
+	/* Finish our previous cleanup if an SPMI write failed. */
+	ret = pm660_ima_release(fg);
+	if (ret)
+		return ret;
+	return regmap_read_poll_timeout(fg->map, fg->mem_base + FG_MEM_CFG, value,
+					!(value & BIT(7)), 4000, 20000);
+}
+
+static int pm660_ima_clear(struct pm660_fg *fg)
+{
+	unsigned int base = fg->mem_base, hw, exc, dummy;
+	int ret, cleanup, i;
+
+	ret = regmap_update_bits(fg->map, base + FG_IMA_CFG, BIT(2) | BIT(4), BIT(2) | BIT(4));
+	if (ret)
+		return ret;
+	fg->ima_clearing = true;
+	ret = regmap_update_bits(fg->map, base + FG_MEM_CTL, GENMASK(7, 6), 0);
+	if (ret)
+		goto clear;
+	ret = pm660_ima_request(fg);
+	if (ret)
+		goto clear;
+
+	usleep_range(35, 40);
+	for (i = 0; i < 250; i++) {
+		ret = regmap_write(fg->map, base + FG_ADDR + 1, 0);
+		if (ret)
+			break;
+		ret = regmap_write(fg->map, base + FG_WR_DATA + 3, 0);
+		if (ret)
+			break;
+		ret = regmap_read(fg->map, base + FG_RD_DATA + 3, &dummy);
+		if (ret)
+			break;
+		usleep_range(35, 40);
+		ret = regmap_read(fg->map, base + FG_IMA_HW, &hw);
+		if (ret)
+			break;
+		if (hw)
+			continue;
+		ret = regmap_read(fg->map, base + FG_IMA_EXC, &exc);
+		if (ret || !exc)
+			break;
+	}
+	if (i == 250)
+		ret = -ETIMEDOUT;
+clear:
+	cleanup = pm660_ima_release(fg);
+	return cleanup ?: ret;
+}
+
+static int pm660_ima_errors(struct pm660_fg *fg, bool init)
+{
+	unsigned int base = fg->mem_base, exc, hw;
+	int ret;
+
+	ret = regmap_read(fg->map, base + FG_IMA_EXC, &exc);
+	if (ret)
+		return ret;
+	ret = regmap_read(fg->map, base + FG_IMA_HW, &hw);
+	if (ret)
+		return ret;
+	if (!(exc & FG_ERRORS) && (!init || (hw & 0xf) == (hw >> 4)))
+		return 0;
+	ret = pm660_ima_clear(fg);
+	return ret ?: -EAGAIN;
+}
+
+static int pm660_ima_init(struct pm660_fg *fg)
+{
+	unsigned int value, base = fg->mem_base;
+	int ret;
+
+	ret = pm660_ima_idle(fg);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(fg->map, base + FG_IMA_CFG, BIT(3), BIT(3));
+	if (ret)
+		return ret;
+	ret = regmap_read(fg->map, base + FG_DMA_STS, &value);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(fg->map, base + FG_DMA_CTL, BIT(0),
+				 value & GENMASK(2, 1) ? BIT(0) : 0);
+	if (ret)
+		return ret;
+	ret = pm660_ima_errors(fg, true);
+	return ret == -EAGAIN ? 0 : ret;
+}
+
+static int pm660_ima_ready(struct pm660_fg *fg)
+{
+	unsigned int value;
+	int ret;
+
+	usleep_range(30, 35);
+	ret = regmap_read_poll_timeout(fg->map, fg->mem_base + FG_IMA_READY,
+					value, value & BIT(1), 5000, 1250000);
+	if (ret == -ETIMEDOUT) {
+		int err = pm660_ima_errors(fg, false);
+
+		return err ?: ret;
+	}
+	return ret;
+}
+
+static int pm660_ima_data(struct pm660_fg *fg, unsigned int addr, u8 *data,
+			  unsigned int len, bool write)
+{
+	unsigned int base = fg->mem_base, count, offset, start_beat, end_beat;
+	int ret;
+
+	ret = regmap_update_bits(fg->map, base + FG_MEM_CTL, GENMASK(7, 6), write ? BIT(6) : 0);
+	if (ret)
+		return ret;
+	ret = pm660_ima_ready(fg);
+	if (ret)
+		return ret;
+	ret = regmap_read(fg->map, base + FG_IMA_BEAT, &start_beat);
+	if (ret)
+		return ret;
+
+	while (len) {
+		u8 word[2] = { addr / 4, 0 };
+
+		if (write && atomic_read(&fg->pack_events) != fg->pack_event)
+			return -EAGAIN;
+		offset = addr % 4;
+		count = min(len, 4 - offset);
+		ret = regmap_bulk_write(fg->map, base + FG_ADDR, word, sizeof(word));
+		if (ret)
+			return ret;
+		if (write) {
+			ret = regmap_write(fg->map, base + FG_BYTE_EN, ((BIT(count) - 1) << offset));
+			if (ret)
+				return ret;
+			ret = regmap_bulk_write(fg->map, base + FG_WR_DATA + offset, data, count);
+			if (!ret && offset + count < 4)
+				ret = regmap_write(fg->map, base + FG_WR_DATA + 3, 0);
+		} else {
+			ret = pm660_ima_ready(fg);
+			if (!ret)
+				ret = regmap_bulk_read(fg->map, base + FG_RD_DATA + offset, data, count);
+		}
+		if (ret)
+			return ret;
+		ret = pm660_ima_errors(fg, false);
+		if (ret)
+			return ret;
+		ret = pm660_ima_ready(fg);
+		if (ret)
+			return ret;
+		data += count;
+		addr += count;
+		len -= count;
+	}
+	ret = regmap_read(fg->map, base + FG_IMA_BEAT, &end_beat);
+	if (ret)
+		return ret;
+	return (start_beat ^ end_beat) & 0xf ? -EAGAIN : 0;
+}
+
+static int pm660_ima_xfer(struct pm660_fg *fg, unsigned int addr, u8 *data,
+			  unsigned int len, bool write)
+{
+	int ret, cleanup;
+
+	if (!len || addr >= 1024 || len > 1024 - addr)
+		return -EINVAL;
+	ret = pm660_fg_present(fg);
+	if (ret)
+		return ret;
+	ret = pm660_ima_idle(fg);
+	if (ret)
+		return ret;
+	ret = pm660_ima_request(fg);
+	if (ret)
+		return ret;
+	ret = pm660_ima_data(fg, addr, data, len, write);
+	cleanup = pm660_ima_release(fg);
+	return cleanup ?: ret;
+}
+
+static int pm660_profile_read(struct pm660_fg *fg, unsigned int addr, u8 *data, unsigned int len)
+{
+	int ret, i;
+
+	for (i = 0; i < 3; i++) {
+		ret = pm660_ima_xfer(fg, addr, data, len, false);
+		if (ret != -EAGAIN)
+			break;
+	}
+	return ret;
+}
+
+static int pm660_profile_write(struct pm660_fg *fg, u8 *profile, u8 marker)
+{
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		reinit_completion(&fg->soc_update);
+		enable_irq(fg->update_irq);
+		ret = wait_for_completion_timeout(&fg->soc_update, msecs_to_jiffies(1500)) ?
+			0 : -ETIMEDOUT;
+		disable_irq(fg->update_irq);
+		if (ret)
+			return ret;
+		/* Keep a valid marker until the replacement can actually begin. */
+		if (marker) {
+			u8 invalid = 0;
+
+			ret = pm660_ima_xfer(fg, FG_PROFILE_MARK, &invalid, 1, true);
+			if (ret)
+				return ret;
+			marker = 0;
+		}
+		ret = pm660_ima_xfer(fg, FG_PROFILE_START, profile, FG_PROFILE_LEN, true);
+		if (ret != -EAGAIN)
+			break;
+	}
+	return ret;
+}
+
+static int pm660_fg_apply_profile(struct pm660_fg *fg, struct fwnode_handle *pack)
+{
+	u8 buffer[FG_PROFILE_LEN], profile[FG_PROFILE_LEN], marker;
+	int ret, cleanup;
+
+	if (fwnode_property_count_u8(pack, "qcom,fg-profile-data") != FG_PROFILE_LEN)
+		return -EINVAL;
+	ret = fwnode_property_read_u8_array(pack, "qcom,fg-profile-data", profile, sizeof(profile));
+	if (ret)
+		return ret;
+	/* The final byte is the integrity marker. Publish it only after SOC_READY. */
+	if (profile[FG_PROFILE_LEN - 1])
+		return -EINVAL;
+	ret = pm660_ima_init(fg);
+	if (ret)
+		return ret;
+	ret = pm660_profile_read(fg, FG_PROFILE_MARK, &marker, 1);
+	if (ret)
+		return ret;
+	if (marker == 3 || marker == 7 || marker == 9) {
+		ret = pm660_profile_read(fg, FG_PROFILE_START, buffer, FG_PROFILE_COMPARE);
+		if (ret)
+			return ret;
+		if (!memcmp(buffer, profile, FG_PROFILE_COMPARE) || !fg->force_profile)
+			return 0;
+	}
+	ret = regmap_update_bits(fg->map, fg->soc_base + FG_RESTART, BIT(0), 0);
+	if (ret)
+		return ret;
+
+	ret = pm660_profile_write(fg, profile, marker);
+	if (ret)
+		return ret;
+	ret = pm660_profile_read(fg, FG_PROFILE_START, buffer, sizeof(buffer));
+	if (ret)
+		return ret;
+	if (memcmp(profile, buffer, sizeof(buffer)))
+		return -EIO;
+	reinit_completion(&fg->soc_ready);
+	ret = regmap_update_bits(fg->map, fg->soc_base + FG_RESTART, BIT(0), BIT(0));
+	if (!ret && !wait_for_completion_timeout(&fg->soc_ready, msecs_to_jiffies(2000)))
+		ret = -ETIMEDOUT;
+	cleanup = regmap_update_bits(fg->map, fg->soc_base + FG_RESTART, BIT(0), 0);
+	if (cleanup || ret)
+		return cleanup ?: ret;
+	marker = BIT(3) | BIT(0);
+	ret = pm660_ima_xfer(fg, FG_PROFILE_MARK, &marker, 1, true);
+	if (ret)
+		return ret;
+	ret = pm660_profile_read(fg, FG_PROFILE_MARK, buffer, 1);
+	return ret ?: (buffer[0] == marker ? 0 : -EIO);
+}
+
+static irqreturn_t pm660_fg_complete(int irq, void *data)
+{
+	complete(data);
+	return IRQ_HANDLED;
+}
 
 /* U3ProKernel fg_get_batt_id() takes the comparator off the ID pin. */
 static int pm660_fg_read_id(struct pm660_fg *fg, int *ohms)
@@ -59,9 +437,9 @@ static int pm660_fg_read_id(struct pm660_fg *fg, int *ohms)
 	return restore ?: ret;
 }
 
-static const char *pm660_fg_match_pack(struct fwnode_handle *packs, int ohms)
+static struct fwnode_handle *pm660_fg_match_pack(struct fwnode_handle *packs, int ohms)
 {
-	const char *best = NULL;
+	struct fwnode_handle *best = NULL;
 	unsigned int best_delta = UINT_MAX;
 	u32 percent;
 
@@ -79,51 +457,76 @@ static const char *pm660_fg_match_pack(struct fwnode_handle *packs, int ohms)
 
 		delta = id > kohms ? id - kohms : kohms - id;
 		if (delta < best_delta && delta <= div_u64((u64)id * percent, 100)) {
-			best = model;
+			fwnode_handle_put(best);
+			best = fwnode_handle_get(pack);
 			best_delta = delta;
 		}
 	}
 	return best;
 }
 
-static void pm660_fg_update_pack(struct power_supply *psy)
+static void pm660_fg_update_pack(struct work_struct *work)
 {
-	struct pm660_fg *fg = power_supply_get_drvdata(psy);
-	struct fwnode_handle *packs;
+	struct pm660_fg *fg = container_of(to_delayed_work(work), struct pm660_fg, pack_work);
+	struct fwnode_handle *packs, *pack;
+	struct power_supply *psy = fg->psy;
 	unsigned int status;
+	int event, ret, ohms;
 	bool present;
-	int ret, ohms;
 
 	guard(mutex)(&fg->pack_lock);
+	event = atomic_read(&fg->pack_events);
 	ret = regmap_read(fg->map, fg->info_base + FG_INFO_IRQ_STATUS, &status);
 	if (ret)
-		return;
+		goto retry;
 	present = !(status & FG_INFO_MISSING);
-	if (present == fg->present)
+	if (event == fg->pack_event && present == fg->present && fg->pack_done)
 		return;
+	fg->pack_event = event;
 	fg->present = present;
 	fg->model = NULL;
 	fg->id_ohms = -ENODATA;
-	if (present) {
-		ret = pm660_fg_read_id(fg, &ohms);
-		if (ret) {
-			dev_warn(&psy->dev, "Battery ID read failed: %d\n", ret);
-		} else {
-			fg->id_ohms = ohms;
-			packs = fwnode_get_named_child_node(dev_fwnode(psy->dev.parent),
-							    "qcom,battery-data");
-			fg->model = pm660_fg_match_pack(packs, ohms);
-			fwnode_handle_put(packs);
-			dev_info(&psy->dev, "Battery ID %d ohms, pack %s\n",
-				 ohms, fg->model ?: "unknown");
-		}
+	fg->pack_done = false;
+	if (!present)
+		goto done;
+
+	ret = pm660_fg_read_id(fg, &ohms);
+	if (ret)
+		goto retry;
+	fg->id_ohms = ohms;
+	packs = fwnode_get_named_child_node(dev_fwnode(psy->dev.parent), "qcom,battery-data");
+	pack = pm660_fg_match_pack(packs, ohms);
+	fwnode_handle_put(packs);
+	if (!pack)
+		goto done;
+	ret = fwnode_property_read_string(pack, "qcom,battery-type", &fg->model);
+	if (!ret && fg->mem_base) {
+		pm_stay_awake(psy->dev.parent);
+		ret = pm660_fg_apply_profile(fg, pack);
+		pm_relax(psy->dev.parent);
 	}
+	fwnode_handle_put(pack);
+	if (ret)
+		goto retry;
+done:
+	fg->pack_done = true;
+	dev_info(&psy->dev, "battery %s, ID %d ohms\n", fg->model ?: "unknown", fg->id_ohms);
 	power_supply_changed(psy);
+	return;
+
+retry:
+	fg->pack_done = false;
+	dev_warn_ratelimited(&psy->dev, "battery characterization incomplete: %d\n", ret);
+	power_supply_changed(psy);
+	queue_delayed_work(system_freezable_wq, &fg->pack_work, msecs_to_jiffies(10000));
 }
 
-static irqreturn_t pm660_fg_missing_irq(int irq, void *psy)
+static irqreturn_t pm660_fg_missing_irq(int irq, void *data)
 {
-	pm660_fg_update_pack(psy);
+	struct pm660_fg *fg = data;
+
+	atomic_inc(&fg->pack_events);
+	mod_delayed_work(system_freezable_wq, &fg->pack_work, 0);
 	return IRQ_HANDLED;
 }
 
@@ -335,6 +738,37 @@ static int pm660_fg_probe(struct platform_device *pdev)
 		if (IS_ERR(fg->id_channel))
 			return dev_err_probe(dev, PTR_ERR(fg->id_channel), "Battery ID ADC\n");
 		cfg.attr_grp = pm660_fg_groups;
+		if (device_property_count_u32(dev, "reg") == 3) {
+			u32 regs[3];
+
+			ret = device_property_read_u32_array(dev, "reg", regs, ARRAY_SIZE(regs));
+			if (ret)
+				return ret;
+			fg->mem_base = regs[2];
+			ret = regmap_read(fg->map, fg->mem_base + FG_SUBTYPE, &subtype);
+			if (ret || subtype != 0x0d)
+				return dev_err_probe(dev, ret ?: -ENODEV, "Invalid MEM_IF peripheral\n");
+			fg->force_profile = device_property_read_bool(dev, "qcom,fg-force-load-profile");
+			init_completion(&fg->soc_update);
+			init_completion(&fg->soc_ready);
+			fg->update_irq = platform_get_irq_byname(pdev, "soc-update");
+			if (fg->update_irq < 0)
+				return fg->update_irq;
+			ret = devm_request_irq(dev, fg->update_irq, pm660_fg_complete, IRQF_NO_AUTOEN,
+					       "fg-soc-update", &fg->soc_update);
+			if (ret)
+				return ret;
+			irq = platform_get_irq_byname(pdev, "soc-ready");
+			if (irq < 0)
+				return irq;
+			ret = devm_request_irq(dev, irq, pm660_fg_complete, 0,
+					       "fg-soc-ready", &fg->soc_ready);
+			if (ret)
+				return ret;
+			ret = devm_device_init_wakeup(dev);
+			if (ret)
+				return ret;
+		}
 	}
 
 	ret = pm660_configure_jeita(dev, fg);
@@ -346,14 +780,18 @@ static int pm660_fg_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(psy), "Cannot register fuel gauge\n");
 
 	if (fg->id_channel) {
+		fg->psy = psy;
+		ret = devm_delayed_work_autocancel(dev, &fg->pack_work, pm660_fg_update_pack);
+		if (ret)
+			return ret;
 		irq = platform_get_irq_byname(pdev, "batt-missing");
 		if (irq < 0)
 			return irq;
 		ret = devm_request_threaded_irq(dev, irq, NULL, pm660_fg_missing_irq,
-						IRQF_ONESHOT, "batt-missing", psy);
+						IRQF_ONESHOT, "batt-missing", fg);
 		if (ret)
 			return ret;
-		pm660_fg_update_pack(psy);
+		mod_delayed_work(system_freezable_wq, &fg->pack_work, 0);
 	}
 
 	irq = platform_get_irq_byname(pdev, "msoc-delta");
