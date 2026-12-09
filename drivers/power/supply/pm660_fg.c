@@ -20,6 +20,8 @@
 #include <linux/unaligned.h>
 
 #define FG_SUBTYPE		0x05
+#define FG_SOC_IRQ_STATUS	0x10
+#define FG_MSOC_EMPTY		BIT(5)
 #define FG_SOC_MONOTONIC	0x09
 #define FG_INFO_IRQ_STATUS	0x10
 #define FG_INFO_MISSING		BIT(3)
@@ -39,6 +41,8 @@ struct pm660_fg {
 	u32 soc_base;
 	u32 info_base;
 	u32 mem_base;
+	u32 cutoff_mv;
+	int nominal_uah;
 	int update_irq;
 	bool force_profile;
 	bool ima_requested;
@@ -77,6 +81,7 @@ struct pm660_fg {
 #define FG_REQUEST	(BIT(7) | BIT(5))
 #define FG_ERRORS	(BIT(7) | GENMASK(5, 3) | GENMASK(1, 0))
 #define FG_RESTART	0x48
+#define FG_NOM_CAP	(58 * 4)
 #define FG_PROFILE_START	(24 * 4)
 #define FG_PROFILE_LEN		224
 #define FG_PROFILE_COMPARE	148
@@ -465,6 +470,22 @@ static struct fwnode_handle *pm660_fg_match_pack(struct fwnode_handle *packs, in
 	return best;
 }
 
+/*
+ * 原厂 profile_load_work() 在参数校验或重载后读 SRAM 第 58 字的低两字节。
+ * 电芯标称容量以 mAh 存放，Android Health 读取的 charge_full_design 使用 µAh。
+ */
+static int pm660_fg_nominal_capacity(struct pm660_fg *fg, int *uah)
+{
+	u8 data[2];
+	int ret;
+
+	ret = pm660_profile_read(fg, FG_NOM_CAP, data, sizeof(data));
+	if (ret)
+		return ret;
+	*uah = get_unaligned_le16(data) * 1000;
+	return 0;
+}
+
 static void pm660_fg_update_pack(struct work_struct *work)
 {
 	struct pm660_fg *fg = container_of(to_delayed_work(work), struct pm660_fg, pack_work);
@@ -485,6 +506,7 @@ static void pm660_fg_update_pack(struct work_struct *work)
 	fg->pack_event = event;
 	fg->present = present;
 	fg->model = NULL;
+	fg->nominal_uah = 0;
 	fg->id_ohms = -ENODATA;
 	fg->pack_done = false;
 	if (!present)
@@ -503,6 +525,8 @@ static void pm660_fg_update_pack(struct work_struct *work)
 	if (!ret && fg->mem_base) {
 		pm_stay_awake(psy->dev.parent);
 		ret = pm660_fg_apply_profile(fg, pack);
+		if (!ret)
+			ret = pm660_fg_nominal_capacity(fg, &fg->nominal_uah);
 		pm_relax(psy->dev.parent);
 	}
 	fwnode_handle_put(pack);
@@ -582,26 +606,63 @@ static int pm660_configure_jeita(struct device *dev, struct pm660_fg *fg)
 				 clamped, sizeof(clamped));
 }
 
+static int pm660_fg_voltage(struct pm660_fg *fg, int *uv)
+{
+	u8 data[2];
+	int ret;
+
+	ret = regmap_bulk_read(fg->map, fg->info_base + FG_INFO_VOLTAGE,
+			       data, sizeof(data));
+	if (!ret)
+		*uv = div_u64((u64)get_unaligned_le16(data) * 122070, 1000);
+	return ret;
+}
+
+/* 量产系统的 CAPACITY 经 smart_fg_get_msoc() 走锤子的显示曲线。 */
+static int pm660_fg_display_soc(u8 raw)
+{
+	if (!raw)
+		return 0;
+	if (raw <= 7)
+		return 1;
+	if (raw >= 249)
+		return 100;
+	return 1 + DIV_ROUND_CLOSEST((raw - 7) * 1000, 2459);
+}
+
 static int pm660_fg_capacity(struct pm660_fg *fg, int *capacity)
 {
+	unsigned int status;
 	u8 soc[2];
-	int ret, i;
+	int ret, i, uv;
 
-	/* Compare the primary and shadow byte to catch a mid-update read. */
+	ret = regmap_read(fg->map, fg->info_base + FG_INFO_IRQ_STATUS, &status);
+	if (ret)
+		return ret;
+	if (status & FG_INFO_MISSING) {
+		*capacity = 50;
+		return 0;
+	}
+
+	/* 原厂 is_batt_empty() 同时看实时空电位和端电压；采样失败时继续读 SOC。 */
+	ret = regmap_read(fg->map, fg->soc_base + FG_SOC_IRQ_STATUS, &status);
+	if (!ret && (status & FG_MSOC_EMPTY) && !pm660_fg_voltage(fg, &uv) &&
+	    uv < fg->cutoff_mv * 1000) {
+		*capacity = 0;
+		return 0;
+	}
+
 	for (i = 0; i < 5; i++) {
 		ret = regmap_bulk_read(fg->map, fg->soc_base + FG_SOC_MONOTONIC,
 				       soc, sizeof(soc));
 		if (ret)
 			return ret;
 		if (soc[0] == soc[1]) {
-			if (!soc[0] || soc[0] == 255)
-				*capacity = soc[0] ? 100 : 0;
-			else
-				*capacity = 1 + DIV_ROUND_CLOSEST((soc[0] - 1) * 98, 253);
+			*capacity = pm660_fg_display_soc(soc[0]);
 			return 0;
 		}
 	}
-	return -EAGAIN;
+	return -EINVAL;
 }
 
 static int pm660_fg_get_property(struct power_supply *psy,
@@ -620,6 +681,16 @@ static int pm660_fg_get_property(struct power_supply *psy,
 			return -ENODATA;
 		val->strval = fg->model;
 		return 0;
+	}
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN: {
+		guard(mutex)(&fg->pack_lock);
+		if (fg->pack_done && fg->nominal_uah &&
+		    fg->pack_event == atomic_read(&fg->pack_events)) {
+			val->intval = fg->nominal_uah;
+			return 0;
+		}
+		/* 电芯待识别或旧设备树缺少 MEM_IF 时，沿用板级 simple-battery 额定值。 */
+		return power_supply_battery_info_get_prop(psy->battery_info, prop, val);
 	}
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_HEALTH:
@@ -651,8 +722,14 @@ read_threshold:
 		offset = FG_INFO_TEMP;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		offset = FG_INFO_VOLTAGE;
-		break;
+		ret = regmap_read(fg->map, fg->info_base + FG_INFO_IRQ_STATUS, &status);
+		if (ret)
+			return ret;
+		if (status & FG_INFO_MISSING) {
+			val->intval = 3700000;
+			return 0;
+		}
+		return pm660_fg_voltage(fg, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		offset = FG_INFO_CURRENT;
 		break;
@@ -666,9 +743,6 @@ read_threshold:
 	switch (prop) {
 	case POWER_SUPPLY_PROP_TEMP:
 		val->intval = (DIV_ROUND_CLOSEST(get_unaligned_le16(buf) & 0x7ff, 4) - 273) * 10;
-		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		val->intval = div_u64((u64)get_unaligned_le16(buf) * 122070, 1000);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		/* The PMIC reports current leaving the battery as positive. */
@@ -685,7 +759,7 @@ static const enum power_supply_property pm660_fg_properties[] = {
 	POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_TEMP_MIN, POWER_SUPPLY_PROP_TEMP_MAX,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MIN, POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
 	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CURRENT_NOW,
-	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_MODEL_NAME, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 };
 
 static const struct power_supply_desc pm660_fg_desc = {
@@ -731,6 +805,12 @@ static int pm660_fg_probe(struct platform_device *pdev)
 	if (ret || subtype != 0x11)
 		return dev_err_probe(dev, ret ?: -ENODEV, "Invalid BATT_INFO peripheral\n");
 
+	fg->cutoff_mv = 3200;
+	if (device_property_present(dev, "qcom,fg-cutoff-voltage")) {
+		ret = device_property_read_u32(dev, "qcom,fg-cutoff-voltage", &fg->cutoff_mv);
+		if (ret || !fg->cutoff_mv || fg->cutoff_mv > INT_MAX / 1000)
+			return dev_err_probe(dev, ret ?: -ERANGE, "Invalid cutoff voltage (mV)\n");
+	}
 	mutex_init(&fg->pack_lock);
 	fg->id_ohms = -ENODATA;
 	if (device_property_present(dev, "io-channels")) {
