@@ -37,6 +37,10 @@
 #define PIPE3_PHYSTATUS_SW			BIT(3)
 #define PIPE_UTMI_CLK_DIS			BIT(8)
 
+/* U3ProKernel dwc3-msm.c 的 AHB2PHY 桥配置独立于 QSCRATCH。 */
+#define AHB2PHY_TOP_CFG				0x10
+#define AHB2PHY_ONE_READ_WRITE_WAIT		0x11
+
 #define PWR_EVNT_LPM_IN_L2_MASK			BIT(4)
 #define PWR_EVNT_LPM_OUT_L2_MASK		BIT(5)
 
@@ -73,8 +77,10 @@ struct dwc3_qcom_port {
 struct dwc3_qcom {
 	struct device		*dev;
 	void __iomem		*qscratch_base;
+	void __iomem		*ahb2phy_base;
 	struct platform_device	*dwc3;
 	struct clk		**clks;
+	struct clk		*ahb2phy_clk;
 	int			num_clocks;
 	struct reset_control	*resets;
 	struct dwc3_qcom_port	ports[DWC3_QCOM_MAX_PORTS];
@@ -114,6 +120,30 @@ static inline void dwc3_qcom_clrbits(void __iomem *base, u32 offset, u32 val)
 
 	/* ensure that above write is through */
 	readl(base + offset);
+}
+
+static int dwc3_qcom_configure_ahb2phy(struct dwc3_qcom *qcom)
+{
+	void __iomem *cfg;
+	int ret;
+
+	if (!qcom->ahb2phy_base)
+		return 0;
+
+	/* genpd 已打开 USB_30_GDSC，配置时钟只需覆盖这次桥访问。 */
+	ret = clk_prepare_enable(qcom->ahb2phy_clk);
+	if (ret)
+		return ret;
+
+	cfg = qcom->ahb2phy_base + AHB2PHY_TOP_CFG;
+	if (readl_relaxed(cfg) != AHB2PHY_ONE_READ_WRITE_WAIT) {
+		writel_relaxed(AHB2PHY_ONE_READ_WRITE_WAIT, cfg);
+		/* 原厂在关闭配置时钟、继续访问 PHY 前完成本次写入。 */
+		mb();
+	}
+	clk_disable_unprepare(qcom->ahb2phy_clk);
+
+	return 0;
 }
 
 static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
@@ -467,6 +497,11 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (!qcom->is_suspended)
 		return 0;
 
+	/* 父设备恢复先于 DWC3 子设备重新初始化 PHY 和事件缓冲。 */
+	ret = dwc3_qcom_configure_ahb2phy(qcom);
+	if (ret)
+		return dev_err_probe(qcom->dev, ret, "failed to restore AHB2PHY wait states\n");
+
 	if (dwc3_qcom_is_host(qcom) && wakeup)
 		dwc3_qcom_disable_interrupts(qcom);
 
@@ -660,12 +695,23 @@ static int dwc3_qcom_clk_init(struct dwc3_qcom *qcom, int count)
 	int			i;
 
 	if (!np || !count)
-		return 0;
+		return qcom->ahb2phy_base ? -EINVAL : 0;
 
 	if (count < 0)
 		return count;
 
 	qcom->num_clocks = count;
+
+	/* SDM660 的可选桥占用第二段资源，绑定将其专用时钟放在最后。 */
+	if (qcom->ahb2phy_base) {
+		if (of_property_match_string(np, "clock-names", "cfg_ahb") != count - 1)
+			return -EINVAL;
+
+		qcom->ahb2phy_clk = devm_clk_get(dev, "cfg_ahb");
+		if (IS_ERR(qcom->ahb2phy_clk))
+			return PTR_ERR(qcom->ahb2phy_clk);
+		qcom->num_clocks--;
+	}
 
 	qcom->clks = devm_kcalloc(dev, qcom->num_clocks,
 				  sizeof(struct clk *), GFP_KERNEL);
@@ -746,6 +792,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
 
+	if (of_device_is_compatible(np, "qcom,sdm660-dwc3") &&
+	    platform_get_resource(pdev, IORESOURCE_MEM, 1)) {
+		qcom->ahb2phy_base = devm_platform_ioremap_resource(pdev, 1);
+		if (IS_ERR(qcom->ahb2phy_base))
+			return PTR_ERR(qcom->ahb2phy_base);
+	}
+
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
 		return dev_err_probe(&pdev->dev, PTR_ERR(qcom->resets),
@@ -775,6 +828,12 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	qcom->qscratch_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(qcom->qscratch_base)) {
 		ret = PTR_ERR(qcom->qscratch_base);
+		goto clk_disable;
+	}
+
+	ret = dwc3_qcom_configure_ahb2phy(qcom);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to configure AHB2PHY wait states\n");
 		goto clk_disable;
 	}
 
