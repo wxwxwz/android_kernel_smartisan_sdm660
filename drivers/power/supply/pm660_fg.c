@@ -81,6 +81,9 @@ struct pm660_fg {
 #define FG_REQUEST	(BIT(7) | BIT(5))
 #define FG_ERRORS	(BIT(7) | GENMASK(5, 3) | GENMASK(1, 0))
 #define FG_RESTART	0x48
+#define FG_OCV		(97 * 4 + 2)
+#define FG_ESR		(99 * 4)
+#define FG_RSLOW	(101 * 4)
 #define FG_NOM_CAP	(58 * 4)
 #define FG_PROFILE_START	(24 * 4)
 #define FG_PROFILE_LEN		224
@@ -519,14 +522,19 @@ static void pm660_fg_update_pack(struct work_struct *work)
 	packs = fwnode_get_named_child_node(dev_fwnode(psy->dev.parent), "qcom,battery-data");
 	pack = pm660_fg_match_pack(packs, ohms);
 	fwnode_handle_put(packs);
-	if (!pack)
-		goto done;
-	ret = fwnode_property_read_string(pack, "qcom,battery-type", &fg->model);
+	ret = 0;
+	if (pack)
+		ret = fwnode_property_read_string(pack, "qcom,battery-type", &fg->model);
 	if (!ret && fg->mem_base) {
 		pm_stay_awake(psy->dev.parent);
-		ret = pm660_fg_apply_profile(fg, pack);
-		if (!ret)
-			ret = pm660_fg_nominal_capacity(fg, &fg->nominal_uah);
+		if (pack) {
+			ret = pm660_fg_apply_profile(fg, pack);
+			if (!ret)
+				ret = pm660_fg_nominal_capacity(fg, &fg->nominal_uah);
+		} else {
+			/* 原厂对未匹配电芯沿用 PMIC 参数。只初始化读通道，保留参数区。 */
+			ret = pm660_ima_init(fg);
+		}
 		pm_relax(psy->dev.parent);
 	}
 	fwnode_handle_put(pack);
@@ -604,6 +612,55 @@ static int pm660_configure_jeita(struct device *dev, struct pm660_fg *fg)
 		return 0;
 	return regmap_bulk_write(fg->map, fg->info_base + FG_JEITA_COLD,
 				 clamped, sizeof(clamped));
+}
+
+/* 原厂 PM660 使用 v2 SRAM 表。开路电压为 15 位，内阻两项各为 16 位。
+ * 电压单位为 µV，电阻单位为 µΩ。两项电阻必须分别取整后相加。
+ */
+static int pm660_fg_read_scaled(struct pm660_fg *fg, unsigned int addr, int *value)
+{
+	u8 data[2];
+	unsigned int raw;
+	int ret;
+
+	ret = pm660_profile_read(fg, addr, data, sizeof(data));
+	if (ret)
+		return ret;
+	raw = get_unaligned_le16(data);
+	if (addr == FG_OCV)
+		raw &= GENMASK(14, 0);
+	*value = div_u64((u64)raw * 244141, 1000);
+	return 0;
+}
+
+static int pm660_fg_sram_property(struct power_supply *psy,
+				  enum power_supply_property prop, int *value)
+{
+	struct pm660_fg *fg = power_supply_get_drvdata(psy);
+	int first, second = 0;
+	bool ocv = prop == POWER_SUPPLY_PROP_VOLTAGE_OCV;
+	int ret;
+
+	guard(mutex)(&fg->pack_lock);
+	if (!fg->mem_base || !fg->pack_done || !fg->present ||
+	    fg->pack_event != atomic_read(&fg->pack_events))
+		return -ENODATA;
+
+	/* 与加载参数共用 IMA 锁。换电池中断可以在两次读取之间发生。 */
+	pm_stay_awake(psy->dev.parent);
+	ret = pm660_fg_read_scaled(fg, ocv ? FG_OCV : FG_ESR, &first);
+	if (!ret && !ocv)
+		ret = pm660_fg_read_scaled(fg, FG_RSLOW, &second);
+	pm_relax(psy->dev.parent);
+	if (fg->pack_event != atomic_read(&fg->pack_events))
+		return -ENODATA;
+	if (ret) {
+		/* 6.18 的 uevent 会遍历所有属性。记录总线错误，其余电池属性仍可上报。 */
+		dev_dbg_ratelimited(&psy->dev, "SRAM property %u unavailable: %d\n", prop, ret);
+		return -ENODATA;
+	}
+	*value = first + second;
+	return 0;
 }
 
 static int pm660_fg_voltage(struct pm660_fg *fg, int *uv)
@@ -730,6 +787,9 @@ read_threshold:
 			return 0;
 		}
 		return pm660_fg_voltage(fg, &val->intval);
+	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+	case POWER_SUPPLY_PROP_INTERNAL_RESISTANCE:
+		return pm660_fg_sram_property(psy, prop, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		offset = FG_INFO_CURRENT;
 		break;
@@ -760,6 +820,7 @@ static const enum power_supply_property pm660_fg_properties[] = {
 	POWER_SUPPLY_PROP_TEMP_ALERT_MIN, POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
 	POWER_SUPPLY_PROP_TEMP, POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_MODEL_NAME, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_VOLTAGE_OCV, POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
 };
 
 static const struct power_supply_desc pm660_fg_desc = {
