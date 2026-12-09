@@ -47,6 +47,8 @@ struct pm660_fg {
 	u32 cutoff_mv;
 	int nominal_uah;
 	int update_irq;
+	int msoc_irq;
+	int bsoc_irq;
 	bool force_profile;
 	bool ima_requested;
 	bool ima_clearing;
@@ -61,6 +63,16 @@ struct pm660_fg {
 	bool pack_done;
 	bool auto_recharge_soc;
 	bool hold_soc_while_full;
+	bool charge_full;
+	bool recharge_soc_adjusted;
+	bool soc_work_ready;
+	bool bsoc_irq_requested;
+	bool bsoc_irq_enabled;
+	bool bsoc_irq_wake;
+	int delta_soc;
+	int maint_soc;
+	int last_msoc;
+	atomic_t maint_update_pending;
 	u32 vbatt_full_mv;
 	u32 recharge_soc_thr;
 	u32 recharge_voltage_mv;
@@ -103,6 +115,10 @@ struct pm660_fg {
 #define FG_RECHARGE_SOC		(14 * 4 + 1)
 #define FG_RECHARGE_VBATT	(16 * 4 + 1)
 #define FG_FLOAT_VOLT		(16 * 4 + 2)
+#define FG_BATT_SOC		(91 * 4)
+#define FG_FULL_SOC		(93 * 4 + 2)
+#define FG_MONOTONIC_SOC_SRAM	(94 * 4 + 2)
+#define FG_FULL_SOC_RAW		255
 
 static int pm660_fg_present(struct pm660_fg *fg)
 {
@@ -809,31 +825,275 @@ static int pm660_fg_capacity(struct pm660_fg *fg, int *capacity)
 			return ret;
 		if (soc[0] == soc[1]) {
 			*capacity = pm660_fg_display_soc(soc[0]);
-			/* Stock hold-soc-while-full keeps a full pack at 100% while the
-			 * charger is still in its termination window. */
-			if (fg->hold_soc_while_full && fg->previous_capacity == 100 &&
-				soc[0] >= 240 && *capacity < 100)
+			/* 原厂通过 charge_full 和 maint_soc 管理满电显示电量。 */
+			mutex_lock(&fg->pack_lock);
+			if (fg->hold_soc_while_full && fg->charge_full)
 				*capacity = 100;
+			else if (fg->hold_soc_while_full && fg->delta_soc > 0)
+				*capacity = fg->maint_soc;
+			mutex_unlock(&fg->pack_lock);
 			return 0;
 		}
 	}
 	return -EINVAL;
 }
 
+/* 原厂用 MONOTONIC_SOC 的双影子字节确认读数一致。 */
+static int pm660_fg_raw_msoc(struct pm660_fg *fg, u8 *msoc)
+{
+	u8 soc[2];
+	int ret, i;
+
+	for (i = 0; i < 5; i++) {
+		ret = regmap_bulk_read(fg->map, fg->soc_base + FG_SOC_MONOTONIC,
+				       soc, sizeof(soc));
+		if (ret)
+			return ret;
+		if (soc[0] == soc[1]) {
+			*msoc = soc[0];
+			return 0;
+		}
+	}
+
+	return -EINVAL;
+}
+
+/* 原厂 v2 SRAM 表以 256/100 编码自动再充 SOC 阈值。 */
+static int pm660_fg_set_recharge_soc(struct pm660_fg *fg, int recharge_soc)
+{
+	u8 value;
+	int ret, i;
+
+	if (!fg->auto_recharge_soc || recharge_soc < 0 || recharge_soc > 100)
+		return 0;
+
+	value = min_t(unsigned int, div_u64((u64)recharge_soc * 256, 100), U8_MAX);
+	for (i = 0; i < 3; i++) {
+		ret = pm660_ima_xfer(fg, FG_RECHARGE_SOC, &value, sizeof(value), true);
+		if (ret != -EAGAIN)
+			return ret;
+	}
+
+	return ret;
+}
+
+/* 原厂 v2 参数表以 (mV - 2000) * 1000 / 15625 编码再充电压。 */
+static int pm660_fg_set_recharge_voltage(struct pm660_fg *fg, u32 voltage_mv)
+{
+	u64 raw;
+	u8 value;
+	int ret, i;
+
+	if (fg->auto_recharge_soc || !voltage_mv)
+		return 0;
+	if (voltage_mv <= 2000)
+		return -ERANGE;
+
+	raw = div_u64((u64)(voltage_mv - 2000) * 1000, 15625);
+	value = min_t(u64, raw, U8_MAX);
+	for (i = 0; i < 3; i++) {
+		ret = pm660_ima_xfer(fg, FG_RECHARGE_VBATT, &value, sizeof(value), true);
+		if (ret != -EAGAIN)
+			return ret;
+	}
+
+	return ret;
+}
+
+static void pm660_fg_bsoc_irq_cleanup(void *data)
+{
+	struct pm660_fg *fg = data;
+
+	if (fg->bsoc_irq_wake)
+		disable_irq_wake(fg->bsoc_irq);
+	if (fg->bsoc_irq_enabled)
+		disable_irq(fg->bsoc_irq);
+}
+
+/* 原厂只在 CHARGE_DONE 时启用 BSOC delta 中断，并同步设置唤醒。 */
+static void pm660_fg_set_bsoc_irq(struct pm660_fg *fg, bool enable)
+{
+	int ret;
+
+	if (!fg->bsoc_irq_requested || fg->bsoc_irq_enabled == enable)
+		return;
+
+	if (enable) {
+		enable_irq(fg->bsoc_irq);
+		fg->bsoc_irq_enabled = true;
+		if (!fg->bsoc_irq_wake) {
+			ret = enable_irq_wake(fg->bsoc_irq);
+			if (ret)
+				dev_warn_ratelimited(&fg->psy->dev,
+						     "Cannot enable BSOC IRQ wake: %d\n", ret);
+			else
+				fg->bsoc_irq_wake = true;
+		}
+	} else {
+		if (fg->bsoc_irq_wake) {
+			ret = disable_irq_wake(fg->bsoc_irq);
+			if (ret)
+				dev_warn_ratelimited(&fg->psy->dev,
+						     "Cannot disable BSOC IRQ wake: %d\n", ret);
+			else
+				fg->bsoc_irq_wake = false;
+		}
+		disable_irq(fg->bsoc_irq);
+		fg->bsoc_irq_enabled = false;
+	}
+}
+
+/*
+ * 移植 U3ProKernel qpnp-fg-gen3.c 的满电锁存、再充门限和维护 SOC。
+ * SRAM 字段地址取自同文件的 BATT_SOC、FULL_SOC、MONOTONIC_SOC 和
+ * v2 RECHARGE_SOC_THR 定义。所有 IMA 访问均由 pack_lock 串行化。
+ */
+static int pm660_fg_update_charge_state(struct pm660_fg *fg, bool update_maint,
+					bool *state_changed)
+{
+	union power_supply_propval charge_done = {}, health = {}, online = {};
+	u8 batt_soc[4], raw_msoc, full_soc[2], full_msoc[2] = { U8_MAX, U8_MAX };
+	unsigned int recharge_soc;
+	int msoc, new_recharge_soc, ret;
+	bool input_present;
+
+	*state_changed = false;
+	if (!fg->hold_soc_while_full && !fg->auto_recharge_soc)
+		return 0;
+	ret = power_supply_get_property_from_supplier(fg->psy,
+			POWER_SUPPLY_PROP_CHARGE_DONE, &charge_done);
+	if (ret)
+		return ret;
+	if (fg->hold_soc_while_full)
+		pm660_fg_set_bsoc_irq(fg, charge_done.intval);
+	ret = power_supply_get_property_from_supplier(fg->psy,
+			POWER_SUPPLY_PROP_HEALTH, &health);
+	if (ret)
+		return ret;
+	ret = power_supply_get_property_from_supplier(fg->psy,
+			POWER_SUPPLY_PROP_ONLINE, &online);
+	if (ret)
+		return ret;
+	input_present = online.intval != 0;
+
+	mutex_lock(&fg->pack_lock);
+	if (!fg->mem_base || !fg->pack_done || !fg->present ||
+	    fg->pack_event != atomic_read(&fg->pack_events)) {
+		ret = -ENODATA;
+		goto out;
+	}
+	ret = pm660_profile_read(fg, FG_BATT_SOC, batt_soc, sizeof(batt_soc));
+	if (ret)
+		goto out;
+	ret = pm660_fg_raw_msoc(fg, &raw_msoc);
+	if (ret)
+		goto out;
+	msoc = DIV_ROUND_CLOSEST((unsigned int)raw_msoc * 100, FG_FULL_SOC_RAW);
+
+	/* 原厂仅在 TERM、SOC 至少 99% 且电池健康时锁存满电。 */
+	if (fg->hold_soc_while_full && charge_done.intval && !fg->charge_full &&
+	    msoc >= 99 && health.intval == POWER_SUPPLY_HEALTH_GOOD) {
+		ret = pm660_fg_set_recharge_voltage(fg, 3700);
+		if (ret)
+			goto out;
+		full_soc[0] = batt_soc[2];
+		full_soc[1] = batt_soc[3];
+		ret = pm660_ima_xfer(fg, FG_FULL_SOC, full_soc, sizeof(full_soc), true);
+		if (ret)
+			goto out;
+		ret = pm660_ima_xfer(fg, FG_MONOTONIC_SOC_SRAM, full_msoc,
+				     sizeof(full_msoc), true);
+		if (ret)
+			goto out;
+		fg->charge_full = true;
+		*state_changed = true;
+	} else if (fg->hold_soc_while_full && fg->charge_full) {
+		recharge_soc = DIV_ROUND_CLOSEST(fg->recharge_soc_thr *
+						FG_FULL_SOC_RAW, 100);
+		/* 原厂以 BATT_SOC 整数部分判断是否达到再充门限。 */
+		if (batt_soc[3] <= recharge_soc) {
+			fg->delta_soc = 100 - msoc;
+			if (fg->delta_soc > 9) {
+				fg->delta_soc = 0;
+				fg->maint_soc = 0;
+			} else {
+				fg->maint_soc = 100;
+				fg->last_msoc = msoc;
+			}
+			ret = pm660_fg_set_recharge_voltage(fg, fg->recharge_voltage_mv);
+			if (ret)
+				goto out;
+			fg->charge_full = false;
+			*state_changed = true;
+		}
+	}
+
+	/* 插着电且终止充电时平移门限，拔掉输入后恢复设备树默认门限。 */
+	if (fg->auto_recharge_soc && input_present && charge_done.intval &&
+	    !fg->recharge_soc_adjusted) {
+		new_recharge_soc = msoc - (100 - fg->recharge_soc_thr);
+		ret = pm660_fg_set_recharge_soc(fg, new_recharge_soc);
+		if (ret)
+			goto out;
+		fg->recharge_soc_adjusted = true;
+	} else if (fg->auto_recharge_soc && !input_present &&
+		   fg->recharge_soc_adjusted) {
+		ret = pm660_fg_set_recharge_soc(fg, fg->recharge_soc_thr);
+		if (ret)
+			goto out;
+		fg->recharge_soc_adjusted = false;
+	}
+
+	/* 原厂在单调 SOC 中断中逐步释放满电后的显示电量。 */
+	if (update_maint && fg->delta_soc > 0) {
+		if (msoc > fg->maint_soc) {
+			fg->delta_soc = 0;
+			fg->maint_soc = 0;
+		} else if (msoc <= fg->last_msoc) {
+			fg->maint_soc--;
+			if (!(msoc % 10)) {
+				fg->maint_soc--;
+				fg->delta_soc--;
+			}
+		}
+		fg->last_msoc = msoc;
+	}
+	ret = 0;
+out:
+	mutex_unlock(&fg->pack_lock);
+	return ret;
+}
+
 /* 4.1.0 qpnp-fg-gen3.c 的 update_soc_work 轮询上报给 Android 的电量百分比。 */
 static void pm660_fg_update_soc(struct work_struct *work)
 {
 	struct pm660_fg *fg = container_of(to_delayed_work(work), struct pm660_fg, soc_work);
+	bool state_changed;
 	int capacity, ret;
+
+	ret = pm660_fg_update_charge_state(fg,
+					  atomic_xchg(&fg->maint_update_pending, 0),
+					  &state_changed);
+	if (ret && ret != -ENODATA)
+		dev_dbg_ratelimited(&fg->psy->dev, "Cannot update stock charge state: %d\n", ret);
 
 	ret = pm660_fg_capacity(fg, &capacity);
 	if (ret) {
 		dev_err_ratelimited(&fg->psy->dev, "Cannot read battery capacity: %d\n", ret);
-	} else if (fg->previous_capacity != capacity) {
+	} else if (fg->previous_capacity != capacity || state_changed) {
 		fg->previous_capacity = capacity;
 		power_supply_changed(fg->psy);
 	}
-	schedule_delayed_work(&fg->soc_work, msecs_to_jiffies(20000));
+	queue_delayed_work(system_freezable_wq, &fg->soc_work, msecs_to_jiffies(20000));
+}
+
+static void pm660_fg_external_power_changed(struct power_supply *psy)
+{
+	struct pm660_fg *fg = power_supply_get_drvdata(psy);
+
+	power_supply_changed(psy);
+	if (READ_ONCE(fg->soc_work_ready))
+		mod_delayed_work(system_freezable_wq, &fg->soc_work, 0);
 }
 
 static int pm660_fg_manufacturer(struct pm660_fg *fg, union power_supply_propval *val)
@@ -957,12 +1217,21 @@ static const struct power_supply_desc pm660_fg_desc = {
 	.properties = pm660_fg_properties,
 	.num_properties = ARRAY_SIZE(pm660_fg_properties) - 1,
 	.get_property = pm660_fg_get_property,
-	.external_power_changed = power_supply_changed,
+	.external_power_changed = pm660_fg_external_power_changed,
 };
 
-static irqreturn_t pm660_fg_irq(int irq, void *psy)
+static irqreturn_t pm660_fg_irq(int irq, void *data)
 {
-	power_supply_changed(psy);
+	struct pm660_fg *fg = data;
+
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    (irq == fg->msoc_irq || (fg->bsoc_irq_requested && irq == fg->bsoc_irq))) {
+		if (irq == fg->msoc_irq)
+			atomic_set(&fg->maint_update_pending, 1);
+		if (READ_ONCE(fg->soc_work_ready))
+			mod_delayed_work(system_freezable_wq, &fg->soc_work, 0);
+	}
+	power_supply_changed(fg->psy);
 	return IRQ_HANDLED;
 }
 
@@ -1001,6 +1270,7 @@ static int pm660_fg_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret ?: -ERANGE, "Invalid cutoff voltage (mV)\n");
 	}
 	mutex_init(&fg->pack_lock);
+	atomic_set(&fg->maint_update_pending, 0);
 	fg->id_ohms = -ENODATA;
 	fg->auto_recharge_soc = device_property_read_bool(dev, "qcom,fg-auto-recharge-soc");
 	fg->hold_soc_while_full = device_property_read_bool(dev, "qcom,hold-soc-while-full");
@@ -1061,9 +1331,9 @@ static int pm660_fg_probe(struct platform_device *pdev)
 	psy = devm_power_supply_register(dev, &fg->desc, &cfg);
 	if (IS_ERR(psy))
 		return dev_err_probe(dev, PTR_ERR(psy), "Cannot register fuel gauge\n");
+	fg->psy = psy;
 
 	if (fg->id_channel) {
-		fg->psy = psy;
 		ret = devm_delayed_work_autocancel(dev, &fg->pack_work, pm660_fg_update_pack);
 		if (ret)
 			return ret;
@@ -1080,27 +1350,43 @@ static int pm660_fg_probe(struct platform_device *pdev)
 	irq = platform_get_irq_byname(pdev, "msoc-delta");
 	if (irq < 0)
 		return irq;
+	fg->msoc_irq = irq;
 	ret = devm_request_threaded_irq(dev, irq, NULL, pm660_fg_irq, IRQF_ONESHOT,
-					"msoc-delta", psy);
+					"msoc-delta", fg);
 	if (ret)
 		return ret;
+	irq = platform_get_irq_byname_optional(pdev, "bsoc-delta");
+	if (irq != -ENXIO) {
+		if (irq < 0)
+			return irq;
+		fg->bsoc_irq = irq;
+		ret = devm_request_threaded_irq(dev, irq, NULL, pm660_fg_irq,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						"bsoc-delta", fg);
+		if (ret)
+			return ret;
+		fg->bsoc_irq_requested = true;
+		ret = devm_add_action_or_reset(dev, pm660_fg_bsoc_irq_cleanup, fg);
+		if (ret)
+			return ret;
+	}
 	irq = platform_get_irq_byname_optional(pdev, "batt-temp-delta");
 	if (irq != -ENXIO) {
 		if (irq < 0)
 			return irq;
 		ret = devm_request_threaded_irq(dev, irq, NULL, pm660_fg_irq, IRQF_ONESHOT,
-						"batt-temp-delta", psy);
+						"batt-temp-delta", fg);
 		if (ret)
 			return ret;
 	}
 
 	if (of_machine_is_compatible("smartisan,osborn")) {
-		fg->psy = psy;
 		ret = devm_delayed_work_autocancel(dev, &fg->soc_work, pm660_fg_update_soc);
 		if (ret)
 			return ret;
 		platform_set_drvdata(pdev, fg);
-		schedule_delayed_work(&fg->soc_work, msecs_to_jiffies(1000));
+		WRITE_ONCE(fg->soc_work_ready, true);
+		queue_delayed_work(system_freezable_wq, &fg->soc_work, msecs_to_jiffies(1000));
 	}
 	return 0;
 }
@@ -1120,7 +1406,7 @@ static int pm660_fg_resume(struct device *dev)
 	struct pm660_fg *fg = dev_get_drvdata(dev);
 
 	if (fg)
-		schedule_delayed_work(&fg->soc_work, msecs_to_jiffies(1000));
+		queue_delayed_work(system_freezable_wq, &fg->soc_work, msecs_to_jiffies(1000));
 	return 0;
 }
 
