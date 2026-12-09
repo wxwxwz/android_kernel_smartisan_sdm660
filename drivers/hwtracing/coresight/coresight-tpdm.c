@@ -1,690 +1,565 @@
-/* Copyright (c) 2014-2017, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Copyright (c) 2023-2025 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#include <linux/kernel.h>
-#include <linux/module.h>
+#include <linux/amba/bus.h>
+#include <linux/bitfield.h>
+#include <linux/bitmap.h>
+#include <linux/coresight.h>
+#include <linux/coresight-pmu.h>
 #include <linux/device.h>
-#include <linux/platform_device.h>
-#include <linux/io.h>
 #include <linux/err.h>
 #include <linux/fs.h>
-#include <linux/clk.h>
-#include <linux/bitmap.h>
+#include <linux/io.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/of.h>
-#include <linux/coresight.h>
 
 #include "coresight-priv.h"
+#include "coresight-tpdm.h"
 
-#define tpdm_writel(drvdata, val, off)	__raw_writel((val), drvdata->base + off)
-#define tpdm_readl(drvdata, off)		__raw_readl(drvdata->base + off)
+DEFINE_CORESIGHT_DEVLIST(tpdm_devs, "tpdm");
 
-#define TPDM_LOCK(drvdata)						\
-do {									\
-	mb(); /* ensure configuration take effect before we lock it */	\
-	tpdm_writel(drvdata, 0x0, CORESIGHT_LAR);			\
-} while (0)
-#define TPDM_UNLOCK(drvdata)						\
-do {									\
-	tpdm_writel(drvdata, CORESIGHT_UNLOCK, CORESIGHT_LAR);		\
-	mb(); /* ensure unlock take effect before we configure */	\
-} while (0)
-
-/* GPR Registers */
-#define TPDM_GPR_CR(n)		(0x0 + (n * 4))
-
-/* BC Subunit Registers */
-#define TPDM_BC_CR		(0x280)
-#define TPDM_BC_SATROLL		(0x284)
-#define TPDM_BC_CNTENSET	(0x288)
-#define TPDM_BC_CNTENCLR	(0x28C)
-#define TPDM_BC_INTENSET	(0x290)
-#define TPDM_BC_INTENCLR	(0x294)
-#define TPDM_BC_TRIG_LO(n)	(0x298 + (n * 4))
-#define TPDM_BC_TRIG_HI(n)	(0x318 + (n * 4))
-#define TPDM_BC_GANG		(0x398)
-#define TPDM_BC_OVERFLOW(n)	(0x39C + (n * 4))
-#define TPDM_BC_OVSR		(0x3C0)
-#define TPDM_BC_SELR		(0x3C4)
-#define TPDM_BC_CNTR_LO		(0x3C8)
-#define TPDM_BC_CNTR_HI		(0x3CC)
-#define TPDM_BC_SHADOW_LO(n)	(0x3D0 + (n * 4))
-#define TPDM_BC_SHADOW_HI(n)	(0x450 + (n * 4))
-#define TPDM_BC_SWINC		(0x4D0)
-#define TPDM_BC_MSR(n)		(0x4F0 + (n * 4))
-
-/* TC Subunit Registers */
-#define TPDM_TC_CR		(0x500)
-#define TPDM_TC_CNTENSET	(0x504)
-#define TPDM_TC_CNTENCLR	(0x508)
-#define TPDM_TC_INTENSET	(0x50C)
-#define TPDM_TC_INTENCLR	(0x510)
-#define TPDM_TC_TRIG_SEL(n)	(0x514 + (n * 4))
-#define TPDM_TC_TRIG_LO(n)	(0x534 + (n * 4))
-#define TPDM_TC_TRIG_HI(n)	(0x554 + (n * 4))
-#define TPDM_TC_OVSR_GP		(0x580)
-#define TPDM_TC_OVSR_IMPL	(0x584)
-#define TPDM_TC_SELR		(0x588)
-#define TPDM_TC_CNTR_LO		(0x58C)
-#define TPDM_TC_CNTR_HI		(0x590)
-#define TPDM_TC_SHADOW_LO(n)	(0x594 + (n * 4))
-#define TPDM_TC_SHADOW_HI(n)	(0x644 + (n * 4))
-#define TPDM_TC_SWINC		(0x700)
-#define TPDM_TC_MSR(n)		(0x768 + (n * 4))
-
-/* DSB Subunit Registers */
-#define TPDM_DSB_CR		(0x780)
-#define TPDM_DSB_TIER		(0x784)
-#define TPDM_DSB_TPR(n)		(0x788 + (n * 4))
-#define TPDM_DSB_TPMR(n)	(0x7A8 + (n * 4))
-#define TPDM_DSB_XPR(n)		(0x7C8 + (n * 4))
-#define TPDM_DSB_XPMR(n)	(0x7E8 + (n * 4))
-#define TPDM_DSB_EDCR(n)	(0x808 + (n * 4))
-#define TPDM_DSB_EDCMR(n)	(0x848 + (n * 4))
-#define TPDM_DSB_CA_SELECT(n)	(0x86c + (n * 4))
-#define TPDM_DSB_MSR(n)		(0x980 + (n * 4))
-
-/* CMB Subunit Registers */
-#define TPDM_CMB_CR		(0xA00)
-#define TPDM_CMB_TIER		(0xA04)
-#define TPDM_CMB_TPR(n)		(0xA08 + (n * 4))
-#define TPDM_CMB_TPMR(n)	(0xA10 + (n * 4))
-#define TPDM_CMB_XPR(n)		(0xA18 + (n * 4))
-#define TPDM_CMB_XPMR(n)	(0xA20 + (n * 4))
-#define TPDM_CMB_MSR(n)		(0xA80 + (n * 4))
-
-/* TPDM Specific Registers */
-#define TPDM_ITATBCNTRL		(0xEF0)
-#define TPDM_CLK_CTRL		(0x220)
-
-#define TPDM_DATASETS		32
-#define TPDM_BC_MAX_COUNTERS	32
-#define TPDM_BC_MAX_OVERFLOW	6
-#define TPDM_BC_MAX_MSR		4
-#define TPDM_TC_MAX_COUNTERS	44
-#define TPDM_TC_MAX_TRIG	8
-#define TPDM_TC_MAX_MSR		6
-#define TPDM_DSB_MAX_PATT	8
-#define TPDM_DSB_MAX_SELECT	8
-#define TPDM_DSB_MAX_MSR	32
-#define TPDM_DSB_MAX_EDCR	16
-#define TPDM_DSB_MAX_LINES	256
-#define TPDM_CMB_PATT_CMP	2
-#define TPDM_CMB_MAX_MSR	128
-
-/* DSB programming modes */
-#define TPDM_DSB_MODE_CYCACC(val)	BMVAL(val, 0, 2)
-#define TPDM_DSB_MODE_PERF		BIT(3)
-#define TPDM_DSB_MODE_HPBYTESEL(val)	BMVAL(val, 4, 8)
-#define TPDM_MODE_ALL			(0xFFFFFFF)
-
-#define NUM_OF_BITS		32
-#define TPDM_GPR_REGS_MAX	160
-
-#define TPDM_TRACE_ID_START	128
-
-#define TPDM_REVISION_A		0
-#define TPDM_REVISION_B		1
-
-enum tpdm_dataset {
-	TPDM_DS_IMPLDEF,
-	TPDM_DS_DSB,
-	TPDM_DS_CMB,
-	TPDM_DS_TC,
-	TPDM_DS_BC,
-	TPDM_DS_GPR,
-};
-
-enum tpdm_mode {
-	TPDM_MODE_ATB,
-	TPDM_MODE_APB,
-};
-
-enum tpdm_support_type {
-	TPDM_SUPPORT_TYPE_FULL,
-	TPDM_SUPPORT_TYPE_PARTIAL,
-	TPDM_SUPPORT_TYPE_NO,
-};
-
-enum tpdm_cmb_mode {
-	TPDM_CMB_MODE_CONTINUOUS,
-	TPDM_CMB_MODE_TRACE_ON_CHANGE,
-};
-
-enum tpdm_cmb_patt_bits {
-	TPDM_CMB_LSB,
-	TPDM_CMB_MSB,
-};
-
-#ifdef CONFIG_CORESIGHT_TPDM_DEFAULT_ENABLE
-static int boot_enable = 1;
-#else
-static int boot_enable;
-#endif
-
-module_param_named(
-	boot_enable, boot_enable, int, S_IRUGO
-);
-
-struct gpr_dataset {
-	DECLARE_BITMAP(gpr_dirty, TPDM_GPR_REGS_MAX);
-	uint32_t		gp_regs[TPDM_GPR_REGS_MAX];
-};
-
-struct bc_dataset {
-	enum tpdm_mode		capture_mode;
-	enum tpdm_mode		retrieval_mode;
-	uint32_t		sat_mode;
-	uint32_t		enable_counters;
-	uint32_t		clear_counters;
-	uint32_t		enable_irq;
-	uint32_t		clear_irq;
-	uint32_t		trig_val_lo[TPDM_BC_MAX_COUNTERS];
-	uint32_t		trig_val_hi[TPDM_BC_MAX_COUNTERS];
-	uint32_t		enable_ganging;
-	uint32_t		overflow_val[TPDM_BC_MAX_OVERFLOW];
-	uint32_t		msr[TPDM_BC_MAX_MSR];
-};
-
-struct tc_dataset {
-	enum tpdm_mode		capture_mode;
-	enum tpdm_mode		retrieval_mode;
-	bool			sat_mode;
-	uint32_t		enable_counters;
-	uint32_t		clear_counters;
-	uint32_t		enable_irq;
-	uint32_t		clear_irq;
-	uint32_t		trig_sel[TPDM_TC_MAX_TRIG];
-	uint32_t		trig_val_lo[TPDM_TC_MAX_TRIG];
-	uint32_t		trig_val_hi[TPDM_TC_MAX_TRIG];
-	uint32_t		msr[TPDM_TC_MAX_MSR];
-};
-
-struct dsb_dataset {
-	uint32_t		mode;
-	uint32_t		edge_ctrl[TPDM_DSB_MAX_EDCR];
-	uint32_t		edge_ctrl_mask[TPDM_DSB_MAX_EDCR / 2];
-	uint32_t		patt_val[TPDM_DSB_MAX_PATT];
-	uint32_t		patt_mask[TPDM_DSB_MAX_PATT];
-	bool			patt_ts;
-	bool			patt_type;
-	uint32_t		trig_patt_val[TPDM_DSB_MAX_PATT];
-	uint32_t		trig_patt_mask[TPDM_DSB_MAX_PATT];
-	bool			trig_ts;
-	uint32_t		select_val[TPDM_DSB_MAX_SELECT];
-	uint32_t		msr[TPDM_DSB_MAX_MSR];
-};
-
-struct cmb_dataset {
-	enum tpdm_cmb_mode	mode;
-	uint32_t		patt_val[TPDM_CMB_PATT_CMP];
-	uint32_t		patt_mask[TPDM_CMB_PATT_CMP];
-	bool			patt_ts;
-	uint32_t		trig_patt_val[TPDM_CMB_PATT_CMP];
-	uint32_t		trig_patt_mask[TPDM_CMB_PATT_CMP];
-	bool			trig_ts;
-	uint32_t		msr[TPDM_CMB_MAX_MSR];
-};
-
-struct tpdm_drvdata {
-	void __iomem		*base;
-	struct device		*dev;
-	struct coresight_device	*csdev;
-	struct clk		*clk;
-	struct mutex		lock;
-	bool			enable;
-	bool			clk_enable;
-	DECLARE_BITMAP(datasets, TPDM_DATASETS);
-	DECLARE_BITMAP(enable_ds, TPDM_DATASETS);
-	enum tpdm_support_type	tc_trig_type;
-	enum tpdm_support_type	bc_trig_type;
-	enum tpdm_support_type	bc_gang_type;
-	uint32_t		bc_counters_avail;
-	uint32_t		tc_counters_avail;
-	struct gpr_dataset	*gpr;
-	struct bc_dataset	*bc;
-	struct tc_dataset	*tc;
-	struct dsb_dataset	*dsb;
-	struct cmb_dataset	*cmb;
-	int			traceid;
-	uint32_t		version;
-	bool			msr_support;
-	bool			msr_fix_req;
-};
-
-static void __tpdm_enable_gpr(struct tpdm_drvdata *drvdata)
+static bool tpdm_has_dsb_dataset(struct tpdm_drvdata *drvdata)
 {
-	int i;
-
-	for (i = 0; i < TPDM_GPR_REGS_MAX; i++) {
-		if (!test_bit(i, drvdata->gpr->gpr_dirty))
-			continue;
-		tpdm_writel(drvdata, drvdata->gpr->gp_regs[i], TPDM_GPR_CR(i));
-	}
+	return (drvdata->datasets & TPDM_PIDR0_DS_DSB);
 }
 
-static void __tpdm_config_bc_msr(struct tpdm_drvdata *drvdata)
+static bool tpdm_has_cmb_dataset(struct tpdm_drvdata *drvdata)
 {
-	int i;
-
-	if (!drvdata->msr_support)
-		return;
-
-	for (i = 0; i < TPDM_BC_MAX_MSR; i++)
-		tpdm_writel(drvdata, drvdata->bc->msr[i], TPDM_BC_MSR(i));
+	return (drvdata->datasets & TPDM_PIDR0_DS_CMB);
 }
 
-static void __tpdm_config_tc_msr(struct tpdm_drvdata *drvdata)
+static bool tpdm_has_mcmb_dataset(struct tpdm_drvdata *drvdata)
 {
-	int i;
-
-	if (!drvdata->msr_support)
-		return;
-
-	for (i = 0; i < TPDM_TC_MAX_MSR; i++)
-		tpdm_writel(drvdata, drvdata->tc->msr[i], TPDM_TC_MSR(i));
+	return (drvdata->datasets & TPDM_PIDR0_DS_MCMB);
 }
 
-static void __tpdm_config_dsb_msr(struct tpdm_drvdata *drvdata)
+/* Read dataset array member with the index number */
+static ssize_t tpdm_simple_dataset_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
 {
-	int i;
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	struct tpdm_dataset_attribute *tpdm_attr =
+		container_of(attr, struct tpdm_dataset_attribute, attr);
 
-	if (!drvdata->msr_support)
-		return;
-
-	for (i = 0; i < TPDM_DSB_MAX_MSR; i++)
-		tpdm_writel(drvdata, drvdata->dsb->msr[i], TPDM_DSB_MSR(i));
+	switch (tpdm_attr->mem) {
+	case DSB_EDGE_CTRL:
+		if (tpdm_attr->idx >= TPDM_DSB_MAX_EDCR)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->dsb->edge_ctrl[tpdm_attr->idx]);
+	case DSB_EDGE_CTRL_MASK:
+		if (tpdm_attr->idx >= TPDM_DSB_MAX_EDCMR)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->dsb->edge_ctrl_mask[tpdm_attr->idx]);
+	case DSB_TRIG_PATT:
+		if (tpdm_attr->idx >= TPDM_DSB_MAX_PATT)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->dsb->trig_patt[tpdm_attr->idx]);
+	case DSB_TRIG_PATT_MASK:
+		if (tpdm_attr->idx >= TPDM_DSB_MAX_PATT)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->dsb->trig_patt_mask[tpdm_attr->idx]);
+	case DSB_PATT:
+		if (tpdm_attr->idx >= TPDM_DSB_MAX_PATT)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->dsb->patt_val[tpdm_attr->idx]);
+	case DSB_PATT_MASK:
+		if (tpdm_attr->idx >= TPDM_DSB_MAX_PATT)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->dsb->patt_mask[tpdm_attr->idx]);
+	case DSB_MSR:
+		if (tpdm_attr->idx >= drvdata->dsb_msr_num)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+				drvdata->dsb->msr[tpdm_attr->idx]);
+	case CMB_TRIG_PATT:
+		if (tpdm_attr->idx >= TPDM_CMB_MAX_PATT)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->cmb->trig_patt[tpdm_attr->idx]);
+	case CMB_TRIG_PATT_MASK:
+		if (tpdm_attr->idx >= TPDM_CMB_MAX_PATT)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->cmb->trig_patt_mask[tpdm_attr->idx]);
+	case CMB_PATT:
+		if (tpdm_attr->idx >= TPDM_CMB_MAX_PATT)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->cmb->patt_val[tpdm_attr->idx]);
+	case CMB_PATT_MASK:
+		if (tpdm_attr->idx >= TPDM_CMB_MAX_PATT)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+			drvdata->cmb->patt_mask[tpdm_attr->idx]);
+	case CMB_MSR:
+		if (tpdm_attr->idx >= drvdata->cmb_msr_num)
+			return -EINVAL;
+		return sysfs_emit(buf, "0x%x\n",
+				drvdata->cmb->msr[tpdm_attr->idx]);
+	}
+	return -EINVAL;
 }
 
-static void __tpdm_config_cmb_msr(struct tpdm_drvdata *drvdata)
+/* Write dataset array member with the index number */
+static ssize_t tpdm_simple_dataset_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf,
+					 size_t size)
 {
-	int i;
+	unsigned long val;
+	ssize_t ret = -EINVAL;
 
-	if (!drvdata->msr_support)
-		return;
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	struct tpdm_dataset_attribute *tpdm_attr =
+		container_of(attr, struct tpdm_dataset_attribute, attr);
 
-	for (i = 0; i < TPDM_CMB_MAX_MSR; i++)
-		tpdm_writel(drvdata, drvdata->cmb->msr[i], TPDM_CMB_MSR(i));
-}
-
-static void __tpdm_enable_bc(struct tpdm_drvdata *drvdata)
-{
-	int i;
-	uint32_t val;
-
-	if (drvdata->bc->sat_mode)
-		tpdm_writel(drvdata, drvdata->bc->sat_mode,
-			    TPDM_BC_SATROLL);
-	else
-		tpdm_writel(drvdata, 0x0, TPDM_BC_SATROLL);
-
-	if (drvdata->bc->enable_counters) {
-		tpdm_writel(drvdata, 0xFFFFFFFF, TPDM_BC_CNTENCLR);
-		tpdm_writel(drvdata, drvdata->bc->enable_counters,
-			    TPDM_BC_CNTENSET);
-	}
-	if (drvdata->bc->clear_counters)
-		tpdm_writel(drvdata, drvdata->bc->clear_counters,
-			    TPDM_BC_CNTENCLR);
-
-	if (drvdata->bc->enable_irq) {
-		tpdm_writel(drvdata, 0xFFFFFFFF, TPDM_BC_INTENCLR);
-		tpdm_writel(drvdata, drvdata->bc->enable_irq,
-			    TPDM_BC_INTENSET);
-	}
-	if (drvdata->bc->clear_irq)
-		tpdm_writel(drvdata, drvdata->bc->clear_irq,
-			    TPDM_BC_INTENCLR);
-
-	if (drvdata->bc_trig_type == TPDM_SUPPORT_TYPE_FULL) {
-		for (i = 0; i < drvdata->bc_counters_avail; i++) {
-			tpdm_writel(drvdata, drvdata->bc->trig_val_lo[i],
-				    TPDM_BC_TRIG_LO(i));
-			tpdm_writel(drvdata, drvdata->bc->trig_val_hi[i],
-				    TPDM_BC_TRIG_HI(i));
-		}
-	} else if (drvdata->bc_trig_type == TPDM_SUPPORT_TYPE_PARTIAL) {
-		tpdm_writel(drvdata, drvdata->bc->trig_val_lo[0],
-			    TPDM_BC_TRIG_LO(0));
-		tpdm_writel(drvdata, drvdata->bc->trig_val_hi[0],
-			    TPDM_BC_TRIG_HI(0));
-	}
-
-	if (drvdata->bc->enable_ganging)
-		tpdm_writel(drvdata, drvdata->bc->enable_ganging, TPDM_BC_GANG);
-
-	for (i = 0; i < TPDM_BC_MAX_OVERFLOW; i++)
-		tpdm_writel(drvdata, drvdata->bc->overflow_val[i],
-			    TPDM_BC_OVERFLOW(i));
-
-	__tpdm_config_bc_msr(drvdata);
-
-	val = tpdm_readl(drvdata, TPDM_BC_CR);
-	if (drvdata->bc->retrieval_mode == TPDM_MODE_APB)
-		val = val | BIT(2);
-	else
-		val = val & ~BIT(2);
-	tpdm_writel(drvdata, val, TPDM_BC_CR);
-
-	val = tpdm_readl(drvdata, TPDM_BC_CR);
-	/* Set the enable bit */
-	val = val | BIT(0);
-	tpdm_writel(drvdata, val, TPDM_BC_CR);
-}
-
-static void __tpdm_enable_tc(struct tpdm_drvdata *drvdata)
-{
-	int i;
-	uint32_t val;
-
-	if (drvdata->tc->enable_counters) {
-		tpdm_writel(drvdata, 0xF, TPDM_TC_CNTENCLR);
-		tpdm_writel(drvdata, drvdata->tc->enable_counters,
-			    TPDM_TC_CNTENSET);
-	}
-	if (drvdata->tc->clear_counters)
-		tpdm_writel(drvdata, drvdata->tc->clear_counters,
-			    TPDM_TC_CNTENCLR);
-
-	if (drvdata->tc->enable_irq) {
-		tpdm_writel(drvdata, 0xF, TPDM_TC_INTENCLR);
-		tpdm_writel(drvdata, drvdata->tc->enable_irq,
-			    TPDM_TC_INTENSET);
-	}
-	if (drvdata->tc->clear_irq)
-		tpdm_writel(drvdata, drvdata->tc->clear_irq,
-			    TPDM_TC_INTENCLR);
-
-	if (drvdata->tc_trig_type == TPDM_SUPPORT_TYPE_FULL) {
-		for (i = 0; i < TPDM_TC_MAX_TRIG; i++) {
-			tpdm_writel(drvdata, drvdata->tc->trig_sel[i],
-				    TPDM_TC_TRIG_SEL(i));
-			tpdm_writel(drvdata, drvdata->tc->trig_val_lo[i],
-				    TPDM_TC_TRIG_LO(i));
-			tpdm_writel(drvdata, drvdata->tc->trig_val_hi[i],
-				    TPDM_TC_TRIG_HI(i));
-		}
-	} else if (drvdata->tc_trig_type == TPDM_SUPPORT_TYPE_PARTIAL) {
-		tpdm_writel(drvdata, drvdata->tc->trig_sel[0],
-			    TPDM_TC_TRIG_SEL(0));
-		tpdm_writel(drvdata, drvdata->tc->trig_val_lo[0],
-			    TPDM_TC_TRIG_LO(0));
-		tpdm_writel(drvdata, drvdata->tc->trig_val_hi[0],
-			    TPDM_TC_TRIG_HI(0));
-	}
-
-	__tpdm_config_tc_msr(drvdata);
-
-	val = tpdm_readl(drvdata, TPDM_TC_CR);
-	if (drvdata->tc->sat_mode)
-		val = val | BIT(4);
-	else
-		val = val & ~BIT(4);
-	if (drvdata->tc->retrieval_mode == TPDM_MODE_APB)
-		val = val | BIT(2);
-	else
-		val = val & ~BIT(2);
-	tpdm_writel(drvdata, val, TPDM_TC_CR);
-
-	val = tpdm_readl(drvdata, TPDM_TC_CR);
-	/* Set the enable bit */
-	val = val | BIT(0);
-	tpdm_writel(drvdata, val, TPDM_TC_CR);
-}
-
-static void __tpdm_enable_dsb(struct tpdm_drvdata *drvdata)
-{
-	uint32_t val, mode, i;
-
-	for (i = 0; i < TPDM_DSB_MAX_EDCR; i++)
-		tpdm_writel(drvdata, drvdata->dsb->edge_ctrl[i],
-			    TPDM_DSB_EDCR(i));
-	for (i = 0; i < TPDM_DSB_MAX_EDCR / 2; i++)
-		tpdm_writel(drvdata, drvdata->dsb->edge_ctrl_mask[i],
-			    TPDM_DSB_EDCMR(i));
-
-	for (i = 0; i < TPDM_DSB_MAX_PATT; i++) {
-		tpdm_writel(drvdata, drvdata->dsb->patt_val[i],
-			    TPDM_DSB_TPR(i));
-		tpdm_writel(drvdata, drvdata->dsb->patt_mask[i],
-			    TPDM_DSB_TPMR(i));
-	}
-
-	for (i = 0; i < TPDM_DSB_MAX_PATT; i++) {
-		tpdm_writel(drvdata, drvdata->dsb->trig_patt_val[i],
-			    TPDM_DSB_XPR(i));
-		tpdm_writel(drvdata, drvdata->dsb->trig_patt_mask[i],
-			    TPDM_DSB_XPMR(i));
-	}
-
-	for (i = 0; i < TPDM_DSB_MAX_SELECT; i++)
-		tpdm_writel(drvdata, drvdata->dsb->select_val[i],
-			    TPDM_DSB_CA_SELECT(i));
-
-	val = tpdm_readl(drvdata, TPDM_DSB_TIER);
-	if (drvdata->dsb->patt_ts == true) {
-		val = val | BIT(0);
-		if (drvdata->dsb->patt_type == true)
-			val = val | BIT(2);
-		else
-			val = val & ~BIT(2);
-	} else {
-		val = val & ~BIT(0);
-	}
-	if (drvdata->dsb->trig_ts == true)
-		val = val | BIT(1);
-	else
-		val = val & ~BIT(1);
-	tpdm_writel(drvdata, val, TPDM_DSB_TIER);
-
-	if (!drvdata->msr_fix_req)
-		__tpdm_config_dsb_msr(drvdata);
-
-	val = tpdm_readl(drvdata, TPDM_DSB_CR);
-	/* Set the cycle accurate mode */
-	mode = TPDM_DSB_MODE_CYCACC(drvdata->dsb->mode);
-	val = val & ~(0x7 << 9);
-	val = val | (mode << 9);
-	/* Set the byte lane for high-performance mode */
-	mode = TPDM_DSB_MODE_HPBYTESEL(drvdata->dsb->mode);
-	val = val & ~(0x1F << 2);
-	val = val | (mode << 2);
-	/* Set the performance mode */
-	if (drvdata->dsb->mode & TPDM_DSB_MODE_PERF)
-		val = val | BIT(1);
-	else
-		val = val & ~BIT(1);
-	tpdm_writel(drvdata, val, TPDM_DSB_CR);
-
-	val = tpdm_readl(drvdata, TPDM_DSB_CR);
-	/* Set the enable bit */
-	val = val | BIT(0);
-	tpdm_writel(drvdata, val, TPDM_DSB_CR);
-
-	if (drvdata->msr_fix_req)
-		__tpdm_config_dsb_msr(drvdata);
-}
-
-static void __tpdm_enable_cmb(struct tpdm_drvdata *drvdata)
-{
-	uint32_t val;
-
-	tpdm_writel(drvdata, drvdata->cmb->patt_val[TPDM_CMB_LSB],
-		    TPDM_CMB_TPR(TPDM_CMB_LSB));
-	tpdm_writel(drvdata, drvdata->cmb->patt_mask[TPDM_CMB_LSB],
-		    TPDM_CMB_TPMR(TPDM_CMB_LSB));
-	tpdm_writel(drvdata, drvdata->cmb->patt_val[TPDM_CMB_MSB],
-		    TPDM_CMB_TPR(TPDM_CMB_MSB));
-	tpdm_writel(drvdata, drvdata->cmb->patt_mask[TPDM_CMB_MSB],
-		    TPDM_CMB_TPMR(TPDM_CMB_MSB));
-
-	tpdm_writel(drvdata, drvdata->cmb->trig_patt_val[TPDM_CMB_LSB],
-		    TPDM_CMB_XPR(TPDM_CMB_LSB));
-	tpdm_writel(drvdata, drvdata->cmb->trig_patt_mask[TPDM_CMB_LSB],
-		    TPDM_CMB_XPMR(TPDM_CMB_LSB));
-	tpdm_writel(drvdata, drvdata->cmb->trig_patt_val[TPDM_CMB_MSB],
-		    TPDM_CMB_XPR(TPDM_CMB_MSB));
-	tpdm_writel(drvdata, drvdata->cmb->trig_patt_mask[TPDM_CMB_MSB],
-		    TPDM_CMB_XPMR(TPDM_CMB_MSB));
-
-	val = tpdm_readl(drvdata, TPDM_CMB_TIER);
-	if (drvdata->cmb->patt_ts == true)
-		val = val | BIT(0);
-	else
-		val = val & ~BIT(0);
-	if (drvdata->cmb->trig_ts == true)
-		val = val | BIT(1);
-	else
-		val = val & ~BIT(1);
-	tpdm_writel(drvdata, val, TPDM_CMB_TIER);
-
-	__tpdm_config_cmb_msr(drvdata);
-
-	val = tpdm_readl(drvdata, TPDM_CMB_CR);
-	/* Set the flow control bit */
-	val = val & ~BIT(2);
-	if (drvdata->cmb->mode == TPDM_CMB_MODE_CONTINUOUS)
-		val = val & ~BIT(1);
-	else
-		val = val | BIT(1);
-	tpdm_writel(drvdata, val, TPDM_CMB_CR);
-	/* Set the enable bit */
-	val = val | BIT(0);
-	tpdm_writel(drvdata, val, TPDM_CMB_CR);
-}
-
-static void __tpdm_enable(struct tpdm_drvdata *drvdata)
-{
-	TPDM_UNLOCK(drvdata);
-
-	if (drvdata->clk_enable)
-		tpdm_writel(drvdata, 0x1, TPDM_CLK_CTRL);
-
-	if (test_bit(TPDM_DS_GPR, drvdata->enable_ds))
-		__tpdm_enable_gpr(drvdata);
-
-	if (test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		__tpdm_enable_bc(drvdata);
-
-	if (test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		__tpdm_enable_tc(drvdata);
-
-	if (test_bit(TPDM_DS_DSB, drvdata->enable_ds))
-		__tpdm_enable_dsb(drvdata);
-
-	if (test_bit(TPDM_DS_CMB, drvdata->enable_ds))
-		__tpdm_enable_cmb(drvdata);
-
-	TPDM_LOCK(drvdata);
-}
-
-static int tpdm_enable(struct coresight_device *csdev)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
-	int ret;
-
-	ret = clk_prepare_enable(drvdata->clk);
-	if (ret)
+	if (kstrtoul(buf, 0, &val))
 		return ret;
 
-	mutex_lock(&drvdata->lock);
-	__tpdm_enable(drvdata);
-	drvdata->enable = true;
-	mutex_unlock(&drvdata->lock);
+	guard(spinlock)(&drvdata->spinlock);
+	switch (tpdm_attr->mem) {
+	case DSB_TRIG_PATT:
+		if (tpdm_attr->idx < TPDM_DSB_MAX_PATT) {
+			drvdata->dsb->trig_patt[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case DSB_TRIG_PATT_MASK:
+		if (tpdm_attr->idx < TPDM_DSB_MAX_PATT) {
+			drvdata->dsb->trig_patt_mask[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case DSB_PATT:
+		if (tpdm_attr->idx < TPDM_DSB_MAX_PATT) {
+			drvdata->dsb->patt_val[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case DSB_PATT_MASK:
+		if (tpdm_attr->idx < TPDM_DSB_MAX_PATT) {
+			drvdata->dsb->patt_mask[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case DSB_MSR:
+		if (tpdm_attr->idx < drvdata->dsb_msr_num) {
+			drvdata->dsb->msr[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case CMB_TRIG_PATT:
+		if (tpdm_attr->idx < TPDM_CMB_MAX_PATT) {
+			drvdata->cmb->trig_patt[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case CMB_TRIG_PATT_MASK:
+		if (tpdm_attr->idx < TPDM_CMB_MAX_PATT) {
+			drvdata->cmb->trig_patt_mask[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case CMB_PATT:
+		if (tpdm_attr->idx < TPDM_CMB_MAX_PATT) {
+			drvdata->cmb->patt_val[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case CMB_PATT_MASK:
+		if (tpdm_attr->idx < TPDM_CMB_MAX_PATT) {
+			drvdata->cmb->patt_mask[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	case CMB_MSR:
+		if (tpdm_attr->idx < drvdata->cmb_msr_num) {
+			drvdata->cmb->msr[tpdm_attr->idx] = val;
+			ret = size;
+		}
+		break;
+	default:
+		break;
+	}
 
-	dev_info(drvdata->dev, "TPDM tracing enabled\n");
+	return ret;
+}
+
+static umode_t tpdm_dsb_is_visible(struct kobject *kobj,
+				   struct attribute *attr, int n)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	if (drvdata && tpdm_has_dsb_dataset(drvdata))
+		return attr->mode;
+
 	return 0;
 }
 
-static void __tpdm_disable_bc(struct tpdm_drvdata *drvdata)
+static umode_t tpdm_cmb_is_visible(struct kobject *kobj,
+				   struct attribute *attr, int n)
 {
-	uint32_t config;
+	struct device *dev = kobj_to_dev(kobj);
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
 
-	config = tpdm_readl(drvdata, TPDM_BC_CR);
-	config = config & ~BIT(0);
-	tpdm_writel(drvdata, config, TPDM_BC_CR);
+	if (drvdata && drvdata->cmb)
+		return attr->mode;
+
+	return 0;
 }
 
-static void __tpdm_disable_tc(struct tpdm_drvdata *drvdata)
+static umode_t tpdm_dsb_msr_is_visible(struct kobject *kobj,
+				       struct attribute *attr, int n)
 {
-	uint32_t config;
+	struct device *dev = kobj_to_dev(kobj);
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	struct device_attribute *dev_attr =
+		container_of(attr, struct device_attribute, attr);
+	struct tpdm_dataset_attribute *tpdm_attr =
+		container_of(dev_attr, struct tpdm_dataset_attribute, attr);
 
-	config = tpdm_readl(drvdata, TPDM_TC_CR);
-	config = config & ~BIT(0);
-	tpdm_writel(drvdata, config, TPDM_TC_CR);
+	if (tpdm_attr->idx < drvdata->dsb_msr_num)
+		return attr->mode;
+
+	return 0;
 }
 
-static void __tpdm_disable_dsb(struct tpdm_drvdata *drvdata)
+static umode_t tpdm_cmb_msr_is_visible(struct kobject *kobj,
+				       struct attribute *attr, int n)
 {
-	uint32_t config;
+	struct device *dev = kobj_to_dev(kobj);
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
 
-	config = tpdm_readl(drvdata, TPDM_DSB_CR);
-	config = config & ~BIT(0);
-	tpdm_writel(drvdata, config, TPDM_DSB_CR);
+	struct device_attribute *dev_attr =
+		container_of(attr, struct device_attribute, attr);
+	struct tpdm_dataset_attribute *tpdm_attr =
+		container_of(dev_attr, struct tpdm_dataset_attribute, attr);
+
+	if (tpdm_attr->idx < drvdata->cmb_msr_num)
+		return attr->mode;
+
+	return 0;
 }
 
-static void __tpdm_disable_cmb(struct tpdm_drvdata *drvdata)
+static umode_t tpdm_mcmb_is_visible(struct kobject *kobj,
+				    struct attribute *attr, int n)
 {
-	uint32_t config;
+	struct device *dev = kobj_to_dev(kobj);
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
 
-	config = tpdm_readl(drvdata, TPDM_CMB_CR);
-	config = config & ~BIT(0);
-	tpdm_writel(drvdata, config, TPDM_CMB_CR);
+	if (drvdata && tpdm_has_mcmb_dataset(drvdata))
+		return attr->mode;
+
+	return 0;
 }
 
+static void tpdm_reset_datasets(struct tpdm_drvdata *drvdata)
+{
+	if (tpdm_has_dsb_dataset(drvdata)) {
+		memset(drvdata->dsb, 0, sizeof(struct dsb_dataset));
+
+		drvdata->dsb->trig_ts = true;
+		drvdata->dsb->trig_type = false;
+	}
+
+	if (drvdata->cmb)
+		memset(drvdata->cmb, 0, sizeof(struct cmb_dataset));
+}
+
+static void set_dsb_mode(struct tpdm_drvdata *drvdata, u32 *val)
+{
+	u32 mode;
+
+	/* Set the test accurate mode */
+	mode = TPDM_DSB_MODE_TEST(drvdata->dsb->mode);
+	*val &= ~TPDM_DSB_CR_TEST_MODE;
+	*val |= FIELD_PREP(TPDM_DSB_CR_TEST_MODE, mode);
+
+	/* Set the byte lane for high-performance mode */
+	mode = TPDM_DSB_MODE_HPBYTESEL(drvdata->dsb->mode);
+	*val &= ~TPDM_DSB_CR_HPSEL;
+	*val |= FIELD_PREP(TPDM_DSB_CR_HPSEL, mode);
+
+	/* Set the performance mode */
+	if (drvdata->dsb->mode & TPDM_DSB_MODE_PERF)
+		*val |= TPDM_DSB_CR_MODE;
+	else
+		*val &= ~TPDM_DSB_CR_MODE;
+}
+
+static void set_dsb_tier(struct tpdm_drvdata *drvdata)
+{
+	u32 val;
+
+	val = readl_relaxed(drvdata->base + TPDM_DSB_TIER);
+
+	/* Clear all relevant fields */
+	val &= ~(TPDM_DSB_TIER_PATT_TSENAB | TPDM_DSB_TIER_PATT_TYPE |
+		 TPDM_DSB_TIER_XTRIG_TSENAB);
+
+	/* Set pattern timestamp type and enablement */
+	if (drvdata->dsb->patt_ts) {
+		val |= TPDM_DSB_TIER_PATT_TSENAB;
+		if (drvdata->dsb->patt_type)
+			val |= TPDM_DSB_TIER_PATT_TYPE;
+		else
+			val &= ~TPDM_DSB_TIER_PATT_TYPE;
+	} else {
+		val &= ~TPDM_DSB_TIER_PATT_TSENAB;
+	}
+
+	/* Set trigger timestamp */
+	if (drvdata->dsb->trig_ts)
+		val |= TPDM_DSB_TIER_XTRIG_TSENAB;
+	else
+		val &= ~TPDM_DSB_TIER_XTRIG_TSENAB;
+
+	writel_relaxed(val, drvdata->base + TPDM_DSB_TIER);
+}
+
+static void set_dsb_msr(struct tpdm_drvdata *drvdata)
+{
+	int i;
+
+	for (i = 0; i < drvdata->dsb_msr_num; i++)
+		writel_relaxed(drvdata->dsb->msr[i],
+			   drvdata->base + TPDM_DSB_MSR(i));
+}
+
+static void tpdm_enable_dsb(struct tpdm_drvdata *drvdata)
+{
+	u32 val, i;
+
+	if (!tpdm_has_dsb_dataset(drvdata))
+		return;
+
+	for (i = 0; i < TPDM_DSB_MAX_EDCR; i++)
+		writel_relaxed(drvdata->dsb->edge_ctrl[i],
+			       drvdata->base + TPDM_DSB_EDCR(i));
+	for (i = 0; i < TPDM_DSB_MAX_EDCMR; i++)
+		writel_relaxed(drvdata->dsb->edge_ctrl_mask[i],
+			       drvdata->base + TPDM_DSB_EDCMR(i));
+	for (i = 0; i < TPDM_DSB_MAX_PATT; i++) {
+		writel_relaxed(drvdata->dsb->patt_val[i],
+			       drvdata->base + TPDM_DSB_TPR(i));
+		writel_relaxed(drvdata->dsb->patt_mask[i],
+			       drvdata->base + TPDM_DSB_TPMR(i));
+		writel_relaxed(drvdata->dsb->trig_patt[i],
+			       drvdata->base + TPDM_DSB_XPR(i));
+		writel_relaxed(drvdata->dsb->trig_patt_mask[i],
+			       drvdata->base + TPDM_DSB_XPMR(i));
+	}
+
+	set_dsb_tier(drvdata);
+	set_dsb_msr(drvdata);
+
+	val = readl_relaxed(drvdata->base + TPDM_DSB_CR);
+	/* Set the mode of DSB dataset */
+	set_dsb_mode(drvdata, &val);
+	/* Set trigger type */
+	if (drvdata->dsb->trig_type)
+		val |= TPDM_DSB_CR_TRIG_TYPE;
+	else
+		val &= ~TPDM_DSB_CR_TRIG_TYPE;
+	/* Set the enable bit of DSB control register to 1 */
+	val |= TPDM_DSB_CR_ENA;
+	writel_relaxed(val, drvdata->base + TPDM_DSB_CR);
+}
+
+static void set_cmb_tier(struct tpdm_drvdata *drvdata)
+{
+	u32 val;
+
+	val = readl_relaxed(drvdata->base + TPDM_CMB_TIER);
+
+	/* Clear all relevant fields */
+	val &= ~(TPDM_CMB_TIER_PATT_TSENAB | TPDM_CMB_TIER_TS_ALL |
+		 TPDM_CMB_TIER_XTRIG_TSENAB);
+
+	/* Set pattern timestamp type and enablement */
+	if (drvdata->cmb->patt_ts)
+		val |= TPDM_CMB_TIER_PATT_TSENAB;
+
+	/* Set trigger timestamp */
+	if (drvdata->cmb->trig_ts)
+		val |= TPDM_CMB_TIER_XTRIG_TSENAB;
+
+	/* Set all timestamp enablement*/
+	if (drvdata->cmb->ts_all)
+		val |= TPDM_CMB_TIER_TS_ALL;
+
+	writel_relaxed(val, drvdata->base + TPDM_CMB_TIER);
+}
+
+static void set_cmb_msr(struct tpdm_drvdata *drvdata)
+{
+	int i;
+
+	for (i = 0; i < drvdata->cmb_msr_num; i++)
+		writel_relaxed(drvdata->cmb->msr[i],
+			   drvdata->base + TPDM_CMB_MSR(i));
+}
+
+static void tpdm_enable_cmb(struct tpdm_drvdata *drvdata)
+{
+	u32 val, i;
+
+	if (!drvdata->cmb)
+		return;
+
+	/* Configure pattern registers */
+	for (i = 0; i < TPDM_CMB_MAX_PATT; i++) {
+		writel_relaxed(drvdata->cmb->patt_val[i],
+			drvdata->base + TPDM_CMB_TPR(i));
+		writel_relaxed(drvdata->cmb->patt_mask[i],
+			drvdata->base + TPDM_CMB_TPMR(i));
+		writel_relaxed(drvdata->cmb->trig_patt[i],
+			drvdata->base + TPDM_CMB_XPR(i));
+		writel_relaxed(drvdata->cmb->trig_patt_mask[i],
+			drvdata->base + TPDM_CMB_XPMR(i));
+	}
+
+	set_cmb_tier(drvdata);
+	set_cmb_msr(drvdata);
+
+	val = readl_relaxed(drvdata->base + TPDM_CMB_CR);
+	/*
+	 * Set to 0 for continuous CMB collection mode,
+	 * 1 for trace-on-change CMB collection mode.
+	 */
+	if (drvdata->cmb->trace_mode)
+		val |= TPDM_CMB_CR_MODE;
+	else
+		val &= ~TPDM_CMB_CR_MODE;
+
+	if (tpdm_has_mcmb_dataset(drvdata)) {
+		val &= ~TPDM_CMB_CR_XTRIG_LNSEL;
+		/* Set the lane participates in the output pattern */
+		val |= FIELD_PREP(TPDM_CMB_CR_XTRIG_LNSEL,
+			drvdata->cmb->mcmb.trig_lane);
+
+		/* Set the enablement of the lane */
+		val &= ~TPDM_CMB_CR_E_LN;
+		val |= FIELD_PREP(TPDM_CMB_CR_E_LN,
+			drvdata->cmb->mcmb.lane_select);
+	}
+
+	/* Set the enable bit of CMB control register to 1 */
+	val |= TPDM_CMB_CR_ENA;
+	writel_relaxed(val, drvdata->base + TPDM_CMB_CR);
+}
+
+/*
+ * TPDM enable operations
+ * The TPDM or Monitor serves as data collection component for various
+ * dataset types. It covers Basic Counts(BC), Tenure Counts(TC),
+ * Continuous Multi-Bit(CMB), Multi-lane CMB(MCMB) and Discrete Single
+ * Bit(DSB). This function will initialize the configuration according
+ * to the dataset type supported by the TPDM.
+ */
+static void __tpdm_enable(struct tpdm_drvdata *drvdata)
+{
+	CS_UNLOCK(drvdata->base);
+
+	tpdm_enable_dsb(drvdata);
+	tpdm_enable_cmb(drvdata);
+
+	CS_LOCK(drvdata->base);
+}
+
+static int tpdm_enable(struct coresight_device *csdev, struct perf_event *event,
+		       enum cs_mode mode,
+		       __maybe_unused struct coresight_path *path)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
+
+	spin_lock(&drvdata->spinlock);
+	if (drvdata->enable) {
+		spin_unlock(&drvdata->spinlock);
+		return -EBUSY;
+	}
+
+	if (!coresight_take_mode(csdev, mode)) {
+		spin_unlock(&drvdata->spinlock);
+		return -EBUSY;
+	}
+
+	__tpdm_enable(drvdata);
+	drvdata->enable = true;
+	spin_unlock(&drvdata->spinlock);
+
+	dev_dbg(drvdata->dev, "TPDM tracing enabled\n");
+	return 0;
+}
+
+static void tpdm_disable_dsb(struct tpdm_drvdata *drvdata)
+{
+	u32 val;
+
+	if (!tpdm_has_dsb_dataset(drvdata))
+		return;
+
+	/* Set the enable bit of DSB control register to 0 */
+	val = readl_relaxed(drvdata->base + TPDM_DSB_CR);
+	val &= ~TPDM_DSB_CR_ENA;
+	writel_relaxed(val, drvdata->base + TPDM_DSB_CR);
+}
+
+static void tpdm_disable_cmb(struct tpdm_drvdata *drvdata)
+{
+	u32 val;
+
+	if (!drvdata->cmb)
+		return;
+
+	val = readl_relaxed(drvdata->base + TPDM_CMB_CR);
+	/* Set the enable bit of CMB control register to 0 */
+	val &= ~TPDM_CMB_CR_ENA;
+	writel_relaxed(val, drvdata->base + TPDM_CMB_CR);
+}
+
+/* TPDM disable operations */
 static void __tpdm_disable(struct tpdm_drvdata *drvdata)
 {
-	TPDM_UNLOCK(drvdata);
+	CS_UNLOCK(drvdata->base);
 
-	if (test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		__tpdm_disable_bc(drvdata);
+	tpdm_disable_dsb(drvdata);
+	tpdm_disable_cmb(drvdata);
 
-	if (test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		__tpdm_disable_tc(drvdata);
-
-	if (test_bit(TPDM_DS_DSB, drvdata->enable_ds))
-		__tpdm_disable_dsb(drvdata);
-
-	if (test_bit(TPDM_DS_CMB, drvdata->enable_ds))
-		__tpdm_disable_cmb(drvdata);
-
-	if (drvdata->clk_enable)
-		tpdm_writel(drvdata, 0x0, TPDM_CLK_CTRL);
-
-	TPDM_LOCK(drvdata);
+	CS_LOCK(drvdata->base);
 }
 
-static void tpdm_disable(struct coresight_device *csdev)
+static void tpdm_disable(struct coresight_device *csdev,
+			 struct perf_event *event)
 {
 	struct tpdm_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
 
-	mutex_lock(&drvdata->lock);
+	spin_lock(&drvdata->spinlock);
+	if (!drvdata->enable) {
+		spin_unlock(&drvdata->spinlock);
+		return;
+	}
+
 	__tpdm_disable(drvdata);
+	coresight_set_mode(csdev, CS_MODE_DISABLED);
 	drvdata->enable = false;
-	mutex_unlock(&drvdata->lock);
+	spin_unlock(&drvdata->spinlock);
 
-	clk_disable_unprepare(drvdata->clk);
-
-	dev_info(drvdata->dev, "TPDM tracing disabled\n");
-}
-
-static int tpdm_trace_id(struct coresight_device *csdev)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
-
-	return drvdata->traceid;
+	dev_dbg(drvdata->dev, "TPDM tracing disabled\n");
 }
 
 static const struct coresight_ops_source tpdm_source_ops = {
-	.trace_id	= tpdm_trace_id,
 	.enable		= tpdm_enable,
 	.disable	= tpdm_disable,
 };
@@ -693,3095 +568,872 @@ static const struct coresight_ops tpdm_cs_ops = {
 	.source_ops	= &tpdm_source_ops,
 };
 
-static ssize_t tpdm_show_available_datasets(struct device *dev,
-					    struct device_attribute *attr,
-					    char *buf)
+static int tpdm_datasets_setup(struct tpdm_drvdata *drvdata)
 {
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
+	u32 pidr;
 
-	if (test_bit(TPDM_DS_IMPLDEF, drvdata->datasets))
-		size += scnprintf(buf + size, PAGE_SIZE - size, "%-8s",
-				  "IMPLDEF");
+	/*  Get the datasets present on the TPDM. */
+	pidr = readl_relaxed(drvdata->base + CORESIGHT_PERIPHIDR0);
+	drvdata->datasets |= pidr & GENMASK(TPDM_DATASETS - 1, 0);
 
-	if (test_bit(TPDM_DS_DSB, drvdata->datasets))
-		size += scnprintf(buf + size, PAGE_SIZE - size, "%-8s", "DSB");
-
-	if (test_bit(TPDM_DS_CMB, drvdata->datasets))
-		size += scnprintf(buf + size, PAGE_SIZE - size, "%-8s", "CMB");
-
-	if (test_bit(TPDM_DS_TC, drvdata->datasets))
-		size += scnprintf(buf + size, PAGE_SIZE - size, "%-8s", "TC");
-
-	if (test_bit(TPDM_DS_BC, drvdata->datasets))
-		size += scnprintf(buf + size, PAGE_SIZE - size, "%-8s", "BC");
-
-	if (test_bit(TPDM_DS_GPR, drvdata->datasets))
-		size += scnprintf(buf + size, PAGE_SIZE - size, "%-8s", "GPR");
-
-	size += scnprintf(buf + size, PAGE_SIZE - size, "\n");
-	return size;
-}
-static DEVICE_ATTR(available_datasets, S_IRUGO, tpdm_show_available_datasets,
-		   NULL);
-
-static ssize_t tpdm_show_enable_datasets(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size;
-
-	size = scnprintf(buf, PAGE_SIZE, "%*pb\n", TPDM_DATASETS,
-			 drvdata->enable_ds);
-
-	if (PAGE_SIZE - size < 2)
-		size = -EINVAL;
-	else
-		size += scnprintf(buf + size, 2, "\n");
-	return size;
-}
-
-static ssize_t tpdm_store_enable_datasets(struct device *dev,
-					  struct device_attribute *attr,
-					  const char *buf,
-					  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-	int i;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-
-	mutex_lock(&drvdata->lock);
-	if (drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
+	if (tpdm_has_dsb_dataset(drvdata) && (!drvdata->dsb)) {
+		drvdata->dsb = devm_kzalloc(drvdata->dev,
+						sizeof(*drvdata->dsb), GFP_KERNEL);
+		if (!drvdata->dsb)
+			return -ENOMEM;
+	}
+	if ((tpdm_has_cmb_dataset(drvdata) || tpdm_has_mcmb_dataset(drvdata))
+			&& (!drvdata->cmb)) {
+		drvdata->cmb = devm_kzalloc(drvdata->dev,
+						sizeof(*drvdata->cmb), GFP_KERNEL);
+		if (!drvdata->cmb)
+			return -ENOMEM;
 	}
 
-	for (i = 0; i < TPDM_DATASETS; i++) {
-		if (test_bit(i, drvdata->datasets) && (val & BIT(i)))
-			__set_bit(i, drvdata->enable_ds);
-		else
-			__clear_bit(i, drvdata->enable_ds);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(enable_datasets, S_IRUGO | S_IWUSR,
-		   tpdm_show_enable_datasets, tpdm_store_enable_datasets);
-
-static ssize_t tpdm_show_gp_regs(struct device *dev,
-				 struct device_attribute *attr,
-				 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_GPR, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_GPR_REGS_MAX; i++) {
-		if (!test_bit(i, drvdata->gpr->gpr_dirty))
-			continue;
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->gpr->gp_regs[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_gp_regs(struct device *dev,
-				  struct device_attribute *attr,
-				  const char *buf,
-				  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_GPR, drvdata->datasets) ||
-	    index >= TPDM_GPR_REGS_MAX)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->gpr->gp_regs[index] = val;
-	__set_bit(index, drvdata->gpr->gpr_dirty);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(gp_regs, S_IRUGO | S_IWUSR, tpdm_show_gp_regs,
-		   tpdm_store_gp_regs);
-
-static ssize_t tpdm_show_bc_capture_mode(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%s\n",
-			 drvdata->bc->capture_mode == TPDM_MODE_ATB ?
-			 "ATB" : "APB");
-}
-
-static ssize_t tpdm_store_bc_capture_mode(struct device *dev,
-					  struct device_attribute *attr,
-					  const char *buf,
-					  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	char str[20] = "";
-	uint32_t val;
-
-	if (size >= 20)
-		return -EINVAL;
-	if (sscanf(buf, "%s", str) != 1)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (!strcmp(str, "ATB")) {
-		drvdata->bc->capture_mode = TPDM_MODE_ATB;
-	} else if (!strcmp(str, "APB") &&
-		   drvdata->bc->retrieval_mode == TPDM_MODE_APB) {
-
-		TPDM_UNLOCK(drvdata);
-		val = tpdm_readl(drvdata, TPDM_BC_CR);
-		val = val | BIT(3);
-		tpdm_writel(drvdata, val, TPDM_BC_CR);
-		TPDM_LOCK(drvdata);
-
-		drvdata->bc->capture_mode = TPDM_MODE_APB;
-	} else {
-		mutex_unlock(&drvdata->lock);
-		return -EINVAL;
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_capture_mode, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_capture_mode, tpdm_store_bc_capture_mode);
-
-static ssize_t tpdm_show_bc_retrieval_mode(struct device *dev,
-					   struct device_attribute *attr,
-					   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%s\n",
-			 drvdata->bc->retrieval_mode == TPDM_MODE_ATB ?
-			 "ATB" : "APB");
-}
-
-static ssize_t tpdm_store_bc_retrieval_mode(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf,
-					    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	char str[20] = "";
-
-	if (size >= 20)
-		return -EINVAL;
-	if (sscanf(buf, "%s", str) != 1)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (!strcmp(str, "ATB")) {
-		drvdata->bc->retrieval_mode = TPDM_MODE_ATB;
-	} else if (!strcmp(str, "APB")) {
-		drvdata->bc->retrieval_mode = TPDM_MODE_APB;
-	} else {
-		mutex_unlock(&drvdata->lock);
-		return -EINVAL;
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_retrieval_mode, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_retrieval_mode, tpdm_store_bc_retrieval_mode);
-
-static ssize_t tpdm_store_bc_reset_counters(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf,
-					    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		val = tpdm_readl(drvdata, TPDM_BC_CR);
-		val = val | BIT(1);
-		tpdm_writel(drvdata, val, TPDM_BC_CR);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_reset_counters, S_IRUGO | S_IWUSR, NULL,
-		   tpdm_store_bc_reset_counters);
-
-static ssize_t tpdm_show_bc_sat_mode(struct device *dev,
-				     struct device_attribute *attr,
-				     char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->bc->sat_mode);
-}
-
-static ssize_t tpdm_store_bc_sat_mode(struct device *dev,
-				      struct device_attribute *attr,
-				      const char *buf,
-				      size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->sat_mode = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_sat_mode, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_sat_mode, tpdm_store_bc_sat_mode);
-
-static ssize_t tpdm_show_bc_enable_counters(struct device *dev,
-					    struct device_attribute *attr,
-					    char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->bc->enable_counters);
-}
-
-static ssize_t tpdm_store_bc_enable_counters(struct device *dev,
-					     struct device_attribute *attr,
-					     const char *buf,
-					     size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->enable_counters = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_enable_counters, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_enable_counters, tpdm_store_bc_enable_counters);
-
-static ssize_t tpdm_show_bc_clear_counters(struct device *dev,
-					   struct device_attribute *attr,
-					   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->bc->clear_counters);
-}
-
-static ssize_t tpdm_store_bc_clear_counters(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf,
-					    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->clear_counters = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_clear_counters, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_clear_counters, tpdm_store_bc_clear_counters);
-
-static ssize_t tpdm_show_bc_enable_irq(struct device *dev,
-				       struct device_attribute *attr,
-				       char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->bc->enable_irq);
-}
-
-static ssize_t tpdm_store_bc_enable_irq(struct device *dev,
-					struct device_attribute *attr,
-					const char *buf,
-					size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->enable_irq = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_enable_irq, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_enable_irq, tpdm_store_bc_enable_irq);
-
-static ssize_t tpdm_show_bc_clear_irq(struct device *dev,
-				      struct device_attribute *attr,
-				      char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->bc->clear_irq);
-}
-
-static ssize_t tpdm_store_bc_clear_irq(struct device *dev,
-				       struct device_attribute *attr,
-				       const char *buf,
-				       size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->clear_irq = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_clear_irq, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_clear_irq, tpdm_store_bc_clear_irq);
-
-static ssize_t tpdm_show_bc_trig_val_lo(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_BC_MAX_COUNTERS; i++)
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->bc->trig_val_lo[i]);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_bc_trig_val_lo(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf,
-					 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets) ||
-	    index >= drvdata->bc_counters_avail ||
-	    drvdata->bc_trig_type == TPDM_SUPPORT_TYPE_NO ||
-	    (drvdata->bc_trig_type == TPDM_SUPPORT_TYPE_PARTIAL && index > 0))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->trig_val_lo[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_trig_val_lo, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_trig_val_lo, tpdm_store_bc_trig_val_lo);
-
-static ssize_t tpdm_show_bc_trig_val_hi(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_BC_MAX_COUNTERS; i++)
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->bc->trig_val_hi[i]);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_bc_trig_val_hi(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf,
-					 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets) ||
-	    index >= drvdata->bc_counters_avail ||
-	    drvdata->bc_trig_type == TPDM_SUPPORT_TYPE_NO ||
-	    (drvdata->bc_trig_type == TPDM_SUPPORT_TYPE_PARTIAL && index > 0))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->trig_val_hi[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_trig_val_hi, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_trig_val_hi, tpdm_store_bc_trig_val_hi);
-
-static ssize_t tpdm_show_bc_enable_ganging(struct device *dev,
-					   struct device_attribute *attr,
-					   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->bc->enable_ganging);
-}
-
-static ssize_t tpdm_store_bc_enable_ganging(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf,
-					    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->enable_ganging = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_enable_ganging, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_enable_ganging, tpdm_store_bc_enable_ganging);
-
-static ssize_t tpdm_show_bc_overflow_val(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_BC_MAX_OVERFLOW; i++)
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->bc->overflow_val[i]);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_bc_overflow_val(struct device *dev,
-					  struct device_attribute *attr,
-					  const char *buf,
-					  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets) ||
-	    index >= TPDM_BC_MAX_OVERFLOW)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->overflow_val[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_overflow_val, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_overflow_val, tpdm_store_bc_overflow_val);
-
-static ssize_t tpdm_show_bc_ovsr(struct device *dev,
-				 struct device_attribute *attr,
-				 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_BC_OVSR);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_bc_ovsr(struct device *dev,
-				  struct device_attribute *attr,
-				  const char *buf,
-				  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		tpdm_writel(drvdata, val, TPDM_BC_OVSR);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_ovsr, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_ovsr, tpdm_store_bc_ovsr);
-
-static ssize_t tpdm_show_bc_counter_sel(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_BC_SELR);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_bc_counter_sel(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf,
-					 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable || val >= drvdata->bc_counters_avail) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	tpdm_writel(drvdata, val, TPDM_BC_SELR);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_counter_sel, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_counter_sel, tpdm_store_bc_counter_sel);
-
-static ssize_t tpdm_show_bc_count_val_lo(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_BC_CNTR_LO);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_bc_count_val_lo(struct device *dev,
-					  struct device_attribute *attr,
-					  const char *buf,
-					  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val, select;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		select = tpdm_readl(drvdata, TPDM_BC_SELR);
-
-		/* Check if selected counter is disabled */
-		if (BVAL(tpdm_readl(drvdata, TPDM_BC_CNTENSET), select)) {
-			mutex_unlock(&drvdata->lock);
-			return -EPERM;
-		}
-
-		tpdm_writel(drvdata, val, TPDM_BC_CNTR_LO);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_count_val_lo, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_count_val_lo, tpdm_store_bc_count_val_lo);
-
-static ssize_t tpdm_show_bc_count_val_hi(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_BC_CNTR_HI);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_bc_count_val_hi(struct device *dev,
-					  struct device_attribute *attr,
-					  const char *buf,
-					  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val, select;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		select = tpdm_readl(drvdata, TPDM_BC_SELR);
-
-		/* Check if selected counter is disabled */
-		if (BVAL(tpdm_readl(drvdata, TPDM_BC_CNTENSET), select)) {
-			mutex_unlock(&drvdata->lock);
-			return -EPERM;
-		}
-
-		tpdm_writel(drvdata, val, TPDM_BC_CNTR_HI);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_count_val_hi, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_count_val_hi, tpdm_store_bc_count_val_hi);
-
-static ssize_t tpdm_show_bc_shadow_val_lo(struct device *dev,
-					  struct device_attribute *attr,
-					  char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	for (i = 0; i < drvdata->bc_counters_avail; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  tpdm_readl(drvdata, TPDM_BC_SHADOW_LO(i)));
-	}
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_shadow_val_lo, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_shadow_val_lo, NULL);
-
-static ssize_t tpdm_show_bc_shadow_val_hi(struct device *dev,
-					  struct device_attribute *attr,
-					  char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	for (i = 0; i < drvdata->bc_counters_avail; i++)
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  tpdm_readl(drvdata, TPDM_BC_SHADOW_HI(i)));
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_shadow_val_hi, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_shadow_val_hi, NULL);
-
-static ssize_t tpdm_show_bc_sw_inc(struct device *dev,
-				   struct device_attribute *attr,
-				   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_BC_SWINC);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_bc_sw_inc(struct device *dev,
-				    struct device_attribute *attr,
-				    const char *buf,
-				    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_BC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		tpdm_writel(drvdata, val, TPDM_BC_SWINC);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_sw_inc, S_IRUGO | S_IWUSR,
-		   tpdm_show_bc_sw_inc, tpdm_store_bc_sw_inc);
-
-static ssize_t tpdm_store_bc_msr(struct device *dev,
-				 struct device_attribute *attr,
-				 const char *buf,
-				 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned num, val;
-	int nval;
-
-	if (!drvdata->msr_support)
-		return -EINVAL;
-
-	if (!test_bit(TPDM_DS_BC, drvdata->datasets))
-		return -EPERM;
-
-	nval = sscanf(buf, "%u %x", &num, &val);
-	if (nval != 2)
-		return -EINVAL;
-
-	if (num >= TPDM_BC_MAX_MSR)
-		return -EINVAL;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->bc->msr[num] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(bc_msr, S_IWUSR, NULL, tpdm_store_bc_msr);
-
-static ssize_t tpdm_show_tc_capture_mode(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%s\n",
-			 drvdata->tc->capture_mode == TPDM_MODE_ATB ?
-			 "ATB" : "APB");
-}
-
-static ssize_t tpdm_store_tc_capture_mode(struct device *dev,
-					  struct device_attribute *attr,
-					  const char *buf,
-					  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	char str[20] = "";
-	uint32_t val;
-
-	if (size >= 20)
-		return -EINVAL;
-	if (sscanf(buf, "%s", str) != 1)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (!strcmp(str, "ATB")) {
-		drvdata->tc->capture_mode = TPDM_MODE_ATB;
-	} else if (!strcmp(str, "APB") &&
-		   drvdata->tc->retrieval_mode == TPDM_MODE_APB) {
-
-		TPDM_UNLOCK(drvdata);
-		val = tpdm_readl(drvdata, TPDM_TC_CR);
-		val = val | BIT(3);
-		tpdm_writel(drvdata, val, TPDM_TC_CR);
-		TPDM_LOCK(drvdata);
-
-		drvdata->tc->capture_mode = TPDM_MODE_APB;
-	} else {
-		mutex_unlock(&drvdata->lock);
-		return -EINVAL;
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_capture_mode, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_capture_mode, tpdm_store_tc_capture_mode);
-
-static ssize_t tpdm_show_tc_retrieval_mode(struct device *dev,
-					   struct device_attribute *attr,
-					   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%s\n",
-			 drvdata->tc->retrieval_mode == TPDM_MODE_ATB ?
-			 "ATB" : "APB");
-}
-
-static ssize_t tpdm_store_tc_retrieval_mode(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf,
-					    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	char str[20] = "";
-
-	if (size >= 20)
-		return -EINVAL;
-	if (sscanf(buf, "%s", str) != 1)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (!strcmp(str, "ATB")) {
-		drvdata->tc->retrieval_mode = TPDM_MODE_ATB;
-	} else if (!strcmp(str, "APB")) {
-		drvdata->tc->retrieval_mode = TPDM_MODE_APB;
-	} else {
-		mutex_unlock(&drvdata->lock);
-		return -EINVAL;
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_retrieval_mode, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_retrieval_mode, tpdm_store_tc_retrieval_mode);
-
-static ssize_t tpdm_store_tc_reset_counters(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf,
-					    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		val = tpdm_readl(drvdata, TPDM_TC_CR);
-		val = val | BIT(1);
-		tpdm_writel(drvdata, val, TPDM_TC_CR);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_reset_counters, S_IRUGO | S_IWUSR, NULL,
-		   tpdm_store_tc_reset_counters);
-
-static ssize_t tpdm_show_tc_sat_mode(struct device *dev,
-				     struct device_attribute *attr,
-				     char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			 (unsigned)drvdata->tc->sat_mode);
-}
-
-static ssize_t tpdm_store_tc_sat_mode(struct device *dev,
-				      struct device_attribute *attr,
-				      const char *buf,
-				      size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (val)
-		drvdata->tc->sat_mode = true;
-	else
-		drvdata->tc->sat_mode = false;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_sat_mode, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_sat_mode, tpdm_store_tc_sat_mode);
-
-static ssize_t tpdm_show_tc_enable_counters(struct device *dev,
-					    struct device_attribute *attr,
-					    char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->tc->enable_counters);
-}
-
-static ssize_t tpdm_store_tc_enable_counters(struct device *dev,
-					     struct device_attribute *attr,
-					     const char *buf,
-					     size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-	if (val >> drvdata->tc_counters_avail)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->tc->enable_counters = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_enable_counters, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_enable_counters, tpdm_store_tc_enable_counters);
-
-static ssize_t tpdm_show_tc_clear_counters(struct device *dev,
-					   struct device_attribute *attr,
-					   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->tc->clear_counters);
-}
-
-static ssize_t tpdm_store_tc_clear_counters(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf,
-					    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-	if (val >> drvdata->tc_counters_avail)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->tc->clear_counters = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_clear_counters, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_clear_counters, tpdm_store_tc_clear_counters);
-
-static ssize_t tpdm_show_tc_enable_irq(struct device *dev,
-				       struct device_attribute *attr,
-				       char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->tc->enable_irq);
-}
-
-static ssize_t tpdm_store_tc_enable_irq(struct device *dev,
-					struct device_attribute *attr,
-					const char *buf,
-					size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->tc->enable_irq = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_enable_irq, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_enable_irq, tpdm_store_tc_enable_irq);
-
-static ssize_t tpdm_show_tc_clear_irq(struct device *dev,
-				      struct device_attribute *attr,
-				      char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->tc->clear_irq);
-}
-
-static ssize_t tpdm_store_tc_clear_irq(struct device *dev,
-				       struct device_attribute *attr,
-				       const char *buf,
-				       size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->tc->clear_irq = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_clear_irq, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_clear_irq, tpdm_store_tc_clear_irq);
-
-static ssize_t tpdm_show_tc_trig_sel(struct device *dev,
-				     struct device_attribute *attr,
-				     char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_TC_MAX_TRIG; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->tc->trig_sel[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_tc_trig_sel(struct device *dev,
-				      struct device_attribute *attr,
-				      const char *buf,
-				      size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets) ||
-	    index >= TPDM_TC_MAX_TRIG ||
-	    drvdata->tc_trig_type == TPDM_SUPPORT_TYPE_NO ||
-	    (drvdata->tc_trig_type == TPDM_SUPPORT_TYPE_PARTIAL && index > 0))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->tc->trig_sel[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_trig_sel, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_trig_sel, tpdm_store_tc_trig_sel);
-
-static ssize_t tpdm_show_tc_trig_val_lo(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_TC_MAX_TRIG; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->tc->trig_val_lo[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_tc_trig_val_lo(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf,
-					 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets) ||
-	    index >= TPDM_TC_MAX_TRIG ||
-	    drvdata->tc_trig_type == TPDM_SUPPORT_TYPE_NO ||
-	    (drvdata->tc_trig_type == TPDM_SUPPORT_TYPE_PARTIAL && index > 0))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->tc->trig_val_lo[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_trig_val_lo, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_trig_val_lo, tpdm_store_tc_trig_val_lo);
-
-static ssize_t tpdm_show_tc_trig_val_hi(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_TC_MAX_TRIG; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->tc->trig_val_hi[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_tc_trig_val_hi(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf,
-					 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets) ||
-	    index >= TPDM_TC_MAX_TRIG ||
-	    drvdata->tc_trig_type == TPDM_SUPPORT_TYPE_NO ||
-	    (drvdata->tc_trig_type == TPDM_SUPPORT_TYPE_PARTIAL && index > 0))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->tc->trig_val_hi[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_trig_val_hi, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_trig_val_hi, tpdm_store_tc_trig_val_hi);
-
-static ssize_t tpdm_show_tc_ovsr_gp(struct device *dev,
-				    struct device_attribute *attr,
-				    char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_TC_OVSR_GP);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_tc_ovsr_gp(struct device *dev,
-				     struct device_attribute *attr,
-				     const char *buf,
-				     size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		tpdm_writel(drvdata, val, TPDM_TC_OVSR_GP);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_ovsr_gp, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_ovsr_gp, tpdm_store_tc_ovsr_gp);
-
-static ssize_t tpdm_show_tc_ovsr_impl(struct device *dev,
-				      struct device_attribute *attr,
-				      char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_TC_OVSR_IMPL);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_tc_ovsr_impl(struct device *dev,
-				       struct device_attribute *attr,
-				       const char *buf,
-				       size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		tpdm_writel(drvdata, val, TPDM_TC_OVSR_IMPL);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_ovsr_impl, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_ovsr_impl, tpdm_store_tc_ovsr_impl);
-
-static ssize_t tpdm_show_tc_counter_sel(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_TC_SELR);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_tc_counter_sel(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf,
-					 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	tpdm_writel(drvdata, val, TPDM_TC_SELR);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_counter_sel, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_counter_sel, tpdm_store_tc_counter_sel);
-
-static ssize_t tpdm_show_tc_count_val_lo(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_TC_CNTR_LO);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_tc_count_val_lo(struct device *dev,
-					  struct device_attribute *attr,
-					  const char *buf,
-					  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val, select;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		select = tpdm_readl(drvdata, TPDM_TC_SELR);
-		select = (select >> 11) & 0x3;
-
-		/* Check if selected counter is disabled */
-		if (BVAL(tpdm_readl(drvdata, TPDM_TC_CNTENSET), select)) {
-			mutex_unlock(&drvdata->lock);
-			return -EPERM;
-		}
-
-		tpdm_writel(drvdata, val, TPDM_TC_CNTR_LO);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_count_val_lo, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_count_val_lo, tpdm_store_tc_count_val_lo);
-
-static ssize_t tpdm_show_tc_count_val_hi(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_TC_CNTR_HI);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_tc_count_val_hi(struct device *dev,
-					  struct device_attribute *attr,
-					  const char *buf,
-					  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val, select;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		select = tpdm_readl(drvdata, TPDM_TC_SELR);
-		select = (select >> 11) & 0x3;
-
-		/* Check if selected counter is disabled */
-		if (BVAL(tpdm_readl(drvdata, TPDM_TC_CNTENSET), select)) {
-			mutex_unlock(&drvdata->lock);
-			return -EPERM;
-		}
-
-		tpdm_writel(drvdata, val, TPDM_TC_CNTR_HI);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_count_val_hi, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_count_val_hi, tpdm_store_tc_count_val_hi);
-
-static ssize_t tpdm_show_tc_shadow_val_lo(struct device *dev,
-					  struct device_attribute *attr,
-					  char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	for (i = 0; i < TPDM_TC_MAX_COUNTERS; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  tpdm_readl(drvdata, TPDM_TC_SHADOW_LO(i)));
-	}
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_shadow_val_lo, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_shadow_val_lo, NULL);
-
-static ssize_t tpdm_show_tc_shadow_val_hi(struct device *dev,
-					  struct device_attribute *attr,
-					  char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	for (i = 0; i < TPDM_TC_MAX_COUNTERS; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  tpdm_readl(drvdata, TPDM_TC_SHADOW_HI(i)));
-	}
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_shadow_val_hi, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_shadow_val_hi, NULL);
-
-static ssize_t tpdm_show_tc_sw_inc(struct device *dev,
-				   struct device_attribute *attr,
-				   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	TPDM_UNLOCK(drvdata);
-	val = tpdm_readl(drvdata, TPDM_TC_SWINC);
-	TPDM_LOCK(drvdata);
-	mutex_unlock(&drvdata->lock);
-	return scnprintf(buf, PAGE_SIZE, "%lx\n", val);
-}
-
-static ssize_t tpdm_store_tc_sw_inc(struct device *dev,
-				    struct device_attribute *attr,
-				    const char *buf,
-				    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_TC, drvdata->enable_ds))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!drvdata->enable) {
-		mutex_unlock(&drvdata->lock);
-		return -EPERM;
-	}
-
-	if (val) {
-		TPDM_UNLOCK(drvdata);
-		tpdm_writel(drvdata, val, TPDM_TC_SWINC);
-		TPDM_LOCK(drvdata);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_sw_inc, S_IRUGO | S_IWUSR,
-		   tpdm_show_tc_sw_inc, tpdm_store_tc_sw_inc);
-
-static ssize_t tpdm_store_tc_msr(struct device *dev,
-				 struct device_attribute *attr,
-				 const char *buf,
-				 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned num, val;
-	int nval;
-
-	if (!drvdata->msr_support)
-		return -EINVAL;
-
-	if (!test_bit(TPDM_DS_TC, drvdata->datasets))
-		return -EPERM;
-
-	nval = sscanf(buf, "%u %x", &num, &val);
-	if (nval != 2)
-		return -EINVAL;
-
-	if (num >= TPDM_TC_MAX_MSR)
-		return -EINVAL;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->tc->msr[num] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(tc_msr, S_IWUSR, NULL, tpdm_store_tc_msr);
-
-static ssize_t tpdm_show_dsb_mode(struct device *dev,
-				  struct device_attribute *attr,
-				  char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
+	tpdm_reset_datasets(drvdata);
 
-	return scnprintf(buf, PAGE_SIZE, "%lx\n",
-			 (unsigned long)drvdata->dsb->mode);
+	return 0;
 }
 
-static ssize_t tpdm_store_dsb_mode(struct device *dev,
+static ssize_t reset_dataset_store(struct device *dev,
 				   struct device_attribute *attr,
 				   const char *buf,
 				   size_t size)
 {
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	int ret = 0;
 	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->dsb->mode = val & TPDM_MODE_ALL;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_mode, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_mode, tpdm_store_dsb_mode);
-
-static ssize_t tpdm_show_dsb_edge_ctrl(struct device *dev,
-				       struct device_attribute *attr,
-				       char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i;
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_DSB_MAX_EDCR; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index:0x%x Val:0x%x\n", i,
-				  drvdata->dsb->edge_ctrl[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_dsb_edge_ctrl(struct device *dev,
-					struct device_attribute *attr,
-					const char *buf,
-					size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long start, end, edge_ctrl;
-	uint32_t val;
-	int i, bit, reg;
-
-	if (sscanf(buf, "%lx %lx %lx", &start, &end, &edge_ctrl) != 3)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets) ||
-	    (start >= TPDM_DSB_MAX_LINES) || (end >= TPDM_DSB_MAX_LINES) ||
-	    edge_ctrl > 0x2)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = start; i <= end; i++) {
-		reg = i / (NUM_OF_BITS / 2);
-		bit = i % (NUM_OF_BITS / 2);
-		bit = bit * 2;
-
-		val = drvdata->dsb->edge_ctrl[reg];
-		val = val | (edge_ctrl << bit);
-		drvdata->dsb->edge_ctrl[reg] = val;
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_edge_ctrl, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_edge_ctrl, tpdm_store_dsb_edge_ctrl);
-
-static ssize_t tpdm_show_dsb_edge_ctrl_mask(struct device *dev,
-					    struct device_attribute *attr,
-					    char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i;
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_DSB_MAX_EDCR / 2; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index:0x%x Val:0x%x\n", i,
-				  drvdata->dsb->edge_ctrl_mask[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_dsb_edge_ctrl_mask(struct device *dev,
-					     struct device_attribute *attr,
-					     const char *buf,
-					     size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long start, end, val;
-	uint32_t set;
-	int i, bit, reg;
-
-	if (sscanf(buf, "%lx %lx %lx", &start, &end, &val) != 3)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets) ||
-	    (start >= TPDM_DSB_MAX_LINES) || (end >= TPDM_DSB_MAX_LINES))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = start; i <= end; i++) {
-		reg = i / NUM_OF_BITS;
-		bit = (i % NUM_OF_BITS);
-
-		set = drvdata->dsb->edge_ctrl_mask[reg];
-		if (val)
-			set = set | BIT(bit);
-		else
-			set = set & ~BIT(bit);
-		drvdata->dsb->edge_ctrl_mask[reg] = set;
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_edge_ctrl_mask, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_edge_ctrl_mask, tpdm_store_dsb_edge_ctrl_mask);
-
-static ssize_t tpdm_show_dsb_patt_val(struct device *dev,
-				      struct device_attribute *attr,
-				      char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_DSB_MAX_PATT; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->dsb->patt_val[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_dsb_patt_val(struct device *dev,
-				       struct device_attribute *attr,
-				       const char *buf,
-				       size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets) ||
-	    index >= TPDM_DSB_MAX_PATT)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->dsb->patt_val[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_patt_val, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_patt_val, tpdm_store_dsb_patt_val);
-
-static ssize_t tpdm_show_dsb_patt_mask(struct device *dev,
-				       struct device_attribute *attr,
-				       char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_DSB_MAX_PATT; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->dsb->patt_mask[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_dsb_patt_mask(struct device *dev,
-					struct device_attribute *attr,
-					const char *buf,
-					size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets) ||
-	    index >= TPDM_DSB_MAX_PATT)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->dsb->patt_mask[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_patt_mask, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_patt_mask, tpdm_store_dsb_patt_mask);
-
-static ssize_t tpdm_show_dsb_patt_ts(struct device *dev,
-				     struct device_attribute *attr,
-				     char *buf)
-{
 	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
 
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			 (unsigned)drvdata->dsb->patt_ts);
-}
-
-static ssize_t tpdm_store_dsb_patt_ts(struct device *dev,
-				      struct device_attribute *attr,
-				      const char *buf,
-				      size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (val)
-		drvdata->dsb->patt_ts = true;
-	else
-		drvdata->dsb->patt_ts = false;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_patt_ts, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_patt_ts, tpdm_store_dsb_patt_ts);
-
-static ssize_t tpdm_show_dsb_patt_type(struct device *dev,
-				       struct device_attribute *attr, char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			 (unsigned)drvdata->dsb->patt_type);
-}
-
-static ssize_t tpdm_store_dsb_patt_type(struct device *dev,
-					struct device_attribute *attr,
-					const char *buf, size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (val)
-		drvdata->dsb->patt_type = true;
-	else
-		drvdata->dsb->patt_type = false;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_patt_type, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_patt_type, tpdm_store_dsb_patt_type);
-
-static ssize_t tpdm_show_dsb_trig_patt_val(struct device *dev,
-					   struct device_attribute *attr,
-					   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_DSB_MAX_PATT; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->dsb->trig_patt_val[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_dsb_trig_patt_val(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf,
-					    size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets) ||
-	    index >= TPDM_DSB_MAX_PATT)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->dsb->trig_patt_val[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_trig_patt_val, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_trig_patt_val, tpdm_store_dsb_trig_patt_val);
-
-static ssize_t tpdm_show_dsb_trig_patt_mask(struct device *dev,
-					    struct device_attribute *attr,
-					    char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i = 0;
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_DSB_MAX_PATT; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index: 0x%x Value: 0x%x\n", i,
-				  drvdata->dsb->trig_patt_mask[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_dsb_trig_patt_mask(struct device *dev,
-					     struct device_attribute *attr,
-					     const char *buf,
-					     size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long index, val;
-
-	if (sscanf(buf, "%lx %lx", &index, &val) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets) ||
-	    index >= TPDM_DSB_MAX_PATT)
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->dsb->trig_patt_mask[index] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_trig_patt_mask, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_trig_patt_mask, tpdm_store_dsb_trig_patt_mask);
-
-static ssize_t tpdm_show_dsb_trig_ts(struct device *dev,
-				     struct device_attribute *attr,
-				     char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			 (unsigned)drvdata->dsb->trig_ts);
-}
-
-static ssize_t tpdm_store_dsb_trig_ts(struct device *dev,
-				      struct device_attribute *attr,
-				      const char *buf,
-				      size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (val)
-		drvdata->dsb->trig_ts = true;
-	else
-		drvdata->dsb->trig_ts = false;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_trig_ts, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_trig_ts, tpdm_store_dsb_trig_ts);
-
-static ssize_t tpdm_show_dsb_select_val(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	ssize_t size = 0;
-	int i;
-
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = 0; i < TPDM_DSB_MAX_SELECT; i++) {
-		size += scnprintf(buf + size, PAGE_SIZE - size,
-				  "Index:0x%x Val:0x%x\n", i,
-				  drvdata->dsb->select_val[i]);
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-
-static ssize_t tpdm_store_dsb_select_val(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf,
-					 size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long start, end;
-	uint32_t val;
-	int i, bit, reg;
-
-	if (sscanf(buf, "%lx %lx", &start, &end) != 2)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets) ||
-	    (start >= TPDM_DSB_MAX_LINES) || (end >= TPDM_DSB_MAX_LINES))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	for (i = start; i <= end; i++) {
-		reg = i / NUM_OF_BITS;
-		bit = (i % NUM_OF_BITS);
-
-		val = drvdata->dsb->select_val[reg];
-		val = val | BIT(bit);
-		drvdata->dsb->select_val[reg] = val;
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(dsb_select_val, S_IRUGO | S_IWUSR,
-		   tpdm_show_dsb_select_val, tpdm_store_dsb_select_val);
-
-static ssize_t tpdm_store_dsb_msr(struct device *dev,
-				  struct device_attribute *attr,
-				  const char *buf,
-				  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned num, val;
-	int nval;
-
-	if (!drvdata->msr_support)
+	ret = kstrtoul(buf, 0, &val);
+	if (ret || val != 1)
 		return -EINVAL;
 
-	if (!test_bit(TPDM_DS_DSB, drvdata->datasets))
-		return -EPERM;
+	spin_lock(&drvdata->spinlock);
+	tpdm_reset_datasets(drvdata);
+	spin_unlock(&drvdata->spinlock);
 
-	nval = sscanf(buf, "%u %x", &num, &val);
-	if (nval != 2)
-		return -EINVAL;
-
-	if (num >= TPDM_DSB_MAX_MSR)
-		return -EINVAL;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->dsb->msr[num] = val;
-	mutex_unlock(&drvdata->lock);
 	return size;
 }
-static DEVICE_ATTR(dsb_msr, S_IWUSR, NULL, tpdm_store_dsb_msr);
+static DEVICE_ATTR_WO(reset_dataset);
 
-static ssize_t tpdm_show_cmb_available_modes(struct device *dev,
-					     struct device_attribute *attr,
-					     char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, "%s\n", "continuous trace_on_change");
-}
-static DEVICE_ATTR(cmb_available_modes, S_IRUGO, tpdm_show_cmb_available_modes,
-		   NULL);
-
-static ssize_t tpdm_show_cmb_mode(struct device *dev,
-				  struct device_attribute *attr,
-				  char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%s\n",
-			 drvdata->cmb->mode == TPDM_CMB_MODE_CONTINUOUS ?
-			 "continuous" : "trace_on_change");
-}
-
-static ssize_t tpdm_store_cmb_mode(struct device *dev,
-				   struct device_attribute *attr,
-				   const char *buf,
-				   size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	char str[20] = "";
-
-	if (strlen(buf) >= 20)
-		return -EINVAL;
-	if (sscanf(buf, "%s", str) != 1)
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (!strcmp(str, "continuous")) {
-		drvdata->cmb->mode = TPDM_CMB_MODE_CONTINUOUS;
-	} else if (!strcmp(str, "trace_on_change")) {
-		drvdata->cmb->mode = TPDM_CMB_MODE_TRACE_ON_CHANGE;
-	} else {
-		mutex_unlock(&drvdata->lock);
-		return -EINVAL;
-	}
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_mode, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_mode, tpdm_store_cmb_mode);
-
-static ssize_t tpdm_show_cmb_patt_val_lsb(struct device *dev,
+/*
+ * value 1: 64 bits test data
+ * value 2: 32 bits test data
+ */
+static ssize_t integration_test_store(struct device *dev,
 					  struct device_attribute *attr,
-					  char *buf)
+					  const char *buf,
+					  size_t size)
 {
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	int i, ret = 0;
 	unsigned long val;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	val = drvdata->cmb->patt_val[TPDM_CMB_LSB];
-
-	return scnprintf(buf, PAGE_SIZE, "%#lx\n", val);
-}
-
-static ssize_t tpdm_store_cmb_patt_val_lsb(struct device *dev,
-					   struct device_attribute *attr,
-					   const char *buf, size_t size)
-{
 	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
 
-	if (kstrtoul(buf, 16, &val))
+	ret = kstrtoul(buf, 10, &val);
+	if (ret)
+		return ret;
+
+	if (val != 1 && val != 2)
 		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
 
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->patt_val[TPDM_CMB_LSB] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_patt_val_lsb, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_patt_val_lsb,
-		   tpdm_store_cmb_patt_val_lsb);
-
-static ssize_t tpdm_show_cmb_patt_mask_lsb(struct device *dev,
-					   struct device_attribute *attr,
-					   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	val = drvdata->cmb->patt_mask[TPDM_CMB_LSB];
-
-	return scnprintf(buf, PAGE_SIZE, "%#lx\n", val);
-}
-
-static ssize_t tpdm_store_cmb_patt_mask_lsb(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf, size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
+	if (!drvdata->enable)
 		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
 
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->patt_mask[TPDM_CMB_LSB] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_patt_mask_lsb, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_patt_mask_lsb, tpdm_store_cmb_patt_mask_lsb);
-
-static ssize_t tpdm_show_cmb_patt_val_msb(struct device *dev,
-					  struct device_attribute *attr,
-					  char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	val = drvdata->cmb->patt_val[TPDM_CMB_MSB];
-
-	return scnprintf(buf, PAGE_SIZE, "%#lx\n", val);
-}
-
-static ssize_t tpdm_store_cmb_patt_val_msb(struct device *dev,
-					   struct device_attribute *attr,
-					   const char *buf, size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->patt_val[TPDM_CMB_MSB] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_patt_val_msb, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_patt_val_msb,
-		   tpdm_store_cmb_patt_val_msb);
-
-static ssize_t tpdm_show_cmb_patt_mask_msb(struct device *dev,
-					   struct device_attribute *attr,
-					   char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	val = drvdata->cmb->patt_mask[TPDM_CMB_MSB];
-
-	return scnprintf(buf, PAGE_SIZE, "%#lx\n", val);
-}
-
-static ssize_t tpdm_store_cmb_patt_mask_msb(struct device *dev,
-					    struct device_attribute *attr,
-					    const char *buf, size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->patt_mask[TPDM_CMB_MSB] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_patt_mask_msb, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_patt_mask_msb, tpdm_store_cmb_patt_mask_msb);
-
-static ssize_t tpdm_show_cmb_patt_ts(struct device *dev,
-				     struct device_attribute *attr,
-				     char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			 (unsigned)drvdata->cmb->patt_ts);
-}
-
-static ssize_t tpdm_store_cmb_patt_ts(struct device *dev,
-				      struct device_attribute *attr,
-				      const char *buf,
-				      size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (val)
-		drvdata->cmb->patt_ts = true;
+	if (val == 1)
+		val = ATBCNTRL_VAL_64;
 	else
-		drvdata->cmb->patt_ts = false;
-	mutex_unlock(&drvdata->lock);
+		val = ATBCNTRL_VAL_32;
+	CS_UNLOCK(drvdata->base);
+	writel_relaxed(0x1, drvdata->base + TPDM_ITCNTRL);
+
+	for (i = 0; i < INTEGRATION_TEST_CYCLE; i++)
+		writel_relaxed(val, drvdata->base + TPDM_ITATBCNTRL);
+
+	writel_relaxed(0, drvdata->base + TPDM_ITCNTRL);
+	CS_LOCK(drvdata->base);
 	return size;
 }
-static DEVICE_ATTR(cmb_patt_ts, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_patt_ts, tpdm_store_cmb_patt_ts);
-
-static ssize_t tpdm_show_cmb_trig_patt_val_lsb(struct device *dev,
-					       struct device_attribute *attr,
-					       char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	val = drvdata->cmb->trig_patt_val[TPDM_CMB_LSB];
-
-	return scnprintf(buf, PAGE_SIZE, "%#lx\n", val);
-}
-
-static ssize_t tpdm_store_cmb_trig_patt_val_lsb(struct device *dev,
-						struct device_attribute *attr,
-						const char *buf, size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->trig_patt_val[TPDM_CMB_LSB] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_trig_patt_val_lsb, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_trig_patt_val_lsb,
-		   tpdm_store_cmb_trig_patt_val_lsb);
-
-static ssize_t tpdm_show_cmb_trig_patt_mask_lsb(struct device *dev,
-						struct device_attribute *attr,
-						char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	val = drvdata->cmb->trig_patt_mask[TPDM_CMB_LSB];
-
-	return scnprintf(buf, PAGE_SIZE, "%#lx\n", val);
-}
-
-static ssize_t tpdm_store_cmb_trig_patt_mask_lsb(struct device *dev,
-						 struct device_attribute *attr,
-						 const char *buf, size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->trig_patt_mask[TPDM_CMB_LSB] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_trig_patt_mask_lsb, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_trig_patt_mask_lsb,
-		   tpdm_store_cmb_trig_patt_mask_lsb);
-
-static ssize_t tpdm_show_cmb_trig_patt_val_msb(struct device *dev,
-					       struct device_attribute *attr,
-					       char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	val = drvdata->cmb->trig_patt_val[TPDM_CMB_MSB];
-
-	return scnprintf(buf, PAGE_SIZE, "%#lx\n", val);
-}
-
-static ssize_t tpdm_store_cmb_trig_patt_val_msb(struct device *dev,
-						struct device_attribute *attr,
-						const char *buf, size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->trig_patt_val[TPDM_CMB_MSB] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_trig_patt_val_msb, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_trig_patt_val_msb,
-		   tpdm_store_cmb_trig_patt_val_msb);
-
-static ssize_t tpdm_show_cmb_trig_patt_mask_msb(struct device *dev,
-						struct device_attribute *attr,
-						char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	val = drvdata->cmb->trig_patt_mask[TPDM_CMB_MSB];
-
-	return scnprintf(buf, PAGE_SIZE, "%#lx\n", val);
-}
-
-static ssize_t tpdm_store_cmb_trig_patt_mask_msb(struct device *dev,
-						 struct device_attribute *attr,
-						 const char *buf, size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->trig_patt_mask[TPDM_CMB_MSB] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_trig_patt_mask_msb, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_trig_patt_mask_msb,
-		   tpdm_store_cmb_trig_patt_mask_msb);
-
-static ssize_t tpdm_show_cmb_trig_ts(struct device *dev,
-				     struct device_attribute *attr,
-				     char *buf)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	return scnprintf(buf, PAGE_SIZE, "%u\n",
-			 (unsigned)drvdata->cmb->trig_ts);
-}
-
-static ssize_t tpdm_store_cmb_trig_ts(struct device *dev,
-					   struct device_attribute *attr,
-					   const char *buf,
-					   size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned long val;
-
-	if (kstrtoul(buf, 16, &val))
-		return -EINVAL;
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	mutex_lock(&drvdata->lock);
-	if (val)
-		drvdata->cmb->trig_ts = true;
-	else
-		drvdata->cmb->trig_ts = false;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_trig_ts, S_IRUGO | S_IWUSR,
-		   tpdm_show_cmb_trig_ts, tpdm_store_cmb_trig_ts);
-
-static ssize_t tpdm_store_cmb_msr(struct device *dev,
-				  struct device_attribute *attr,
-				  const char *buf,
-				  size_t size)
-{
-	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
-	unsigned num, val;
-	int nval;
-
-	if (!drvdata->msr_support)
-		return -EINVAL;
-
-	if (!test_bit(TPDM_DS_CMB, drvdata->datasets))
-		return -EPERM;
-
-	nval = sscanf(buf, "%u %x", &num, &val);
-	if (nval != 2)
-		return -EINVAL;
-
-	if (num >= TPDM_CMB_MAX_MSR)
-		return -EINVAL;
-
-	mutex_lock(&drvdata->lock);
-	drvdata->cmb->msr[num] = val;
-	mutex_unlock(&drvdata->lock);
-	return size;
-}
-static DEVICE_ATTR(cmb_msr, S_IWUSR, NULL, tpdm_store_cmb_msr);
-
-static struct attribute *tpdm_bc_attrs[] = {
-	&dev_attr_bc_capture_mode.attr,
-	&dev_attr_bc_retrieval_mode.attr,
-	&dev_attr_bc_reset_counters.attr,
-	&dev_attr_bc_sat_mode.attr,
-	&dev_attr_bc_enable_counters.attr,
-	&dev_attr_bc_clear_counters.attr,
-	&dev_attr_bc_enable_irq.attr,
-	&dev_attr_bc_clear_irq.attr,
-	&dev_attr_bc_trig_val_lo.attr,
-	&dev_attr_bc_trig_val_hi.attr,
-	&dev_attr_bc_enable_ganging.attr,
-	&dev_attr_bc_overflow_val.attr,
-	&dev_attr_bc_ovsr.attr,
-	&dev_attr_bc_counter_sel.attr,
-	&dev_attr_bc_count_val_lo.attr,
-	&dev_attr_bc_count_val_hi.attr,
-	&dev_attr_bc_shadow_val_lo.attr,
-	&dev_attr_bc_shadow_val_hi.attr,
-	&dev_attr_bc_sw_inc.attr,
-	&dev_attr_bc_msr.attr,
-	NULL,
-};
-
-static struct attribute *tpdm_tc_attrs[] = {
-	&dev_attr_tc_capture_mode.attr,
-	&dev_attr_tc_retrieval_mode.attr,
-	&dev_attr_tc_reset_counters.attr,
-	&dev_attr_tc_sat_mode.attr,
-	&dev_attr_tc_enable_counters.attr,
-	&dev_attr_tc_clear_counters.attr,
-	&dev_attr_tc_enable_irq.attr,
-	&dev_attr_tc_clear_irq.attr,
-	&dev_attr_tc_trig_sel.attr,
-	&dev_attr_tc_trig_val_lo.attr,
-	&dev_attr_tc_trig_val_hi.attr,
-	&dev_attr_tc_ovsr_gp.attr,
-	&dev_attr_tc_ovsr_impl.attr,
-	&dev_attr_tc_counter_sel.attr,
-	&dev_attr_tc_count_val_lo.attr,
-	&dev_attr_tc_count_val_hi.attr,
-	&dev_attr_tc_shadow_val_lo.attr,
-	&dev_attr_tc_shadow_val_hi.attr,
-	&dev_attr_tc_sw_inc.attr,
-	&dev_attr_tc_msr.attr,
-	NULL,
-};
-
-static struct attribute *tpdm_dsb_attrs[] = {
-	&dev_attr_dsb_mode.attr,
-	&dev_attr_dsb_edge_ctrl.attr,
-	&dev_attr_dsb_edge_ctrl_mask.attr,
-	&dev_attr_dsb_patt_val.attr,
-	&dev_attr_dsb_patt_mask.attr,
-	&dev_attr_dsb_patt_ts.attr,
-	&dev_attr_dsb_patt_type.attr,
-	&dev_attr_dsb_trig_patt_val.attr,
-	&dev_attr_dsb_trig_patt_mask.attr,
-	&dev_attr_dsb_trig_ts.attr,
-	&dev_attr_dsb_select_val.attr,
-	&dev_attr_dsb_msr.attr,
-	NULL,
-};
-
-static struct attribute *tpdm_cmb_attrs[] = {
-	&dev_attr_cmb_available_modes.attr,
-	&dev_attr_cmb_mode.attr,
-	&dev_attr_cmb_patt_val_lsb.attr,
-	&dev_attr_cmb_patt_mask_lsb.attr,
-	&dev_attr_cmb_patt_val_msb.attr,
-	&dev_attr_cmb_patt_mask_msb.attr,
-	&dev_attr_cmb_patt_ts.attr,
-	&dev_attr_cmb_trig_patt_val_lsb.attr,
-	&dev_attr_cmb_trig_patt_mask_lsb.attr,
-	&dev_attr_cmb_trig_patt_val_msb.attr,
-	&dev_attr_cmb_trig_patt_mask_msb.attr,
-	&dev_attr_cmb_trig_ts.attr,
-	&dev_attr_cmb_msr.attr,
-	NULL,
-};
-
-static struct attribute_group tpdm_bc_attr_grp = {
-	.attrs = tpdm_bc_attrs,
-};
-
-static struct attribute_group tpdm_tc_attr_grp = {
-	.attrs = tpdm_tc_attrs,
-};
-
-static struct attribute_group tpdm_dsb_attr_grp = {
-	.attrs = tpdm_dsb_attrs,
-};
-
-static struct attribute_group tpdm_cmb_attr_grp = {
-	.attrs = tpdm_cmb_attrs,
-};
+static DEVICE_ATTR_WO(integration_test);
 
 static struct attribute *tpdm_attrs[] = {
-	&dev_attr_available_datasets.attr,
-	&dev_attr_enable_datasets.attr,
-	&dev_attr_gp_regs.attr,
+	&dev_attr_reset_dataset.attr,
+	&dev_attr_integration_test.attr,
 	NULL,
 };
 
 static struct attribute_group tpdm_attr_grp = {
 	.attrs = tpdm_attrs,
 };
-static const struct attribute_group *tpdm_attr_grps[] = {
-	&tpdm_attr_grp,
-	&tpdm_bc_attr_grp,
-	&tpdm_tc_attr_grp,
-	&tpdm_dsb_attr_grp,
-	&tpdm_cmb_attr_grp,
+
+static ssize_t dsb_mode_show(struct device *dev,
+			     struct device_attribute *attr,
+			     char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%x\n", drvdata->dsb->mode);
+}
+
+static ssize_t dsb_mode_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf,
+			      size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val & ~TPDM_DSB_MODE_MASK))
+		return -EINVAL;
+
+	spin_lock(&drvdata->spinlock);
+	drvdata->dsb->mode = val & TPDM_DSB_MODE_MASK;
+	spin_unlock(&drvdata->spinlock);
+	return size;
+}
+static DEVICE_ATTR_RW(dsb_mode);
+
+static ssize_t ctrl_idx_show(struct device *dev,
+			     struct device_attribute *attr,
+			     char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%u\n",
+			(unsigned int)drvdata->dsb->edge_ctrl_idx);
+}
+
+/*
+ * The EDCR registers can include up to 16 32-bit registers, and each
+ * one can be configured to control up to 16 edge detections(2 bits
+ * control one edge detection). So a total 256 edge detections can be
+ * configured. This function provides a way to set the index number of
+ * the edge detection which needs to be configured.
+ */
+static ssize_t ctrl_idx_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf,
+			      size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val >= TPDM_DSB_MAX_LINES))
+		return -EINVAL;
+
+	spin_lock(&drvdata->spinlock);
+	drvdata->dsb->edge_ctrl_idx = val;
+	spin_unlock(&drvdata->spinlock);
+
+	return size;
+}
+static DEVICE_ATTR_RW(ctrl_idx);
+
+/*
+ * This function is used to control the edge detection according
+ * to the index number that has been set.
+ * "edge_ctrl" should be one of the following values.
+ * 0 - Rising edge detection
+ * 1 - Falling edge detection
+ * 2 - Rising and falling edge detection (toggle detection)
+ */
+static ssize_t ctrl_val_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf,
+			      size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val, edge_ctrl;
+	int reg;
+
+	if ((kstrtoul(buf, 0, &edge_ctrl)) || (edge_ctrl > 0x2))
+		return -EINVAL;
+
+	spin_lock(&drvdata->spinlock);
+	/*
+	 * There are 2 bit per DSB Edge Control line.
+	 * Thus we have 16 lines in a 32bit word.
+	 */
+	reg = EDCR_TO_WORD_IDX(drvdata->dsb->edge_ctrl_idx);
+	val = drvdata->dsb->edge_ctrl[reg];
+	val &= ~EDCR_TO_WORD_MASK(drvdata->dsb->edge_ctrl_idx);
+	val |= EDCR_TO_WORD_VAL(edge_ctrl, drvdata->dsb->edge_ctrl_idx);
+	drvdata->dsb->edge_ctrl[reg] = val;
+	spin_unlock(&drvdata->spinlock);
+
+	return size;
+}
+static DEVICE_ATTR_WO(ctrl_val);
+
+static ssize_t ctrl_mask_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf,
+			       size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+	u32 set;
+	int reg;
+
+	if ((kstrtoul(buf, 0, &val)) || (val & ~1UL))
+		return -EINVAL;
+
+	spin_lock(&drvdata->spinlock);
+	/*
+	 * There is 1 bit per DSB Edge Control Mark line.
+	 * Thus we have 32 lines in a 32bit word.
+	 */
+	reg = EDCMR_TO_WORD_IDX(drvdata->dsb->edge_ctrl_idx);
+	set = drvdata->dsb->edge_ctrl_mask[reg];
+	if (val)
+		set |= BIT(EDCMR_TO_WORD_SHIFT(drvdata->dsb->edge_ctrl_idx));
+	else
+		set &= ~BIT(EDCMR_TO_WORD_SHIFT(drvdata->dsb->edge_ctrl_idx));
+	drvdata->dsb->edge_ctrl_mask[reg] = set;
+	spin_unlock(&drvdata->spinlock);
+
+	return size;
+}
+static DEVICE_ATTR_WO(ctrl_mask);
+
+static ssize_t enable_ts_show(struct device *dev,
+			      struct device_attribute *attr,
+			      char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	struct tpdm_dataset_attribute *tpdm_attr =
+		container_of(attr, struct tpdm_dataset_attribute, attr);
+	ssize_t size = -EINVAL;
+
+	if (tpdm_attr->mem == DSB_PATT)
+		size = sysfs_emit(buf, "%u\n",
+				  (unsigned int)drvdata->dsb->patt_ts);
+	else if (tpdm_attr->mem == CMB_PATT)
+		size = sysfs_emit(buf, "%u\n",
+				  (unsigned int)drvdata->cmb->patt_ts);
+
+	return size;
+}
+
+/*
+ * value 1: Enable/Disable DSB pattern timestamp
+ */
+static ssize_t enable_ts_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf,
+			       size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	struct tpdm_dataset_attribute *tpdm_attr =
+		container_of(attr, struct tpdm_dataset_attribute, attr);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val & ~1UL))
+		return -EINVAL;
+
+	guard(spinlock)(&drvdata->spinlock);
+	if (tpdm_attr->mem == DSB_PATT)
+		drvdata->dsb->patt_ts = !!val;
+	else if (tpdm_attr->mem == CMB_PATT)
+		drvdata->cmb->patt_ts = !!val;
+	else
+		return -EINVAL;
+
+	return size;
+}
+
+static ssize_t set_type_show(struct device *dev,
+			     struct device_attribute *attr,
+			     char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%u\n",
+			 (unsigned int)drvdata->dsb->patt_type);
+}
+
+/*
+ * value 1: Set DSB pattern type
+ */
+static ssize_t set_type_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf, size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val & ~1UL))
+		return -EINVAL;
+
+	spin_lock(&drvdata->spinlock);
+	drvdata->dsb->patt_type = val;
+	spin_unlock(&drvdata->spinlock);
+	return size;
+}
+static DEVICE_ATTR_RW(set_type);
+
+static ssize_t dsb_trig_type_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%u\n",
+			 (unsigned int)drvdata->dsb->trig_type);
+}
+
+/*
+ * Trigger type (boolean):
+ * false - Disable trigger type.
+ * true  - Enable trigger type.
+ */
+static ssize_t dsb_trig_type_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf,
+				   size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val & ~1UL))
+		return -EINVAL;
+
+	spin_lock(&drvdata->spinlock);
+	if (val)
+		drvdata->dsb->trig_type = true;
+	else
+		drvdata->dsb->trig_type = false;
+	spin_unlock(&drvdata->spinlock);
+	return size;
+}
+static DEVICE_ATTR_RW(dsb_trig_type);
+
+static ssize_t dsb_trig_ts_show(struct device *dev,
+				struct device_attribute *attr,
+				char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%u\n",
+			 (unsigned int)drvdata->dsb->trig_ts);
+}
+
+/*
+ * Trigger timestamp (boolean):
+ * false - Disable trigger timestamp.
+ * true  - Enable trigger timestamp.
+ */
+static ssize_t dsb_trig_ts_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf,
+				 size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val & ~1UL))
+		return -EINVAL;
+
+	spin_lock(&drvdata->spinlock);
+	if (val)
+		drvdata->dsb->trig_ts = true;
+	else
+		drvdata->dsb->trig_ts = false;
+	spin_unlock(&drvdata->spinlock);
+	return size;
+}
+static DEVICE_ATTR_RW(dsb_trig_ts);
+
+static ssize_t cmb_mode_show(struct device *dev,
+			     struct device_attribute *attr,
+			     char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%x\n", drvdata->cmb->trace_mode);
+
+}
+
+static ssize_t cmb_mode_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf,
+			      size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long trace_mode;
+
+	if (kstrtoul(buf, 0, &trace_mode) || (trace_mode & ~1UL))
+		return -EINVAL;
+
+	spin_lock(&drvdata->spinlock);
+	drvdata->cmb->trace_mode = trace_mode;
+	spin_unlock(&drvdata->spinlock);
+	return size;
+}
+static DEVICE_ATTR_RW(cmb_mode);
+
+static ssize_t cmb_ts_all_show(struct device *dev,
+			       struct device_attribute *attr,
+			       char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%u\n",
+			  (unsigned int)drvdata->cmb->ts_all);
+}
+
+static ssize_t cmb_ts_all_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf,
+				size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val & ~1UL))
+		return -EINVAL;
+
+	guard(spinlock)(&drvdata->spinlock);
+	if (val)
+		drvdata->cmb->ts_all = true;
+	else
+		drvdata->cmb->ts_all = false;
+
+	return size;
+}
+static DEVICE_ATTR_RW(cmb_ts_all);
+
+static ssize_t cmb_trig_ts_show(struct device *dev,
+				struct device_attribute *attr,
+				char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%u\n",
+			  (unsigned int)drvdata->cmb->trig_ts);
+}
+
+static ssize_t cmb_trig_ts_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf,
+				 size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val & ~1UL))
+		return -EINVAL;
+
+	guard(spinlock)(&drvdata->spinlock);
+	if (val)
+		drvdata->cmb->trig_ts = true;
+	else
+		drvdata->cmb->trig_ts = false;
+
+	return size;
+}
+static DEVICE_ATTR_RW(cmb_trig_ts);
+
+static ssize_t mcmb_trig_lane_show(struct device *dev,
+				   struct device_attribute *attr,
+				   char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%u\n",
+			  (unsigned int)drvdata->cmb->mcmb.trig_lane);
+}
+
+static ssize_t mcmb_trig_lane_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf,
+				    size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if ((kstrtoul(buf, 0, &val)) || (val >= TPDM_MCMB_MAX_LANES))
+		return -EINVAL;
+
+	guard(spinlock)(&drvdata->spinlock);
+	drvdata->cmb->mcmb.trig_lane = val;
+
+	return size;
+}
+static DEVICE_ATTR_RW(mcmb_trig_lane);
+
+static ssize_t mcmb_lanes_select_show(struct device *dev,
+				      struct device_attribute *attr,
+				      char *buf)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%u\n",
+			  (unsigned int)drvdata->cmb->mcmb.lane_select);
+}
+
+static ssize_t mcmb_lanes_select_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf,
+				       size_t size)
+{
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	unsigned long val;
+
+	if (kstrtoul(buf, 0, &val) || (val & ~TPDM_MCMB_E_LN_MASK))
+		return -EINVAL;
+
+	guard(spinlock)(&drvdata->spinlock);
+	drvdata->cmb->mcmb.lane_select = val & TPDM_MCMB_E_LN_MASK;
+
+	return size;
+}
+static DEVICE_ATTR_RW(mcmb_lanes_select);
+
+static struct attribute *tpdm_dsb_edge_attrs[] = {
+	&dev_attr_ctrl_idx.attr,
+	&dev_attr_ctrl_val.attr,
+	&dev_attr_ctrl_mask.attr,
+	DSB_EDGE_CTRL_ATTR(0),
+	DSB_EDGE_CTRL_ATTR(1),
+	DSB_EDGE_CTRL_ATTR(2),
+	DSB_EDGE_CTRL_ATTR(3),
+	DSB_EDGE_CTRL_ATTR(4),
+	DSB_EDGE_CTRL_ATTR(5),
+	DSB_EDGE_CTRL_ATTR(6),
+	DSB_EDGE_CTRL_ATTR(7),
+	DSB_EDGE_CTRL_ATTR(8),
+	DSB_EDGE_CTRL_ATTR(9),
+	DSB_EDGE_CTRL_ATTR(10),
+	DSB_EDGE_CTRL_ATTR(11),
+	DSB_EDGE_CTRL_ATTR(12),
+	DSB_EDGE_CTRL_ATTR(13),
+	DSB_EDGE_CTRL_ATTR(14),
+	DSB_EDGE_CTRL_ATTR(15),
+	DSB_EDGE_CTRL_MASK_ATTR(0),
+	DSB_EDGE_CTRL_MASK_ATTR(1),
+	DSB_EDGE_CTRL_MASK_ATTR(2),
+	DSB_EDGE_CTRL_MASK_ATTR(3),
+	DSB_EDGE_CTRL_MASK_ATTR(4),
+	DSB_EDGE_CTRL_MASK_ATTR(5),
+	DSB_EDGE_CTRL_MASK_ATTR(6),
+	DSB_EDGE_CTRL_MASK_ATTR(7),
 	NULL,
 };
 
-static int tpdm_datasets_alloc(struct tpdm_drvdata *drvdata)
+static struct attribute *tpdm_dsb_trig_patt_attrs[] = {
+	DSB_TRIG_PATT_ATTR(0),
+	DSB_TRIG_PATT_ATTR(1),
+	DSB_TRIG_PATT_ATTR(2),
+	DSB_TRIG_PATT_ATTR(3),
+	DSB_TRIG_PATT_ATTR(4),
+	DSB_TRIG_PATT_ATTR(5),
+	DSB_TRIG_PATT_ATTR(6),
+	DSB_TRIG_PATT_ATTR(7),
+	DSB_TRIG_PATT_MASK_ATTR(0),
+	DSB_TRIG_PATT_MASK_ATTR(1),
+	DSB_TRIG_PATT_MASK_ATTR(2),
+	DSB_TRIG_PATT_MASK_ATTR(3),
+	DSB_TRIG_PATT_MASK_ATTR(4),
+	DSB_TRIG_PATT_MASK_ATTR(5),
+	DSB_TRIG_PATT_MASK_ATTR(6),
+	DSB_TRIG_PATT_MASK_ATTR(7),
+	NULL,
+};
+
+static struct attribute *tpdm_dsb_patt_attrs[] = {
+	DSB_PATT_ATTR(0),
+	DSB_PATT_ATTR(1),
+	DSB_PATT_ATTR(2),
+	DSB_PATT_ATTR(3),
+	DSB_PATT_ATTR(4),
+	DSB_PATT_ATTR(5),
+	DSB_PATT_ATTR(6),
+	DSB_PATT_ATTR(7),
+	DSB_PATT_MASK_ATTR(0),
+	DSB_PATT_MASK_ATTR(1),
+	DSB_PATT_MASK_ATTR(2),
+	DSB_PATT_MASK_ATTR(3),
+	DSB_PATT_MASK_ATTR(4),
+	DSB_PATT_MASK_ATTR(5),
+	DSB_PATT_MASK_ATTR(6),
+	DSB_PATT_MASK_ATTR(7),
+	DSB_PATT_ENABLE_TS,
+	&dev_attr_set_type.attr,
+	NULL,
+};
+
+static struct attribute *tpdm_dsb_msr_attrs[] = {
+	DSB_MSR_ATTR(0),
+	DSB_MSR_ATTR(1),
+	DSB_MSR_ATTR(2),
+	DSB_MSR_ATTR(3),
+	DSB_MSR_ATTR(4),
+	DSB_MSR_ATTR(5),
+	DSB_MSR_ATTR(6),
+	DSB_MSR_ATTR(7),
+	DSB_MSR_ATTR(8),
+	DSB_MSR_ATTR(9),
+	DSB_MSR_ATTR(10),
+	DSB_MSR_ATTR(11),
+	DSB_MSR_ATTR(12),
+	DSB_MSR_ATTR(13),
+	DSB_MSR_ATTR(14),
+	DSB_MSR_ATTR(15),
+	DSB_MSR_ATTR(16),
+	DSB_MSR_ATTR(17),
+	DSB_MSR_ATTR(18),
+	DSB_MSR_ATTR(19),
+	DSB_MSR_ATTR(20),
+	DSB_MSR_ATTR(21),
+	DSB_MSR_ATTR(22),
+	DSB_MSR_ATTR(23),
+	DSB_MSR_ATTR(24),
+	DSB_MSR_ATTR(25),
+	DSB_MSR_ATTR(26),
+	DSB_MSR_ATTR(27),
+	DSB_MSR_ATTR(28),
+	DSB_MSR_ATTR(29),
+	DSB_MSR_ATTR(30),
+	DSB_MSR_ATTR(31),
+	NULL,
+};
+
+static struct attribute *tpdm_cmb_trig_patt_attrs[] = {
+	CMB_TRIG_PATT_ATTR(0),
+	CMB_TRIG_PATT_ATTR(1),
+	CMB_TRIG_PATT_MASK_ATTR(0),
+	CMB_TRIG_PATT_MASK_ATTR(1),
+	NULL,
+};
+
+static struct attribute *tpdm_cmb_patt_attrs[] = {
+	CMB_PATT_ATTR(0),
+	CMB_PATT_ATTR(1),
+	CMB_PATT_MASK_ATTR(0),
+	CMB_PATT_MASK_ATTR(1),
+	CMB_PATT_ENABLE_TS,
+	NULL,
+};
+
+static struct attribute *tpdm_cmb_msr_attrs[] = {
+	CMB_MSR_ATTR(0),
+	CMB_MSR_ATTR(1),
+	CMB_MSR_ATTR(2),
+	CMB_MSR_ATTR(3),
+	CMB_MSR_ATTR(4),
+	CMB_MSR_ATTR(5),
+	CMB_MSR_ATTR(6),
+	CMB_MSR_ATTR(7),
+	CMB_MSR_ATTR(8),
+	CMB_MSR_ATTR(9),
+	CMB_MSR_ATTR(10),
+	CMB_MSR_ATTR(11),
+	CMB_MSR_ATTR(12),
+	CMB_MSR_ATTR(13),
+	CMB_MSR_ATTR(14),
+	CMB_MSR_ATTR(15),
+	CMB_MSR_ATTR(16),
+	CMB_MSR_ATTR(17),
+	CMB_MSR_ATTR(18),
+	CMB_MSR_ATTR(19),
+	CMB_MSR_ATTR(20),
+	CMB_MSR_ATTR(21),
+	CMB_MSR_ATTR(22),
+	CMB_MSR_ATTR(23),
+	CMB_MSR_ATTR(24),
+	CMB_MSR_ATTR(25),
+	CMB_MSR_ATTR(26),
+	CMB_MSR_ATTR(27),
+	CMB_MSR_ATTR(28),
+	CMB_MSR_ATTR(29),
+	CMB_MSR_ATTR(30),
+	CMB_MSR_ATTR(31),
+	NULL,
+};
+
+static struct attribute *tpdm_mcmb_attrs[] = {
+	&dev_attr_mcmb_trig_lane.attr,
+	&dev_attr_mcmb_lanes_select.attr,
+	NULL,
+};
+
+static struct attribute *tpdm_dsb_attrs[] = {
+	&dev_attr_dsb_mode.attr,
+	&dev_attr_dsb_trig_ts.attr,
+	&dev_attr_dsb_trig_type.attr,
+	NULL,
+};
+
+static struct attribute *tpdm_cmb_attrs[] = {
+	&dev_attr_cmb_mode.attr,
+	&dev_attr_cmb_ts_all.attr,
+	&dev_attr_cmb_trig_ts.attr,
+	NULL,
+};
+
+static struct attribute_group tpdm_dsb_attr_grp = {
+	.attrs = tpdm_dsb_attrs,
+	.is_visible = tpdm_dsb_is_visible,
+};
+
+static struct attribute_group tpdm_dsb_edge_grp = {
+	.attrs = tpdm_dsb_edge_attrs,
+	.is_visible = tpdm_dsb_is_visible,
+	.name = "dsb_edge",
+};
+
+static struct attribute_group tpdm_dsb_trig_patt_grp = {
+	.attrs = tpdm_dsb_trig_patt_attrs,
+	.is_visible = tpdm_dsb_is_visible,
+	.name = "dsb_trig_patt",
+};
+
+static struct attribute_group tpdm_dsb_patt_grp = {
+	.attrs = tpdm_dsb_patt_attrs,
+	.is_visible = tpdm_dsb_is_visible,
+	.name = "dsb_patt",
+};
+
+static struct attribute_group tpdm_dsb_msr_grp = {
+	.attrs = tpdm_dsb_msr_attrs,
+	.is_visible = tpdm_dsb_msr_is_visible,
+	.name = "dsb_msr",
+};
+
+static struct attribute_group tpdm_cmb_attr_grp = {
+	.attrs = tpdm_cmb_attrs,
+	.is_visible = tpdm_cmb_is_visible,
+};
+
+static struct attribute_group tpdm_cmb_trig_patt_grp = {
+	.attrs = tpdm_cmb_trig_patt_attrs,
+	.is_visible = tpdm_cmb_is_visible,
+	.name = "cmb_trig_patt",
+};
+
+static struct attribute_group tpdm_cmb_patt_grp = {
+	.attrs = tpdm_cmb_patt_attrs,
+	.is_visible = tpdm_cmb_is_visible,
+	.name = "cmb_patt",
+};
+
+static struct attribute_group tpdm_cmb_msr_grp = {
+	.attrs = tpdm_cmb_msr_attrs,
+	.is_visible = tpdm_cmb_msr_is_visible,
+	.name = "cmb_msr",
+};
+
+static struct attribute_group tpdm_mcmb_attr_grp = {
+	.attrs = tpdm_mcmb_attrs,
+	.is_visible = tpdm_mcmb_is_visible,
+};
+
+static const struct attribute_group *tpdm_attr_grps[] = {
+	&tpdm_attr_grp,
+	&tpdm_dsb_attr_grp,
+	&tpdm_dsb_edge_grp,
+	&tpdm_dsb_trig_patt_grp,
+	&tpdm_dsb_patt_grp,
+	&tpdm_dsb_msr_grp,
+	&tpdm_cmb_attr_grp,
+	&tpdm_cmb_trig_patt_grp,
+	&tpdm_cmb_patt_grp,
+	&tpdm_cmb_msr_grp,
+	&tpdm_mcmb_attr_grp,
+	NULL,
+};
+
+static int tpdm_probe(struct amba_device *adev, const struct amba_id *id)
 {
-	if (test_bit(TPDM_DS_GPR, drvdata->datasets)) {
-		drvdata->gpr = devm_kzalloc(drvdata->dev, sizeof(*drvdata->gpr),
-					    GFP_KERNEL);
-		if (!drvdata->gpr)
-			return -ENOMEM;
-	}
-	if (test_bit(TPDM_DS_BC, drvdata->datasets)) {
-		drvdata->bc = devm_kzalloc(drvdata->dev, sizeof(*drvdata->bc),
-					   GFP_KERNEL);
-		if (!drvdata->bc)
-			return -ENOMEM;
-	}
-	if (test_bit(TPDM_DS_TC, drvdata->datasets)) {
-		drvdata->tc = devm_kzalloc(drvdata->dev, sizeof(*drvdata->tc),
-					   GFP_KERNEL);
-		if (!drvdata->tc)
-			return -ENOMEM;
-	}
-	if (test_bit(TPDM_DS_DSB, drvdata->datasets)) {
-		drvdata->dsb = devm_kzalloc(drvdata->dev, sizeof(*drvdata->dsb),
-					    GFP_KERNEL);
-		if (!drvdata->dsb)
-			return -ENOMEM;
-	}
-	if (test_bit(TPDM_DS_CMB, drvdata->datasets)) {
-		drvdata->cmb = devm_kzalloc(drvdata->dev, sizeof(*drvdata->cmb),
-					    GFP_KERNEL);
-		if (!drvdata->cmb)
-			return -ENOMEM;
-	}
-	return 0;
-}
-
-static void tpdm_init_default_data(struct tpdm_drvdata *drvdata)
-{
-	if (test_bit(TPDM_DS_BC, drvdata->datasets))
-		drvdata->bc->retrieval_mode = TPDM_MODE_ATB;
-
-	if (test_bit(TPDM_DS_TC, drvdata->datasets))
-		drvdata->tc->retrieval_mode = TPDM_MODE_ATB;
-
-	if (test_bit(TPDM_DS_DSB, drvdata->datasets))
-		drvdata->dsb->trig_ts = true;
-
-	if (test_bit(TPDM_DS_CMB, drvdata->datasets))
-		drvdata->cmb->trig_ts = true;
-}
-
-static int tpdm_probe(struct platform_device *pdev)
-{
-	int ret, i;
-	uint32_t pidr, devid;
-	struct device *dev = &pdev->dev;
+	void __iomem *base;
+	struct device *dev = &adev->dev;
 	struct coresight_platform_data *pdata;
 	struct tpdm_drvdata *drvdata;
-	struct resource *res;
-	struct coresight_desc *desc;
-	static int traceid = TPDM_TRACE_ID_START;
-	uint32_t version;
+	struct coresight_desc desc = { 0 };
+	int ret;
 
-	pdata = of_get_coresight_platform_data(dev, pdev->dev.of_node);
+	pdata = coresight_get_platform_data(dev);
 	if (IS_ERR(pdata))
 		return PTR_ERR(pdata);
-	pdev->dev.platform_data = pdata;
+	adev->dev.platform_data = pdata;
 
+	/* driver data*/
 	drvdata = devm_kzalloc(dev, sizeof(*drvdata), GFP_KERNEL);
 	if (!drvdata)
 		return -ENOMEM;
-	drvdata->dev = &pdev->dev;
-	platform_set_drvdata(pdev, drvdata);
+	drvdata->dev = &adev->dev;
+	dev_set_drvdata(dev, drvdata);
 
-	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tpdm-base");
-	if (!res)
-		return -ENODEV;
+	base = devm_ioremap_resource(dev, &adev->res);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
 
-	drvdata->base = devm_ioremap(dev, res->start, resource_size(res));
-	if (!drvdata->base)
+	drvdata->base = base;
+
+	ret = tpdm_datasets_setup(drvdata);
+	if (ret)
+		return ret;
+
+	if (drvdata && tpdm_has_dsb_dataset(drvdata))
+		of_property_read_u32(drvdata->dev->of_node,
+			   "qcom,dsb-msrs-num", &drvdata->dsb_msr_num);
+
+	if (drvdata && tpdm_has_cmb_dataset(drvdata))
+		of_property_read_u32(drvdata->dev->of_node,
+			   "qcom,cmb-msrs-num", &drvdata->cmb_msr_num);
+
+	/* Set up coresight component description */
+	desc.name = coresight_alloc_device_name(&tpdm_devs, dev);
+	if (!desc.name)
 		return -ENOMEM;
-
-	drvdata->clk_enable = of_property_read_bool(pdev->dev.of_node,
-						    "qcom,clk-enable");
-
-	drvdata->msr_fix_req = of_property_read_bool(pdev->dev.of_node,
-						     "qcom,msr-fix-req");
-
-	mutex_init(&drvdata->lock);
-
-	drvdata->clk = devm_clk_get(dev, "core_clk");
-	if (IS_ERR(drvdata->clk))
-		return PTR_ERR(drvdata->clk);
-
-	ret = clk_set_rate(drvdata->clk, CORESIGHT_CLK_RATE_TRACE);
-	if (ret)
-		return ret;
-
-	ret = clk_prepare_enable(drvdata->clk);
-	if (ret)
-		return ret;
-
-	version = tpdm_readl(drvdata, CORESIGHT_PERIPHIDR2);
-	drvdata->version = BMVAL(version, 4, 7);
-
-	if (drvdata->version)
-		drvdata->msr_support = true;
-
-	pidr = tpdm_readl(drvdata, CORESIGHT_PERIPHIDR0);
-	for (i = 0; i < TPDM_DATASETS; i++) {
-		if (pidr & BIT(i)) {
-			__set_bit(i, drvdata->datasets);
-			__set_bit(i, drvdata->enable_ds);
-		}
-	}
-
-	ret = tpdm_datasets_alloc(drvdata);
-	if (ret)
-		return ret;
-
-	tpdm_init_default_data(drvdata);
-
-	devid = tpdm_readl(drvdata, CORESIGHT_DEVID);
-	drvdata->tc_trig_type = BMVAL(devid, 27, 28);
-	drvdata->bc_trig_type = BMVAL(devid, 25, 26);
-	drvdata->bc_gang_type = BMVAL(devid, 23, 24);
-	drvdata->bc_counters_avail = BMVAL(devid, 6, 10) + 1;
-	drvdata->tc_counters_avail = BMVAL(devid, 4, 5) + 1;
-
-	clk_disable_unprepare(drvdata->clk);
-
-	drvdata->traceid = traceid++;
-
-	desc = devm_kzalloc(dev, sizeof(*desc), GFP_KERNEL);
-	if (!desc)
-		return -ENOMEM;
-	desc->type = CORESIGHT_DEV_TYPE_SOURCE;
-	desc->subtype.source_subtype = CORESIGHT_DEV_SUBTYPE_SOURCE_PROC;
-	desc->ops = &tpdm_cs_ops;
-	desc->pdata = pdev->dev.platform_data;
-	desc->dev = &pdev->dev;
-	desc->groups = tpdm_attr_grps;
-	drvdata->csdev = coresight_register(desc);
+	desc.type = CORESIGHT_DEV_TYPE_SOURCE;
+	desc.subtype.source_subtype = CORESIGHT_DEV_SUBTYPE_SOURCE_TPDM;
+	desc.ops = &tpdm_cs_ops;
+	desc.pdata = adev->dev.platform_data;
+	desc.dev = &adev->dev;
+	desc.access = CSDEV_ACCESS_IOMEM(base);
+	desc.groups = tpdm_attr_grps;
+	drvdata->csdev = coresight_register(&desc);
 	if (IS_ERR(drvdata->csdev))
 		return PTR_ERR(drvdata->csdev);
 
-	dev_dbg(drvdata->dev, "TPDM initialized\n");
+	spin_lock_init(&drvdata->spinlock);
 
-	if (boot_enable)
-		coresight_enable(drvdata->csdev);
+	/* Decrease pm refcount when probe is done.*/
+	pm_runtime_put(&adev->dev);
 
 	return 0;
 }
 
-static int tpdm_remove(struct platform_device *pdev)
+static void tpdm_remove(struct amba_device *adev)
 {
-	struct tpdm_drvdata *drvdata = platform_get_drvdata(pdev);
+	struct tpdm_drvdata *drvdata = dev_get_drvdata(&adev->dev);
 
 	coresight_unregister(drvdata->csdev);
-	return 0;
 }
 
-static struct of_device_id tpdm_match[] = {
-	{.compatible = "qcom,coresight-tpdm"},
-	{}
-};
-
-static struct platform_driver tpdm_driver = {
-	.probe          = tpdm_probe,
-	.remove         = tpdm_remove,
-	.driver         = {
-		.name   = "coresight-tpdm",
-		.owner	= THIS_MODULE,
-		.of_match_table = tpdm_match,
+/*
+ * Different TPDM has different periph id.
+ * The difference is 0-7 bits' value. So ignore 0-7 bits.
+ */
+static const struct amba_id tpdm_ids[] = {
+	{
+		.id	= 0x001f0e00,
+		.mask	= 0x00ffff00,
 	},
+	{ 0, 0, NULL },
 };
 
-static int __init tpdm_init(void)
-{
-	return platform_driver_register(&tpdm_driver);
-}
-module_init(tpdm_init);
+static struct amba_driver tpdm_driver = {
+	.drv = {
+		.name   = "coresight-tpdm",
+		.suppress_bind_attrs = true,
+	},
+	.probe          = tpdm_probe,
+	.id_table	= tpdm_ids,
+	.remove		= tpdm_remove,
+};
 
-static void __exit tpdm_exit(void)
-{
-	platform_driver_unregister(&tpdm_driver);
-}
-module_exit(tpdm_exit);
+module_amba_driver(tpdm_driver);
 
-MODULE_LICENSE("GPL v2");
+MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Trace, Profiling & Diagnostic Monitor driver");

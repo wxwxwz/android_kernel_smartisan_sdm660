@@ -1,12 +1,21 @@
-TEST_PROGS := gettimeofday
+# SPDX-License-Identifier: GPL-2.0
+TEST_GEN_PROGS := gettimeofday context_switch fork mmap_bench futex_bench null_syscall
+TEST_GEN_FILES := exec_target
+
+TEST_FILES := settings
+
+top_srcdir = ../../../../..
+include ../../lib.mk
+include ../flags.mk
 
 CFLAGS += -O2
 
-all: $(TEST_PROGS)
+$(TEST_GEN_PROGS): ../harness.c
 
-$(TEST_PROGS): ../harness.c
+$(OUTPUT)/context_switch: ../utils.c
+$(OUTPUT)/context_switch: CFLAGS += -maltivec -mvsx -mabi=altivec
+$(OUTPUT)/context_switch: LDLIBS += -lpthread
 
-include ../../lib.mk
+$(OUTPUT)/fork: LDLIBS += -lpthread
 
-clean:
-	rm -f $(TEST_PROGS) *.o
+$(OUTPUT)/exec_target: CFLAGS += -nostartfiles

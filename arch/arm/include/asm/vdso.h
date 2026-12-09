@@ -1,7 +1,10 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef __ASM_VDSO_H
 #define __ASM_VDSO_H
 
 #ifdef __KERNEL__
+
+#define __VDSO_PAGES	4
 
 #ifndef __ASSEMBLY__
 

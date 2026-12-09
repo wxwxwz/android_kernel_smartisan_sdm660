@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/init.h>
@@ -10,11 +11,6 @@ static DEFINE_PER_CPU(struct cpu, cpu_devices);
 static int __init topology_init(void)
 {
 	int i, ret;
-
-#ifdef CONFIG_NUMA
-	for_each_online_node(i)
-		register_one_node(i);
-#endif /* CONFIG_NUMA */
 
 	for_each_present_cpu(i) {
 		struct cpu *c = &per_cpu(cpu_devices, i);

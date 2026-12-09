@@ -1,14 +1,5 @@
-/* Copyright (c) 2016-2017 The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2016 The Linux Foundation. All rights reserved.
  */
 
 #include <linux/pm_opp.h>
@@ -115,63 +106,23 @@ static inline uint32_t _get_mvolts(struct msm_gpu *gpu, uint32_t freq)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct platform_device *pdev = priv->gpu_pdev;
 	struct dev_pm_opp *opp;
+	u32 ret = 0;
 
 	opp = dev_pm_opp_find_freq_exact(&pdev->dev, freq, true);
 
-	return (!IS_ERR(opp)) ? dev_pm_opp_get_voltage(opp) / 1000 : 0;
+	if (!IS_ERR(opp)) {
+		ret = dev_pm_opp_get_voltage(opp) / 1000;
+		dev_pm_opp_put(opp);
+	}
+
+	return ret;
 }
 
-#define PAYLOAD_SIZE(_size) ((_size) * sizeof(u32))
-#define LM_DCVS_LIMIT 1
-#define LEVEL_CONFIG ~(0x303)
-
-/* Setup thermal limit management for A540 */
-static void a540_lm_setup(struct msm_gpu *gpu)
-{
-	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
-	u32 max_power = 0;
-	u32 rate = gpu->gpufreq[gpu->active_level];
-	u32 config;
-
-	/* The battery current limiter isn't enabled for A540 */
-	config = AGC_LM_CONFIG_BCL_DISABLED;
-	config |= adreno_gpu->rev.patchid << AGC_LM_CONFIG_GPU_VERSION_SHIFT;
-
-	/* For now disable GPMU side throttling */
-	config |= AGC_LM_CONFIG_THROTTLE_DISABLE;
-
-	/* Get the max-power from the device tree */
-	of_property_read_u32(GPU_OF_NODE(gpu), "qcom,lm-max-power", &max_power);
-
-	gpu_write(gpu, AGC_MSG_STATE, 0x80000001);
-	gpu_write(gpu, AGC_MSG_COMMAND, AGC_POWER_CONFIG_PRODUCTION_ID);
-
-	/*
-	 * For now just write the one voltage level - we will do more when we
-	 * can do scaling
-	 */
-	gpu_write(gpu, AGC_MSG_PAYLOAD(0), max_power);
-	gpu_write(gpu, AGC_MSG_PAYLOAD(1), 1);
-
-	gpu_write(gpu, AGC_MSG_PAYLOAD(2), _get_mvolts(gpu, rate));
-	gpu_write(gpu, AGC_MSG_PAYLOAD(3), rate / 1000000);
-
-	gpu_write(gpu, AGC_MSG_PAYLOAD(AGC_LM_CONFIG), config);
-	gpu_write(gpu, AGC_MSG_PAYLOAD(AGC_LEVEL_CONFIG), LEVEL_CONFIG);
-	gpu_write(gpu, AGC_MSG_PAYLOAD_SIZE,
-		PAYLOAD_SIZE(AGC_LEVEL_CONFIG + 1));
-
-	gpu_write(gpu, AGC_INIT_MSG_MAGIC, AGC_INIT_MSG_VALUE);
-}
-
-/* Setup thermal limit management for A530 */
+/* Setup thermal limit management */
 static void a530_lm_setup(struct msm_gpu *gpu)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	struct a5xx_gpu *a5xx_gpu = to_a5xx_gpu(adreno_gpu);
-	uint32_t rate = gpu->gpufreq[gpu->active_level];
-	uint32_t tsens = 0;
-	uint32_t max_power = 0;
 	unsigned int i;
 
 	/* Write the block of sequence registers */
@@ -179,39 +130,80 @@ static void a530_lm_setup(struct msm_gpu *gpu)
 		gpu_write(gpu, a5xx_sequence_regs[i].reg,
 			a5xx_sequence_regs[i].value);
 
-	of_property_read_u32(GPU_OF_NODE(gpu), "qcom,gpmu-tsens", &tsens);
-
-	gpu_write(gpu, REG_A5XX_GPMU_TEMP_SENSOR_ID, tsens);
+	/* Hard code the A530 GPU thermal sensor ID for the GPMU */
+	gpu_write(gpu, REG_A5XX_GPMU_TEMP_SENSOR_ID, 0x60007);
 	gpu_write(gpu, REG_A5XX_GPMU_DELTA_TEMP_THRESHOLD, 0x01);
 	gpu_write(gpu, REG_A5XX_GPMU_TEMP_SENSOR_CONFIG, 0x01);
 
+	/* Until we get clock scaling 0 is always the active power level */
+	gpu_write(gpu, REG_A5XX_GPMU_GPMU_VOLTAGE, 0x80000000 | 0);
+
 	gpu_write(gpu, REG_A5XX_GPMU_BASE_LEAKAGE, a5xx_gpu->lm_leakage);
+
+	/* The threshold is fixed at 6000 for A530 */
+	gpu_write(gpu, REG_A5XX_GPMU_GPMU_PWR_THRESHOLD, 0x80000000 | 6000);
 
 	gpu_write(gpu, REG_A5XX_GPMU_BEC_ENABLE, 0x10001FFF);
 	gpu_write(gpu, REG_A5XX_GDPM_CONFIG1, 0x00201FF1);
 
 	/* Write the voltage table */
-
-	/* Get the max-power from the device tree */
-	of_property_read_u32(GPU_OF_NODE(gpu), "qcom,lm-max-power", &max_power);
-
 	gpu_write(gpu, REG_A5XX_GPMU_BEC_ENABLE, 0x10001FFF);
 	gpu_write(gpu, REG_A5XX_GDPM_CONFIG1, 0x201FF1);
 
 	gpu_write(gpu, AGC_MSG_STATE, 1);
 	gpu_write(gpu, AGC_MSG_COMMAND, AGC_POWER_CONFIG_PRODUCTION_ID);
 
+	/* Write the max power - hard coded to 5448 for A530 */
+	gpu_write(gpu, AGC_MSG_PAYLOAD(0), 5448);
+	gpu_write(gpu, AGC_MSG_PAYLOAD(1), 1);
+
 	/*
 	 * For now just write the one voltage level - we will do more when we
 	 * can do scaling
 	 */
-	gpu_write(gpu, AGC_MSG_PAYLOAD(0), max_power);
-	gpu_write(gpu, AGC_MSG_PAYLOAD(1), 1);
-
-	gpu_write(gpu, AGC_MSG_PAYLOAD(2), _get_mvolts(gpu, rate));
-	gpu_write(gpu, AGC_MSG_PAYLOAD(3), rate / 1000000);
+	gpu_write(gpu, AGC_MSG_PAYLOAD(2), _get_mvolts(gpu, gpu->fast_rate));
+	gpu_write(gpu, AGC_MSG_PAYLOAD(3), gpu->fast_rate / 1000000);
 
 	gpu_write(gpu, AGC_MSG_PAYLOAD_SIZE, 4 * sizeof(uint32_t));
+	gpu_write(gpu, AGC_INIT_MSG_MAGIC, AGC_INIT_MSG_VALUE);
+}
+
+#define PAYLOAD_SIZE(_size) ((_size) * sizeof(u32))
+#define LM_DCVS_LIMIT 1
+#define LEVEL_CONFIG ~(0x303)
+
+static void a540_lm_setup(struct msm_gpu *gpu)
+{
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+	u32 config;
+
+	/* The battery current limiter isn't enabled for A540 */
+	config = AGC_LM_CONFIG_BCL_DISABLED;
+	config |= adreno_patchid(adreno_gpu) << AGC_LM_CONFIG_GPU_VERSION_SHIFT;
+
+	/* For now disable GPMU side throttling */
+	config |= AGC_LM_CONFIG_THROTTLE_DISABLE;
+
+	/* Until we get clock scaling 0 is always the active power level */
+	gpu_write(gpu, REG_A5XX_GPMU_GPMU_VOLTAGE, 0x80000000 | 0);
+
+	/* Fixed at 6000 for now */
+	gpu_write(gpu, REG_A5XX_GPMU_GPMU_PWR_THRESHOLD, 0x80000000 | 6000);
+
+	gpu_write(gpu, AGC_MSG_STATE, 0x80000001);
+	gpu_write(gpu, AGC_MSG_COMMAND, AGC_POWER_CONFIG_PRODUCTION_ID);
+
+	gpu_write(gpu, AGC_MSG_PAYLOAD(0), 5448);
+	gpu_write(gpu, AGC_MSG_PAYLOAD(1), 1);
+
+	gpu_write(gpu, AGC_MSG_PAYLOAD(2), _get_mvolts(gpu, gpu->fast_rate));
+	gpu_write(gpu, AGC_MSG_PAYLOAD(3), gpu->fast_rate / 1000000);
+
+	gpu_write(gpu, AGC_MSG_PAYLOAD(AGC_LM_CONFIG), config);
+	gpu_write(gpu, AGC_MSG_PAYLOAD(AGC_LEVEL_CONFIG), LEVEL_CONFIG);
+	gpu_write(gpu, AGC_MSG_PAYLOAD_SIZE,
+	PAYLOAD_SIZE(AGC_LEVEL_CONFIG + 1));
+
 	gpu_write(gpu, AGC_INIT_MSG_MAGIC, AGC_INIT_MSG_VALUE);
 }
 
@@ -248,16 +240,14 @@ static int a5xx_gpmu_init(struct msm_gpu *gpu)
 	OUT_PKT7(ring, CP_SET_PROTECTED_MODE, 1);
 	OUT_RING(ring, 1);
 
-	gpu->funcs->flush(gpu, ring);
+	a5xx_flush(gpu, ring, true);
 
-	/* This is "fatal" because the CP is left in a bad state */
 	if (!a5xx_idle(gpu, ring)) {
-		DRM_ERROR("%s: Unable to load GPMU firmwaren",
+		DRM_ERROR("%s: Unable to load GPMU firmware. GPMU will not be active\n",
 			gpu->name);
 		return -EINVAL;
 	}
 
-	/* Clock gating setup for A530 targets */
 	if (adreno_is_a530(adreno_gpu))
 		gpu_write(gpu, REG_A5XX_GPMU_WFI_CONFIG, 0x4014);
 
@@ -269,21 +259,18 @@ static int a5xx_gpmu_init(struct msm_gpu *gpu)
 	 * won't have advanced power collapse.
 	 */
 	if (spin_usecs(gpu, 25, REG_A5XX_GPMU_GENERAL_0, 0xFFFFFFFF,
-		0xBABEFACE)) {
+		0xBABEFACE))
 		DRM_ERROR("%s: GPMU firmware initialization timed out\n",
 			gpu->name);
-		return 0;
-	}
 
 	if (!adreno_is_a530(adreno_gpu)) {
 		u32 val = gpu_read(gpu, REG_A5XX_GPMU_GENERAL_1);
 
 		if (val)
-			DRM_ERROR("%s: GPMU firmare initialization failed: %d\n",
-				gpu->name, val);
+			DRM_ERROR("%s: GPMU firmware initialization failed: %d\n",
+				  gpu->name, val);
 	}
 
-	/* FIXME: Clear GPMU interrupts? */
 	return 0;
 }
 
@@ -309,24 +296,18 @@ int a5xx_power_init(struct msm_gpu *gpu)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	int ret;
-	u32 lm_limit = 6000;
 
-	/*
-	 * Set up the limit management
-	 * first, do some generic setup:
-	 */
-	gpu_write(gpu, REG_A5XX_GPMU_GPMU_VOLTAGE, 0x80000000 | 0);
+	/* Not all A5xx chips have a GPMU */
+	if (!(adreno_is_a530(adreno_gpu) || adreno_is_a540(adreno_gpu)))
+		return 0;
 
-	of_property_read_u32(GPU_OF_NODE(gpu), "qcom,lm-limit", &lm_limit);
-	gpu_write(gpu, REG_A5XX_GPMU_GPMU_PWR_THRESHOLD, 0x80000000 | lm_limit);
-
-	/* Now do the target specific setup */
+	/* Set up the limits management */
 	if (adreno_is_a530(adreno_gpu))
 		a530_lm_setup(gpu);
-	else
+	else if (adreno_is_a540(adreno_gpu))
 		a540_lm_setup(gpu);
 
-	/* Set up SP/TP power collpase */
+	/* Set up SP/TP power collapse */
 	a5xx_pc_init(gpu);
 
 	/* Start the GPMU */
@@ -340,91 +321,22 @@ int a5xx_power_init(struct msm_gpu *gpu)
 	return 0;
 }
 
-static int _read_header(unsigned int *data, uint32_t fwsize,
-		unsigned int *major, unsigned int *minor)
-{
-	uint32_t size;
-	unsigned int i;
-
-	/* First dword of the header is the header size */
-	if (fwsize < 4)
-		return -EINVAL;
-
-	size = data[0];
-
-	/* Make sure the header isn't too big and is a multiple of two */
-	if ((size % 2) || (size > 10) || size > (fwsize >> 2))
-		return -EINVAL;
-
-	/* Read the values in pairs */
-	for (i = 1; i < size; i += 2) {
-		switch (data[i]) {
-		case 1:
-			*major = data[i + 1];
-			break;
-		case 2:
-			*minor = data[i + 1];
-			break;
-		default:
-			/* Invalid values are non fatal */
-			break;
-		}
-	}
-
-	return 0;
-}
-
-/*
- * Make sure cur_major and cur_minor are greater than or equal to the minimum
- * allowable major/minor
- */
-static inline bool _check_gpmu_version(uint32_t cur_major, uint32_t cur_minor,
-		uint32_t min_major, uint32_t min_minor)
-{
-	return ((cur_major > min_major) ||
-		((cur_major == min_major) && (cur_minor >= min_minor)));
-}
-
 void a5xx_gpmu_ucode_init(struct msm_gpu *gpu)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	struct a5xx_gpu *a5xx_gpu = to_a5xx_gpu(adreno_gpu);
 	struct drm_device *drm = gpu->dev;
-	const char *name;
-	const struct firmware *fw;
-	uint32_t version[2] = { 0, 0 };
-	uint32_t dwords = 0, offset = 0;
-	uint32_t major = 0, minor = 0, bosize;
+	uint32_t dwords = 0, offset = 0, bosize;
 	unsigned int *data, *ptr, *cmds;
 	unsigned int cmds_size;
+
+	if (!(adreno_is_a530(adreno_gpu) || adreno_is_a540(adreno_gpu)))
+		return;
 
 	if (a5xx_gpu->gpmu_bo)
 		return;
 
-	/*
-	 * Read the firmware name from the device tree - if it doesn't exist
-	 * then don't initialize the GPMU for this target
-	 */
-	if (of_property_read_string(GPU_OF_NODE(gpu), "qcom,gpmu-firmware",
-		&name))
-		return;
-
-	/*
-	 * The version isn't mandatory, but if it exists, we need to enforce
-	 * that the version of the GPMU firmware matches or is newer than the
-	 * value
-	 */
-	of_property_read_u32_array(GPU_OF_NODE(gpu), "qcom,gpmu-version",
-		version, 2);
-
-	/* Get the firmware */
-	if (request_firmware(&fw, name, drm->dev)) {
-		DRM_ERROR("%s: Could not get GPMU firmware. GPMU will not be active\n",
-			gpu->name);
-		return;
-	}
-
-	data = (unsigned int *) fw->data;
+	data = (unsigned int *) adreno_gpu->fw[ADRENO_FW_GPMU]->data;
 
 	/*
 	 * The first dword is the size of the remaining data in dwords. Use it
@@ -432,22 +344,14 @@ void a5xx_gpmu_ucode_init(struct msm_gpu *gpu)
 	 * the firmware that we read
 	 */
 
-	if (fw->size < 8 || (data[0] < 2) || (data[0] >= (fw->size >> 2)))
-		goto out;
+	if (adreno_gpu->fw[ADRENO_FW_GPMU]->size < 8 ||
+		(data[0] < 2) || (data[0] >=
+			(adreno_gpu->fw[ADRENO_FW_GPMU]->size >> 2)))
+		return;
 
 	/* The second dword is an ID - look for 2 (GPMU_FIRMWARE_ID) */
 	if (data[1] != 2)
-		goto out;
-
-	/* Read the header and get the major/minor of the read firmware */
-	if (_read_header(&data[2], fw->size - 8, &major, &minor))
-		goto out;
-
-	if (!_check_gpmu_version(major, minor, version[0], version[1])) {
-		DRM_ERROR("%s: Loaded GPMU version %d.%d is too old\n",
-			gpu->name, major, minor);
-		goto out;
-	}
+		return;
 
 	cmds = data + data[2] + 3;
 	cmds_size = data[0] - data[2] - 2;
@@ -459,10 +363,12 @@ void a5xx_gpmu_ucode_init(struct msm_gpu *gpu)
 	bosize = (cmds_size + (cmds_size / TYPE4_MAX_PAYLOAD) + 1) << 2;
 
 	ptr = msm_gem_kernel_new(drm, bosize,
-		MSM_BO_UNCACHED | MSM_BO_GPU_READONLY, gpu->aspace,
+		MSM_BO_WC | MSM_BO_GPU_READONLY, gpu->vm,
 		&a5xx_gpu->gpmu_bo, &a5xx_gpu->gpmu_iova);
 	if (IS_ERR(ptr))
-		goto err;
+		return;
+
+	msm_gem_object_set_name(a5xx_gpu->gpmu_bo, "gpmufw");
 
 	while (cmds_size > 0) {
 		int i;
@@ -479,21 +385,6 @@ void a5xx_gpmu_ucode_init(struct msm_gpu *gpu)
 		cmds_size -= _size;
 	}
 
+	msm_gem_put_vaddr(a5xx_gpu->gpmu_bo);
 	a5xx_gpu->gpmu_dwords = dwords;
-
-	goto out;
-
-err:
-	if (a5xx_gpu->gpmu_iova)
-		msm_gem_put_iova(a5xx_gpu->gpmu_bo, gpu->aspace);
-	if (a5xx_gpu->gpmu_bo)
-		drm_gem_object_unreference_unlocked(a5xx_gpu->gpmu_bo);
-
-	a5xx_gpu->gpmu_bo = NULL;
-	a5xx_gpu->gpmu_iova = 0;
-	a5xx_gpu->gpmu_dwords = 0;
-
-out:
-	/* No need to keep that firmware laying around anymore */
-	release_firmware(fw);
 }

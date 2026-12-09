@@ -1,132 +1,231 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
- * Copyright (c) 2015-2016, The Linux Foundation. All rights reserved.
+ * FUSE passthrough to backing file.
  *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
+ * Copyright (c) 2023 CTERA Networks.
  */
 
-#include "fuse_passthrough.h"
+#include "fuse_i.h"
 
-#include <linux/aio.h>
-#include <linux/fs_stack.h>
+#include <linux/file.h>
+#include <linux/backing-file.h>
+#include <linux/splice.h>
+#include <linux/pagemap.h>
 
-void fuse_setup_passthrough(struct fuse_conn *fc, struct fuse_req *req)
+static void fuse_file_accessed(struct file *file)
 {
-	int daemon_fd, fs_stack_depth;
-	unsigned open_out_index;
-	struct file *passthrough_filp;
-	struct inode *passthrough_inode;
-	struct super_block *passthrough_sb;
-	struct fuse_open_out *open_out;
+	struct inode *inode = file_inode(file);
 
-	req->passthrough_filp = NULL;
-
-	if (!(fc->passthrough))
-		return;
-
-	if ((req->in.h.opcode != FUSE_OPEN) &&
-	    (req->in.h.opcode != FUSE_CREATE))
-		return;
-
-	open_out_index = req->in.numargs - 1;
-
-	BUG_ON(open_out_index != 0 && open_out_index != 1);
-	BUG_ON(req->out.args[open_out_index].size != sizeof(*open_out));
-
-	open_out = req->out.args[open_out_index].value;
-
-	daemon_fd = (int)open_out->passthrough_fd;
-	if (daemon_fd < 0)
-		return;
-
-	passthrough_filp = fget_raw(daemon_fd);
-	if (!passthrough_filp)
-		return;
-
-	passthrough_inode = file_inode(passthrough_filp);
-	passthrough_sb = passthrough_inode->i_sb;
-	fs_stack_depth = passthrough_sb->s_stack_depth + 1;
-
-	/* If we reached the stacking limit go through regular io */
-	if (fs_stack_depth > FILESYSTEM_MAX_STACK_DEPTH) {
-		/* Release the passthrough file. */
-		fput(passthrough_filp);
-		pr_err("FUSE: maximum fs stacking depth exceeded, cannot use passthrough for this file\n");
-		return;
-	}
-	req->passthrough_filp = passthrough_filp;
+	fuse_invalidate_atime(inode);
 }
 
-static ssize_t fuse_passthrough_read_write_iter(struct kiocb *iocb,
-					    struct iov_iter *iter, int do_write)
+static void fuse_passthrough_end_write(struct kiocb *iocb, ssize_t ret)
 {
-	ssize_t ret_val;
-	struct fuse_file *ff;
-	struct file *fuse_file, *passthrough_filp;
-	struct inode *fuse_inode, *passthrough_inode;
-	struct fuse_conn *fc;
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct fuse_conn *fc = get_fuse_conn(inode);
+	struct fuse_file *ff = iocb->ki_filp->private_data;
+	struct file *backing_file = fuse_file_passthrough(ff);
+	struct inode *backing_inode = file_inode(backing_file);
 
-	ff = iocb->ki_filp->private_data;
-	fuse_file = iocb->ki_filp;
-	passthrough_filp = ff->passthrough_filp;
-	fc = ff->fc;
-
-	/* lock passthrough file to prevent it from being released */
-	get_file(passthrough_filp);
-	iocb->ki_filp = passthrough_filp;
-	fuse_inode = fuse_file->f_path.dentry->d_inode;
-	passthrough_inode = file_inode(passthrough_filp);
-
-	if (do_write) {
-		if (!passthrough_filp->f_op->write_iter)
-			return -EIO;
-		ret_val = passthrough_filp->f_op->write_iter(iocb, iter);
-
-		if (ret_val >= 0 || ret_val == -EIOCBQUEUED) {
-			spin_lock(&fc->lock);
-			fsstack_copy_inode_size(fuse_inode, passthrough_inode);
-			spin_unlock(&fc->lock);
-			fsstack_copy_attr_times(fuse_inode, passthrough_inode);
-		}
+	if (!fc->writeback_cache) {
+		fuse_write_update_attr(inode, iocb->ki_pos, ret);
 	} else {
-		if (!passthrough_filp->f_op->read_iter)
-			return -EIO;
-		ret_val = passthrough_filp->f_op->read_iter(iocb, iter);
-		if (ret_val >= 0 || ret_val == -EIOCBQUEUED)
-			fsstack_copy_attr_atime(fuse_inode, passthrough_inode);
+		inode_set_mtime_to_ts(inode, inode_get_mtime(backing_inode));
+		inode_set_ctime_to_ts(inode, inode_get_ctime(backing_inode));
+		inode->i_blocks = backing_inode->i_blocks;
+		i_size_write(inode, i_size_read(backing_inode));
+	}
+	if (ret > 0) {
+		invalidate_inode_pages2_range(inode->i_mapping,
+				(iocb->ki_pos - ret) >> PAGE_SHIFT, iocb->ki_pos >> PAGE_SHIFT);
+	}
+}
+
+ssize_t fuse_passthrough_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+{
+	struct file *file = iocb->ki_filp;
+	struct fuse_file *ff = file->private_data;
+	struct file *backing_file = fuse_file_passthrough(ff);
+	size_t count = iov_iter_count(iter);
+	ssize_t ret;
+	struct backing_file_ctx ctx = {
+		.cred = ff->cred,
+		.accessed = fuse_file_accessed,
+	};
+
+
+	pr_debug("%s: backing_file=0x%p, pos=%lld, len=%zu\n", __func__,
+		 backing_file, iocb->ki_pos, count);
+
+	if (!count)
+		return 0;
+
+	/* Flush any dirtied cache pages from fuse cache */
+	write_inode_now(file_inode(file), 1);
+	ret = backing_file_read_iter(backing_file, iter, iocb, iocb->ki_flags,
+				     &ctx);
+
+	return ret;
+}
+
+ssize_t fuse_passthrough_write_iter(struct kiocb *iocb,
+				    struct iov_iter *iter)
+{
+	struct file *file = iocb->ki_filp;
+	struct inode *inode = file_inode(file);
+	struct fuse_file *ff = file->private_data;
+	struct file *backing_file = fuse_file_passthrough(ff);
+	size_t count = iov_iter_count(iter);
+	ssize_t ret;
+	struct backing_file_ctx ctx = {
+		.cred = ff->cred,
+		.end_write = fuse_passthrough_end_write,
+	};
+
+	pr_debug("%s: backing_file=0x%p, pos=%lld, len=%zu\n", __func__,
+		 backing_file, iocb->ki_pos, count);
+
+	if (!count)
+		return 0;
+
+	inode_lock(inode);
+	ret = backing_file_write_iter(backing_file, iter, iocb, iocb->ki_flags,
+				      &ctx);
+	inode_unlock(inode);
+
+	return ret;
+}
+
+ssize_t fuse_passthrough_splice_read(struct file *in, loff_t *ppos,
+				     struct pipe_inode_info *pipe,
+				     size_t len, unsigned int flags)
+{
+	struct fuse_file *ff = in->private_data;
+	struct file *backing_file = fuse_file_passthrough(ff);
+	struct backing_file_ctx ctx = {
+		.cred = ff->cred,
+		.accessed = fuse_file_accessed,
+	};
+	struct kiocb iocb;
+	ssize_t ret;
+
+	pr_debug("%s: backing_file=0x%p, pos=%lld, len=%zu, flags=0x%x\n", __func__,
+		 backing_file, *ppos, len, flags);
+
+	/* Flush any dirtied cache pages from fuse cache */
+	write_inode_now(file_inode(in), 1);
+
+	init_sync_kiocb(&iocb, in);
+	iocb.ki_pos = *ppos;
+	ret = backing_file_splice_read(backing_file, &iocb, pipe, len, flags, &ctx);
+	*ppos = iocb.ki_pos;
+
+	return ret;
+}
+
+ssize_t fuse_passthrough_splice_write(struct pipe_inode_info *pipe,
+				      struct file *out, loff_t *ppos,
+				      size_t len, unsigned int flags)
+{
+	struct fuse_file *ff = out->private_data;
+	struct file *backing_file = fuse_file_passthrough(ff);
+	struct inode *inode = file_inode(out);
+	ssize_t ret;
+	struct backing_file_ctx ctx = {
+		.cred = ff->cred,
+		.end_write = fuse_passthrough_end_write,
+	};
+	struct kiocb iocb;
+
+	pr_debug("%s: backing_file=0x%p, pos=%lld, len=%zu, flags=0x%x\n", __func__,
+		 backing_file, *ppos, len, flags);
+
+	inode_lock(inode);
+	init_sync_kiocb(&iocb, out);
+	iocb.ki_pos = *ppos;
+	ret = backing_file_splice_write(pipe, backing_file, &iocb, len, flags, &ctx);
+	*ppos = iocb.ki_pos;
+	inode_unlock(inode);
+
+	return ret;
+}
+
+ssize_t fuse_passthrough_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct fuse_file *ff = file->private_data;
+	struct file *backing_file = fuse_file_passthrough(ff);
+	struct backing_file_ctx ctx = {
+		.cred = ff->cred,
+		.accessed = fuse_file_accessed,
+	};
+
+	pr_debug("%s: backing_file=0x%p, start=%lu, end=%lu\n", __func__,
+		 backing_file, vma->vm_start, vma->vm_end);
+
+	return backing_file_mmap(backing_file, vma, &ctx);
+}
+
+int fuse_passthrough_fadvise(struct fuse_file *ff, loff_t offset, loff_t len, int advice)
+{
+	struct file *backing_file = fuse_file_passthrough(ff);
+	const struct cred *old_cred;
+	int ret;
+
+	old_cred = override_creds(ff->cred);
+	ret = vfs_fadvise(backing_file, offset, len, advice);
+	revert_creds(old_cred);
+
+	return ret;
+}
+
+/*
+ * Setup passthrough to a backing file.
+ *
+ * Returns an fb object with elevated refcount to be stored in fuse inode.
+ */
+struct fuse_backing *fuse_passthrough_open(struct file *file, int backing_id)
+{
+	struct fuse_file *ff = file->private_data;
+	struct fuse_conn *fc = ff->fm->fc;
+	struct fuse_backing *fb = NULL;
+	struct file *backing_file;
+	int err;
+
+	err = -EINVAL;
+	if (backing_id <= 0)
+		goto out;
+
+	err = -ENOENT;
+	fb = fuse_backing_lookup(fc, backing_id);
+	if (!fb)
+		goto out;
+
+	/* Allocate backing file per fuse file to store fuse path */
+	backing_file = backing_file_open(&file->f_path, file->f_flags,
+					 &fb->file->f_path, fb->cred);
+	err = PTR_ERR(backing_file);
+	if (IS_ERR(backing_file)) {
+		fuse_backing_put(fb);
+		goto out;
 	}
 
-	iocb->ki_filp = fuse_file;
+	err = 0;
+	ff->passthrough = backing_file;
+	ff->cred = get_cred(fb->cred);
+out:
+	pr_debug("%s: backing_id=%d, fb=0x%p, backing_file=0x%p, err=%i\n", __func__,
+		 backing_id, fb, ff->passthrough, err);
 
-	/* unlock passthrough file */
-	fput(passthrough_filp);
-
-	return ret_val;
+	return err ? ERR_PTR(err) : fb;
 }
 
-ssize_t fuse_passthrough_read_iter(struct kiocb *iocb, struct iov_iter *to)
+void fuse_passthrough_release(struct fuse_file *ff, struct fuse_backing *fb)
 {
-	return fuse_passthrough_read_write_iter(iocb, to, 0);
-}
+	pr_debug("%s: fb=0x%p, backing_file=0x%p\n", __func__,
+		 fb, ff->passthrough);
 
-ssize_t fuse_passthrough_write_iter(struct kiocb *iocb, struct iov_iter *from)
-{
-	return fuse_passthrough_read_write_iter(iocb, from, 1);
-}
-
-void fuse_passthrough_release(struct fuse_file *ff)
-{
-	if (!(ff->passthrough_filp))
-		return;
-
-	/* Release the passthrough file. */
-	fput(ff->passthrough_filp);
-	ff->passthrough_filp = NULL;
+	fput(ff->passthrough);
+	ff->passthrough = NULL;
+	put_cred(ff->cred);
+	ff->cred = NULL;
 }
