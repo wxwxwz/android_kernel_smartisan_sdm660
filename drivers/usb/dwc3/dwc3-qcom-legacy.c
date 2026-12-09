@@ -487,8 +487,7 @@ static void dwc3_qcom_restart_usb_work(struct work_struct *work)
 		goto out_unlock;
 
 	dwc = platform_get_drvdata(qcom->dwc3);
-	if (!dwc || !dwc->gadget || !dwc->connected ||
-	    !dwc->pullups_connected)
+	if (!dwc || !dwc->gadget)
 		goto out_unlock;
 
 	/* 原厂 restart_usb_work 先断开再重新连接当前外设会话。 */
