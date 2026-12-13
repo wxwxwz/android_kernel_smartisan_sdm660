@@ -1,0 +1,73 @@
+﻿目标路径	新增行	删除行	关联ID	编译状态
+arch/arm64/boot/dts/qcom/sdm6xx-smartisan-osborn.dtsi	38	0	H-8d5b989c95e87b4ee517 H-9d8f411624690614b143 H-95051d46663ebab480f4 H-153bbbc8c9adee8a1205 H-5574e8e8ddc560a4f36f H-7d32d8adb83d755744f9 H-3414da8ba044b0b40f0d H-f6cc01fe536320c6c76f	未编译
+drivers/hwtracing/coresight/Kconfig	9	0	H-30955f425101a2bd99e6 H-6c0f3241a4ea932c9edb H-231aef0150670028a10a	未编译
+drivers/hwtracing/coresight/Makefile	1	0	H-30955f425101a2bd99e6 H-6c0f3241a4ea932c9edb H-231aef0150670028a10a	未编译
+drivers/hwtracing/coresight/coresight-core.c	3	1	H-30955f425101a2bd99e6 H-2a230432ad2e53e93661	未编译
+drivers/hwtracing/coresight/coresight-etm4x-core.c	30	4	H-5430152c4d87b6f89ec2 H-4be4c366e5749a6fb54c H-743750684049cb6d9101	未编译
+drivers/hwtracing/coresight/coresight-etm4x-sysfs.c	3	0	H-5430152c4d87b6f89ec2 H-4be4c366e5749a6fb54c H-743750684049cb6d9101	未编译
+drivers/hwtracing/coresight/coresight-etm4x.h	4	0	H-5430152c4d87b6f89ec2 H-4be4c366e5749a6fb54c H-743750684049cb6d9101	未编译
+drivers/hwtracing/coresight/coresight-event.c	165	0	H-30955f425101a2bd99e6 H-6c0f3241a4ea932c9edb H-231aef0150670028a10a H-2a230432ad2e53e93661	未编译
+drivers/hwtracing/coresight/coresight-platform.c	45	0	H-5f1b7c83a7f61e2a0654 H-f0faa6a1e282a1bc6205 H-98534868c62085338db2 H-f939ff4b32601e00b8c6	未编译
+drivers/hwtracing/coresight/coresight-tmc-core.c	10	0	H-5f1b7c83a7f61e2a0654 H-f0faa6a1e282a1bc6205 H-98534868c62085338db2 H-f939ff4b32601e00b8c6	未编译
+drivers/hwtracing/coresight/coresight-tmc-etf.c	35	6	H-b555b5d13e9188377b3a H-c5ca9933630ab4ebf6ea H-87ffa1c6e2bee691e63b H-2a230432ad2e53e93661	未编译
+drivers/hwtracing/coresight/coresight-tmc-etr.c	34	6	H-b555b5d13e9188377b3a H-c5ca9933630ab4ebf6ea H-87ffa1c6e2bee691e63b H-2a230432ad2e53e93661	未编译
+drivers/hwtracing/coresight/coresight-tmc.h	4	0	H-5f1b7c83a7f61e2a0654 H-f0faa6a1e282a1bc6205 H-b555b5d13e9188377b3a H-c5ca9933630ab4ebf6ea H-87ffa1c6e2bee691e63b H-2a230432ad2e53e93661 H-98534868c62085338db2 H-f939ff4b32601e00b8c6	未编译
+drivers/interconnect/qcom/icc-rpm.c	10	10	H-5cd0ca7548caa8e146c4 H-63d7a12bb87c3903ad72	未编译
+drivers/interconnect/qcom/icc-rpm.h	1	0	H-5cd0ca7548caa8e146c4 H-63d7a12bb87c3903ad72	未编译
+drivers/interconnect/qcom/smd-rpm.c	22	0	H-5cd0ca7548caa8e146c4 H-63d7a12bb87c3903ad72	未编译
+drivers/misc/osborn-hwinfo.c	33	0	H-765e2156e92ace3bc023 H-3414da8ba044b0b40f0d	未编译
+drivers/misc/qcom-coincell.c	42	16	H-7d32d8adb83d755744f9	未编译
+drivers/net/ipa/gsi.c	25	3	H-d2af38667d6973896f4b	未编译
+drivers/net/ipa/gsi.h	1	0	H-d2af38667d6973896f4b	未编译
+drivers/net/ipa/ipa_endpoint.c	4	0	H-a10f2d8a7913526054c4	未编译
+drivers/net/ipa/ipa_hw_defs.h	45	0	H-a10f2d8a7913526054c4	未编译
+drivers/net/ipa/ipa_modem.c	17	4	H-d2af38667d6973896f4b H-9b130c48b269a07f57a3	未编译
+drivers/net/ipa/ipa_qmi.c	60	65	H-fb32d6c0cadc6442d86d H-fe0a8c8e7d90679e986f	未编译
+drivers/net/ipa/ipa_trace.h	155	0	H-d2af38667d6973896f4b H-9b130c48b269a07f57a3	未编译
+drivers/platform/Kconfig	2	0	H-5574e8e8ddc560a4f36f	未编译
+drivers/platform/Makefile	1	0	H-5574e8e8ddc560a4f36f	未编译
+drivers/platform/msm/Kconfig	10	0	H-5574e8e8ddc560a4f36f	未编译
+drivers/platform/msm/Makefile	2	0	H-5574e8e8ddc560a4f36f	未编译
+drivers/platform/msm/qpnp-revid.c	178	0	H-9d8f411624690614b143 H-95051d46663ebab480f4 H-233a10b1c266e2ddc678 H-5574e8e8ddc560a4f36f H-8079bbb70b5223318468	未编译
+drivers/power/Kconfig	1	0	H-d9cd43cc5fc885d50a58	未编译
+drivers/power/Makefile	1	0	H-e9a7046a419ac693d594	未编译
+drivers/power/qcom/Kconfig	34	0	H-9839dabcd057dfeca84a H-d9cd43cc5fc885d50a58	未编译
+drivers/power/qcom/Makefile	2	0	H-7f1818dd2998fdfd8990 H-e9a7046a419ac693d594	未编译
+drivers/power/qcom/lpm-stats.c	196	0	H-f2bde067db26bb91d9f2	未编译
+drivers/power/supply/pm660_fg.c	4	0	H-95051d46663ebab480f4	未编译
+drivers/power/supply/qcom_smbx.c	7	0	H-9d8f411624690614b143	未编译
+drivers/power/supply/smb138x_monitor.c	13	1	H-233a10b1c266e2ddc678 H-5574e8e8ddc560a4f36f	未编译
+drivers/soc/qcom/Kconfig	30	0	H-a91ece595a77833166c0 H-71b40401b7891deff3e7	未编译
+drivers/soc/qcom/Makefile	5	0	H-fb0b266a5d6d16777cb3 H-71b40401b7891deff3e7	未编译
+drivers/soc/qcom/boot_stats.c	83	0	H-3414da8ba044b0b40f0d	未编译
+drivers/soc/qcom/irq-helper.c	67	0	H-71b40401b7891deff3e7	未编译
+drivers/soc/qcom/qcom-pbs.c	89	6	H-8d5b989c95e87b4ee517	未编译
+drivers/soc/qcom/smd-rpm.c	85	24	H-65eaa992156a9862d922 H-63d7a12bb87c3903ad72	未编译
+drivers/soc/qcom/tracer_pkt.c	182	0	H-9bbf47211024b670e74d	未编译
+drivers/soc/qcom/tracer_pkt_private.h	50	0	H-141001e399762d42f153	未编译
+drivers/usb/dwc3/Makefile	1	1	H-796243cef1f2ed494d6a H-f6cc01fe536320c6c76f	未编译
+drivers/usb/dwc3/core.c	54	0	H-0246318b5c0ead9b44b4 H-d76bddeafbe667a861ed H-5ee0e8dc6c19ed996b6a H-1b6e2a6809d613db65d7 H-153bbbc8c9adee8a1205 H-5a48d0687b11cbbee0e3 H-c6706173bf0b93e7deb9 H-b87c9e2ccb162af6101c	未编译
+drivers/usb/dwc3/core.h	26	2	H-0246318b5c0ead9b44b4 H-d76bddeafbe667a861ed H-5ee0e8dc6c19ed996b6a H-1b6e2a6809d613db65d7 H-5a48d0687b11cbbee0e3 H-c6706173bf0b93e7deb9	未编译
+drivers/usb/dwc3/dbm.c	430	0	H-796243cef1f2ed494d6a H-153bbbc8c9adee8a1205 H-81d63bb206c9e86edef0 H-f6cc01fe536320c6c76f H-65168bcb84882c291ac3 H-d9082f74d8488dfaf56b	未编译
+drivers/usb/dwc3/dbm.h	76	0	H-81d63bb206c9e86edef0 H-f6cc01fe536320c6c76f	未编译
+drivers/usb/dwc3/dwc3-qcom-legacy.c	118	0	H-0246318b5c0ead9b44b4 H-1b6e2a6809d613db65d7 H-796243cef1f2ed494d6a H-153bbbc8c9adee8a1205 H-f6cc01fe536320c6c76f H-5a48d0687b11cbbee0e3 H-b87c9e2ccb162af6101c H-65168bcb84882c291ac3 H-d9082f74d8488dfaf56b	未编译
+drivers/usb/dwc3/ep0.c	1	0	H-00626c3b6881bfa6085a	未编译
+drivers/usb/dwc3/gadget.c	82	0	H-0246318b5c0ead9b44b4 H-d76bddeafbe667a861ed H-153bbbc8c9adee8a1205 H-65168bcb84882c291ac3 H-d9082f74d8488dfaf56b H-00626c3b6881bfa6085a	未编译
+include/linux/coresight.h	16	0	H-5f1b7c83a7f61e2a0654 H-f0faa6a1e282a1bc6205 H-98534868c62085338db2 H-f939ff4b32601e00b8c6	未编译
+include/linux/ipa.h	479	0	H-ba6ae3754635f8523046 H-22e98c0ebf45efab2241 H-6021f19ba0977b22d51f H-3f1b3ac1e5aa8278b821 H-871e96c9fce7345cafc9	未编译
+include/linux/ipa_mhi.h	162	0	H-ba6ae3754635f8523046	未编译
+include/linux/ipa_odu_bridge.h	85	0	H-22e98c0ebf45efab2241	未编译
+include/linux/ipa_uc_offload.h	266	0	H-3f1b3ac1e5aa8278b821	未编译
+include/linux/ipa_usb.h	341	0	H-6021f19ba0977b22d51f	未编译
+include/linux/msm_audio_ion.h	46	0	H-a805b03500c059913fe3 H-8fbadc1ed91538ebc73a H-38fcc456b39efa76a40e H-a70f440eb078b03199be	未编译
+include/linux/qpnp/qpnp-pbs.h	22	0	H-8d5b989c95e87b4ee517	未编译
+include/linux/qpnp/qpnp-revid.h	209	0	H-5574e8e8ddc560a4f36f H-8079bbb70b5223318468	未编译
+include/soc/qcom/boot_stats.h	43	0	H-765e2156e92ace3bc023	未编译
+include/soc/qcom/irq-helper.h	20	0	H-44f658f016b30296caa6	未编译
+include/soc/qcom/tracer_pkt.h	134	0	H-8031be6a7ac816cdcb26	未编译
+kernel/time/osborn_rq_stats.c	10	2	H-c4a11a41b569676c4b3d	未编译
+sound/soc/qcom/qdsp6/Makefile	3	0	H-4d57f7efeaea20f0b664 H-a70f440eb078b03199be	未编译
+sound/soc/qcom/qdsp6/msm_audio_ion.c	392	0	H-a805b03500c059913fe3 H-8fbadc1ed91538ebc73a H-4d57f7efeaea20f0b664 H-a70f440eb078b03199be	未编译
+sound/soc/qcom/qdsp6/q6asm-dai.c	51	11	H-a805b03500c059913fe3 H-8fbadc1ed91538ebc73a H-a70f440eb078b03199be	未编译
+sound/soc/qcom/qdsp6/q6asm.c	75	10	H-38fcc456b39efa76a40e H-a70f440eb078b03199be	未编译
+sound/soc/qcom/qdsp6/q6asm.h	5	0	H-a805b03500c059913fe3 H-a70f440eb078b03199be	未编译
