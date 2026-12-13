@@ -17,6 +17,7 @@
 
 #include <linux/cache.h>
 #include <linux/irqflags_types.h>
+#include <linux/osborn_wake.h>
 #include <linux/smp_types.h>
 #include <linux/pid_types.h>
 #include <linux/sem_types.h>
@@ -1688,7 +1689,12 @@ struct task_struct {
 	struct callback_head		l1d_flush_kill;
 #endif
 #ifdef CONFIG_CGROUP_SCHEDTUNE
-	ANDROID_KABI_USE(1, u8 osborn_st_slot);
+	ANDROID_KABI_USE(1, struct {
+		u8 osborn_st_slot;
+		u8 init_load_pct;
+		u8 osborn_group_id;
+		u16 osborn_group_util;
+	});
 #else
 	ANDROID_KABI_RESERVE(1);
 #endif
@@ -1961,6 +1967,20 @@ extern int idle_cpu(int cpu);
 extern int available_idle_cpu(int cpu);
 extern int sched_setscheduler(struct task_struct *, int, const struct sched_param *);
 extern int sched_setscheduler_nocheck(struct task_struct *, int, const struct sched_param *);
+
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+#define MAX_NUM_CGROUP_COLOC_ID	20
+int sched_set_init_task_load(struct task_struct *p, int init_load_pct);
+u32 sched_get_init_task_load(struct task_struct *p);
+int sched_set_group_id(struct task_struct *p, unsigned int group_id);
+unsigned int sched_get_group_id(struct task_struct *p);
+
+static inline void set_wake_up_idle(bool enabled)
+{
+	sched_set_wake_up_idle(current, enabled);
+}
+#endif
+
 extern void sched_set_fifo(struct task_struct *p);
 extern void sched_set_fifo_low(struct task_struct *p);
 extern void sched_set_normal(struct task_struct *p, int nice);

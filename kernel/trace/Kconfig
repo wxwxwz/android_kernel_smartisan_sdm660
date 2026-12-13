@@ -4,6 +4,21 @@
 #  select HAVE_FUNCTION_TRACER:
 #
 
+config QCOM_RTB
+	bool "Qualcomm register trace buffer for Osborn"
+	depends on ARM64 && ARCH_QCOM && OSBORN_CORE_COMPAT && TRACEPOINTS
+	help
+	  Keep selected events in a DMA-coherent circular buffer for crash
+	  analysis. Recording is off until explicitly enabled. Bit 9 of
+	  msm_rtb.filter selects interrupt IDs.
+
+config QCOM_RTB_SEPARATE_CPUS
+	bool "Use separate RTB slots for each CPU"
+	depends on QCOM_RTB && SMP
+	help
+	  Interleave the entries of the possible CPUs so a busy CPU cannot
+	  overwrite the most recent records of another CPU.
+
 config USER_STACKTRACE_SUPPORT
 	bool
 

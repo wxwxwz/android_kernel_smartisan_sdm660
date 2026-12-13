@@ -137,6 +137,10 @@ int wil_set_capabilities(struct wil6210_priv *wil)
 		       min(sizeof(wil->platform_capa), sizeof(platform_capa)));
 	}
 
+	if (wil->platform_ops.keep_radio_on_during_sleep &&
+	    wil->platform_ops.keep_radio_on_during_sleep(wil->platform_handle))
+		set_bit(WIL_PLATFORM_CAPA_RADIO_ON_IN_SUSPEND, wil->platform_capa);
+
 	wil_info(wil, "platform_capa 0x%lx\n", *wil->platform_capa);
 
 	/* extract FW capabilities from file without loading the FW */
@@ -338,9 +342,9 @@ static int wil_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	wil->platform_handle =
 		wil_platform_init(&pdev->dev, &wil->platform_ops, &rops, wil);
-	if (!wil->platform_handle) {
-		rc = -ENODEV;
-		wil_err(wil, "wil_platform_init failed\n");
+	if (IS_ERR_OR_NULL(wil->platform_handle)) {
+		rc = wil->platform_handle ? PTR_ERR(wil->platform_handle) : -ENODEV;
+		dev_err_probe(dev, rc, "wil_platform_init failed\n");
 		goto if_free;
 	}
 	/* rollback to err_plat */
@@ -523,6 +527,7 @@ static int wil6210_suspend(struct device *dev, bool is_runtime)
 
 	rc = wil_suspend(wil, is_runtime, keep_radio_on);
 	if (!rc) {
+		wil->suspended_keep_radio_on = keep_radio_on;
 		/* In case radio stays on, platform device will control
 		 * PCIe master
 		 */
@@ -543,14 +548,10 @@ static int wil6210_resume(struct device *dev, bool is_runtime)
 	int rc = 0;
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct wil6210_priv *wil = pci_get_drvdata(pdev);
-	bool keep_radio_on, active_ifaces;
+	bool keep_radio_on = wil->suspended_keep_radio_on;
 
+	/* Resume the actual suspend mode even if a VIF changed meanwhile. */
 	wil_dbg_pm(wil, "resume: %s\n", is_runtime ? "runtime" : "system");
-
-	mutex_lock(&wil->vif_mutex);
-	active_ifaces = wil_has_active_ifaces(wil, true, false);
-	mutex_unlock(&wil->vif_mutex);
-	keep_radio_on = active_ifaces && wil->keep_radio_on_during_sleep;
 
 	/* In case radio stays on, platform device will control
 	 * PCIe master
@@ -561,8 +562,10 @@ static int wil6210_resume(struct device *dev, bool is_runtime)
 	rc = wil_resume(wil, is_runtime, keep_radio_on);
 	if (rc) {
 		wil_err(wil, "device failed to resume (%d)\n", rc);
-		if (!keep_radio_on) {
+		/* The MSM resume callback restored bus mastering before WMI. */
+		if (!keep_radio_on || wil->platform_ops.keep_radio_on_during_sleep)
 			pci_clear_master(pdev);
+		if (!keep_radio_on) {
 			wil->suspend_stats.r_off.failed_resumes++;
 		} else {
 			wil->suspend_stats.r_on.failed_resumes++;
@@ -613,7 +616,7 @@ static int wil6210_pm_notify(struct notifier_block *notify_block,
 	}
 
 	wil_dbg_pm(wil, "notification mode %ld: rc (%d)\n", mode, rc);
-	return rc;
+	return notifier_from_errno(rc);
 }
 
 static int __maybe_unused wil6210_pm_suspend(struct device *dev)

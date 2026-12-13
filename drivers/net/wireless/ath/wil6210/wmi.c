@@ -1913,7 +1913,10 @@ static const struct {
 	{WMI_TOF_GET_CAPABILITIES_EVENTID,	wmi_evt_ignore},
 	{WMI_TOF_SET_LCR_EVENTID,		wmi_evt_ignore},
 	{WMI_TOF_SET_LCI_EVENTID,		wmi_evt_ignore},
-	/* 0x1996 is now CFG_RESPONDER. Use the current channel event ID. */
+	/* Legacy channel info (0x1996) and modern responder status are
+	 * both no-payload consumers here. Synchronous replies match first.
+	 */
+	{WMI_TOF_CFG_RESPONDER_EVENTID,		wmi_evt_ignore},
 	{WMI_TOF_CHANNEL_INFO_EVENTID,		wmi_evt_ignore},
 #endif
 	{WMI_READY_EVENTID,		wmi_evt_ready},
@@ -3074,6 +3077,22 @@ int wmi_get_mgmt_retry(struct wil6210_priv *wil, u8 *retry_short)
 
 	return 0;
 }
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+int wmi_aoa_meas(struct wil6210_priv *wil, const void *mac_addr, u8 chan,
+		 u8 type)
+{
+	struct wmi_aoa_meas_cmd cmd = {};
+
+	if (!chan)
+		return -EINVAL;
+	ether_addr_copy(cmd.mac_addr, mac_addr);
+	cmd.channel = chan - 1;
+	cmd.aoa_meas_type = type;
+
+	return wmi_send(wil, WMI_AOA_MEAS_CMDID, 0, &cmd, sizeof(cmd));
+}
+#endif
 
 int wmi_abort_scan(struct wil6210_vif *vif)
 {

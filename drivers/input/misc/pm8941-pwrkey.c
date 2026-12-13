@@ -54,6 +54,9 @@
 #define  PON_DBC_DELAY_MASK_GEN2	0xf
 #define  PON_DBC_SHIFT_GEN1		6
 #define  PON_DBC_SHIFT_GEN2		14
+#define QPNP_PON_GEN2_MIN_DBC_US	62
+#define QPNP_PON_GEN2_MAX_DBC_US	(USEC_PER_SEC / 4)
+#define QPNP_PON_BUFFER_SIZE		9
 
 struct pm8941_data {
 	unsigned int	pull_up_bit;
@@ -176,13 +179,57 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+static ssize_t qpnp_pon_dbc_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct pm8941_pwrkey *key = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(key->sw_debounce_time_us));
+}
+
+static ssize_t qpnp_pon_dbc_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct pm8941_pwrkey *key = dev_get_drvdata(dev);
+	u32 delay, val;
+	int ret;
+
+	if (count > QPNP_PON_BUFFER_SIZE)
+		return -EINVAL;
+	ret = kstrtou32(buf, 10, &delay);
+	if (ret)
+		return ret;
+
+	delay = clamp_t(u32, delay, QPNP_PON_GEN2_MIN_DBC_US, QPNP_PON_GEN2_MAX_DBC_US);
+	val = ilog2((delay << PON_DBC_SHIFT_GEN2) / USEC_PER_SEC);
+	guard(mutex)(&key->input->mutex);
+	ret = regmap_update_bits(key->regmap, key->baseaddr + PON_DBC_CTL,
+				 PON_DBC_DELAY_MASK_GEN2, val);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(key->sw_debounce_time_us, delay);
+	return count;
+}
+
+static DEVICE_ATTR(debounce_us, 0664, qpnp_pon_dbc_show, qpnp_pon_dbc_store);
+
+static struct attribute *qpnp_pon_attrs[] = {
+	&dev_attr_debounce_us.attr,
+	NULL,
+};
+static const struct attribute_group qpnp_pon_group = {
+	.attrs = qpnp_pon_attrs,
+};
+
 static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
 {
 	struct pm8941_pwrkey *pwrkey = _data;
+	u32 debounce_us = READ_ONCE(pwrkey->sw_debounce_time_us);
 	unsigned int sts;
 	int err;
 
-	if (pwrkey->sw_debounce_time_us) {
+	if (debounce_us) {
 		if (ktime_before(ktime_get(), pwrkey->sw_debounce_end_time)) {
 			dev_dbg(pwrkey->dev,
 				"ignoring key event received before debounce end %lld us\n",
@@ -197,9 +244,9 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
 
 	sts &= pwrkey->data->status_bit;
 
-	if (pwrkey->sw_debounce_time_us && !sts)
+	if (debounce_us && !sts)
 		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get(),
-						pwrkey->sw_debounce_time_us);
+						debounce_us);
 
 	/*
 	 * Simulate a press event in case a release event occurred without a
@@ -276,7 +323,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(pm8941_pwr_key_pm_ops,
 static int pm8941_pwrkey_probe(struct platform_device *pdev)
 {
 	struct pm8941_pwrkey *pwrkey;
-	bool pull_up, wakeup;
+	bool pull_up, wakeup, osborn_gen2;
 	struct device *parent;
 	struct device_node *regmap_node;
 	const __be32 *addr;
@@ -368,7 +415,14 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	pwrkey->input->name = pwrkey->data->name;
 	pwrkey->input->phys = pwrkey->data->phys;
 
-	if (pwrkey->data->supports_debounce_config) {
+	osborn_gen2 = pwrkey->subtype == PON_SUBTYPE_GEN2_PRIMARY &&
+		      of_machine_is_compatible("smartisan,osborn");
+	/* PM660 has one shared DBC_CTL. Only KPDPWR owns it on Osborn. */
+	if (pwrkey->data->supports_debounce_config &&
+	    (!osborn_gen2 || pwrkey->data->status_bit == PON_KPDPWR_N_SET)) {
+		if (osborn_gen2)
+			req_delay = clamp_t(u32, req_delay, QPNP_PON_GEN2_MIN_DBC_US,
+					    QPNP_PON_GEN2_MAX_DBC_US);
 		if (pwrkey->subtype >= PON_SUBTYPE_GEN2_PRIMARY) {
 			mask = PON_DBC_DELAY_MASK_GEN2;
 			delay_shift = PON_DBC_SHIFT_GEN2;
@@ -391,9 +445,12 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 		}
 	}
 
-	error = pm8941_pwrkey_sw_debounce_init(pwrkey);
-	if (error)
-		return error;
+	/* The factory software filter applies to KPDPWR, never RESIN. */
+	if (!osborn_gen2 || pwrkey->data->status_bit == PON_KPDPWR_N_SET) {
+		error = pm8941_pwrkey_sw_debounce_init(pwrkey);
+		if (error)
+			return error;
+	}
 
 	if (pwrkey->data->pull_up_bit) {
 		error = regmap_update_bits(pwrkey->regmap,
@@ -423,6 +480,13 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 		return error;
 	}
 
+	platform_set_drvdata(pdev, pwrkey);
+	if (osborn_gen2 && pwrkey->data->status_bit == PON_KPDPWR_N_SET) {
+		error = devm_device_add_group(&pdev->dev, &qpnp_pon_group);
+		if (error)
+			return error;
+	}
+
 	if (pwrkey->data->supports_ps_hold_poff_config) {
 		pwrkey->reboot_notifier.notifier_call = pm8941_reboot_notify;
 		error = register_reboot_notifier(&pwrkey->reboot_notifier);
@@ -436,7 +500,6 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 	wakeup = pwrkey->data->wakeup_source_default ||
 		of_property_read_bool(pdev->dev.of_node, "wakeup-source");
 
-	platform_set_drvdata(pdev, pwrkey);
 	device_init_wakeup(&pdev->dev, wakeup);
 #ifdef CONFIG_OSBORN_DIAGNOSTICS
 	osborn_read_boot_status(pwrkey);

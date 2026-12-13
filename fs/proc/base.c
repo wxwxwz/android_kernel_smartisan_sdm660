@@ -3523,6 +3523,31 @@ static const struct file_operations proc_reclaim_operations = {
 #endif
 
 #ifdef CONFIG_CGROUP_SCHEDTUNE
+static int sched_task_input(struct file *file, const char __user *buf,
+			    size_t count, int *value, struct task_struct **task)
+{
+	struct task_struct *p;
+	char buffer[PROC_NUMBUF] = {};
+	int ret;
+
+	if (count >= sizeof(buffer))
+		return -EINVAL;
+	if (copy_from_user(buffer, buf, count))
+		return -EFAULT;
+	ret = kstrtoint(strstrip(buffer), 0, value);
+	if (ret)
+		return ret;
+	p = get_proc_task(file_inode(file));
+	if (!p)
+		return -ESRCH;
+	if (!same_thread_group(current, p) && !ptrace_may_access(p, PTRACE_MODE_ATTACH_FSCREDS)) {
+		put_task_struct(p);
+		return -EACCES;
+	}
+	*task = p;
+	return 0;
+}
+
 static int sched_wake_up_idle_show(struct seq_file *m, void *v)
 {
 	struct task_struct *p = get_proc_task(m->private);
@@ -3543,27 +3568,96 @@ static ssize_t sched_wake_up_idle_write(struct file *file, const char __user *bu
 					size_t count, loff_t *offset)
 {
 	struct task_struct *p;
-	char buffer[PROC_NUMBUF] = {};
 	int enable, ret;
 
-	count = min(count, sizeof(buffer) - 1);
-	if (copy_from_user(buffer, buf, count))
-		return -EFAULT;
-	ret = kstrtoint(strstrip(buffer), 0, &enable);
+	ret = sched_task_input(file, buf, count, &enable, &p);
 	if (ret)
 		return ret;
-	p = get_proc_task(file_inode(file));
-	if (!p)
-		return -ESRCH;
 	sched_set_wake_up_idle(p, !!enable);
 	put_task_struct(p);
-	return count;
+	return ret ? ret : count;
 }
 
 static const struct file_operations proc_pid_sched_wake_up_idle_operations = {
 	.open = sched_wake_up_idle_open,
 	.read = seq_read,
 	.write = sched_wake_up_idle_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int sched_init_task_load_show(struct seq_file *m, void *v)
+{
+	struct task_struct *p = get_proc_task(m->private);
+
+	if (!p)
+		return -ESRCH;
+	seq_printf(m, "%d\n", sched_get_init_task_load(p));
+	put_task_struct(p);
+	return 0;
+}
+
+static int sched_init_task_load_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sched_init_task_load_show, inode);
+}
+
+static ssize_t sched_init_task_load_write(struct file *file, const char __user *buf,
+					size_t count, loff_t *offset)
+{
+	struct task_struct *p;
+	int value, ret;
+
+	ret = sched_task_input(file, buf, count, &value, &p);
+	if (ret)
+		return ret;
+	ret = sched_set_init_task_load(p, value);
+	put_task_struct(p);
+	return ret ? ret : count;
+}
+
+static const struct file_operations proc_pid_sched_init_task_load_operations = {
+	.open = sched_init_task_load_open,
+	.read = seq_read,
+	.write = sched_init_task_load_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int sched_group_id_show(struct seq_file *m, void *v)
+{
+	struct task_struct *p = get_proc_task(m->private);
+
+	if (!p)
+		return -ESRCH;
+	seq_printf(m, "%d\n", sched_get_group_id(p));
+	put_task_struct(p);
+	return 0;
+}
+
+static int sched_group_id_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sched_group_id_show, inode);
+}
+
+static ssize_t sched_group_id_write(struct file *file, const char __user *buf,
+					size_t count, loff_t *offset)
+{
+	struct task_struct *p;
+	int value, ret;
+
+	ret = sched_task_input(file, buf, count, &value, &p);
+	if (ret)
+		return ret;
+	ret = sched_set_group_id(p, value);
+	put_task_struct(p);
+	return ret ? ret : count;
+}
+
+static const struct file_operations proc_pid_sched_group_id_operations = {
+	.open = sched_group_id_open,
+	.read = seq_read,
+	.write = sched_group_id_write,
 	.llseek = seq_lseek,
 	.release = single_release,
 };
@@ -3693,16 +3787,18 @@ static const struct pid_entry tgid_base_stuff[] = {
 	ONE("dmabuf_pss", 0444, proc_dmabuf_pss_show),
 #endif
 #ifdef CONFIG_CGROUP_SCHEDTUNE
-	/* Keep last so both lookup and readdir can omit it on other boards. */
+	/* Keep the three Osborn controls last for lookup and readdir. */
 	REG("sched_wake_up_idle", 0644, proc_pid_sched_wake_up_idle_operations),
+	REG("sched_init_task_load", 0644, proc_pid_sched_init_task_load_operations),
+	REG("sched_group_id", 0644, proc_pid_sched_group_id_operations),
 #endif
 };
 
 static unsigned int proc_tgid_base_count(void)
 {
 #ifdef CONFIG_CGROUP_SCHEDTUNE
-	if (!proc_osborn)
-		return ARRAY_SIZE(tgid_base_stuff) - 1;
+	if (!proc_osborn || !IS_ENABLED(CONFIG_OSBORN_CPU_QOS))
+		return ARRAY_SIZE(tgid_base_stuff) - 3;
 #endif
 	return ARRAY_SIZE(tgid_base_stuff);
 }

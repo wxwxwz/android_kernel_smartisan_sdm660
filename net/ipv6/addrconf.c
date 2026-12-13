@@ -5772,6 +5772,12 @@ static void ipv6_store_devconf(const struct ipv6_devconf *cnf,
 		READ_ONCE(cnf->accept_untracked_na);
 	array[DEVCONF_ACCEPT_RA_MIN_LFT] = READ_ONCE(cnf->accept_ra_min_lft);
 	array[DEVCONF_FORCE_FORWARDING] = READ_ONCE(cnf->force_forwarding);
+	array[DEVCONF_ACCEPT_RA_RT_TABLE] = READ_ONCE(cnf->accept_ra_rt_table);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	array[DEVCONF_ACCEPT_RA_PREFIX_ROUTE] = READ_ONCE(cnf->accept_ra_prefix_route);
+#else
+	array[DEVCONF_ACCEPT_RA_PREFIX_ROUTE] = 1;
+#endif
 }
 
 static inline size_t inet6_ifla6_size(void)

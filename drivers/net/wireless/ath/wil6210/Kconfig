@@ -54,3 +54,12 @@ config WIL6210_DEBUGFS
 	  option if you are interested in debugging the driver.
 
 	  If unsure, say Y to make it easier to debug problems.
+
+config WIL6210_PLATFORM_MSM
+	bool "wil6210 MSM platform specific support"
+	depends on WIL6210 && ARCH_QCOM && OF
+	default y if IP_OSBORN_COMPAT
+	help
+	  Use the qcom,wil6210 platform description linked to the PCIe
+	  root complex for interconnect votes and optional D3hot retention.
+	  Unmatched PCI devices use normal wil6210 power management.

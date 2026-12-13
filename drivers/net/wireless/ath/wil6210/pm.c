@@ -314,6 +314,8 @@ static int wil_suspend_radio_off(struct wil6210_priv *wil)
 
 	set_bit(wil_status_suspending, wil->status);
 	up_write(&wil->mem_lock);
+	/* down_write_trylock() returned one. An idle interface can skip wil_down(). */
+	rc = 0;
 
 	/* if netif up, hardware is alive, shut it down */
 	mutex_lock(&wil->vif_mutex);

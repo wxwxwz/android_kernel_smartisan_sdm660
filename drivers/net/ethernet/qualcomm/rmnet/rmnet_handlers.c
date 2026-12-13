@@ -10,9 +10,13 @@
 #include <net/sock.h>
 #include "rmnet_private.h"
 #include "rmnet_config.h"
+#include "rmnet_data_stats.h"
+#include "rmnet_data_trace.h"
 #include "rmnet_vnd.h"
 #include "rmnet_map.h"
 #include "rmnet_handlers.h"
+
+RMNET_LOG_MODULE(RMNET_DATA_LOGMASK_HANDLER);
 
 #define RMNET_IP_VERSION_4 0x40
 #define RMNET_IP_VERSION_6 0x60
@@ -42,6 +46,7 @@ rmnet_deliver_skb(struct sk_buff *skb)
 	struct rmnet_priv *priv = netdev_priv(skb->dev);
 
 	skb_reset_transport_header(skb);
+	trace___rmnet_deliver_skb(skb);
 	skb_reset_network_header(skb);
 	rmnet_vnd_rx_fixup(skb, skb->dev);
 
@@ -58,11 +63,17 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 {
 	struct rmnet_map_header *map_header = (void *)skb->data;
 	struct rmnet_endpoint *ep;
+	struct net_device *vnd;
 	u16 len, pad;
 	u8 mux_id;
+	unsigned int reason = RMNET_STATS_SKBFREE_DEAGG_MALFORMED;
+
+	if (unlikely(skb->len < sizeof(*map_header)))
+		goto free_skb;
 
 	if (map_header->flags & MAP_CMD_FLAG) {
 		/* Packet contains a MAP command (not data) */
+		reason = RMNET_STATS_SKBFREE_INGRESS_NOT_EXPECT_MAPC;
 		if (port->data_format & RMNET_FLAGS_INGRESS_MAP_COMMANDS)
 			return rmnet_map_command(skb, port);
 
@@ -71,20 +82,30 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 
 	mux_id = map_header->mux_id;
 	pad = map_header->flags & MAP_PAD_LEN_MASK;
-	len = ntohs(map_header->pkt_len) - pad;
-
-	if (mux_id >= RMNET_MAX_LOGICAL_EP)
+	pad += READ_ONCE(port->tail_spacing);
+	len = ntohs(map_header->pkt_len);
+	if (unlikely(len <= pad || len > skb->len - sizeof(*map_header)))
 		goto free_skb;
+	len -= pad;
+
+	if (mux_id >= RMNET_MAX_LOGICAL_EP) {
+		reason = RMNET_STATS_SKBFREE_MAPINGRESS_BAD_MUX;
+		goto free_skb;
+	}
 
 	ep = rmnet_get_endpoint(port, mux_id);
-	if (!ep)
+	vnd = ep ? READ_ONCE(ep->egress_dev) : NULL;
+	if (!vnd) {
+		reason = RMNET_STATS_SKBFREE_MAPINGRESS_MUX_NO_EP;
 		goto free_skb;
+	}
 
-	skb->dev = ep->egress_dev;
+	skb->dev = vnd;
 
 	if ((port->data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV5) &&
 	    (map_header->flags & MAP_NEXT_HEADER_FLAG)) {
-		if (rmnet_map_process_next_hdr_packet(skb, len))
+		if (skb->len < sizeof(*map_header) + sizeof(struct rmnet_map_v5_csum_header) +
+			       len + pad || rmnet_map_process_next_hdr_packet(skb, len))
 			goto free_skb;
 		skb_pull(skb, sizeof(*map_header));
 		rmnet_set_skb_proto(skb);
@@ -92,9 +113,16 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 		/* Subtract MAP header */
 		skb_pull(skb, sizeof(*map_header));
 		rmnet_set_skb_proto(skb);
-		if (port->data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV4 &&
-		    !rmnet_map_checksum_downlink_packet(skb, len + pad))
-			skb->ip_summed = CHECKSUM_UNNECESSARY;
+		if (port->data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV4) {
+			int ret = rmnet_map_checksum_downlink_packet(skb, len + pad);
+
+			if (ret == -EBADMSG) {
+				reason = RMNET_STATS_SKBFREE_INGRESS_BAD_MAP_CKSUM;
+				goto free_skb;
+			}
+			if (!ret)
+				skb->ip_summed = CHECKSUM_UNNECESSARY;
+		}
 	}
 
 	skb_trim(skb, len);
@@ -102,7 +130,7 @@ __rmnet_map_ingress_handler(struct sk_buff *skb,
 	return;
 
 free_skb:
-	kfree_skb(skb);
+	rmnet_kfree_skb(skb, reason);
 }
 
 static void
@@ -121,10 +149,16 @@ rmnet_map_ingress_handler(struct sk_buff *skb,
 	}
 
 	if (port->data_format & RMNET_FLAGS_INGRESS_DEAGGREGATION) {
-		while ((skbn = rmnet_map_deaggregate(skb, port)) != NULL)
-			__rmnet_map_ingress_handler(skbn, port);
+		int count = 0;
 
-		consume_skb(skb);
+		trace_rmnet_start_deaggregation(skb);
+		while ((skbn = rmnet_map_deaggregate(skb, port)) != NULL) {
+			__rmnet_map_ingress_handler(skbn, port);
+			count++;
+		}
+		trace_rmnet_end_deaggregation(skb, count);
+		rmnet_stats_deagg_pkts(count);
+		rmnet_kfree_skb(skb, RMNET_STATS_SKBFREE_MAPINGRESS_AGGBUF);
 	} else {
 		__rmnet_map_ingress_handler(skb, port);
 	}
@@ -188,6 +222,8 @@ rmnet_bridge_handler(struct sk_buff *skb, struct net_device *bridge_dev)
 	if (bridge_dev) {
 		skb->dev = bridge_dev;
 		dev_queue_xmit(skb);
+	} else {
+		rmnet_kfree_skb(skb, RMNET_STATS_SKBFREE_BRDG_NO_EGRESS);
 	}
 }
 
@@ -206,19 +242,25 @@ rx_handler_result_t rmnet_rx_handler(struct sk_buff **pskb)
 	if (!skb)
 		goto done;
 
+	if (skb->pkt_type == PACKET_LOOPBACK)
+		return RX_HANDLER_PASS;
+
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (!skb)
+		goto done;
+	*pskb = skb;
 	if (skb_linearize(skb)) {
 		kfree_skb(skb);
 		goto done;
 	}
 
-	if (skb->pkt_type == PACKET_LOOPBACK)
-		return RX_HANDLER_PASS;
-
 	dev = skb->dev;
+	trace_rmnet_ingress_handler(skb);
+	LOGD("ingress %s len %u", dev->name, skb->len);
 	port = rmnet_get_port_rcu(dev);
 	if (unlikely(!port)) {
 		dev_core_stats_rx_nohandler_inc(skb->dev);
-		kfree_skb(skb);
+		rmnet_kfree_skb(skb, RMNET_STATS_SKBFREE_DELIVER_NO_EP);
 		goto done;
 	}
 
@@ -228,6 +270,9 @@ rx_handler_result_t rmnet_rx_handler(struct sk_buff **pskb)
 		break;
 	case RMNET_EPMODE_BRIDGE:
 		rmnet_bridge_handler(skb, port->bridge_ep);
+		break;
+	default:
+		rmnet_kfree_skb(skb, RMNET_STATS_SKBFREE_DELIVER_NO_EP);
 		break;
 	}
 
@@ -250,6 +295,7 @@ void rmnet_egress_handler(struct sk_buff *skb)
 	sk_pacing_shift_update(skb->sk, 8);
 
 	orig_dev = skb->dev;
+	trace_rmnet_egress_handler(skb);
 	priv = netdev_priv(orig_dev);
 	skb->dev = priv->real_dev;
 	mux_id = priv->mux_id;
@@ -266,10 +312,10 @@ void rmnet_egress_handler(struct sk_buff *skb)
 
 	rmnet_vnd_tx_fixup(skb, orig_dev);
 
-	dev_queue_xmit(skb);
+	rmnet_stats_queue_xmit(dev_queue_xmit(skb), RMNET_STATS_QUEUE_XMIT_EGRESS);
 	return;
 
 drop:
 	this_cpu_inc(priv->pcpu_stats->stats.tx_drops);
-	kfree_skb(skb);
+	rmnet_kfree_skb(skb, RMNET_STATS_SKBFREE_EGR_MAPFAIL);
 }

@@ -189,6 +189,7 @@ struct msm_port {
 	bool			osborn;
 	unsigned int		tx_timeout_us;
 	u32			tx_stall[7];
+	bool			tx_stalled;
 	struct msm_dma		tx_dma;
 	struct msm_dma		rx_dma;
 };
@@ -198,15 +199,32 @@ static inline struct msm_port *to_msm_port(struct uart_port *up)
 	return container_of(up, struct msm_port, uart);
 }
 
+static const struct uart_ops msm_uart_pops;
+
+/*
+ * Never recurse into MMIO tracing from the Osborn console. Earlycon
+ * supplies a bare uart_port and must not be cast to struct msm_port.
+ */
+static inline bool msm_no_log(struct uart_port *port)
+{
+	return IS_ENABLED(CONFIG_TRACE_MMIO_ACCESS) &&
+		port->ops == &msm_uart_pops && to_msm_port(port)->osborn;
+}
+
 static
 void msm_write(struct uart_port *port, unsigned int val, unsigned int off)
 {
-	writel_relaxed(val, port->membase + off);
+	if (msm_no_log(port))
+		__raw_writel((__force u32)cpu_to_le32(val), port->membase + off);
+	else
+		writel_relaxed(val, port->membase + off);
 }
 
 static
 unsigned int msm_read(struct uart_port *port, unsigned int off)
 {
+	if (msm_no_log(port))
+		return le32_to_cpu((__force __le32)__raw_readl(port->membase + off));
 	return readl_relaxed(port->membase + off);
 }
 
@@ -416,21 +434,21 @@ no_rx:
 	memset(dma, 0, sizeof(*dma));
 }
 
-static const struct uart_ops msm_uart_pops;
-
 static unsigned int msm_tx_timeout_us(unsigned int baud)
 {
 	/* Allow approximately 600 ten-bit characters to drain. */
 	return baud ? (1000000000U / baud) * 6 : 500000;
 }
 
-static void msm_recover_tx(struct uart_port *port, unsigned int timeout)
+static void dump_serial_regs(struct uart_port *port, unsigned int timeout)
 {
-	u32 *state = to_msm_port(port)->tx_stall;
+	struct msm_port *msm_port = to_msm_port(port);
+	u32 *state = msm_port->tx_stall;
 
-	msm_write(port, MSM_UART_CR_CMD_RESET_TX, MSM_UART_CR);
-	mb();
-	/* Retain the latest per-port snapshot even after the one-time warning. */
+	/*
+	 * A console can stall while printing its own warning. Refresh the
+	 * snapshot on every reset, but report only once per stalled episode.
+	 */
 	state[0] = msm_read(port, MSM_UART_SR);
 	state[1] = msm_read(port, MSM_UART_ISR);
 	state[2] = msm_read(port, MSM_UART_MR1);
@@ -438,11 +456,21 @@ static void msm_recover_tx(struct uart_port *port, unsigned int timeout)
 	state[4] = msm_read(port, UARTDM_NCF_TX);
 	state[5] = msm_read(port, UARTDM_TXFS);
 	state[6] = msm_read(port, UARTDM_RXFS);
+	if (msm_port->tx_stalled)
+		return;
+	msm_port->tx_stalled = true;
 	/* Do not enter the console again while holding its port lock. */
-	printk_deferred_once(KERN_WARNING
+	printk_deferred(KERN_WARNING
 		"ttyMSM%u: reset stalled TX after %u us, SR=%x ISR=%x MR1=%x MR2=%x NCF=%x TXFS=%x RXFS=%x\n",
 		port->line, timeout, state[0], state[1], state[2], state[3],
 		state[4], state[5], state[6]);
+}
+
+static void msm_recover_tx(struct uart_port *port, unsigned int timeout)
+{
+	msm_write(port, MSM_UART_CR_CMD_RESET_TX, MSM_UART_CR);
+	mb();
+	dump_serial_regs(port, timeout);
 	msm_write(port, MSM_UART_CR_TX_ENABLE, MSM_UART_CR);
 }
 
@@ -468,6 +496,8 @@ static inline void msm_wait_for_xmitr(struct uart_port *port)
 			break;
 		}
 	}
+	if (recover && timeout)
+		to_msm_port(port)->tx_stalled = false;
 	msm_write(port, MSM_UART_CR_CMD_RESET_TX_READY, MSM_UART_CR);
 }
 

@@ -9,6 +9,7 @@
 
 #include <linux/kernel.h>
 #include <linux/init.h>
+#include <linux/dcache.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/slab.h>
@@ -5697,6 +5698,32 @@ static int osborn_mode_get(void *data, u64 *value)
 DEFINE_DEBUGFS_ATTRIBUTE(osborn_mode_fops, osborn_mode_get, NULL, "%llu\n");
 #endif
 
+static void rdev_deinit_debugfs(struct regulator_dev *rdev)
+{
+	static const char * const files[] = {
+		"consumers", "enable", "bypass", "force_disable", "voltage", "mode", "load",
+	};
+	struct dentry *entry;
+	unsigned int i;
+
+	if (!regulator_osborn || IS_ERR_OR_NULL(rdev->debugfs))
+		return;
+
+	/*
+	 * Drain hardware readers before dropping the parent supply or taking
+	 * regulator_list_mutex. A voltage read can need both. Consumer
+	 * directories with a matching name remain owned by regulator_put().
+	 */
+	for (i = 0; i < ARRAY_SIZE(files); i++) {
+		entry = debugfs_lookup(files[i], rdev->debugfs);
+		if (IS_ERR_OR_NULL(entry))
+			continue;
+		if (d_is_reg(entry))
+			debugfs_remove(entry);
+		dput(entry);
+	}
+}
+
 static void rdev_init_debugfs(struct regulator_dev *rdev)
 {
 	struct device *parent = rdev->dev.parent;
@@ -6199,6 +6226,15 @@ regulator_register(struct device *dev,
 	/* try to resolve regulators supply since a new one was registered */
 	class_for_each_device(&regulator_class, NULL, NULL,
 			      regulator_register_resolve_supply);
+
+	if (regulator_osborn) {
+		rdev->proxy_consumer = regulator_proxy_consumer_register(&rdev->dev,
+									rdev->dev.of_node);
+		if (IS_ERR(rdev->proxy_consumer)) {
+			rdev_warn(rdev, "boot proxy request failed: %pe\n", rdev->proxy_consumer);
+			rdev->proxy_consumer = NULL;
+		}
+	}
 	kfree(config);
 	return rdev;
 
@@ -6235,6 +6271,11 @@ void regulator_unregister(struct regulator_dev *rdev)
 {
 	if (rdev == NULL)
 		return;
+
+	/* A boot vote can still need both the parent supply and list lock. */
+	if (regulator_proxy_consumer_unregister(rdev->proxy_consumer))
+		rdev_warn(rdev, "could not release boot proxy request\n");
+	rdev_deinit_debugfs(rdev);
 
 	if (rdev->supply) {
 		while (rdev->use_count--)

@@ -15,6 +15,7 @@
 #include <linux/irqdomain.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
+#include <linux/msm_rtb.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
@@ -491,7 +492,11 @@ static void gic_poke_irq(struct irq_data *d, u32 offset)
 	else
 		base = gic_data.dist_base;
 
-	writel_relaxed(mask, base + offset + (index / 32) * 4);
+	base += offset + (index / 32) * 4;
+	if (IS_ENABLED(CONFIG_TRACE_MMIO_ACCESS) && gic_osborn)
+		__raw_writel((__force u32)cpu_to_le32(mask), base);
+	else
+		writel_relaxed(mask, base);
 }
 
 static void gic_mask_irq(struct irq_data *d)
@@ -830,6 +835,10 @@ static void __gic_handle_irq(u32 irqnr, struct pt_regs *regs)
 {
 	if (gic_irqnr_is_special(irqnr))
 		return;
+
+	/* ACK dispatches SGIs and device interrupts through the same path. */
+	if (IS_ENABLED(CONFIG_QCOM_RTB) && gic_osborn)
+		uncached_logk(LOGK_IRQ, (void *)(uintptr_t)irqnr);
 
 	gic_complete_ack(irqnr);
 

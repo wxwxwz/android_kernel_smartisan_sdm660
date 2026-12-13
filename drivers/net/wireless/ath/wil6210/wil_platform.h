@@ -39,6 +39,7 @@ struct wil_platform_ops {
 	int (*resume)(void *handle, bool device_powered_on);
 	void (*uninit)(void *handle);
 	int (*notify)(void *handle, enum wil_platform_event evt);
+	bool (*keep_radio_on_during_sleep)(void *handle);
 	int (*get_capa)(void *handle);
 	void (*set_features)(void *handle, int features);
 };
@@ -71,6 +72,8 @@ struct wil_platform_rops {
  * @wil_handle - context for this driver that will be passed
  *      when platform driver invokes one of the callbacks in
  *      rops. May be NULL if rops is NULL.
+ *
+ * Return: an opaque handle, ERR_PTR() on platform failure, NULL for invalid ops.
  */
 void *wil_platform_init(struct device *dev, struct wil_platform_ops *ops,
 			const struct wil_platform_rops *rops, void *wil_handle);

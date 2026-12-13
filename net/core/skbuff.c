@@ -69,6 +69,7 @@
 #include <net/protocol.h>
 #include <net/dst.h>
 #include <net/sock.h>
+#include <linux/osborn_napi.h>
 #include <net/checksum.h>
 #include <net/gro.h>
 #include <net/gso.h>
@@ -240,6 +241,16 @@ static DEFINE_PER_CPU(struct napi_alloc_cache, napi_alloc_cache) = {
 	.bh_lock = INIT_LOCAL_LOCK(bh_lock),
 };
 
+static inline gfp_t osborn_skb_gfp(gfp_t flags)
+{
+#ifdef CONFIG_FORCE_ALLOC_FROM_DMA_ZONE
+	/* Zone selectors are mutually exclusive. Do not alter reclaim flags. */
+	if (osborn_softnet)
+		return (flags & ~(__GFP_DMA32 | __GFP_HIGHMEM)) | GFP_DMA;
+#endif
+	return flags;
+}
+
 void *__napi_alloc_frag_align(unsigned int fragsz, unsigned int align_mask)
 {
 	struct napi_alloc_cache *nc = this_cpu_ptr(&napi_alloc_cache);
@@ -249,7 +260,7 @@ void *__napi_alloc_frag_align(unsigned int fragsz, unsigned int align_mask)
 
 	local_lock_nested_bh(&napi_alloc_cache.bh_lock);
 	data = __page_frag_alloc_align(&nc->page, fragsz,
-				       GFP_ATOMIC | __GFP_NOWARN, align_mask);
+				       osborn_skb_gfp(GFP_ATOMIC | __GFP_NOWARN), align_mask);
 	local_unlock_nested_bh(&napi_alloc_cache.bh_lock);
 	return data;
 
@@ -265,7 +276,7 @@ void *__netdev_alloc_frag_align(unsigned int fragsz, unsigned int align_mask)
 
 		fragsz = SKB_DATA_ALIGN(fragsz);
 		data = __page_frag_alloc_align(nc, fragsz,
-					       GFP_ATOMIC | __GFP_NOWARN,
+					       osborn_skb_gfp(GFP_ATOMIC | __GFP_NOWARN),
 					       align_mask);
 	} else {
 		local_bh_disable();
@@ -652,6 +663,7 @@ struct sk_buff *__alloc_skb(unsigned int size, gfp_t gfp_mask,
 	bool pfmemalloc;
 	u8 *data;
 
+	gfp_mask = osborn_skb_gfp(gfp_mask);
 	cache = (flags & SKB_ALLOC_FCLONE)
 		? net_hotdata.skbuff_fclone_cache : net_hotdata.skbuff_cache;
 
@@ -729,6 +741,7 @@ struct sk_buff *__netdev_alloc_skb(struct net_device *dev, unsigned int len,
 	bool pfmemalloc;
 	void *data;
 
+	gfp_mask = osborn_skb_gfp(gfp_mask);
 	len += NET_SKB_PAD;
 
 	/* If requested length is either too small or too big,
@@ -807,6 +820,7 @@ struct sk_buff *napi_alloc_skb(struct napi_struct *napi, unsigned int len)
 	void *data;
 
 	DEBUG_NET_WARN_ON_ONCE(!in_softirq());
+	gfp_mask = osborn_skb_gfp(gfp_mask);
 	len += NET_SKB_PAD + NET_IP_ALIGN;
 
 	/* If requested length is either too small or too big,

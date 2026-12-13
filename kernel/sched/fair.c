@@ -1303,7 +1303,8 @@ void post_init_entity_util_avg(struct task_struct *p)
 		return;
 	}
 
-	if (cap > 0) {
+	/* Osborn seeded the child's demand at fork, before CPU selection. */
+	if (cap > 0 && !(IS_ENABLED(CONFIG_CGROUP_SCHEDTUNE) && osborn_sched_active())) {
 		if (cfs_rq->avg.util_avg != 0) {
 			sa->util_avg  = cfs_rq->avg.util_avg * se_weight(se);
 			sa->util_avg /= (cfs_rq->avg.load_avg + 1);
@@ -7280,8 +7281,13 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	 * Let's add the task's estimated utilization to the cfs_rq's
 	 * estimated utilization, before we update schedutil.
 	 */
-	if (!p->se.sched_delayed || (flags & ENQUEUE_DELAYED))
+	if (!p->se.sched_delayed || (flags & ENQUEUE_DELAYED)) {
 		util_est_enqueue(&rq->cfs, p);
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+		if (p->osborn_group_id)
+			osborn_group_account(p, p->se.avg.util_avg);
+#endif
+	}
 
 	if (flags & ENQUEUE_DELAYED) {
 		requeue_delayed_entity(se);
@@ -7513,6 +7519,10 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		return true;
 	}
 
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+	if (p->osborn_group_id)
+		osborn_group_account(p, 0);
+#endif
 	if (!p->se.sched_delayed)
 		util_est_dequeue(&rq->cfs, p);
 
@@ -14221,6 +14231,10 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
 	if (static_branch_unlikely(&sched_numa_balancing))
 		task_tick_numa(rq, curr);
 
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+	if (curr->osborn_group_id)
+		osborn_group_tick(curr);
+#endif
 	update_misfit_status(curr, rq);
 	check_update_overutilized_status(task_rq(curr));
 

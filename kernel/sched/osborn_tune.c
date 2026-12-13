@@ -59,6 +59,122 @@ static DEFINE_IDA(st_ids);
 static DEFINE_MUTEX(st_policy_lock);
 static struct st_css *st_groups[ST_GROUPS] = { &st_root };
 static int st_policy;
+static unsigned int sysctl_sched_init_task_load_pct = 15;
+static unsigned int sysctl_sched_enable_thread_grouping;
+
+#define DEFAULT_CGROUP_COLOC_ID	1
+
+/* Each runnable member contributes once, protected by its rq lock. */
+struct related_thread_group {
+	atomic_long_t demand;
+	bool prefer_big;
+};
+
+static struct related_thread_group related_thread_groups[MAX_NUM_CGROUP_COLOC_ID];
+
+u32 sched_get_init_task_load(struct task_struct *p)
+{
+	return READ_ONCE(p->init_load_pct);
+}
+
+int sched_set_init_task_load(struct task_struct *p, int init_load_pct)
+{
+	if (!osborn_sched_active())
+		return -EOPNOTSUPP;
+	if (init_load_pct < 0 || init_load_pct > 100)
+		return -EINVAL;
+	WRITE_ONCE(p->init_load_pct, init_load_pct);
+	return 0;
+}
+
+/* The parent's percentage applies only to its immediate children. */
+void init_new_task_load(struct task_struct *p, bool idle_task)
+{
+	unsigned int pct = sched_get_init_task_load(current);
+
+	if (idle_task || p->sched_class != &fair_sched_class)
+		return;
+	if (!pct)
+		pct = READ_ONCE(sysctl_sched_init_task_load_pct);
+	p->se.avg.util_avg = pct * SCHED_CAPACITY_SCALE / 100;
+}
+
+unsigned int sched_get_group_id(struct task_struct *p)
+{
+	return READ_ONCE(p->osborn_group_id);
+}
+
+void osborn_group_account(struct task_struct *p, unsigned long util)
+{
+	unsigned int id = p->osborn_group_id;
+	long delta;
+
+	lockdep_assert_rq_held(task_rq(p));
+	if (!id)
+		return;
+	util = min_t(unsigned long, util, SCHED_CAPACITY_SCALE);
+	delta = (long)util - p->osborn_group_util;
+	if (delta) {
+		atomic_long_add(delta, &related_thread_groups[id].demand);
+		WRITE_ONCE(p->osborn_group_util, util);
+	}
+}
+
+void osborn_group_tick(struct task_struct *p)
+{
+	if (p->se.on_rq && !p->se.sched_delayed && task_on_rq_queued(p))
+		osborn_group_account(p, p->se.avg.util_avg);
+}
+
+/* Called with both p->pi_lock and rq->lock. A move must pass through 0. */
+static void __sched_set_group_id(struct task_struct *p, unsigned int id)
+{
+	if ((current != p && (READ_ONCE(p->flags) & PF_EXITING)) || !!id == !!p->osborn_group_id)
+		return;
+
+	osborn_group_account(p, 0);
+	WRITE_ONCE(p->osborn_group_id, id);
+	if (id && p->sched_class == &fair_sched_class)
+		osborn_group_tick(p);
+}
+
+int sched_set_group_id(struct task_struct *p, unsigned int group_id)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+
+	if (!osborn_sched_active())
+		return -EOPNOTSUPP;
+	if (group_id >= MAX_NUM_CGROUP_COLOC_ID || group_id == DEFAULT_CGROUP_COLOC_ID)
+		return -EINVAL;
+
+	rq = task_rq_lock(p, &rf);
+	__sched_set_group_id(p, group_id);
+	task_rq_unlock(rq, p, &rf);
+	return 0;
+}
+
+/* A new thread may already have been grouped by a cgroup attach. */
+void add_new_task_to_grp(struct task_struct *p)
+{
+	struct task_struct *leader;
+	unsigned int id;
+
+	lockdep_assert_held(&p->pi_lock);
+	if (p->osborn_group_id || thread_group_leader(p) || (p->flags & PF_EXITING))
+		return;
+	rcu_read_lock();
+	leader = READ_ONCE(p->group_leader);
+	id = sched_get_group_id(leader);
+	if (id == DEFAULT_CGROUP_COLOC_ID) {
+		if (task_css(p, schedtune_cgrp_id) != task_css(leader, schedtune_cgrp_id))
+			id = 0;
+	} else if (!READ_ONCE(sysctl_sched_enable_thread_grouping)) {
+		id = 0;
+	}
+	WRITE_ONCE(p->osborn_group_id, id);
+	rcu_read_unlock();
+}
 
 bool osborn_full_boost(void)
 {
@@ -133,6 +249,22 @@ static int st_policy_handler(const struct ctl_table *table, int write,
 }
 
 static const struct ctl_table st_policy_sysctls[] = {
+	{
+		.procname = "sched_init_task_load",
+		.data = &sysctl_sched_init_task_load_pct,
+		.maxlen = sizeof(sysctl_sched_init_task_load_pct),
+		.mode = 0644,
+		.proc_handler = proc_douintvec_minmax,
+		.extra1 = SYSCTL_ZERO,
+		.extra2 = SYSCTL_ONE_HUNDRED,
+	},
+	{
+		.procname = "sched_enable_thread_grouping",
+		.data = &sysctl_sched_enable_thread_grouping,
+		.maxlen = sizeof(sysctl_sched_enable_thread_grouping),
+		.mode = 0644,
+		.proc_handler = proc_douintvec,
+	},
 	{
 		.procname = "sched_boost",
 		.data = &st_policy,
@@ -269,6 +401,9 @@ static void st_attach(struct cgroup_taskset *tset)
 		if (task_on_rq_queued(p) && p->sched_class == &fair_sched_class &&
 		    !p->se.sched_delayed)
 			st_move(p, cpu_of(rq), to_st(css)->slot);
+		if (osborn_sched_active())
+			__sched_set_group_id(p, READ_ONCE(to_st(css)->colocate) > 0 ?
+					     DEFAULT_CGROUP_COLOC_ID : 0);
 		task_rq_unlock(rq, p, &rf);
 	}
 }
@@ -285,19 +420,55 @@ unsigned long osborn_st_util(int cpu, unsigned long util)
 	return st_spc(util, boost);
 }
 
+/*
+ * The factory two-cluster policy uses a 100% up / 95% down threshold.
+ * Compare runnable PELT demand in the same units as the smaller CPUs.
+ * This is an idle placement hint; leave busy placement to the fair class.
+ */
+static unsigned long osborn_group_capacity(struct task_struct *p, int prev)
+{
+	unsigned int id = sched_get_group_id(p);
+	struct related_thread_group *grp;
+	unsigned long low = ULONG_MAX, high = 0, demand;
+	bool big;
+	int cpu;
+
+	if (!id)
+		return 0;
+	for_each_cpu_and(cpu, p->cpus_ptr, cpu_rq(prev)->rd->span) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (!cpu_active(cpu) || osborn_sched_isolated(cpu))
+			continue;
+		low = min(low, cap);
+		high = max(high, cap);
+	}
+	if (low >= high)
+		return 0;
+	grp = &related_thread_groups[id];
+	demand = atomic_long_read(&grp->demand);
+	if (!READ_ONCE(p->osborn_group_util))
+		demand += min_t(unsigned long, READ_ONCE(p->se.avg.util_avg), SCHED_CAPACITY_SCALE);
+	big = demand * 100 >= low * (READ_ONCE(grp->prefer_big) ? 95 : 100);
+	WRITE_ONCE(grp->prefer_big, big);
+	return big ? high : low;
+}
+
 /* Stay in the scheduling root domain and respect affinity and hotplug. */
 int osborn_st_idle(struct task_struct *p, int prev)
 {
 	struct st_css *st;
 	int cpu, best = -1, boost;
 	bool boost_big;
-	unsigned long cap = 0;
+	unsigned long cap = 0, preferred = 0;
 	unsigned int best_latency = UINT_MAX;
 
 	rcu_read_lock();
 	st = to_st(task_css(p, schedtune_cgrp_id));
 	boost_big = READ_ONCE(st_policy) && READ_ONCE(st->enabled);
-	if (!READ_ONCE(st->prefer_idle) && !boost_big &&
+	if (osborn_sched_active() && !boost_big)
+		preferred = osborn_group_capacity(p, prev);
+	if (!preferred && !READ_ONCE(st->prefer_idle) && !boost_big &&
 	    !(osborn_sched_active() && (sched_get_wake_up_idle(current) ||
 					 sched_get_wake_up_idle(p))))
 		goto out;
@@ -321,6 +492,8 @@ int osborn_st_idle(struct task_struct *p, int prev)
 				latency = idle->exit_latency;
 		}
 		scale = arch_scale_cpu_capacity(cpu);
+		if (preferred && scale != preferred)
+			continue;
 		if (best < 0 || (boost > 0 && scale > cap) ||
 		    ((boost <= 0 || scale == cap) &&
 		     (latency < best_latency || (latency == best_latency && cpu == prev)))) {

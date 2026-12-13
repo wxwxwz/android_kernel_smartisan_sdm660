@@ -5,6 +5,7 @@
  */
 #include <linux/module.h>
 #include <linux/netlink.h>
+#include <linux/of.h>
 #include <linux/qrtr.h>
 #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
 #include <linux/spinlock.h>
@@ -100,6 +101,7 @@ static inline struct qrtr_sock *qrtr_sk(struct sock *sk)
 }
 
 static unsigned int qrtr_local_nid = 1;
+static bool osborn_ipc_router __ro_after_init;
 
 /* for node ids */
 static RADIX_TREE(qrtr_nodes, GFP_ATOMIC);
@@ -972,6 +974,27 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		goto out_node;
 	}
 
+	/*
+	 * U3 name binding requires CAP_NET_RAW or CAP_NET_BIND_SERVICE.
+	 * QRTR publishes a name by sending NEW_SERVER to the control port.
+	 * Check the sender here, before the name service switches to a worker.
+	 */
+	if (osborn_ipc_router && addr->sq_port == QRTR_PORT_CTRL && !sk->sk_kern_sock) {
+		__le32 cmd;
+
+		if (skb_copy_bits(skb, 0, &cmd, sizeof(cmd))) {
+			rc = -EINVAL;
+			kfree_skb(skb);
+			goto out_node;
+		}
+		if (cmd == cpu_to_le32(QRTR_TYPE_NEW_SERVER) &&
+		    !capable(CAP_NET_RAW) && !capable(CAP_NET_BIND_SERVICE)) {
+			rc = -EPERM;
+			kfree_skb(skb);
+			goto out_node;
+		}
+	}
+
 	if (ipc->us.sq_port == QRTR_PORT_CTRL) {
 		if (len < 4) {
 			rc = -EINVAL;
@@ -1288,6 +1311,8 @@ static int __init qrtr_proto_init(void)
 {
 	int rc;
 
+	osborn_ipc_router = IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) &&
+			    of_machine_is_compatible("smartisan,osborn");
 	rc = proto_register(&qrtr_proto, 1);
 	if (rc)
 		return rc;

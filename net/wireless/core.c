@@ -18,6 +18,7 @@
 #include <linux/nl80211.h>
 #include <linux/debugfs.h>
 #include <linux/notifier.h>
+#include <linux/of.h>
 #include <linux/device.h>
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
@@ -1493,8 +1494,17 @@ void cfg80211_leave_locked(struct cfg80211_registered_device *rdev,
 		wdev->wext.ie_len = 0;
 		wdev->wext.connect.auth_type = NL80211_AUTHTYPE_AUTOMATIC;
 #endif
-		cfg80211_disconnect(rdev, dev,
-				    WLAN_REASON_DEAUTH_LEAVING, true);
+		/*
+		 * On Osborn an unsuccessful SME disconnect can leave the
+		 * previous association alive. Complete MLME teardown there.
+		 * The normal deauth-only path already calls mlme_down().
+		 */
+		if (cfg80211_disconnect(rdev, dev, WLAN_REASON_DEAUTH_LEAVING, true) &&
+		    IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && wdev->connected &&
+		    wiphy_dev(&rdev->wiphy) &&
+		    of_device_is_compatible(wiphy_dev(&rdev->wiphy)->of_node,
+					    "smartisan,osborn-wcn3990-wifi"))
+			cfg80211_mlme_down(rdev, dev);
 		break;
 	case NL80211_IFTYPE_MESH_POINT:
 		cfg80211_leave_mesh(rdev, dev);

@@ -18,6 +18,15 @@ menuconfig WLAN
 
 if WLAN
 
+config WCNSS_MEM_PRE_ALLOC
+	tristate "WCNSS pre-alloc memory support"
+	depends on ARCH_QCOM && OF
+	default y if IP_OSBORN_COMPAT && ATH10K_SNOC
+	help
+	  Reserve the factory WLAN buffer pool at boot on Smartisan Osborn.
+	  The WCN3990 SNOC receive path can fall back to ordinary allocation
+	  if a slot is unavailable. The pool does not supply DMA buffers.
+
 source "drivers/net/wireless/admtek/Kconfig"
 source "drivers/net/wireless/ath/Kconfig"
 source "drivers/net/wireless/atmel/Kconfig"

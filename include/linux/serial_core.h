@@ -102,6 +102,11 @@ struct gpio_desc;
  *	Interrupts: locally disabled.
  *	This call must not sleep
  *
+ * @wake_peer: ``void ()(struct uart_port *port)``
+ *
+ *	Optional peer notification before checking whether TX is stopped.
+ *	Called with the port lock held. Must not sleep or require local clocks.
+ *
  * @start_tx: ``void ()(struct uart_port *port)``
  *
  *	Start transmitting characters.
@@ -406,7 +411,7 @@ struct uart_ops {
 	int		(*poll_get_char)(struct uart_port *);
 #endif
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, void (*wake_peer)(struct uart_port *));
 	ANDROID_KABI_RESERVE(2);
 };
 
