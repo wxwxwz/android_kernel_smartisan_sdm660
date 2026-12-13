@@ -121,4 +121,14 @@ config DMABUF_OSBORN_ION
 	  allocations using DMA-BUF heaps. Secure and carveout requests
 	  are not supported and never fall back to ordinary memory.
 
+config ALLOC_BUFFERS_IN_4K_CHUNKS
+	bool "Allocate Osborn ION buffers in 4 KiB chunks"
+	depends on DMABUF_OSBORN_ION && ARCH_QCOM && ARM64_4K_PAGES
+	help
+	  Disable higher-order allocations for the legacy ION system heap.
+	  This limits each scatterlist entry to one page and may increase
+	  the number of entries needed for large media buffers.
+	  Native DMA heap users retain their normal allocation order.
+	  If unsure, say N.
+
 endmenu

@@ -250,6 +250,10 @@ struct ecryptfs_crypt_stat {
 };
 
 /* inode private data. */
+void ecryptfs_free_events(void);
+int ecryptfs_notify_open(struct inode *inode, struct file *file);
+void ecryptfs_notify_release(struct inode *inode);
+
 struct ecryptfs_inode_info {
 	struct inode vfs_inode;
 	struct inode *wii_inode;
@@ -257,6 +261,7 @@ struct ecryptfs_inode_info {
 	atomic_t lower_file_count;
 	struct file *lower_file;
 	struct ecryptfs_crypt_stat crypt_stat;
+	int events_handle;
 };
 
 /**

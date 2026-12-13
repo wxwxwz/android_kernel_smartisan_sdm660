@@ -36,6 +36,11 @@ static u32 to_codec_type(u32 pixfmt)
 		return HFI_VIDEO_CODEC_VP8;
 	case V4L2_PIX_FMT_VP9:
 		return HFI_VIDEO_CODEC_VP9;
+	case V4L2_PIX_FMT_DIVX_311:
+		return HFI_VIDEO_CODEC_DIVX_311;
+	case V4L2_PIX_FMT_HEVC_HYBRID:
+		return HFI_VIDEO_CODEC_HEVC_HYBRID;
+	case V4L2_PIX_FMT_DIVX:
 	case V4L2_PIX_FMT_XVID:
 		return HFI_VIDEO_CODEC_DIVX;
 	case V4L2_PIX_FMT_HEVC:

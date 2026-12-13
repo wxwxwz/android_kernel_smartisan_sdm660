@@ -207,6 +207,7 @@ static int ecryptfs_mmap(struct file *file, struct vm_area_struct *vma)
  */
 static int ecryptfs_open(struct inode *inode, struct file *file)
 {
+	int ret;
 	int rc = 0;
 	struct ecryptfs_crypt_stat *crypt_stat = NULL;
 	struct dentry *ecryptfs_dentry = file->f_path.dentry;
@@ -252,6 +253,9 @@ static int ecryptfs_open(struct inode *inode, struct file *file)
 	rc = read_or_initialize_metadata(ecryptfs_dentry);
 	if (rc)
 		goto out_put;
+	ret = ecryptfs_notify_open(inode, file);
+	if (ret)
+		pr_warn_ratelimited("ecryptfs: event sync failed: %d\n", ret);
 	ecryptfs_printk(KERN_DEBUG, "inode w/ addr = [0x%p], i_ino = "
 			"[0x%.16lx] size: [0x%.16llx]\n", inode, inode->i_ino,
 			(unsigned long long)i_size_read(inode));

@@ -16,6 +16,7 @@
 
 #include <linux/compat.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/videodev2.h>
 #include <linux/v4l2-subdev.h>
 #include <media/v4l2-dev.h>
@@ -333,7 +334,7 @@ struct v4l2_buffer32_time32 {
 
 static int get_v4l2_plane32(struct v4l2_plane *p64,
 			    struct v4l2_plane32 __user *p32,
-			    enum v4l2_memory memory)
+			    enum v4l2_memory memory, bool msm_plane)
 {
 	struct v4l2_plane32 plane32;
 	typeof(p64->m) m = {};
@@ -361,13 +362,15 @@ static int get_v4l2_plane32(struct v4l2_plane *p64,
 		.m		= m,
 		.data_offset	= plane32.data_offset,
 	};
+	if (msm_plane)
+		memcpy(p64->reserved, plane32.reserved, sizeof(plane32.reserved));
 
 	return 0;
 }
 
 static int put_v4l2_plane32(struct v4l2_plane *p64,
 			    struct v4l2_plane32 __user *p32,
-			    enum v4l2_memory memory)
+			    enum v4l2_memory memory, bool msm_plane)
 {
 	struct v4l2_plane32 plane32;
 
@@ -377,6 +380,8 @@ static int put_v4l2_plane32(struct v4l2_plane *p64,
 		.length		= p64->length,
 		.data_offset	= p64->data_offset,
 	};
+	if (msm_plane)
+		memcpy(plane32.reserved, p64->reserved, sizeof(plane32.reserved));
 
 	switch (memory) {
 	case V4L2_MEMORY_MMAP:
@@ -1047,13 +1052,16 @@ int v4l2_compat_get_array_args(struct file *file, void *mbuf,
 		struct v4l2_plane32 __user *p32 = user_ptr;
 
 		if (V4L2_TYPE_IS_MULTIPLANAR(b64->type)) {
+			/* Osborn camera and codec queues carry data in reserved[]. */
+			bool msm_plane = of_machine_is_compatible("smartisan,osborn");
 			u32 num_planes = b64->length;
 
 			if (num_planes == 0)
 				return 0;
 
 			while (num_planes--) {
-				err = get_v4l2_plane32(p64, p32, b64->memory);
+				err = get_v4l2_plane32(p64, p32, b64->memory,
+					       msm_plane);
 				if (err)
 					return err;
 				++p64;
@@ -1117,13 +1125,16 @@ int v4l2_compat_put_array_args(struct file *file, void __user *user_ptr,
 		struct v4l2_plane32 __user *p32 = user_ptr;
 
 		if (V4L2_TYPE_IS_MULTIPLANAR(b64->type)) {
+			/* Osborn camera and codec queues carry data in reserved[]. */
+			bool msm_plane = of_machine_is_compatible("smartisan,osborn");
 			u32 num_planes = b64->length;
 
 			if (num_planes == 0)
 				return 0;
 
 			while (num_planes--) {
-				err = put_v4l2_plane32(p64, p32, b64->memory);
+				err = put_v4l2_plane32(p64, p32, b64->memory,
+					       msm_plane);
 				if (err)
 					return err;
 				++p64;

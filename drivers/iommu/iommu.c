@@ -2903,6 +2903,10 @@ ssize_t iommu_map_sg(struct iommu_domain *domain, unsigned long iova,
 	struct iommu_map_cookie_sg *cookie_sg;
 
 	osborn_trace(map_sg_start, iova, nents);
+	if (unlikely(osborn_iommu && (!nents || !domain->pgsize_bitmap))) {
+		osborn_trace(map_sg_end, iova, nents);
+		return 0;
+	}
 	if (deferred_sg) {
 		cookie_sg = ops->alloc_cookie_sg(iova, prot, nents, gfp);
 		if (cookie_sg)
@@ -2973,6 +2977,37 @@ out_err:
 }
 EXPORT_SYMBOL_GPL(iommu_map_sg);
 
+int iommu_dma_supported(struct iommu_domain *domain, struct device *dev, u64 mask)
+{
+	if (!domain || !dev || !domain->ops || !domain->ops->dma_supported)
+		return 0;
+
+	return domain->ops->dma_supported(domain, dev, mask);
+}
+EXPORT_SYMBOL_GPL(iommu_dma_supported);
+
+static int __report_iommu_fault(struct iommu_domain *domain, struct device *dev,
+				unsigned long iova, int flags, int trace_flags)
+{
+	int ret = -ENOSYS;
+
+	if (domain->handler)
+		ret = domain->handler(domain, dev, iova, flags, domain->handler_token);
+
+	trace_io_page_fault(dev, iova, trace_flags);
+	return ret;
+}
+
+/* The old direction bits overlap ACK's write flag. Convert only at dispatch. */
+int osborn_report_iommu_fault(struct iommu_domain *domain, struct device *dev,
+			      unsigned long iova, int flags)
+{
+	int access = flags & OSBORN_IOMMU_FAULT_WRITE ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ;
+
+	return __report_iommu_fault(domain, dev, iova, access, flags);
+}
+EXPORT_SYMBOL_GPL(osborn_report_iommu_fault);
+
 /**
  * report_iommu_fault() - report about an IOMMU fault to the IOMMU framework
  * @domain: the iommu domain where the fault has happened
@@ -3000,18 +3035,7 @@ EXPORT_SYMBOL_GPL(iommu_map_sg);
 int report_iommu_fault(struct iommu_domain *domain, struct device *dev,
 		       unsigned long iova, int flags)
 {
-	int ret = -ENOSYS;
-
-	/*
-	 * if upper layers showed interest and installed a fault handler,
-	 * invoke it.
-	 */
-	if (domain->handler)
-		ret = domain->handler(domain, dev, iova, flags,
-						domain->handler_token);
-
-	trace_io_page_fault(dev, iova, flags);
-	return ret;
+	return __report_iommu_fault(domain, dev, iova, flags, flags);
 }
 EXPORT_SYMBOL_GPL(report_iommu_fault);
 

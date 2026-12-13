@@ -2,6 +2,9 @@
 #define __UAPI_MSMB_ISP__
 
 #include <linux/types.h>
+#ifdef __KERNEL__
+#include <linux/time_types.h>
+#endif
 #include <linux/ioctl.h>
 
 #include <linux/videodev2.h>
@@ -803,9 +806,17 @@ struct msm_isp_event_data {
 	/*Wall clock except for buffer divert events
 	 *which use monotonic clock
 	 */
+#ifdef __KERNEL__
+	struct __kernel_old_timeval timestamp;
+#else
 	struct timeval timestamp;
+#endif
 	/* Monotonic timestamp since bootup */
+#ifdef __KERNEL__
+	struct __kernel_old_timeval mono_timestamp;
+#else
 	struct timeval mono_timestamp;
+#endif
 	__u32 frame_id;
 	union {
 		/* Sent for Stats_Done event */

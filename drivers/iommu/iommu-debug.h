@@ -4,6 +4,9 @@
 
 #include <linux/iommu.h>
 
+int osborn_report_iommu_fault(struct iommu_domain *domain, struct device *dev,
+			      unsigned long iova, int flags);
+
 #ifdef CONFIG_ARM_SMMU
 /* Internal Osborn diagnostics. Callers must pin the domain and mapping. */
 phys_addr_t iommu_iova_to_phys_hard(struct iommu_domain *domain, dma_addr_t iova);

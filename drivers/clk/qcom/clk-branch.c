@@ -139,13 +139,12 @@ static void clk_branch_disable(struct clk_hw *hw)
 	clk_branch_toggle(hw, false, clk_branch_check_halt);
 }
 
-static int clk_branch_set_flags(struct clk_hw *hw, unsigned int flags)
+static int clk_cbcr_set_flags(struct regmap *regmap, u32 reg, unsigned int flags)
 {
-	struct clk_branch *br = to_clk_branch(hw);
 	unsigned int bit;
 	int ret;
 
-	if (!osborn_voted_delay || !br->halt_reg)
+	if (!osborn_voted_delay || !reg)
 		return -EOPNOTSUPP;
 
 	switch (flags) {
@@ -166,13 +165,19 @@ static int clk_branch_set_flags(struct clk_hw *hw, unsigned int flags)
 	}
 
 	/* Even selectors assert the bit. Preserve concurrent gate updates. */
-	ret = regmap_update_bits(br->clkr.regmap, br->halt_reg, bit,
-				 flags & 1 ? 0 : bit);
+	ret = regmap_update_bits(regmap, reg, bit, flags & 1 ? 0 : bit);
 	if (ret)
 		return ret;
 	mb();
 	udelay(1);
 	return 0;
+}
+
+static int clk_branch_set_flags(struct clk_hw *hw, unsigned int flags)
+{
+	struct clk_branch *br = to_clk_branch(hw);
+
+	return clk_cbcr_set_flags(br->clkr.regmap, br->halt_reg, flags);
 }
 
 const struct clk_ops clk_branch_ops = {
@@ -267,6 +272,103 @@ const struct clk_ops clk_branch2_ops = {
 	.is_enabled = clk_is_enabled_regmap,
 };
 EXPORT_SYMBOL_GPL(clk_branch2_ops);
+
+/* Check the software branch under prepare_lock, outside the atomic enable path. */
+static int clk_branch2_hw_ctl_prepare(struct clk_hw *hw)
+{
+	struct clk_hw *parent = clk_hw_get_parent(hw);
+
+	return parent && clk_hw_is_prepared(parent) ? 0 : -EINVAL;
+}
+
+static int clk_branch2_hw_ctl_determine_rate(struct clk_hw *hw,
+					     struct clk_rate_request *req)
+{
+	req->best_parent_hw = clk_hw_get_parent(hw);
+	if (!req->best_parent_hw || !(clk_hw_get_flags(hw) & CLK_SET_RATE_PARENT))
+		return -EINVAL;
+
+	return clk_hw_determine_rate_no_reparent(hw, req);
+}
+
+static int clk_branch2_hw_ctl_set_rate(struct clk_hw *hw, unsigned long rate,
+				      unsigned long parent_rate)
+{
+	return clk_hw_get_flags(hw) & CLK_SET_RATE_PARENT ? 0 : -EINVAL;
+}
+
+static unsigned long clk_branch2_hw_ctl_recalc_rate(struct clk_hw *hw,
+						    unsigned long parent_rate)
+{
+	return parent_rate;
+}
+
+static void clk_branch2_hw_ctl_disable(struct clk_hw *hw)
+{
+	if (clk_hw_get_parent(hw))
+		clk_disable_regmap(hw);
+}
+
+const struct clk_ops clk_branch2_hw_ctl_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_branch_debug_init,
+#endif
+	.prepare = clk_branch2_hw_ctl_prepare,
+	.enable = clk_enable_regmap,
+	.disable = clk_branch2_hw_ctl_disable,
+	.is_enabled = clk_is_enabled_regmap,
+	.set_rate = clk_branch2_hw_ctl_set_rate,
+	.recalc_rate = clk_branch2_hw_ctl_recalc_rate,
+	.determine_rate = clk_branch2_hw_ctl_determine_rate,
+	.set_flags = clk_branch_set_flags,
+};
+EXPORT_SYMBOL_GPL(clk_branch2_hw_ctl_ops);
+
+static int clk_gate_toggle(struct clk_hw *hw, bool en)
+{
+	struct clk_gate2 *gt = to_clk_gate2(hw);
+	int ret;
+
+	if (en) {
+		ret = clk_enable_regmap(hw);
+		if (ret)
+			return ret;
+	} else {
+		clk_disable_regmap(hw);
+	}
+	if (gt->udelay)
+		udelay(gt->udelay);
+	return 0;
+}
+
+static int clk_gate2_enable(struct clk_hw *hw)
+{
+	return clk_gate_toggle(hw, true);
+}
+
+static void clk_gate2_disable(struct clk_hw *hw)
+{
+	clk_gate_toggle(hw, false);
+}
+
+static int clk_gate2_set_flags(struct clk_hw *hw, unsigned int flags)
+{
+	struct clk_regmap *clkr = to_clk_regmap(hw);
+
+	/* The shared GPLL vote register has no CBCR retention fields. */
+	if (clkr->enable_mask != CBCR_CLOCK_ENABLE)
+		return -EOPNOTSUPP;
+
+	return clk_cbcr_set_flags(clkr->regmap, clkr->enable_reg, flags);
+}
+
+const struct clk_ops clk_gate2_ops = {
+	.enable = clk_gate2_enable,
+	.disable = clk_gate2_disable,
+	.is_enabled = clk_is_enabled_regmap,
+	.set_flags = clk_gate2_set_flags,
+};
+EXPORT_SYMBOL_GPL(clk_gate2_ops);
 
 const struct clk_ops clk_branch2_aon_ops = {
 	.enable = clk_branch2_enable,

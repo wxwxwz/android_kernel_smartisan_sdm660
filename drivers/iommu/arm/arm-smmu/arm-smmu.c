@@ -251,6 +251,9 @@ static void arm_smmu_tlb_sync_context(struct arm_smmu_domain *smmu_domain)
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 	unsigned long flags;
 
+	if (unlikely(!smmu))
+		return;
+
 	spin_lock_irqsave(&smmu_domain->cb_lock, flags);
 	__arm_smmu_tlb_sync(smmu, ARM_SMMU_CB(smmu, smmu_domain->cfg.cbndx),
 			    ARM_SMMU_CB_TLBSYNC, ARM_SMMU_CB_TLBSTATUS);
@@ -260,6 +263,10 @@ static void arm_smmu_tlb_sync_context(struct arm_smmu_domain *smmu_domain)
 static void arm_smmu_tlb_inv_context_s1(void *cookie)
 {
 	struct arm_smmu_domain *smmu_domain = cookie;
+
+	if (unlikely(!smmu_domain->smmu))
+		return;
+
 	/*
 	 * The TLBI write may be relaxed, so ensure that PTEs cleared by the
 	 * current CPU are visible beforehand.
@@ -275,6 +282,9 @@ static void arm_smmu_tlb_inv_context_s2(void *cookie)
 	struct arm_smmu_domain *smmu_domain = cookie;
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 
+	if (unlikely(!smmu))
+		return;
+
 	/* See above */
 	wmb();
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_TLBIVMID, smmu_domain->cfg.vmid);
@@ -288,6 +298,9 @@ static void arm_smmu_tlb_inv_range_s1(unsigned long iova, size_t size,
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
 	int idx = cfg->cbndx;
+
+	if (unlikely(!smmu))
+		return;
 
 	if (smmu->features & ARM_SMMU_FEAT_COHERENT_WALK)
 		wmb();
@@ -315,6 +328,9 @@ static void arm_smmu_tlb_inv_range_s2(unsigned long iova, size_t size,
 	struct arm_smmu_domain *smmu_domain = cookie;
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 	int idx = smmu_domain->cfg.cbndx;
+
+	if (unlikely(!smmu))
+		return;
 
 	if (smmu->features & ARM_SMMU_FEAT_COHERENT_WALK)
 		wmb();
@@ -386,6 +402,9 @@ static void arm_smmu_tlb_add_page_s2_v1(struct iommu_iotlb_gather *gather,
 {
 	struct arm_smmu_domain *smmu_domain = cookie;
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
+
+	if (unlikely(!smmu))
+		return;
 
 	if (smmu->features & ARM_SMMU_FEAT_COHERENT_WALK)
 		wmb();
@@ -598,6 +617,22 @@ void arm_smmu_print_context_fault_info(struct arm_smmu_device *smmu, int idx,
 		(u32)FIELD_GET(ARM_SMMU_CB_FSYNR0_PLVL, cfi->fsynr));
 }
 
+static int osborn_smmu_fault_flags(const struct arm_smmu_context_fault_info *cfi)
+{
+	int flags = cfi->fsynr & ARM_SMMU_CB_FSYNR0_WNR ?
+		    OSBORN_IOMMU_FAULT_WRITE : OSBORN_IOMMU_FAULT_READ;
+
+	if (cfi->fsr & ARM_SMMU_CB_FSR_TF)
+		flags |= IOMMU_FAULT_TRANSLATION;
+	if (cfi->fsr & ARM_SMMU_CB_FSR_PF)
+		flags |= IOMMU_FAULT_PERMISSION;
+	if (cfi->fsr & ARM_SMMU_CB_FSR_EF)
+		flags |= IOMMU_FAULT_EXTERNAL;
+	if (cfi->fsr & ARM_SMMU_CB_FSR_SS)
+		flags |= IOMMU_FAULT_TRANSACTION_STALLED;
+	return flags;
+}
+
 static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 {
 	struct arm_smmu_context_fault_info cfi;
@@ -613,8 +648,13 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	if (!(cfi.fsr & ARM_SMMU_CB_FSR_FAULT))
 		return IRQ_NONE;
 
-	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
-		cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);
+	if (smmu->osborn_v2)
+		ret = osborn_report_iommu_fault(&smmu_domain->domain, smmu->dev,
+						cfi.iova, osborn_smmu_fault_flags(&cfi));
+	else
+		ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
+					 cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ?
+					 IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);
 
 	if (ret == -ENOSYS && __ratelimit(&rs))
 		arm_smmu_print_context_fault_info(smmu, idx, &cfi);
@@ -676,6 +716,12 @@ static void arm_smmu_init_context_bank(struct arm_smmu_domain *smmu_domain,
 		if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH32_S) {
 			cb->tcr[0] = pgtbl_cfg->arm_v7s_cfg.tcr;
 		} else {
+			/* Both Osborn variants use outer-shareable S1 walks. */
+			if (smmu_domain->smmu->osborn_v2) {
+				pgtbl_cfg->arm_lpae_s1_cfg.tcr.sh = ARM_LPAE_TCR_SH_OS;
+				if (!pgtbl_cfg->coherent_walk)
+					pgtbl_cfg->arm_lpae_s1_cfg.tcr.orgn = ARM_LPAE_TCR_RGN_NC;
+			}
 			cb->tcr[0] = arm_smmu_lpae_tcr(pgtbl_cfg);
 			cb->tcr[1] = arm_smmu_lpae_tcr2(pgtbl_cfg);
 			if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH64)
@@ -1087,10 +1133,9 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 		cfg->irptndx = ARM_SMMU_INVALID_IRPTNDX;
 	}
 
-	mutex_unlock(&smmu_domain->init_mutex);
-
-	/* Publish page table ops for map/unmap */
+	/* Publish the table before a second attach or DMA mask query. */
 	smmu_domain->pgtbl_ops = pgtbl_ops;
+	mutex_unlock(&smmu_domain->init_mutex);
 	return 0;
 
 out_clear_smmu:
@@ -1811,6 +1856,50 @@ bool iommu_is_iova_coherent(struct iommu_domain *domain, dma_addr_t iova)
 }
 #endif
 
+/*
+ * Keep the original mask comparison local to this compatibility API.
+ * This is not a replacement for the generic DMA layer's aperture checks.
+ */
+static int arm_smmu_dma_supported(struct iommu_domain *domain,
+				  struct device *dev, u64 mask)
+{
+	struct arm_smmu_domain *d = to_smmu_domain(domain);
+	struct arm_smmu_device *smmu;
+	int ret = 0;
+
+	if (iommu_get_domain_for_dev(dev) != domain)
+		return 0;
+
+	mutex_lock(&d->init_mutex);
+	smmu = d->smmu;
+	if (smmu && smmu->osborn_v2 && d->pgtbl_ops && smmu->va_size)
+		ret = mask < DMA_BIT_MASK(smmu->va_size);
+	mutex_unlock(&d->init_mutex);
+	return ret;
+}
+
+static int arm_smmu_enable_config_clocks(struct iommu_domain *domain)
+{
+	struct arm_smmu_device *smmu = to_smmu_domain(domain)->smmu;
+
+	if (!smmu)
+		return -ENODEV;
+	return smmu->osborn_v2 ? arm_smmu_rpm_get(smmu) : 0;
+}
+
+static void arm_smmu_disable_config_clocks(struct iommu_domain *domain)
+{
+	struct arm_smmu_device *smmu = to_smmu_domain(domain)->smmu;
+
+	if (smmu && smmu->osborn_v2)
+		arm_smmu_rpm_put(smmu);
+}
+
+static const struct iommu_config_clock_ops arm_smmu_config_clocks = {
+	.enable_config_clocks = arm_smmu_enable_config_clocks,
+	.disable_config_clocks = arm_smmu_disable_config_clocks,
+};
+
 static bool arm_smmu_capable(struct device *dev, enum iommu_cap cap)
 {
 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
@@ -2065,6 +2154,8 @@ static const struct iommu_ops arm_smmu_ops = {
 	.owner			= THIS_MODULE,
 	.default_domain_ops = &(const struct iommu_domain_ops) {
 		.attach_dev		= arm_smmu_attach_dev,
+		.dma_supported		= arm_smmu_dma_supported,
+		.config_clocks		= &arm_smmu_config_clocks,
 		.map_pages		= arm_smmu_map_pages,
 		.unmap_pages		= arm_smmu_unmap_pages,
 		.flush_iotlb_all	= arm_smmu_flush_iotlb_all,

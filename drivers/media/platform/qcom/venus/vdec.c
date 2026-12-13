@@ -14,6 +14,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
+#include <uapi/media/msm_vidc.h>
 
 #include "hfi_venus_io.h"
 #include "hfi_parser.h"
@@ -110,8 +111,63 @@ static const struct venus_format vdec_formats[] = {
 		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
 		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
 	},
-
+	[VENUS_FMT_DIVX_311] = {
+		.pixfmt = V4L2_PIX_FMT_DIVX_311,
+		.num_planes = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+	},
+	[VENUS_FMT_DIVX] = {
+		.pixfmt = V4L2_PIX_FMT_DIVX,
+		.num_planes = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+	},
+	[VENUS_FMT_HEVC_HYBRID] = {
+		.pixfmt = V4L2_PIX_FMT_HEVC_HYBRID,
+		.num_planes = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+	},
+	[VENUS_FMT_NV12_UBWC] = {
+		.pixfmt = V4L2_PIX_FMT_NV12_UBWC,
+		.num_planes = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+	},
+	[VENUS_FMT_NV12_TP10_UBWC] = {
+		.pixfmt = V4L2_PIX_FMT_NV12_TP10_UBWC,
+		.num_planes = 1,
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+	},
 };
+
+static bool vdec_format_supported(struct venus_inst *inst, const struct venus_format *fmt)
+{
+	switch (fmt->pixfmt) {
+	case V4L2_PIX_FMT_DIVX_311:
+	case V4L2_PIX_FMT_DIVX:
+	case V4L2_PIX_FMT_HEVC_HYBRID:
+	case V4L2_PIX_FMT_NV12_UBWC:
+	case V4L2_PIX_FMT_NV12_TP10_UBWC:
+		if (!inst->core->is_osborn)
+			return false;
+		break;
+	}
+
+	if (V4L2_TYPE_IS_OUTPUT(fmt->type))
+		return venus_helper_check_codec(inst, fmt->pixfmt);
+
+	if ((fmt->pixfmt == V4L2_PIX_FMT_QC10C ||
+	     fmt->pixfmt == V4L2_PIX_FMT_NV12_TP10_UBWC) &&
+	    inst->bit_depth != VIDC_BITDEPTH_10)
+		return false;
+
+	if (fmt->pixfmt == V4L2_PIX_FMT_NV12_UBWC &&
+	    inst->bit_depth != VIDC_BITDEPTH_8)
+		return false;
+
+	return venus_helper_check_format(inst, fmt->pixfmt);
+}
 
 static const struct venus_format *
 find_format(struct venus_inst *inst, u32 pixfmt, u32 type)
@@ -128,16 +184,7 @@ find_format(struct venus_inst *inst, u32 pixfmt, u32 type)
 	if (i == size || fmt[i].type != type)
 		return NULL;
 
-	if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
-	    !venus_helper_check_codec(inst, fmt[i].pixfmt))
-		return NULL;
-
-	if (V4L2_TYPE_IS_CAPTURE(type) &&
-	    !venus_helper_check_format(inst, fmt[i].pixfmt))
-		return NULL;
-
-	if (V4L2_TYPE_IS_CAPTURE(type) && fmt[i].pixfmt == V4L2_PIX_FMT_QC10C &&
-	    !(inst->bit_depth == VIDC_BITDEPTH_10))
+	if (!vdec_format_supported(inst, &fmt[i]))
 		return NULL;
 
 	return &fmt[i];
@@ -154,25 +201,10 @@ find_format_by_index(struct venus_inst *inst, unsigned int index, u32 type)
 		return NULL;
 
 	for (i = 0; i < size; i++) {
-		bool valid = false;
-
-		if (fmt[i].type != type)
+		if (fmt[i].type != type || !vdec_format_supported(inst, &fmt[i]))
 			continue;
-
-		if (V4L2_TYPE_IS_OUTPUT(type)) {
-			valid = venus_helper_check_codec(inst, fmt[i].pixfmt);
-		} else {
-			valid = venus_helper_check_format(inst, fmt[i].pixfmt);
-
-			if (fmt[i].pixfmt == V4L2_PIX_FMT_QC10C &&
-			    !(inst->bit_depth == VIDC_BITDEPTH_10))
-				valid = false;
-		}
-
-		if (k == index && valid)
+		if (k++ == index)
 			break;
-		if (valid)
-			k++;
 	}
 
 	if (i == size)
@@ -226,6 +258,8 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 
 		if (pixmp->pixelformat == V4L2_PIX_FMT_P010)
 			stride *= 2;
+		else if (pixmp->pixelformat == V4L2_PIX_FMT_NV12_TP10_UBWC)
+			stride = DIV_ROUND_UP(stride, 192) * 256;
 
 		pfmt[0].sizeimage = szimage;
 		pfmt[0].bytesperline = ALIGN(stride, 128);
@@ -528,6 +562,11 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	int ret;
 
 	switch (sub->type) {
+	case V4L2_EVENT_MSM_VIDC_PORT_SETTINGS_CHANGED_SUFFICIENT:
+	case V4L2_EVENT_MSM_VIDC_PORT_SETTINGS_CHANGED_INSUFFICIENT:
+		if (!inst->core->is_osborn || sub->id)
+			return -EINVAL;
+		return v4l2_event_subscribe(fh, sub, 30, NULL);
 	case V4L2_EVENT_EOS:
 		return v4l2_event_subscribe(fh, sub, 2, NULL);
 	case V4L2_EVENT_SOURCE_CHANGE:
@@ -785,7 +824,14 @@ static int vdec_output_conf(struct venus_inst *inst)
 	inst->output2_buf_size =
 			venus_helper_get_framesz_raw(out2_fmt, width, height);
 
-	if (is_ubwc_fmt(out_fmt)) {
+	/* Direct UBWC capture has no separate decoded picture buffer. */
+	if (core->is_osborn && (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_NV12_UBWC ||
+				inst->fmt_cap->pixfmt == V4L2_PIX_FMT_NV12_TP10_UBWC)) {
+		inst->opb_buftype = HFI_BUFFER_OUTPUT;
+		inst->opb_fmt = out_fmt;
+		inst->dpb_buftype = 0;
+		inst->dpb_fmt = 0;
+	} else if (is_ubwc_fmt(out_fmt)) {
 		inst->opb_buftype = HFI_BUFFER_OUTPUT2;
 		inst->opb_fmt = out2_fmt;
 		inst->dpb_buftype = HFI_BUFFER_OUTPUT;
@@ -1466,6 +1512,55 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	v4l2_m2m_buf_done(vbuf, state);
 }
 
+/* Firmware encodes luma and chroma separately. Either high component
+ * requires a 10-bit output surface, including 9-bit content.
+ */
+static u32 vdec_osborn_bit_depth(u32 depth)
+{
+	u16 luma = depth & 0xffff;
+	u16 chroma = depth >> 16;
+
+	if (luma == 1 || luma == 2 || chroma == 1 || chroma == 2)
+		return VIDC_BITDEPTH_10;
+
+	return luma ? MSM_VIDC_BIT_DEPTH_UNSUPPORTED : VIDC_BITDEPTH_8;
+}
+
+static void vdec_osborn_port_event(struct venus_inst *inst,
+				   const struct hfi_event_data *data,
+				   bool sufficient, u32 depth)
+{
+	struct v4l2_event event = {};
+	u32 payload[6] = {};
+
+	if (depth != inst->bit_depth)
+		payload[2] |= V4L2_EVENT_BITDEPTH_FLAG;
+	payload[3] = depth == VIDC_BITDEPTH_10 ? MSM_VIDC_BIT_DEPTH_10 : depth;
+	payload[4] = inst->osborn_pic_struct;
+	if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_NV12 &&
+	    inst->osborn_pic_struct != data->pic_struct) {
+		payload[2] |= V4L2_EVENT_PICSTRUCT_FLAG;
+		inst->osborn_pic_struct = data->pic_struct;
+		payload[4] = data->pic_struct;
+	}
+	if (depth == VIDC_BITDEPTH_10 && inst->colour_space != data->colour_space) {
+		payload[2] |= V4L2_EVENT_COLOUR_SPACE_FLAG;
+		inst->colour_space = data->colour_space;
+	}
+	payload[5] = inst->colour_space;
+
+	if (!sufficient || payload[2]) {
+		event.type = V4L2_EVENT_MSM_VIDC_PORT_SETTINGS_CHANGED_INSUFFICIENT;
+		payload[0] = data->height;
+		payload[1] = data->width;
+	} else {
+		event.type = V4L2_EVENT_MSM_VIDC_PORT_SETTINGS_CHANGED_SUFFICIENT;
+	}
+
+	memcpy(event.u.data, payload, sizeof(payload));
+	v4l2_event_queue_fh(&inst->fh, &event);
+}
+
 static void vdec_event_change(struct venus_inst *inst,
 			      struct hfi_event_data *ev_data, bool sufficient)
 {
@@ -1473,6 +1568,7 @@ static void vdec_event_change(struct venus_inst *inst,
 		.type = V4L2_EVENT_SOURCE_CHANGE,
 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION };
 	struct device *dev = inst->core->dev_dec;
+	u32 depth = ev_data->bit_depth;
 	struct v4l2_format format = {};
 
 	mutex_lock(&inst->lock);
@@ -1510,8 +1606,13 @@ static void vdec_event_change(struct venus_inst *inst,
 	inst->out_width = ev_data->width;
 	inst->out_height = ev_data->height;
 
-	if (inst->bit_depth != ev_data->bit_depth) {
-		inst->bit_depth = ev_data->bit_depth;
+	if (inst->core->is_osborn) {
+		depth = vdec_osborn_bit_depth(depth);
+		vdec_osborn_port_event(inst, ev_data, sufficient, depth);
+	}
+
+	if (inst->bit_depth != depth) {
+		inst->bit_depth = depth;
 		if (inst->bit_depth == VIDC_BITDEPTH_10)
 			inst->fmt_cap = &vdec_formats[VENUS_FMT_P010];
 		else
@@ -1695,6 +1796,10 @@ static int vdec_open(struct file *file)
 	inst->core_acquired = false;
 	inst->bit_depth = VIDC_BITDEPTH_8;
 	inst->pic_struct = HFI_INTERLACE_FRAME_PROGRESSIVE;
+	if (core->is_osborn) {
+		inst->colour_space = MSM_VIDC_BT601_6_525;
+		inst->osborn_pic_struct = MSM_VIDC_PIC_STRUCT_PROGRESSIVE;
+	}
 	init_waitqueue_head(&inst->reconf_wait);
 	inst->nonblock = file->f_flags & O_NONBLOCK;
 

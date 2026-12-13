@@ -15,6 +15,10 @@ struct freq_tbl {
 	u8 pre_div;
 	u16 m;
 	u16 n;
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	unsigned long src_freq;
+#define FIXED_FREQ_SRC	0
+#endif
 };
 
 #define C(s, h, m, n) { (s), (2 * (h) - 1), (m), (n) }

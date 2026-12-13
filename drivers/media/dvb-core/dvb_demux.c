@@ -971,6 +971,114 @@ static int dmx_ts_feed_stop_filtering(struct dmx_ts_feed *ts_feed)
 }
 
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+static int dmx_ts_set_video_codec(struct dmx_ts_feed *ts, u32 codec)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+
+	guard(mutex)(&feed->demux->mutex);
+	if (feed->state == DMX_STATE_GO || codec > OSBORN_DMX_VIDEO_CODEC_VC1)
+		return -EINVAL;
+	feed->video_codec = codec;
+	return 0;
+}
+
+static int dmx_ts_set_tsp_out_format(struct dmx_ts_feed *ts, u32 format)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+
+	guard(mutex)(&feed->demux->mutex);
+	if (feed->state == DMX_STATE_GO || format > OSBORN_DMX_TSP_FORMAT_192_HEAD)
+		return -EINVAL;
+	ts->osborn_out_format = format;
+	return 0;
+}
+
+static int dmx_ts_set_secure_mode(struct dmx_ts_feed *ts, struct osborn_dmx_secure_mode *mode)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+
+	guard(mutex)(&feed->demux->mutex);
+	if (feed->state == DMX_STATE_GO)
+		return -EBUSY;
+	if (mode->is_secured)
+		return -EOPNOTSUPP;
+	feed->osborn_secured = false;
+	return 0;
+}
+
+static int dmx_ts_set_idx_params(struct dmx_ts_feed *ts,
+				 struct osborn_dmx_indexing_params *params)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+
+	guard(mutex)(&feed->demux->mutex);
+	if (params->pid != feed->pid)
+		return -EINVAL;
+	/* The software backend does not yet have a pattern index queue. */
+	if (params->enable)
+		return -EOPNOTSUPP;
+	feed->idx_params = *params;
+	feed->osborn_index_enabled = false;
+	return 0;
+}
+
+static int dmx_ts_feed_decoder_buff_status(struct dmx_ts_feed *ts,
+					   struct osborn_dmx_buffer_status *status)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+
+	guard(mutex)(&feed->demux->mutex);
+	if (feed->state != DMX_STATE_GO || !(feed->ts_type & TS_DECODER))
+		return -EINVAL;
+	if (!feed->demux->decoder_buffer_status)
+		return -ENODEV;
+	return feed->demux->decoder_buffer_status(feed, status);
+}
+
+static int dmx_ts_feed_reuse_decoder_buffer(struct dmx_ts_feed *ts, int cookie)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+
+	guard(mutex)(&feed->demux->mutex);
+	if (feed->state != DMX_STATE_GO || !(feed->ts_type & TS_DECODER))
+		return -EINVAL;
+	if (!feed->demux->reuse_decoder_buffer)
+		return -ENODEV;
+	return feed->demux->reuse_decoder_buffer(feed, cookie);
+}
+
+static int dvbdmx_ts_insertion_insert_buffer(struct dmx_ts_feed *ts, char *data, size_t size)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+
+	guard(spinlock_irqsave)(&feed->demux->lock);
+	if (!ts->is_filtering)
+		return 0;
+	if (!data || !size || size > INT_MAX || feed->osborn_secured ||
+	    !(feed->ts_type & TS_PACKET) || (feed->ts_type & TS_PAYLOAD_ONLY))
+		return -EINVAL;
+	return feed->cb.ts((u8 *)data, size, NULL, 0, ts, &feed->buffer_flags);
+}
+
+static int dvbdmx_ts_flush_buffer(struct dmx_ts_feed *ts, size_t length)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+	struct dvb_demux *demux = feed->demux;
+
+	guard(mutex)(&demux->mutex);
+	spin_lock_irq(&demux->lock);
+	feed->pusi_seen = false;
+	feed->first_cc = true;
+	feed->peslen = 0;
+	feed->pes_tei_counter = 0;
+	feed->pes_cont_err_counter = 0;
+	feed->pes_ts_packets_num = 0;
+	spin_unlock_irq(&demux->lock);
+	if ((feed->ts_type & TS_DECODER) && demux->flush_decoder_buffer)
+		return demux->flush_decoder_buffer(feed, length);
+	return 0;
+}
+
 static int dmx_ts_feed_data_ready_cb(struct dmx_ts_feed *ts, dmx_ts_data_ready_cb callback)
 {
 	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
@@ -1130,6 +1238,21 @@ static int dvbdmx_allocate_ts_feed(struct dmx_demux *dmx,
 	feed->cipher_ops = (struct osborn_dmx_cipher_operations){};
 	(*ts_feed)->buffer = (struct data_buffer){};
 	(*ts_feed)->decoder_buffers = NULL;
+	feed->video_codec = OSBORN_DMX_VIDEO_CODEC_MPEG2;
+	feed->idx_params = (struct osborn_dmx_indexing_params){};
+	feed->osborn_secured = false;
+	feed->osborn_index_enabled = false;
+	(*ts_feed)->set_video_codec = dmx_ts_set_video_codec;
+	(*ts_feed)->set_idx_params = dmx_ts_set_idx_params;
+	(*ts_feed)->set_tsp_out_format = dmx_ts_set_tsp_out_format;
+	(*ts_feed)->set_secure_mode = dmx_ts_set_secure_mode;
+	(*ts_feed)->get_decoder_buff_status = dmx_ts_feed_decoder_buff_status;
+	(*ts_feed)->reuse_decoder_buffer = dmx_ts_feed_reuse_decoder_buffer;
+	(*ts_feed)->notify_data_read = NULL;
+	(*ts_feed)->ts_insertion_init = NULL;
+	(*ts_feed)->ts_insertion_terminate = NULL;
+	(*ts_feed)->ts_insertion_insert_buffer = dvbdmx_ts_insertion_insert_buffer;
+	(*ts_feed)->flush_buffer = dvbdmx_ts_flush_buffer;
 	(*ts_feed)->data_ready_cb = dmx_ts_feed_data_ready_cb;
 	(*ts_feed)->oob_command = dvbdmx_ts_feed_oob_cmd;
 	(*ts_feed)->set_cipher_ops = dmx_ts_set_cipher_ops;
@@ -1146,8 +1269,6 @@ static int dvbdmx_allocate_ts_feed(struct dmx_demux *dmx,
 		feed->pes_tei_counter = 0;
 		feed->pes_cont_err_counter = 0;
 		feed->pes_ts_packets_num = 0;
-		feed->osborn_secured = false;
-		feed->osborn_index_enabled = false;
 		feed->osborn_out_format = OSBORN_DMX_TSP_FORMAT_188;
 	}
 #endif
@@ -1829,6 +1950,9 @@ int dvb_dmx_init(struct dvb_demux *dvbdemux)
 	dvbdemux->set_cipher_op = NULL;
 	dvbdemux->oob_command = NULL;
 	dvbdemux->decoder_fullness_abort = NULL;
+	dvbdemux->decoder_buffer_status = NULL;
+	dvbdemux->reuse_decoder_buffer = NULL;
+	dvbdemux->flush_decoder_buffer = NULL;
 	atomic64_set(&dvbdemux->osborn_crc_ns, 0);
 	atomic64_set(&dvbdemux->osborn_process_ns, 0);
 	dvbdemux->tsp_format = OSBORN_DMX_TSP_FORMAT_188;

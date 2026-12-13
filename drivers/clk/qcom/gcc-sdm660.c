@@ -13,6 +13,7 @@
 #include <linux/clk-provider.h>
 #include <linux/regmap.h>
 #include <linux/reset-controller.h>
+#include <linux/slab.h>
 
 #include <dt-bindings/clock/qcom,gcc-sdm660.h>
 
@@ -2092,6 +2093,125 @@ static struct clk_branch gcc_ufs_unipro_core_clk = {
 	},
 };
 
+/* The stock UFS symbol gates have no halt indication. */
+static struct clk_gate2 gpll0_out_msscc = {
+	.udelay = 1,
+	.clkr = {
+		.enable_reg = 0x5200c,
+		.enable_mask = BIT(2),
+		.hw.init = &(struct clk_init_data){
+			.name = "gpll0_out_msscc",
+			/* Firmware may still be using the modem vote. */
+			.flags = CLK_IGNORE_UNUSED,
+			.ops = &clk_gate2_ops,
+		},
+	},
+};
+
+static struct clk_branch gcc_ufs_axi_hw_ctl_clk = {
+	.halt_reg = 0x75008,
+	.clkr = {
+		.enable_reg = 0x75008,
+		.enable_mask = BIT(1),
+		.hw.init = &(struct clk_init_data){
+			.name = "gcc_ufs_axi_hw_ctl_clk",
+			.parent_hws = (const struct clk_hw *[]){
+				&gcc_ufs_axi_clk.clkr.hw,
+			},
+			.num_parents = 1,
+			.flags = CLK_SET_RATE_PARENT,
+			.ops = &clk_branch2_hw_ctl_ops,
+		},
+	},
+};
+
+static struct clk_branch gcc_ufs_ice_core_hw_ctl_clk = {
+	.halt_reg = 0x7600c,
+	.clkr = {
+		.enable_reg = 0x7600c,
+		.enable_mask = BIT(1),
+		.hw.init = &(struct clk_init_data){
+			.name = "gcc_ufs_ice_core_hw_ctl_clk",
+			.parent_hws = (const struct clk_hw *[]){
+				&gcc_ufs_ice_core_clk.clkr.hw,
+			},
+			.num_parents = 1,
+			.flags = CLK_SET_RATE_PARENT,
+			.ops = &clk_branch2_hw_ctl_ops,
+		},
+	},
+};
+
+static struct clk_branch gcc_ufs_phy_aux_hw_ctl_clk = {
+	.halt_reg = 0x76040,
+	.clkr = {
+		.enable_reg = 0x76040,
+		.enable_mask = BIT(1),
+		.hw.init = &(struct clk_init_data){
+			.name = "gcc_ufs_phy_aux_hw_ctl_clk",
+			.parent_hws = (const struct clk_hw *[]){
+				&gcc_ufs_phy_aux_clk.clkr.hw,
+			},
+			.num_parents = 1,
+			.flags = CLK_SET_RATE_PARENT,
+			.ops = &clk_branch2_hw_ctl_ops,
+		},
+	},
+};
+
+static struct clk_gate2 osborn_gcc_ufs_rx_symbol_0_clk = {
+	.udelay = 500,
+	.clkr = {
+		.enable_reg = 0x75014,
+		.enable_mask = BIT(0),
+		.hw.init = &(struct clk_init_data){
+			.name = "gcc_ufs_rx_symbol_0_clk",
+			.ops = &clk_gate2_ops,
+		},
+	},
+};
+
+static struct clk_gate2 osborn_gcc_ufs_rx_symbol_1_clk = {
+	.udelay = 500,
+	.clkr = {
+		.enable_reg = 0x7605c,
+		.enable_mask = BIT(0),
+		.hw.init = &(struct clk_init_data){
+			.name = "gcc_ufs_rx_symbol_1_clk",
+			.ops = &clk_gate2_ops,
+		},
+	},
+};
+
+static struct clk_gate2 osborn_gcc_ufs_tx_symbol_0_clk = {
+	.udelay = 500,
+	.clkr = {
+		.enable_reg = 0x75010,
+		.enable_mask = BIT(0),
+		.hw.init = &(struct clk_init_data){
+			.name = "gcc_ufs_tx_symbol_0_clk",
+			.ops = &clk_gate2_ops,
+		},
+	},
+};
+
+static struct clk_branch gcc_ufs_unipro_core_hw_ctl_clk = {
+	.halt_reg = 0x76008,
+	.clkr = {
+		.enable_reg = 0x76008,
+		.enable_mask = BIT(1),
+		.hw.init = &(struct clk_init_data){
+			.name = "gcc_ufs_unipro_core_hw_ctl_clk",
+			.parent_hws = (const struct clk_hw *[]){
+				&gcc_ufs_unipro_core_clk.clkr.hw,
+			},
+			.num_parents = 1,
+			.flags = CLK_SET_RATE_PARENT,
+			.ops = &clk_branch2_hw_ctl_ops,
+		},
+	},
+};
+
 static struct clk_branch gcc_usb20_master_clk = {
 	.halt_reg = 0x2f004,
 	.halt_check = BRANCH_HALT,
@@ -2531,6 +2651,28 @@ static const struct of_device_id gcc_sdm660_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, gcc_sdm660_match_table);
 
+static int gcc_sdm660_osborn_probe(struct device *dev, struct regmap *regmap)
+{
+	struct qcom_cc_desc desc = gcc_sdm660_desc;
+
+	/* Leave the shared table and the non-Osborn branch definitions intact. */
+	desc.clks = devm_kmemdup(dev, gcc_sdm660_clocks, sizeof(gcc_sdm660_clocks),
+				 GFP_KERNEL);
+	if (!desc.clks)
+		return -ENOMEM;
+
+	desc.clks[GPLL0_OUT_MSSCC] = &gpll0_out_msscc.clkr;
+	desc.clks[GCC_UFS_AXI_HW_CTL_CLK] = &gcc_ufs_axi_hw_ctl_clk.clkr;
+	desc.clks[GCC_UFS_ICE_CORE_HW_CTL_CLK] = &gcc_ufs_ice_core_hw_ctl_clk.clkr;
+	desc.clks[GCC_UFS_PHY_AUX_HW_CTL_CLK] = &gcc_ufs_phy_aux_hw_ctl_clk.clkr;
+	desc.clks[GCC_UFS_RX_SYMBOL_0_CLK] = &osborn_gcc_ufs_rx_symbol_0_clk.clkr;
+	desc.clks[GCC_UFS_RX_SYMBOL_1_CLK] = &osborn_gcc_ufs_rx_symbol_1_clk.clkr;
+	desc.clks[GCC_UFS_TX_SYMBOL_0_CLK] = &osborn_gcc_ufs_tx_symbol_0_clk.clkr;
+	desc.clks[GCC_UFS_UNIPRO_CORE_HW_CTL_CLK] = &gcc_ufs_unipro_core_hw_ctl_clk.clkr;
+
+	return qcom_cc_really_probe(dev, &desc, regmap);
+}
+
 static int gcc_sdm660_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -2547,6 +2689,9 @@ static int gcc_sdm660_probe(struct platform_device *pdev)
 	ret = regmap_update_bits(regmap, 0x52008, BIT(21), BIT(21));
 	if (ret)
 		return ret;
+
+	if (of_machine_is_compatible("smartisan,osborn"))
+		return gcc_sdm660_osborn_probe(&pdev->dev, regmap);
 
 	return qcom_cc_really_probe(&pdev->dev, &gcc_sdm660_desc, regmap);
 }

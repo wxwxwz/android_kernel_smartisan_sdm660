@@ -19,6 +19,12 @@ static void osborn_replace_output(struct dmxdev *dev, struct dvb_ringbuffer *rin
 
 	spin_lock_irq(&dev->lock);
 	*owner = next;
+	if (owner == &dev->osborn_dvr) {
+		struct dmxdev_feed *feed;
+
+		list_for_each_entry(feed, &dev->dvr_feeds, dvr_node)
+			feed->ts->buffer.priv_handle = next.buf;
+	}
 	ring->data = data;
 	ring->size = size;
 	dvb_ringbuffer_reset(ring);
@@ -128,7 +134,7 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 		status->write_offset = ring->pwrite;
 		status->size = ring->size;
 		ring->error = 0;
-		if (status->error == -EOVERFLOW) {
+		if (status->error == -EOVERFLOW && dvb_dmxdev_auto_flush_buffer(dev)) {
 			dvb_ringbuffer_flush(ring);
 			if (filter) {
 				osborn_events_reset(filter->osborn_events);
@@ -160,6 +166,19 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 		ret = -ENOTTY;
 	}
 	spin_unlock_irq(&dev->lock);
+	if (!ret && cmd == OSBORN_DMX_RELEASE_DATA)
+		dvb_dmxdev_notify_data_read(filter ? filter : dev->dvr_feed, count);
+	if (!ret && dev->osborn_source && cmd == OSBORN_DMX_FLUSH_BUFFER) {
+		struct dmxdev_feed *feed;
+
+		if (!filter) {
+			list_for_each_entry(feed, &dev->dvr_feeds, dvr_node)
+				feed->ts->flush_buffer(feed->ts, 0);
+		} else if (filter->type == DMXDEV_TYPE_PES) {
+			list_for_each_entry(feed, &filter->feed.ts, next)
+				feed->ts->flush_buffer(feed->ts, 0);
+		}
+	}
 	if (!ret && cmd != OSBORN_DMX_GET_BUFFER_STATUS)
 		wake_up_all(&ring->queue);
 	return ret;

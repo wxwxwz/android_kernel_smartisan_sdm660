@@ -19,3 +19,9 @@ obj-$(CONFIG_ARM_TEGRA_DEVFREQ)		+= tegra30-devfreq.o
 
 # DEVFREQ Event Drivers
 obj-$(CONFIG_PM_DEVFREQ_EVENT)		+= event/
+
+obj-$(CONFIG_ARM_MEMLAT_MON)		+= arm-memlat-mon.o
+obj-$(CONFIG_DEVFREQ_GOV_MEMLAT)	+= governor_memlat.o
+obj-$(CONFIG_QCOM_DEVFREQ_DEVBW)	+= devfreq_devbw.o
+CFLAGS_devfreq_devbw.o			+= -I$(src)
+CFLAGS_governor_memlat.o		+= -I$(src)

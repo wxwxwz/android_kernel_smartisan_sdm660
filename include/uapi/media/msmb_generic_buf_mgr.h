@@ -2,6 +2,9 @@
 #define __UAPI_MEDIA_MSMB_GENERIC_BUF_MGR_H__
 
 #include <linux/types.h>
+#ifdef __KERNEL__
+#include <linux/time_types.h>
+#endif
 #include <linux/ioctl.h>
 
 #include <media/msmb_camera.h>
@@ -22,7 +25,11 @@ struct msm_buf_mngr_info {
 	__u32 session_id;
 	__u32 stream_id;
 	__u32 frame_id;
+#ifdef __KERNEL__
+	struct __kernel_old_timeval timestamp;
+#else
 	struct timeval timestamp;
+#endif
 	__u32 index;
 	__u32 reserved;
 	enum msm_camera_buf_mngr_buf_type type;

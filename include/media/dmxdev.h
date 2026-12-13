@@ -102,6 +102,7 @@ struct dmxdev_feed {
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	struct osborn_dmx_cipher_operations osborn_cipher;
 	struct osborn_dmx_indexing_params osborn_index;
+	struct list_head dvr_node;
 #endif
 };
 
@@ -178,6 +179,7 @@ struct dmxdev_filter {
 	struct list_head osborn_insertions;
 	struct osborn_dmx_output osborn;
 	u32 osborn_out_format;
+	u32 video_codec;
 #endif
 };
 
@@ -228,6 +230,10 @@ struct dmxdev {
 	/* Nonzero only for the corresponding MPQ memory input (DVR0..3). */
 	u32 osborn_source;
 	bool osborn_writing;
+	bool auto_flush_supported;
+	struct list_head dvr_feeds;
+	struct dmxdev_filter *dvr_feed;
+	unsigned int dvr_feeds_count;
 	u32 playback_mode;
 	spinlock_t dvr_in_lock;
 	struct dvb_ringbuffer dvr_input_buffer;

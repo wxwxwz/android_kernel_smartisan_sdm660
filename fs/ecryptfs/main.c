@@ -152,6 +152,7 @@ void ecryptfs_put_lower_file(struct inode *inode)
 		filemap_write_and_wait(inode->i_mapping);
 		fput(inode_info->lower_file);
 		inode_info->lower_file = NULL;
+		ecryptfs_notify_release(inode);
 		mutex_unlock(&inode_info->lower_file_mutex);
 	}
 }
@@ -890,6 +891,7 @@ static void __exit ecryptfs_exit(void)
 	ecryptfs_destroy_kthread();
 	do_sysfs_unregistration();
 	unregister_filesystem(&ecryptfs_fs_type);
+	ecryptfs_free_events();
 	ecryptfs_free_kmem_caches();
 }
 

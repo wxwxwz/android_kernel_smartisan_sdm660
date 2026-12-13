@@ -6,6 +6,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk-provider.h>
+#include <linux/clk/msm-clk.h>
 
 #include "clk-regmap.h"
 
@@ -104,6 +105,16 @@ static inline void qcom_branch_set_clk_en(struct regmap *regmap, u32 cbcr)
 	regmap_update_bits(regmap, cbcr, CBCR_CLOCK_ENABLE, CBCR_CLOCK_ENABLE);
 }
 
+struct clk_gate2 {
+	u32 udelay;
+	struct clk_regmap clkr;
+};
+
+#define to_clk_gate2(_hw) \
+	container_of(to_clk_regmap(_hw), struct clk_gate2, clkr)
+
+extern const struct clk_ops clk_gate2_ops;
+extern const struct clk_ops clk_branch2_hw_ctl_ops;
 extern const struct clk_ops clk_branch_ops;
 extern const struct clk_ops clk_branch2_ops;
 extern const struct clk_ops clk_branch_simple_ops;

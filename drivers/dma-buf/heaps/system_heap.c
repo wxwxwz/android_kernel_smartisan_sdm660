@@ -40,6 +40,9 @@ struct system_heap_buffer {
 	void *vaddr;
 
 	bool uncached;
+#ifdef CONFIG_DMABUF_OSBORN_ION
+	u32 ion_flags;
+#endif
 #if defined(CONFIG_DMABUF_OSBORN_ION) && defined(CONFIG_DEBUG_FS)
 	bool osborn_tracked;
 	unsigned long osborn_handles;
@@ -481,6 +484,16 @@ int osborn_ion_cache_range(struct dma_buf *buf, unsigned int cmd,
 	return len ? -EINVAL : 0;
 }
 
+unsigned long osborn_ion_buffer_flags(struct dma_buf *buf)
+{
+	struct system_heap_buffer *buffer = buf->priv;
+
+	/* Native system-heap imports do not carry legacy allocation flags. */
+	if (buffer->ion_flags)
+		return buffer->ion_flags;
+	return ION_FLAG_CACHED_NEEDS_SYNC | (buffer->uncached ? 0 : ION_FLAG_CACHED);
+}
+
 bool osborn_ion_system_buffer(const struct dma_buf *buf)
 {
 	return buf->ops == &system_heap_buf_ops;
@@ -506,6 +519,27 @@ static struct page *alloc_largest_available(unsigned long size,
 	}
 	return NULL;
 }
+
+#ifdef CONFIG_DMABUF_OSBORN_ION
+static struct page *ion_alloc_largest_available(unsigned long size, unsigned int max_order)
+{
+	static const unsigned int ion_orders[] = { 21 - PAGE_SHIFT, ORDER_1M, ORDER_64K, 0 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ion_orders); i++) {
+		unsigned int order = ion_orders[i];
+		struct page *page;
+
+		if (order > max_order || (PAGE_SIZE << order) > size)
+			continue;
+		/* Keep zero-on-allocation even for uncached or forced buffers. */
+		page = alloc_pages(order ? HIGH_ORDER_GFP : LOW_ORDER_GFP | __GFP_NOWARN, order);
+		if (page)
+			return page;
+	}
+	return NULL;
+}
+#endif
 
 static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 					       unsigned long len,
@@ -533,6 +567,11 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	buffer->heap = heap;
 	buffer->len = len;
 	buffer->uncached = uncached;
+#ifdef CONFIG_DMABUF_OSBORN_ION
+	buffer->ion_flags = heap_flags;
+	if (buffer->ion_flags)
+		max_order = IS_ENABLED(CONFIG_ALLOC_BUFFERS_IN_4K_CHUNKS) ? 0 : 21 - PAGE_SHIFT;
+#endif
 
 	INIT_LIST_HEAD(&pages);
 	i = 0;
@@ -546,7 +585,12 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 			goto free_buffer;
 		}
 
-		page = alloc_largest_available(size_remaining, max_order);
+#ifdef CONFIG_DMABUF_OSBORN_ION
+		if (buffer->ion_flags)
+			page = ion_alloc_largest_available(size_remaining, max_order);
+		else
+#endif
+			page = alloc_largest_available(size_remaining, max_order);
 		if (!page)
 			goto free_buffer;
 
@@ -642,6 +686,13 @@ static struct dma_heap_ops system_uncached_heap_ops = {
 	/* After system_heap_create is complete, we will swap this */
 	.allocate = system_uncached_heap_not_initialized,
 };
+
+#ifdef CONFIG_DMABUF_OSBORN_ION
+bool osborn_ion_heap_ops(const struct dma_heap_ops *ops, u32 flags)
+{
+	return ops == (flags & ION_FLAG_CACHED ? &system_heap_ops : &system_uncached_heap_ops);
+}
+#endif
 
 static int __init system_heap_create(void)
 {

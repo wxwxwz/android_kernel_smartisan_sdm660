@@ -166,6 +166,8 @@ struct dvb_demux_feed {
 	u8 scrambling_bits;
 	bool osborn_secured;
 	bool osborn_index_enabled;
+	u32 video_codec;
+	struct osborn_dmx_indexing_params idx_params;
 	u32 osborn_out_format;
 	u32 pes_tei_counter;
 	u32 pes_cont_err_counter;
@@ -231,6 +233,10 @@ struct dvb_demux {
 			     struct osborn_dmx_cipher_operations *ops);
 	int (*oob_command)(struct dvb_demux_feed *feed, struct osborn_dmx_oob_command *cmd);
 	int (*decoder_fullness_abort)(struct dvb_demux_feed *feed);
+	int (*decoder_buffer_status)(struct dvb_demux_feed *feed,
+				     struct osborn_dmx_buffer_status *status);
+	int (*reuse_decoder_buffer)(struct dvb_demux_feed *feed, int cookie);
+	int (*flush_decoder_buffer)(struct dvb_demux_feed *feed, size_t length);
 #endif
 	u32 (*check_crc32)(struct dvb_demux_feed *feed,
 			    const u8 *buf, size_t len);

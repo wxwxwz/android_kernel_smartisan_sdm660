@@ -1251,11 +1251,66 @@ static int v4l_enumoutput(const struct v4l2_ioctl_ops *ops, struct file *file,
 	return ops->vidioc_enum_output(file, NULL, p);
 }
 
-static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
+/* SDE uses different component names for some existing FourCCs. */
+static const char *v4l_sde_fmtdesc(u32 format)
+{
+	switch (format) {
+	case V4L2_PIX_FMT_SDE_ABGR_8888:
+		return "32-bit ABGR 8-8-8-8";
+	case V4L2_PIX_FMT_SDE_RGBA_8888:
+		return "32-bit RGBA 8-8-8-8";
+	case V4L2_PIX_FMT_SDE_RGBX_8888:
+		return "32-bit RGBX 8-8-8-8";
+	case V4L2_PIX_FMT_SDE_XBGR_8888:
+		return "32-bit XBGR 8-8-8-8";
+	case V4L2_PIX_FMT_SDE_RGBA_5551:
+		return "16-bit RGBA 5-5-5-1";
+	case V4L2_PIX_FMT_SDE_ABGR_1555:
+		return "16-bit ABGR 1-5-5-5";
+	case V4L2_PIX_FMT_SDE_BGRA_5551:
+		return "16-bit BGRA 5-5-5-1";
+	case V4L2_PIX_FMT_SDE_BGRX_5551:
+		return "16-bit BGRX 5-5-5-1";
+	case V4L2_PIX_FMT_SDE_RGBX_5551:
+		return "16-bit RGBX 5-5-5-1";
+	case V4L2_PIX_FMT_SDE_XBGR_1555:
+		return "16-bit XBGR 1-5-5-5";
+	case V4L2_PIX_FMT_SDE_RGBA_4444:
+		return "16-bit RGBA 4-4-4-4";
+	case V4L2_PIX_FMT_SDE_ABGR_4444:
+		return "16-bit ABGR 4-4-4-4";
+	case V4L2_PIX_FMT_SDE_RGBX_4444:
+		return "16-bit RGBX 4-4-4-4";
+	case V4L2_PIX_FMT_SDE_BGRX_4444:
+		return "16-bit BGRX 4-4-4-4";
+	case V4L2_PIX_FMT_SDE_XBGR_4444:
+		return "16-bit XBGR 4-4-4-4";
+	case V4L2_PIX_FMT_SDE_ARGB_2101010:
+		return "ARGB 2:10:10:10";
+	case V4L2_PIX_FMT_SDE_ABGR_2101010:
+		return "ABGR 2:10:10:10";
+	case V4L2_PIX_FMT_SDE_XBGR_2101010:
+		return "XBGR 2:10:10:10";
+	case V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_P010:
+		return "Y/CbCr 4:2:0 P10";
+	default:
+		return NULL;
+	}
+}
+
+static void v4l_fill_fmtdesc(struct video_device *vdev, struct v4l2_fmtdesc *fmt)
 {
 	const unsigned sz = sizeof(fmt->description);
 	const char *descr = NULL;
 	u32 flags = 0;
+
+	if (!strcmp(vdev->name, "sde_rotator")) {
+		descr = v4l_sde_fmtdesc(fmt->pixelformat);
+		if (descr) {
+			strscpy(fmt->description, descr, sz);
+			return;
+		}
+	}
 
 	/*
 	 * We depart from the normal coding style here since the descriptions
@@ -1267,6 +1322,46 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 	 */
 	switch (fmt->pixelformat) {
 	/* Max description length mask:	descr = "0123456789012345678901234567890" */
+	case V4L2_PIX_FMT_NV12_UBWC:
+		descr = "NV12 UBWC"; break;
+	case V4L2_PIX_FMT_RGBA8888_UBWC:
+		descr = "RGBA8888 UBWC"; break;
+	case V4L2_PIX_FMT_SDE_BGRA_4444:
+		descr = "16-bit BGRA 4-4-4-4"; break;
+	case V4L2_PIX_FMT_SDE_BGR_565:
+		descr = "16-bit BGR 5-6-5"; break;
+	case V4L2_PIX_FMT_SDE_Y_CR_CB_GH2V2:
+		descr = "Planar YVU 4:2:0 A16"; break;
+	case V4L2_PIX_FMT_SDE_Y_CBCR_H1V2:
+		descr = "Y/CbCr 4:2:2"; break;
+	case V4L2_PIX_FMT_SDE_Y_CRCB_H1V2:
+		descr = "Y/CrCb 4:2:2"; break;
+	case V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_VENUS:
+		descr = "Y/CbCr 4:2:0 Venus"; break;
+	case V4L2_PIX_FMT_SDE_Y_CRCB_H2V2_VENUS:
+		descr = "Y/CrCb 4:2:0 Venus"; break;
+	case V4L2_PIX_FMT_SDE_RGBX_8888_UBWC:
+		descr = "RGBX 8:8:8:8 UBWC"; break;
+	case V4L2_PIX_FMT_SDE_RGB_565_UBWC:
+		descr = "RGB 5:6:5 UBWC"; break;
+	case V4L2_PIX_FMT_SDE_RGBA_1010102:
+		descr = "RGBA 10:10:10:2"; break;
+	case V4L2_PIX_FMT_SDE_RGBX_1010102:
+		descr = "RGBX 10:10:10:2"; break;
+	case V4L2_PIX_FMT_SDE_XRGB_2101010:
+		descr = "XRGB 2:10:10:10"; break;
+	case V4L2_PIX_FMT_SDE_BGRA_1010102:
+		descr = "BGRA 10:10:10:2"; break;
+	case V4L2_PIX_FMT_SDE_BGRX_1010102:
+		descr = "BGRX 10:10:10:2"; break;
+	case V4L2_PIX_FMT_SDE_RGBA_1010102_UBWC:
+		descr = "RGBA 10:10:10:2 UBWC"; break;
+	case V4L2_PIX_FMT_SDE_RGBX_1010102_UBWC:
+		descr = "RGBX 10:10:10:2 UBWC"; break;
+	case V4L2_PIX_FMT_SDE_Y_CBCR_H2V2_TP10:
+		descr = "Y/CbCr 4:2:0 TP10"; break;
+	case V4L2_PIX_FMT_NV12_TP10_UBWC:
+		descr = "Y/CbCr 4:2:0 TP10 UBWC"; break;
 	case V4L2_PIX_FMT_RGB332:	descr = "8-bit RGB 3-3-2"; break;
 	case V4L2_PIX_FMT_RGB444:	descr = "16-bit A/XRGB 4-4-4-4"; break;
 	case V4L2_PIX_FMT_ARGB444:	descr = "16-bit ARGB 4-4-4-4"; break;
@@ -1411,6 +1506,18 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 	case V4L2_PIX_FMT_SGBRG10DPCM8:	descr = "8-bit Bayer GBGB/RGRG (DPCM)"; break;
 	case V4L2_PIX_FMT_SGRBG10DPCM8:	descr = "8-bit Bayer GRGR/BGBG (DPCM)"; break;
 	case V4L2_PIX_FMT_SRGGB10DPCM8:	descr = "8-bit Bayer RGRG/GBGB (DPCM)"; break;
+	case V4L2_PIX_FMT_SBGGR10DPCM6:
+		descr = "6-bit Bayer BGBG/GRGR (DPCM)";
+		break;
+	case V4L2_PIX_FMT_SGBRG10DPCM6:
+		descr = "6-bit Bayer GBGB/RGRG (DPCM)";
+		break;
+	case V4L2_PIX_FMT_SGRBG10DPCM6:
+		descr = "6-bit Bayer GRGR/BGBG (DPCM)";
+		break;
+	case V4L2_PIX_FMT_SRGGB10DPCM6:
+		descr = "6-bit Bayer RGRG/GBGB (DPCM)";
+		break;
 	case V4L2_PIX_FMT_RAW_CRU10:	descr = "10-bit Raw CRU Packed"; break;
 	case V4L2_PIX_FMT_SBGGR12:	descr = "12-bit Bayer BGBG/GRGR"; break;
 	case V4L2_PIX_FMT_SGBRG12:	descr = "12-bit Bayer GBGB/RGRG"; break;
@@ -1512,6 +1619,15 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 		case V4L2_PIX_FMT_VP8_FRAME:    descr = "VP8 Frame"; break;
 		case V4L2_PIX_FMT_VP9:		descr = "VP9"; break;
 		case V4L2_PIX_FMT_VP9_FRAME:    descr = "VP9 Frame"; break;
+		case V4L2_PIX_FMT_HEVC_HYBRID:
+			descr = "HEVC Hybrid";
+			break;
+		case V4L2_PIX_FMT_DIVX_311:
+			descr = "DIVX311";
+			break;
+		case V4L2_PIX_FMT_DIVX:
+			descr = "DIVX";
+			break;
 		case V4L2_PIX_FMT_HEVC:		descr = "HEVC"; break; /* aka H.265 */
 		case V4L2_PIX_FMT_HEVC_SLICE:	descr = "HEVC Parsed Slice Data"; break;
 		case V4L2_PIX_FMT_FWHT:		descr = "FWHT"; break; /* used in vicodec */
@@ -1659,7 +1775,7 @@ static int v4l_enum_fmt(const struct v4l2_ioctl_ops *ops, struct file *file,
 		break;
 	}
 	if (ret == 0)
-		v4l_fill_fmtdesc(p);
+		v4l_fill_fmtdesc(vdev, p);
 	return ret;
 }
 

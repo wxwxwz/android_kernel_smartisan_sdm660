@@ -61,7 +61,9 @@ static void list_registers(struct seq_file *s, struct clk_hw *hw,
 			return;
 	}
 
-	if (ops == &clk_branch2_ops) {
+	if (ops == &clk_gate2_ops) {
+		clock_debug_output(s, clkr->regmap, clkr->enable_reg, "EN_REG");
+	} else if (ops == &clk_branch2_ops || ops == &clk_branch2_hw_ctl_ops) {
 		struct clk_branch *br = to_clk_branch(hw);
 
 		if (br->halt_reg)

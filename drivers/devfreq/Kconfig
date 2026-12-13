@@ -31,6 +31,39 @@ if PM_DEVFREQ
 
 comment "DEVFREQ Governors"
 
+config ARM_MEMLAT_MON
+	bool "ARM memory latency hardware monitor"
+	depends on ARCH_QCOM && ARM64 && OF && PERF_EVENTS
+	default y if OSBORN_CORE_COMPAT
+	help
+	  Sample retired instructions, L2 refills and CPU cycles with
+	  per-CPU performance counters. A device tree node supplies the
+	  CPU phandles, target device and bandwidth conversion table.
+	  Select DEVFREQ_GOV_MEMLAT to use the collected measurements.
+
+config DEVFREQ_GOV_MEMLAT
+	bool "Memory latency governor"
+	depends on ARM_MEMLAT_MON
+	default y if OSBORN_CORE_COMPAT
+	help
+	  Vote for memory bandwidth using the fastest CPU whose instruction
+	  to memory-access ratio fits the configured ceiling. This governor
+	  may be selected as mem_latency on a devfreq device referenced by
+	  a Qualcomm ARM memory latency monitor.
+
+config QCOM_DEVFREQ_DEVBW
+	bool "Qualcomm device bandwidth voting"
+	depends on ARCH_QCOM && ARM64 && OF && INTERCONNECT
+	default y if OSBORN_CORE_COMPAT
+	select DEVFREQ_GOV_PERFORMANCE
+	select DEVFREQ_GOV_POWERSAVE
+	select DEVFREQ_GOV_USERSPACE
+	help
+	  Expose the bandwidth levels in an Osborn qcom,devbw node as
+	  devfreq targets. Use the interconnect paths in the same order as
+	  the original source/destination pairs. Active-only votes apply
+	  to the RPM active state and are not copied to the sleep state.
+
 config DEVFREQ_GOV_SIMPLE_ONDEMAND
 	tristate "Simple Ondemand"
 	help

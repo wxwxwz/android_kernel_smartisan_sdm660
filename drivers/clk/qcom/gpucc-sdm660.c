@@ -337,7 +337,7 @@ static int gpucc_sdm660_probe(struct platform_device *pdev)
 
 	/* 800MHz configuration for GPU PLL0 */
 	gpu_pll_config.l = 0x29;
-	gpu_pll_config.alpha_hi = 0xaa;
+	gpu_pll_config.alpha_u = 0xaa;
 	clk_alpha_pll_configure(&gpu_pll0_pll_out_main, regmap, &gpu_pll_config);
 
 	/* 740MHz configuration for GPU PLL1 */

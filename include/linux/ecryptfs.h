@@ -2,6 +2,8 @@
 #ifndef _LINUX_ECRYPTFS_H
 #define _LINUX_ECRYPTFS_H
 
+#include <linux/types.h>
+
 /* Version verification for shared data structures w/ userspace */
 #define ECRYPTFS_VERSION_MAJOR 0x00
 #define ECRYPTFS_VERSION_MINOR 0x04
@@ -40,6 +42,7 @@
 #define RFC2440_CIPHER_AES_128 0x07
 #define RFC2440_CIPHER_AES_192 0x08
 #define RFC2440_CIPHER_AES_256 0x09
+#define RFC2440_CIPHER_AES_XTS_256 0x0c
 #define RFC2440_CIPHER_TWOFISH 0x0a
 #define RFC2440_CIPHER_CAST_6 0x0b
 
@@ -102,5 +105,36 @@ struct ecryptfs_auth_tok {
 		struct ecryptfs_private_key private_key;
 	} token;
 } __attribute__ ((packed));
+
+struct inode;
+struct page;
+
+#define ECRYPTFS_INVALID_EVENTS_HANDLE (-1)
+
+/*
+ * Notification only. Data is borrowed during open_cb. A provider must
+ * unregister before unloading and must not unregister from a callback
+ * or re-enter the same filesystem. Crypto overrides are unsupported.
+ */
+struct ecryptfs_events {
+	bool (*is_cipher_supported_cb)(const void *ecrytpfs_data);
+	void (*open_cb)(struct inode *inode, void *ecrytpfs_data);
+	void (*release_cb)(struct inode *inode);
+	int (*encrypt_cb)(struct page *in_page, struct page *out_page,
+		struct inode *inode, unsigned long extent_offset);
+	int (*decrypt_cb)(struct page *in_page, struct page *out_page,
+		struct inode *inode, unsigned long extent_offset);
+	bool (*is_hw_crypt_cb)(void);
+	size_t (*get_salt_key_size_cb)(const void *ecrytpfs_data);
+};
+
+int ecryptfs_register_to_events(const struct ecryptfs_events *ops);
+int ecryptfs_unregister_from_events(int user_handle);
+
+bool ecryptfs_is_page_in_metadata(const void *data, pgoff_t offset);
+bool ecryptfs_is_data_equal(const void *data1, const void *data2);
+size_t ecryptfs_get_key_size(const void *data);
+bool ecryptfs_cipher_match(const void *data, const unsigned char *cipher,
+			   size_t cipher_size);
 
 #endif /* _LINUX_ECRYPTFS_H */
