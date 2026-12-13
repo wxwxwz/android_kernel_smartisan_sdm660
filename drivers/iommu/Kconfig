@@ -83,6 +83,16 @@ config IOMMU_IO_PGTABLE_DART
 
 endmenu
 
+config IOMMU_DEBUG_TRACKING
+	bool "Track Osborn IOMMU device attachments"
+	depends on DEBUG_FS && IOMMU_API && ARCH_QCOM && OF
+	default y if ARM_SMMU
+	help
+	  Keep a read-only snapshot of attached devices, group numbers and
+	  paging status on Smartisan Osborn. Disable this to avoid maintaining
+	  the snapshot on every attachment.
+	  The file contains no physical addresses or page table contents.
+
 config IOMMU_DEBUGFS
 	bool "Export IOMMU internals in DebugFS"
 	depends on DEBUG_FS

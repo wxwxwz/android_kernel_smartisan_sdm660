@@ -14,6 +14,7 @@
 #include <linux/stat.h>
 #include <linux/fault-inject.h>
 #include <linux/time.h>
+#include <linux/unaligned.h>
 
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
@@ -230,6 +231,18 @@ static int mmc_clock_opt_set(void *data, u64 val)
 DEFINE_DEBUGFS_ATTRIBUTE(mmc_clock_fops, mmc_clock_opt_get, mmc_clock_opt_set,
 	"%llu\n");
 
+static int mmc_force_err_set(void *data, u64 val)
+{
+	struct mmc_host *host = data;
+	int ret;
+
+	mmc_claim_host(host);
+	ret = host->ops->force_err_irq(host, val);
+	mmc_release_host(host);
+	return ret;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(mmc_force_err_fops, NULL, mmc_force_err_set, "%llu\n");
+
 static int mmc_err_state_get(void *data, u64 *val)
 {
 	struct mmc_host *host = data;
@@ -373,6 +386,9 @@ struct mmc_log_entry {
 struct mmc_osborn_log {
 	unsigned long clk_ts;
 	unsigned int old_rate, last_clock;
+	unsigned int max_frequency;
+	bool skip_clk_scale_freq_update;
+	bool cmdq_thist_enabled;
 	u64 bkops[8];
 	bool bkops_enabled, stopped, err_occurred;
 	spinlock_t lock;
@@ -561,6 +577,55 @@ static int mmc_ring_buffer_open(struct inode *inode, struct file *file)
 	return ret;
 }
 
+bool mmc_skip_clk_scale_freq_update(struct mmc_host *host)
+{
+	return host->osborn_log && READ_ONCE(host->osborn_log->skip_clk_scale_freq_update);
+}
+
+static int mmc_scale_set(struct mmc_host *host, u64 val, bool limit)
+{
+	unsigned long freq = val;
+	unsigned int old_freq;
+	int err = -EOPNOTSUPP;
+
+	if (val < host->f_min || val > host->osborn_log->max_frequency)
+		return -EINVAL;
+
+	mmc_claim_host(host);
+	if (host->bus_ops && host->bus_ops->change_bus_speed && host->card) {
+		old_freq = host->f_max;
+		/* A failed tuning must still be able to restore the old clock. */
+		if (limit && freq > old_freq)
+			WRITE_ONCE(host->f_max, freq);
+		err = host->bus_ops->change_bus_speed(host, &freq);
+		if (limit)
+			WRITE_ONCE(host->f_max, err ? old_freq : (unsigned int)val);
+	}
+	mmc_release_host(host);
+	return err;
+}
+
+static int mmc_max_clock_set(void *data, u64 val)
+{
+	return mmc_scale_set(data, val, true);
+}
+
+static int mmc_max_clock_get(void *data, u64 *val)
+{
+	struct mmc_host *host = data;
+
+	*val = READ_ONCE(host->f_max);
+	return 0;
+}
+
+static int mmc_scale_write(void *data, u64 val)
+{
+	return mmc_scale_set(data, val, false);
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(mmc_max_clock_fops, mmc_max_clock_get, mmc_max_clock_set, "%llu\n");
+DEFINE_DEBUGFS_ATTRIBUTE(mmc_scale_fops, mmc_clock_opt_get, mmc_scale_write, "%llu\n");
+
 void mmc_record_sdhci(struct mmc_host *host, const char *label, const u32 *values,
 		      unsigned int count, bool freeze)
 {
@@ -575,6 +640,22 @@ void mmc_record_sdhci(struct mmc_host *host, const char *label, const u32 *value
 	mmc_log_append(host->osborn_log, entry);
 }
 EXPORT_SYMBOL_GPL(mmc_record_sdhci);
+
+void cmdq_log_task_desc_history(struct mmc_host *host, u32 tag,
+				const u8 *desc, bool is_dcmd)
+{
+	u32 values[3];
+
+	if (!host->osborn_log || !READ_ONCE(host->osborn_log->cmdq_thist_enabled))
+		return;
+
+	values[0] = tag;
+	values[1] = get_unaligned_le32(desc);
+	values[2] = get_unaligned_le32(desc + 4);
+	mmc_record_sdhci(host, is_dcmd ? "DCMD: tag lo hi" : "CMDQ: tag lo hi",
+			 values, ARRAY_SIZE(values), false);
+}
+EXPORT_SYMBOL_GPL(cmdq_log_task_desc_history);
 
 static int mmc_ring_buffer_release(struct inode *inode, struct file *file)
 {
@@ -623,11 +704,25 @@ void mmc_add_host_debugfs(struct mmc_host *host)
 
 	root = debugfs_create_dir(mmc_hostname(host), NULL);
 	host->debugfs_root = root;
+	if (mmc_is_osborn && host->ops->force_err_irq)
+		debugfs_create_file_unsafe("force_error", 0200, root, host,
+					   &mmc_force_err_fops);
 #ifdef CONFIG_MMC_RING_BUFFER
 	if (host->osborn_log)
 		debugfs_create_file("ring_buffer", 0400, root, host->osborn_log,
 				    &mmc_ring_buffer_fops);
-	debugfs_create_u32("max_clock", 0400, root, &host->f_max);
+	if (mmc_is_osborn && host->osborn_log) {
+		struct mmc_osborn_log *log = host->osborn_log;
+
+		log->max_frequency = host->f_max;
+		debugfs_create_file_unsafe("max_clock", 0600, root, host, &mmc_max_clock_fops);
+		debugfs_create_file_unsafe("scale", 0600, root, host, &mmc_scale_fops);
+		debugfs_create_bool("skip_clk_scale_freq_update", 0600, root,
+				    &log->skip_clk_scale_freq_update);
+		debugfs_create_bool("cmdq_task_history", 0600, root, &log->cmdq_thist_enabled);
+	} else {
+		debugfs_create_u32("max_clock", 0400, root, &host->f_max);
+	}
 #endif
 
 	debugfs_create_file("ios", 0400, root, host, &mmc_ios_fops);

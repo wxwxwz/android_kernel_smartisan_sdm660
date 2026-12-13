@@ -347,6 +347,7 @@ struct ufs_qcom_host {
 	struct reset_controller_dev rcdev;
 
 	struct gpio_desc *device_reset;
+	u32 dbg_print_en;
 	bool osborn;
 	bool osborn_disable_lpm;
 	struct regulator *osborn_vddp;
@@ -381,6 +382,10 @@ ufs_qcom_get_debug_reg_offset(struct ufs_qcom_host *host, u32 reg)
 #define ufs_qcom_is_link_hibern8(hba) ufshcd_is_link_hibern8(hba)
 #define ceil(freq, div) ((freq) % (div) == 0 ? ((freq)/(div)) : ((freq)/(div) + 1))
 
+#define UFS_QCOM_DBG_PRINT_REGS_EN BIT(0)
+void ufs_qcom_print_hw_debug_reg_all(struct ufs_hba *hba, void *priv,
+		void (*print_fn)(struct ufs_hba *hba, int offset, int num_regs,
+				 char *str, void *priv));
 int ufs_qcom_testbus_config(struct ufs_qcom_host *host);
 
 #endif /* UFS_QCOM_H_ */

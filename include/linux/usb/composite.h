@@ -257,8 +257,6 @@ int config_ep_by_speed(struct usb_gadget *g, struct usb_function *f,
 			struct usb_ep *_ep);
 int usb_get_func_interface_id(struct usb_function *func);
 int usb_func_wakeup(struct usb_function *func);
-int usb_func_ep_queue(struct usb_function *func, struct usb_ep *ep,
-		      struct usb_request *req, gfp_t gfp_flags);
 
 #define	MAX_CONFIG_INTERFACES		32
 

@@ -2131,25 +2131,8 @@ static ssize_t ufs_provision_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
-	u8 high_pr_lun;
-	int ret;
 
-	down(&hba->host_sem);
-	if (!hba->ufs_device_wlun || !ufshcd_is_user_access_allowed(hba)) {
-		ret = -EBUSY;
-		goto out;
-	}
-	ret = pm_runtime_resume_and_get(&hba->ufs_device_wlun->sdev_gendev);
-	if (ret < 0)
-		goto out;
-	ret = ufshcd_read_desc_param(hba, QUERY_DESC_IDN_DEVICE, 0,
-				     DEVICE_DESC_PARAM_HIGH_PR_LUN, &high_pr_lun, 1);
-	ufshcd_rpm_put_sync(hba);
-	if (!ret)
-		ret = sysfs_emit(buf, "%d\n", high_pr_lun == 0x02);
-out:
-	up(&hba->host_sem);
-	return ret;
+	return sysfs_emit(buf, "%d\n", READ_ONCE(to_hba_priv(hba)->pro_flag));
 }
 static DEVICE_ATTR_RO(ufs_provision);
 

@@ -1677,6 +1677,26 @@ static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 	return 0;
 }
 
+static int ufshcd_parse_pinctrl_info(struct ufs_qcom_host *host)
+{
+	struct pinctrl *pins = devm_pinctrl_get(host->hba->dev);
+	struct pinctrl_state *asserted, *deasserted;
+
+	if (IS_ERR(pins))
+		return PTR_ERR(pins);
+	asserted = pinctrl_lookup_state(pins, "dev-reset-assert");
+	if (IS_ERR(asserted))
+		return PTR_ERR(asserted);
+	deasserted = pinctrl_lookup_state(pins, "dev-reset-deassert");
+	if (IS_ERR(deasserted))
+		return PTR_ERR(deasserted);
+
+	host->osborn_reset_assert = asserted;
+	host->osborn_reset_deassert = deasserted;
+	host->osborn_reset_pins = pins;
+	return 0;
+}
+
 /**
  * ufs_qcom_init - bind phy with controller
  * @hba: host controller instance
@@ -1701,6 +1721,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	/* Make a two way bind between the qcom host and the hba */
 	host->hba = hba;
+	host->dbg_print_en = UFS_QCOM_DBG_PRINT_REGS_EN;
 	host->osborn = of_machine_is_compatible("smartisan,osborn") &&
 		       of_device_is_compatible(dev->of_node, "qcom,sdm660-ufshc");
 	if (host->osborn) {
@@ -1715,8 +1736,16 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	}
 	ufshcd_set_variant(hba, host);
 
-	/* Setup the optional reset control of HCI */
-	host->core_reset = devm_reset_control_get_optional(hba->dev, "rst");
+	/* Osborn requires an HCI reset. Both legacy and ACK names exist. */
+	if (host->osborn) {
+		const char *name = "rst";
+
+		if (of_property_match_string(dev->of_node, "reset-names", "core_reset") >= 0)
+			name = "core_reset";
+		host->core_reset = devm_reset_control_get_exclusive(dev, name);
+	} else {
+		host->core_reset = devm_reset_control_get_optional(dev, "rst");
+	}
 	if (IS_ERR(host->core_reset)) {
 		err = dev_err_probe(dev, PTR_ERR(host->core_reset),
 				    "Failed to get reset control\n");
@@ -1761,19 +1790,11 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 			err = -ENODEV;
 			goto out_variant_clear;
 		}
-		host->osborn_reset_pins = devm_pinctrl_get(dev);
-		if (IS_ERR(host->osborn_reset_pins)) {
-			err = PTR_ERR(host->osborn_reset_pins);
+		err = ufshcd_parse_pinctrl_info(host);
+		if (err && (!host->osborn || err == -EPROBE_DEFER))
 			goto out_variant_clear;
-		}
-		host->osborn_reset_assert = pinctrl_lookup_state(host->osborn_reset_pins,
-								"dev-reset-assert");
-		host->osborn_reset_deassert = pinctrl_lookup_state(host->osborn_reset_pins,
-								  "dev-reset-deassert");
-		if (IS_ERR(host->osborn_reset_assert) || IS_ERR(host->osborn_reset_deassert)) {
-			err = -EINVAL;
-			goto out_variant_clear;
-		}
+		if (err)
+			dev_dbg(dev, "reset pinctrl unavailable: %d\n", err);
 	}
 
 
@@ -2291,6 +2312,66 @@ static void ufs_qcom_dump_mcq_hci_regs(struct ufs_hba *hba)
 	}
 }
 
+void ufs_qcom_print_hw_debug_reg_all(struct ufs_hba *hba, void *priv,
+		void (*print_fn)(struct ufs_hba *hba, int offset, int num_regs,
+				 char *str, void *priv))
+{
+	struct ufs_qcom_host *host;
+	u32 reg;
+
+	if (!hba || !print_fn)
+		return;
+	host = ufshcd_get_variant(hba);
+	if (!host || !(host->dbg_print_en & UFS_QCOM_DBG_PRINT_REGS_EN))
+		return;
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_REG_OCSC);
+	print_fn(hba, reg, 44, "UFS_UFS_DBG_RD_REG_OCSC ", priv);
+
+	reg = ufshcd_readl(hba, REG_UFS_CFG1);
+	reg |= UTP_DBG_RAMS_EN;
+	ufshcd_writel(hba, reg, REG_UFS_CFG1);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_EDTL_RAM);
+	print_fn(hba, reg, 32, "UFS_UFS_DBG_RD_EDTL_RAM ", priv);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_DESC_RAM);
+	print_fn(hba, reg, 128, "UFS_UFS_DBG_RD_DESC_RAM ", priv);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_PRDT_RAM);
+	print_fn(hba, reg, 64, "UFS_UFS_DBG_RD_PRDT_RAM ", priv);
+
+	/* clear bit 17 - UTP_DBG_RAMS_EN */
+	ufshcd_rmwl(hba, UTP_DBG_RAMS_EN, 0, REG_UFS_CFG1);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_UAWM);
+	print_fn(hba, reg, 4, "UFS_DBG_RD_REG_UAWM ", priv);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_UARM);
+	print_fn(hba, reg, 4, "UFS_DBG_RD_REG_UARM ", priv);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_TXUC);
+	print_fn(hba, reg, 48, "UFS_DBG_RD_REG_TXUC ", priv);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_RXUC);
+	print_fn(hba, reg, 27, "UFS_DBG_RD_REG_RXUC ", priv);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_DFC);
+	print_fn(hba, reg, 19, "UFS_DBG_RD_REG_DFC ", priv);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_TRLUT);
+	print_fn(hba, reg, 34, "UFS_DBG_RD_REG_TRLUT ", priv);
+
+	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_TMRLUT);
+	print_fn(hba, reg, 9, "UFS_DBG_RD_REG_TMRLUT ", priv);
+}
+
+static void ufs_qcom_dump_regs_wrapper(struct ufs_hba *hba, int offset, int num_regs,
+				       char *str, void *priv)
+{
+	ufshcd_dump_regs(hba, offset, num_regs * sizeof(u32), str);
+}
+
 static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 {
 	u32 reg;
@@ -2310,45 +2391,7 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 	ufshcd_dump_regs(hba, REG_UFS_SYS1CLK_1US, 16 * 4,
 			 "HCI Vendor Specific Registers ");
 
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_REG_OCSC);
-	ufshcd_dump_regs(hba, reg, 44 * 4, "UFS_UFS_DBG_RD_REG_OCSC ");
-
-	reg = ufshcd_readl(hba, REG_UFS_CFG1);
-	reg |= UTP_DBG_RAMS_EN;
-	ufshcd_writel(hba, reg, REG_UFS_CFG1);
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_EDTL_RAM);
-	ufshcd_dump_regs(hba, reg, 32 * 4, "UFS_UFS_DBG_RD_EDTL_RAM ");
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_DESC_RAM);
-	ufshcd_dump_regs(hba, reg, 128 * 4, "UFS_UFS_DBG_RD_DESC_RAM ");
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_PRDT_RAM);
-	ufshcd_dump_regs(hba, reg, 64 * 4, "UFS_UFS_DBG_RD_PRDT_RAM ");
-
-	/* clear bit 17 - UTP_DBG_RAMS_EN */
-	ufshcd_rmwl(hba, UTP_DBG_RAMS_EN, 0, REG_UFS_CFG1);
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_UAWM);
-	ufshcd_dump_regs(hba, reg, 4 * 4, "UFS_DBG_RD_REG_UAWM ");
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_UARM);
-	ufshcd_dump_regs(hba, reg, 4 * 4, "UFS_DBG_RD_REG_UARM ");
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_TXUC);
-	ufshcd_dump_regs(hba, reg, 48 * 4, "UFS_DBG_RD_REG_TXUC ");
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_RXUC);
-	ufshcd_dump_regs(hba, reg, 27 * 4, "UFS_DBG_RD_REG_RXUC ");
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_DFC);
-	ufshcd_dump_regs(hba, reg, 19 * 4, "UFS_DBG_RD_REG_DFC ");
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_TRLUT);
-	ufshcd_dump_regs(hba, reg, 34 * 4, "UFS_DBG_RD_REG_TRLUT ");
-
-	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_TMRLUT);
-	ufshcd_dump_regs(hba, reg, 9 * 4, "UFS_DBG_RD_REG_TMRLUT ");
+	ufs_qcom_print_hw_debug_reg_all(hba, NULL, ufs_qcom_dump_regs_wrapper);
 
 	if (hba->mcq_enabled) {
 		reg = ufs_qcom_get_debug_reg_offset(host, UFS_RD_REG_MCQ);

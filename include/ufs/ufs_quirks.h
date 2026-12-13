@@ -9,6 +9,11 @@
 /* return true if s1 is a prefix of s2 */
 #define STR_PRFX_EQUAL(s1, s2) !strncmp(s1, s2, strlen(s1))
 
+/* Osborn UFS 2.x device workarounds. Bit 8 is already used by ACK. */
+#define UFS_DEVICE_NO_VCCQ				(1 << 1)
+#define UFS_DEVICE_NO_FASTAUTO				(1 << 5)
+#define UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH		(1 << 14)
+
 #define UFS_ANY_VENDOR 0xFFFF
 #define UFS_ANY_MODEL  "ANY_MODEL"
 

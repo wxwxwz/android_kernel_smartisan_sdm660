@@ -697,6 +697,9 @@ int ufshcd_pltfrm_init(struct platform_device *pdev,
 		return err;
 	}
 
+	if (!dev->dma_mask && of_machine_is_compatible("smartisan,osborn"))
+		dev->dma_mask = &dev->coherent_dma_mask;
+
 	err = ufshcd_init(hba, mmio_base, irq);
 	if (err) {
 		dev_err_probe(dev, err, "Initialization failed with error %d\n",

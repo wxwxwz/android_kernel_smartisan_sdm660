@@ -43,7 +43,7 @@ static int mmc_host_class_prepare(struct device *dev)
 	 * It's safe to access the bus_ops pointer, as both userspace and the
 	 * workqueue for detecting cards are frozen at this point.
 	 */
-	if (!host->bus_ops)
+	if (!host->bus_ops || (host->pm_flags & MMC_PM_IGNORE_PM_NOTIFY))
 		return 0;
 
 	/* Validate conditions for system suspend. */
@@ -57,7 +57,8 @@ static void mmc_host_class_complete(struct device *dev)
 {
 	struct mmc_host *host = cls_dev_to_mmc_host(dev);
 
-	_mmc_detect_change(host, 0, false);
+	if (!(host->pm_flags & MMC_PM_IGNORE_PM_NOTIFY))
+		_mmc_detect_change(host, 0, false);
 }
 
 static const struct dev_pm_ops mmc_host_class_dev_pm_ops = {

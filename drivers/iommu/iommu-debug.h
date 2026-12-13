@@ -12,6 +12,9 @@ bool iommu_is_iova_coherent(struct iommu_domain *domain, dma_addr_t iova);
 
 #ifdef CONFIG_DEBUG_FS
 extern struct dentry *iommu_debugfs_top;
+#endif
+
+#ifdef CONFIG_IOMMU_DEBUG_TRACKING
 void iommu_debug_attach_device(struct iommu_domain *domain, struct device *dev);
 void iommu_debug_domain_remove(struct iommu_domain *domain);
 #else

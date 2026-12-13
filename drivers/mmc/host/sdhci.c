@@ -3173,7 +3173,25 @@ static void sdhci_card_event(struct mmc_host *mmc)
 	spin_unlock_irqrestore(&host->lock, flags);
 }
 
+static int sdhci_force_err_irq(struct mmc_host *mmc, u64 errmask)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	spin_lock_irqsave(&host->lock, flags);
+	if ((host->flags & SDHCI_OSBORN_SDCC) &&
+	    !(host->flags & SDHCI_DEVICE_DEAD) && !host->runtime_suspended &&
+	    host->clock && host->pwr) {
+		sdhci_writew(host, (u16)errmask, SDHCI_SET_INT_ERROR);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&host->lock, flags);
+	return ret;
+}
+
 static const struct mmc_host_ops sdhci_ops = {
+	.force_err_irq	= sdhci_force_err_irq,
 	.request	= sdhci_request,
 	.post_req	= sdhci_post_req,
 	.pre_req	= sdhci_pre_req,

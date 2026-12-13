@@ -2842,7 +2842,9 @@ static int mmcc_660_probe(struct platform_device *pdev)
 	if (of_machine_is_compatible("smartisan,osborn")) {
 		ahb_clk_src_init.ops = &clk_osborn_ahb_ops;
 		video_core_clk_src_init.ops = &clk_osborn_video_ops;
-		video_core_clk_src_init.flags |= CLK_OPS_PARENT_ENABLE;
+		/* Hold ROOT_EN for consumers and temporary rate changes. */
+		video_core_clk_src_init.flags &= ~CLK_IS_CRITICAL;
+		video_core_clk_src_init.flags |= CLK_OPS_PARENT_ENABLE | CLK_SET_RATE_UNGATE;
 	}
 
 

@@ -299,6 +299,26 @@ static bool ufshcd_is_ufs_dev_busy(struct ufs_hba *hba)
 		ufshcd_has_pending_tasks(hba);
 }
 
+static const struct ufs_dev_quirk osborn_ufs_fixups[] = {
+	{ .wmanufacturerid = UFS_VENDOR_SAMSUNG, .model = UFS_ANY_MODEL,
+	  .quirk = UFS_DEVICE_NO_VCCQ | UFS_DEVICE_NO_FASTAUTO },
+	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX, .model = "hB8aL1",
+	  .quirk = UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH },
+	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX, .model = "hC8aL1",
+	  .quirk = UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH },
+	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX, .model = "hD8aL1",
+	  .quirk = UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH },
+	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX, .model = "hC8aM1",
+	  .quirk = UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH },
+	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX, .model = "h08aM1",
+	  .quirk = UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH },
+	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX, .model = "hC8GL1",
+	  .quirk = UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH },
+	{ .wmanufacturerid = UFS_VENDOR_SKHYNIX, .model = "hC8HL1",
+	  .quirk = UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH },
+	{}
+};
+
 static const struct ufs_dev_quirk ufs_fixups[] = {
 	/* UFS cards deviations table */
 	{ .wmanufacturerid = UFS_VENDOR_MICRON,
@@ -1525,6 +1545,26 @@ static int ufshcd_scale_gear(struct ufs_hba *hba, u32 target_gear, bool scale_up
 	}
 
 config_pwr_mode:
+	/* Preserve the requested intermediate gear without renegotiating it. */
+	if (to_hba_priv(hba)->osborn && ufshcd_is_hs_mode(&new_pwr_info)) {
+		if (scale_up && (hba->dev_quirks & UFS_DEVICE_QUIRK_HS_G1_TO_HS_G3_SWITCH) &&
+		    hba->pwr_info.gear_tx == UFS_HS_G1 && new_pwr_info.gear_tx == UFS_HS_G3) {
+			struct ufs_pa_layer_attr intermediate = new_pwr_info;
+
+			intermediate.gear_tx = intermediate.gear_rx = UFS_HS_G2;
+			ret = ufshcd_change_power_mode(hba, &intermediate,
+						       UFSHCD_PMC_POLICY_DONT_FORCE);
+			if (ret)
+				return ret;
+		}
+		if (!scale_up && !(hba->dev_quirks & UFS_DEVICE_NO_FASTAUTO) &&
+		    (new_pwr_info.gear_tx < hba->pwr_info.gear_tx ||
+		     new_pwr_info.gear_rx < hba->pwr_info.gear_rx))
+			new_pwr_info.pwr_tx = new_pwr_info.pwr_rx = FASTAUTO_MODE;
+		return ufshcd_change_power_mode(hba, &new_pwr_info,
+						UFSHCD_PMC_POLICY_DONT_FORCE);
+	}
+
 	/* check if the power mode needs to be changed or not? */
 	ret = ufshcd_config_pwr_mode(hba, &new_pwr_info,
 				     UFSHCD_PMC_POLICY_DONT_FORCE);
@@ -9262,6 +9302,8 @@ static void ufs_fixup_device_setup(struct ufs_hba *hba)
 {
 	/* fix by general quirk table */
 	ufshcd_fixup_dev_quirks(hba, ufs_fixups);
+	if (to_hba_priv(hba)->osborn)
+		ufshcd_fixup_dev_quirks(hba, osborn_ufs_fixups);
 
 	/* allow vendors to fix quirks */
 	ufshcd_vops_fixup_dev_quirks(hba);
@@ -9378,6 +9420,9 @@ static int ufs_get_device_desc(struct ufs_hba *hba)
 	dev_info->wspecversion = desc_buf[DEVICE_DESC_PARAM_SPEC_VER] << 8 |
 				      desc_buf[DEVICE_DESC_PARAM_SPEC_VER + 1];
 	dev_info->bqueuedepth = desc_buf[DEVICE_DESC_PARAM_Q_DPTH];
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->pro_flag,
+			   desc_buf[DEVICE_DESC_PARAM_HIGH_PR_LUN] == 0x02);
 
 	dev_info->rtt_cap = desc_buf[DEVICE_DESC_PARAM_RTT_CAP];
 
@@ -9888,7 +9933,7 @@ static int osborn_configure_vccq(struct ufs_hba *hba)
 	int ret;
 
 	if (!priv->osborn || !vccq || priv->osborn_no_vccq ||
-	    hba->dev_info.wmanufacturerid != UFS_VENDOR_SAMSUNG)
+	    !(hba->dev_quirks & UFS_DEVICE_NO_VCCQ))
 		return 0;
 	ret = ufshcd_disable_vreg(hba->dev, vccq);
 	if (!ret)

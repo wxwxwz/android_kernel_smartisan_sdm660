@@ -52,28 +52,33 @@ static bool osborn_led_has_limit(struct device *dev)
 	       of_device_is_compatible(np, "qcom,pm660l-flash-led");
 }
 
+struct osborn_led_state {
+	unsigned int usr_brightness_req;
+};
+
 static void osborn_led_request_release(struct device *dev, void *res)
 {
-	/* The request contains only an unsigned int. */
+	/* No additional resources. */
 }
 
 static unsigned int *osborn_led_request(struct device *dev)
 {
-	unsigned int *request;
+	struct osborn_led_state *request;
 
 	/* Both stores hold led_access, including the first allocation. */
 	request = devres_find(dev, osborn_led_request_release, NULL, NULL);
 	if (request)
-		return request;
+		return &request->usr_brightness_req;
 
 	request = devres_alloc(osborn_led_request_release, sizeof(*request),
 			       GFP_KERNEL);
-	if (request) {
-		*request = LED_OFF;
-		devres_add(dev, request);
-	}
+	if (!request)
+		return NULL;
 
-	return request;
+	request->usr_brightness_req = LED_OFF;
+	devres_add(dev, request);
+
+	return &request->usr_brightness_req;
 }
 
 static ssize_t brightness_show(struct device *dev,
@@ -119,7 +124,7 @@ static ssize_t brightness_store(struct device *dev,
 		*request = state;
 	}
 
-	if (state == LED_OFF)
+	if (state == LED_OFF && !(led_cdev->flags & LED_KEEP_TRIGGER))
 		led_trigger_remove(led_cdev);
 	led_set_brightness(led_cdev, state);
 

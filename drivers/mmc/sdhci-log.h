@@ -7,6 +7,8 @@
 
 struct mmc_host;
 
+void cmdq_log_task_desc_history(struct mmc_host *host, u32 tag,
+				const u8 *desc, bool is_dcmd);
 void mmc_record_sdhci(struct mmc_host *host, const char *label, const u32 *values,
 		      unsigned int count, bool freeze);
 
