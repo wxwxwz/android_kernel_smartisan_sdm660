@@ -2490,6 +2490,125 @@ static int __dwc3_gadget_wakeup(struct dwc3 *dwc)
 	return 0;
 }
 
+/* Osborn can receive a wake request between late suspend and early resume. */
+#define OSBORN_WAKE_RETRIES	20
+#define OSBORN_WAKE_DELAY_MS	100
+#define OSBORN_WAKE_LINK_MS	16000
+
+struct dwc3_osborn_wake {
+	struct dwc3 *dwc;
+	struct work_struct work;
+	wait_queue_head_t wait;
+	/* Protected by dwc->lock. A new session invalidates the old waiter. */
+	u32 generation;
+	bool pending;
+	bool signalled;
+	bool recover_only;
+};
+
+static void dwc3_osborn_finish_wake(struct dwc3 *dwc)
+{
+	struct dwc3_osborn_wake *wake = dwc->osborn_wake;
+
+	if (!wake || !wake->pending)
+		return;
+	wake->pending = false;
+	wake->signalled = false;
+	wake->recover_only = false;
+	WRITE_ONCE(wake->generation, wake->generation + 1);
+	wake_up_all(&wake->wait);
+}
+
+/* Called with dwc->lock from CLEAR_FEATURE(DEVICE_REMOTE_WAKEUP). */
+void dwc3_osborn_disarm_wake(struct dwc3 *dwc)
+{
+	if (dwc->osborn_wake && dwc->osborn_wake->signalled &&
+	    !dwc->wakeup_pending_funcs)
+		dwc3_gadget_enable_linksts_evts(dwc, false);
+	dwc3_osborn_finish_wake(dwc);
+}
+
+static bool dwc3_osborn_can_wake(struct dwc3 *dwc)
+{
+	return dwc->gadget_driver && dwc->pullups_connected && dwc->connected &&
+	       dwc->wakeup_configured && dwc->gadget->wakeup_armed;
+}
+
+static void dwc3_osborn_wakeup_work(struct work_struct *work)
+{
+	struct dwc3_osborn_wake *wake = container_of(work, struct dwc3_osborn_wake, work);
+	struct dwc3 *dwc = wake->dwc;
+	unsigned long flags;
+	unsigned int retry;
+	u32 generation;
+	int state, ret;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	if (!wake->pending || !dwc3_osborn_can_wake(dwc)) {
+		dwc3_osborn_finish_wake(dwc);
+		spin_unlock_irqrestore(&dwc->lock, flags);
+		return;
+	}
+	generation = wake->generation;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	/* resume_and_get balances its own usage count on every failure. */
+	for (retry = 0; ; retry++) {
+		ret = pm_runtime_resume_and_get(dwc->dev);
+		if (ret != -EACCES || retry == OSBORN_WAKE_RETRIES)
+			break;
+		if (wait_event_timeout(wake->wait,
+				       READ_ONCE(wake->generation) != generation,
+				       msecs_to_jiffies(OSBORN_WAKE_DELAY_MS)))
+			return;
+	}
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	if (ret < 0) {
+		if (wake->generation == generation) {
+			dwc3_osborn_event(dwc, 0xff, "Gdgwake PM", ret, retry);
+			dwc3_osborn_finish_wake(dwc);
+		}
+		spin_unlock_irqrestore(&dwc->lock, flags);
+		return;
+	}
+
+	if (wake->generation != generation)
+		goto put;
+	if (!dwc3_osborn_can_wake(dwc))
+		goto finish;
+
+	state = dwc3_gadget_get_link_state(dwc);
+	wake->recover_only = state == DWC3_LINK_STATE_U1 &&
+			     dwc->gadget->speed < USB_SPEED_SUPER;
+	if (!wake->recover_only && state != DWC3_LINK_STATE_U3 &&
+	    state != DWC3_LINK_STATE_RX_DET)
+		goto finish;
+
+	ret = __dwc3_gadget_wakeup(dwc);
+	dwc3_osborn_event(dwc, 0xff, "Gdgwake", ret, retry);
+	if (ret)
+		goto finish;
+
+	wake->signalled = true;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+	/* Keep power until the IRQ resumes the gadget or cancels the session. */
+	wait_event_timeout(wake->wait, READ_ONCE(wake->generation) != generation,
+			   msecs_to_jiffies(OSBORN_WAKE_LINK_MS));
+	spin_lock_irqsave(&dwc->lock, flags);
+	if (wake->generation != generation)
+		goto put;
+	if (dwc->pullups_connected && !dwc->wakeup_pending_funcs)
+		dwc3_gadget_enable_linksts_evts(dwc, false);
+	dwc3_osborn_event(dwc, 0xff, "Gdgwake TO", -ETIMEDOUT, state);
+
+finish:
+	dwc3_osborn_finish_wake(dwc);
+put:
+	spin_unlock_irqrestore(&dwc->lock, flags);
+	pm_runtime_put_autosuspend(dwc->dev);
+}
+
 static int dwc3_gadget_wakeup(struct usb_gadget *g)
 {
 	struct dwc3		*dwc = gadget_to_dwc(g);
@@ -2507,7 +2626,17 @@ static int dwc3_gadget_wakeup(struct usb_gadget *g)
 		spin_unlock_irqrestore(&dwc->lock, flags);
 		return -EINVAL;
 	}
-	ret = __dwc3_gadget_wakeup(dwc);
+	if (dwc->osborn_wake) {
+		ret = 0;
+		if (!dwc3_osborn_can_wake(dwc)) {
+			ret = -ESHUTDOWN;
+		} else if (!dwc->osborn_wake->pending) {
+			dwc->osborn_wake->pending = true;
+			schedule_work(&dwc->osborn_wake->work);
+		}
+	} else {
+		ret = __dwc3_gadget_wakeup(dwc);
+	}
 
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
@@ -2795,6 +2924,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 	}
 
 	dwc->connected = false;
+	dwc3_osborn_finish_wake(dwc);
 
 	/*
 	 * Attempt to end pending SETUP status phase, and not wait for the
@@ -3156,6 +3286,7 @@ static int dwc3_gadget_stop(struct usb_gadget *g)
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->gadget_driver	= NULL;
+	dwc3_osborn_finish_wake(dwc);
 	dwc->max_cfg_eps = 0;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
@@ -4254,6 +4385,7 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 {
 	int			reg;
 
+	dwc3_osborn_finish_wake(dwc);
 	dwc3_osborn_event(dwc, 0xff, "DISCONNECT", 0, 0);
 
 	dwc->suspended = false;
@@ -4294,6 +4426,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 {
 	u32			reg;
 
+	dwc3_osborn_finish_wake(dwc);
 	dwc->suspended = false;
 
 	/*
@@ -4522,8 +4655,34 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 	 */
 }
 
+/* Called under dwc->lock from either wakeup or link-state IRQ. */
+static void dwc3_osborn_resume_link(struct dwc3 *dwc)
+{
+	struct dwc3_osborn_wake *wake = dwc->osborn_wake;
+	bool resume = dwc->link_state == DWC3_LINK_STATE_U3 ||
+		      dwc->suspended || wake->signalled;
+
+	/* An HS L1 recovery is not a function-level resume. */
+	if (wake->recover_only || !dwc->connected || !dwc->pullups_connected ||
+	    dwc->gadget->state == USB_STATE_DEFAULT)
+		resume = false;
+
+	dwc->suspended = false;
+	dwc->link_state = DWC3_LINK_STATE_U0;
+	if (wake->signalled && !dwc->wakeup_pending_funcs)
+		dwc3_gadget_enable_linksts_evts(dwc, false);
+	dwc3_osborn_finish_wake(dwc);
+	if (resume && dwc->gadget_driver)
+		dwc3_resume_gadget(dwc);
+}
+
 static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 {
+	if (dwc->osborn_wake) {
+		dwc3_osborn_resume_link(dwc);
+		return;
+	}
+
 	dwc->suspended = false;
 
 	/*
@@ -4623,7 +4782,11 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
 
 	switch (next) {
 	case DWC3_LINK_STATE_U0:
-		if (dwc->gadget->wakeup_armed || dwc->wakeup_pending_funcs) {
+		if (dwc->osborn_wake) {
+			if (dwc->wakeup_pending_funcs)
+				dwc3_gadget_enable_linksts_evts(dwc, false);
+			dwc3_osborn_resume_link(dwc);
+		} else if (dwc->gadget->wakeup_armed || dwc->wakeup_pending_funcs) {
 			dwc3_gadget_enable_linksts_evts(dwc, false);
 			dwc3_resume_gadget(dwc);
 			dwc->suspended = false;
@@ -4635,10 +4798,18 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
 		break;
 	case DWC3_LINK_STATE_U2:
 	case DWC3_LINK_STATE_U3:
+		if (dwc->osborn_wake && next == DWC3_LINK_STATE_U3)
+			dwc->suspended = true;
 		dwc3_suspend_gadget(dwc);
 		break;
 	case DWC3_LINK_STATE_RESUME:
-		dwc3_resume_gadget(dwc);
+		/* During remote recovery only U0 completes the request. */
+		if (!dwc->osborn_wake) {
+			dwc3_resume_gadget(dwc);
+		} else if (!dwc->osborn_wake->pending) {
+			dwc->suspended = false;
+			dwc3_resume_gadget(dwc);
+		}
 		break;
 	default:
 		/* do nothing */
@@ -5012,6 +5183,18 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 
 	dwc->irq_gadget = irq;
 
+	if (dwc->is_osborn && !dwc->osborn_wake) {
+		struct dwc3_osborn_wake *wake;
+
+		wake = devm_kzalloc(dwc->dev, sizeof(*wake), GFP_KERNEL);
+		if (!wake)
+			return -ENOMEM;
+		wake->dwc = dwc;
+		INIT_WORK(&wake->work, dwc3_osborn_wakeup_work);
+		init_waitqueue_head(&wake->wait);
+		dwc->osborn_wake = wake;
+	}
+
 	dwc->ep0_trb = dma_alloc_coherent(dwc->sysdev,
 					  sizeof(*dwc->ep0_trb) * 2,
 					  &dwc->ep0_trb_addr, GFP_KERNEL);
@@ -5104,6 +5287,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	return 0;
 
 err5:
+	if (dwc->osborn_wake)
+		cancel_work_sync(&dwc->osborn_wake->work);
 	dwc3_gadget_free_endpoints(dwc);
 err4:
 	usb_put_gadget(dwc->gadget);
@@ -5132,6 +5317,8 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);
+	if (dwc->osborn_wake)
+		cancel_work_sync(&dwc->osborn_wake->work);
 	dwc3_gadget_free_endpoints(dwc);
 	usb_put_gadget(dwc->gadget);
 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,

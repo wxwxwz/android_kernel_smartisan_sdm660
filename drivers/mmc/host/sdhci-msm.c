@@ -1344,6 +1344,27 @@ static void sdhci_msm_hs400(struct sdhci_host *host, struct mmc_ios *ios)
 	}
 }
 
+/* Called with the host claimed, after switching to the final HS400 clock. */
+static int sdhci_msm_osborn_strobe(struct mmc_host *mmc, struct mmc_card *card)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
+	int ret;
+
+	/* Ordinary HS400 already restored its tuned phase in set_uhs_signaling. */
+	if (!mmc->ios.enhanced_strobe)
+		return 0;
+	if (mmc->ios.bus_width != MMC_BUS_WIDTH_8)
+		return -EINVAL;
+	if (host->clock <= CORE_FREQ_100MHZ || msm_host->calibration_done)
+		return 0;
+	ret = sdhci_msm_hs400_dll_calibration(host);
+	if (!ret)
+		msm_host->calibration_done = true;
+	return ret;
+}
+
 static void sdhci_msm_set_uhs_signaling(struct sdhci_host *host,
 					unsigned int uhs)
 {
@@ -2804,6 +2825,13 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	host->mmc_host_ops.start_signal_voltage_switch =
 		sdhci_msm_start_signal_voltage_switch;
 	host->mmc_host_ops.execute_tuning = sdhci_msm_execute_tuning;
+	if ((host->flags & SDHCI_OSBORN_SDCC) &&
+	    (host->mmc->caps & MMC_CAP_NONREMOVABLE) &&
+	    (host->mmc->caps & MMC_CAP_8_BIT_DATA) &&
+	    (host->mmc->caps2 & MMC_CAP2_HS400)) {
+		host->mmc->caps2 |= MMC_CAP2_HS400_ES;
+		host->mmc_host_ops.execute_hs400_tuning = sdhci_msm_osborn_strobe;
+	}
 	if (of_property_read_bool(node, "supports-cqe"))
 		ret = sdhci_msm_cqe_add_host(host, pdev);
 	else

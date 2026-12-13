@@ -307,6 +307,8 @@ static void _wil6210_disconnect_complete(struct wil6210_vif *vif,
 	struct wireless_dev *wdev;
 
 	ndev = vif_to_ndev(vif);
+	if (unlikely(!ndev))
+		return;
 	wdev = vif_to_wdev(vif);
 
 	might_sleep();
@@ -423,9 +425,14 @@ static void _wil6210_disconnect(struct wil6210_vif *vif, const u8 *bssid,
 
 	wil = vif_to_wil(vif);
 	ndev = vif_to_ndev(vif);
+	if (unlikely(!ndev))
+		return;
 
 	might_sleep();
-	wil_info(wil, "disconnect bssid=%pM, reason=%d\n", bssid, reason_code);
+	if (wil_on_osborn())
+		wil_info(wil, "bssid=%pM, reason=%d, ev-\n", bssid, reason_code);
+	else
+		wil_info(wil, "disconnect bssid=%pM, reason=%d\n", bssid, reason_code);
 
 	/* Cases are:
 	 * - disconnect single STA, still connected
@@ -745,7 +752,8 @@ int wil_priv_init(struct wil6210_priv *wil)
 
 	wil->reply_mid = U8_MAX;
 	wil->max_vifs = 1;
-	wil->max_assoc_sta = max_assoc_sta;
+	wil->max_assoc_sta = wil_on_osborn() ? WIL6210_RX_DESC_MAX_CID :
+			     READ_ONCE(max_assoc_sta);
 #ifdef CONFIG_IP_OSBORN_COMPAT
 	wil_ftm_init(wil);
 #endif
@@ -819,6 +827,8 @@ void wil6210_disconnect_complete(struct wil6210_vif *vif, const u8 *bssid,
 {
 	struct wil6210_priv *wil = vif_to_wil(vif);
 
+	if (wil_on_osborn())
+		wil_info(wil, "bssid=%pM, reason=%d, ev+\n", bssid, reason_code);
 	wil_dbg_misc(wil, "got disconnect\n");
 
 	timer_delete_sync(&vif->connect_timer);

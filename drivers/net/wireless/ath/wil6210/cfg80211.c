@@ -31,6 +31,12 @@
  */
 #define WIL_EDMG_CHANNELS (BIT(0) | BIT(1) | BIT(2) | BIT(3))
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+static bool ignore_reg_hints = true;
+module_param(ignore_reg_hints, bool, 0444);
+MODULE_PARM_DESC(ignore_reg_hints, "Ignore OTA regulatory hints on Osborn");
+#endif
+
 bool disable_ap_sme;
 module_param(disable_ap_sme, bool, 0444);
 MODULE_PARM_DESC(disable_ap_sme, " let user space handle AP mode SME");
@@ -2799,6 +2805,9 @@ static void wil_wiphy_init(struct wiphy *wiphy)
 #ifdef CONFIG_IP_OSBORN_COMPAT
 	wiphy->n_vendor_events = ARRAY_SIZE(wil_nl80211_vendor_events);
 	wiphy->vendor_events = wil_nl80211_vendor_events;
+	if (wil_on_osborn() && ignore_reg_hints)
+		wiphy->regulatory_flags |= REGULATORY_DISABLE_BEACON_HINTS |
+					   REGULATORY_COUNTRY_IE_IGNORE;
 #endif
 
 #ifdef CONFIG_PM

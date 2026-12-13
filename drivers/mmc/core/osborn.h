@@ -4,6 +4,7 @@
 
 #include <linux/spinlock.h>
 
+#define EXT_CSD_BARRIER_CTRL		31
 #define EXT_CSD_CACHE_FLUSH_POLICY	240
 #define EXT_CSD_BARRIER_SUPPORT		486
 #define EXT_CSD_MAX_PACKED_WRITES	500
@@ -25,6 +26,7 @@ struct mmc_osborn_card {
 	u8 max_packed_writes;
 	u8 max_packed_reads;
 	u8 barrier_support;
+	bool barrier_enabled;
 	u8 cache_flush_policy;
 
 	spinlock_t lock;

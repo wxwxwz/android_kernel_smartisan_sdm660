@@ -173,6 +173,7 @@ static int osborn_compr_convert(struct snd_compr_params *params,
 			return -EINVAL;
 		codec->options.generic.bw = old->options.vorbis_bitstream;
 		break;
+	case 0x01: /* Linear PCM over the compressed playback device */
 	case 0x06: /* AAC */
 	case 0x12: /* MP2 */
 	case 0x14: /* AC3 */

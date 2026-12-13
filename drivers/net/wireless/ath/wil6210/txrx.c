@@ -20,6 +20,14 @@
 #include "trace.h"
 #include "txrx_edma.h"
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+static bool rtap_include_phy_info;
+module_param(rtap_include_phy_info, bool, 0444);
+MODULE_PARM_DESC(rtap_include_phy_info, "Include PHY information in Osborn monitor frames");
+#else
+#define rtap_include_phy_info false
+#endif
+
 bool rx_align_2;
 module_param(rx_align_2, bool, 0444);
 MODULE_PARM_DESC(rx_align_2, " align Rx buffers on 4*n+2, default - no");
@@ -258,7 +266,7 @@ static int wil_vring_alloc_skb(struct wil6210_priv *wil, struct wil_ring *vring,
 {
 	struct device *dev = wil_to_dev(wil);
 	unsigned int sz = wil->rx_buf_len + ETH_HLEN + wil_rx_snaplen();
-	struct vring_rx_desc dd, *d = &dd;
+	struct vring_rx_desc dd = {}, *d = &dd;
 	volatile struct vring_rx_desc *_d = &vring->va[i].rx.legacy;
 	dma_addr_t pa;
 	struct sk_buff *skb = dev_alloc_skb(sz + headroom);
@@ -267,7 +275,10 @@ static int wil_vring_alloc_skb(struct wil6210_priv *wil, struct wil_ring *vring,
 		return -ENOMEM;
 
 	skb_reserve(skb, headroom);
-	skb_put(skb, sz);
+	if (rtap_include_phy_info && wil_on_osborn())
+		skb_put_zero(skb, sz);
+	else
+		skb_put(skb, sz);
 
 	/**
 	 * Make sure that the network stack calculates checksum for packets
@@ -292,6 +303,14 @@ static int wil_vring_alloc_skb(struct wil6210_priv *wil, struct wil_ring *vring,
 	vring->ctx[i].skb = skb;
 
 	return 0;
+}
+
+/* The final PHY line may be only partially written. */
+static unsigned int wil_rtap_phy_length(unsigned int reported, unsigned int room)
+{
+	unsigned int size = min(reported, 136U);
+
+	return size > 8 && size <= room ? size - 8 : 0;
 }
 
 /* Adds radiotap header
@@ -320,8 +339,33 @@ static void wil_rx_add_radiotap_header(struct wil6210_priv *wil,
 	} __packed;
 	struct vring_rx_desc *d = wil_skb_rxdesc(skb);
 	struct wil6210_rtap *rtap;
+	struct wil_rtap_extra {
+		u8 oui[3];
+		u8 ns;
+		__le16 skip;
+		struct vring_rx_desc desc;
+	} __packed;
+	struct wil_rtap_extra *extra;
+	u8 phy[128];
+	unsigned int phy_len = 0;
+	bool vendor = rtap_include_phy_info && wil_on_osborn();
 	int rtap_len = sizeof(struct wil6210_rtap);
 	struct ieee80211_channel *ch = wil->monitor_chandef.chan;
+
+	if (vendor) {
+		unsigned int mapped = wil->rx_buf_len + ETH_HLEN + wil_rx_snaplen();
+		u8 *tail = skb_tail_pointer(skb);
+		u8 *aligned = PTR_ALIGN(tail, 8);
+		unsigned int offset = skb->len + (aligned - tail);
+
+		if ((d->dma.status & RX_DMA_STATUS_PHY_INFO) && offset < mapped) {
+			phy_len = wil_rtap_phy_length(WIL_GET_BITS(d->dma.d0, 16, 29),
+						      mapped - offset);
+			if (phy_len)
+				memcpy(phy, aligned, phy_len);
+		}
+		rtap_len += sizeof(*extra) + phy_len;
+	}
 
 	if (skb_headroom(skb) < rtap_len &&
 	    pskb_expand_head(skb, rtap_len, 0, GFP_ATOMIC)) {
@@ -346,6 +390,20 @@ static void wil_rx_add_radiotap_header(struct wil6210_priv *wil,
 	rtap->mcs_present = IEEE80211_RADIOTAP_MCS_HAVE_MCS;
 	rtap->mcs_flags = 0;
 	rtap->mcs_index = wil_rxdesc_mcs(d);
+	if (vendor) {
+		rtap->rthdr.it_present |=
+			cpu_to_le32(BIT(IEEE80211_RADIOTAP_VENDOR_NAMESPACE));
+		extra = (void *)(rtap + 1);
+		extra->oui[0] = 0x04;
+		extra->oui[1] = 0xce;
+		extra->oui[2] = 0x14;
+		extra->ns = 1;
+		extra->skip = cpu_to_le16(sizeof(*d) + phy_len);
+		extra->desc = *d;
+		/* Do not publish a device address in the capture stream. */
+		memset(&extra->desc.dma.addr, 0, sizeof(extra->desc.dma.addr));
+		memcpy(extra + 1, phy, phy_len);
+	}
 }
 
 static bool wil_is_rx_idle(struct wil6210_priv *wil)

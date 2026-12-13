@@ -11869,12 +11869,20 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
  */
 
 #ifdef CONFIG_OSBORN_CPU_QOS
+static unsigned int __read_mostly osborn_high_irqload = 10 * NSEC_PER_MSEC;
 static int __read_mostly osborn_restrict_spill;
 static int __read_mostly osborn_spill_load = 100;
 static int __read_mostly osborn_spill_nr = 10;
 
 #ifdef CONFIG_SYSCTL
 static const struct ctl_table osborn_spill_sysctls[] = {
+	{
+		.procname = "sched_cpu_high_irqload",
+		.data = &osborn_high_irqload,
+		.maxlen = sizeof(osborn_high_irqload),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
 	{
 		.procname = "sched_restrict_cluster_spill",
 		.data = &osborn_restrict_spill,
@@ -11927,6 +11935,33 @@ static bool osborn_higher_power(int dst, int src)
 	return arch_scale_cpu_capacity(dst) > arch_scale_cpu_capacity(src);
 }
 
+bool osborn_spill_restricted(void)
+{
+	return READ_ONCE(osborn_restrict_spill);
+}
+
+/* Project ACK IRQ utilization onto the factory default 10 ms window. */
+bool osborn_rt_high_irqload(unsigned long irq_util)
+{
+	return (u64)irq_util * (10 * NSEC_PER_MSEC) >=
+	       (u64)READ_ONCE(osborn_high_irqload) * SCHED_CAPACITY_SCALE;
+}
+
+/* U3Pro sorts clusters by power first, then by decreasing capacity. */
+int osborn_rt_cluster_order(int candidate, int best)
+{
+	unsigned long a, b;
+
+	guard(rcu)();
+	if (osborn_higher_power(candidate, best))
+		return 1;
+	if (osborn_higher_power(best, candidate))
+		return -1;
+	a = arch_scale_cpu_capacity(candidate);
+	b = arch_scale_cpu_capacity(best);
+	return (a < b) - (a > b);
+}
+
 /* PELT and available capacity share a scale. Keep both thresholds strict. */
 static bool osborn_below_spill(unsigned long util, unsigned long capacity,
 			       unsigned int nr, unsigned int cpus)
@@ -11950,6 +11985,26 @@ static bool osborn_restrict_pull(struct lb_env *env, struct sd_lb_stats *sds)
 				  sgs->sum_nr_running, sgs->group_weight);
 }
 #endif
+
+/* HMP's margin here is additive, unlike the ratio in capacity_greater(). */
+static inline bool osborn_smaller_group(struct sched_group *src,
+					struct sched_group *dst)
+{
+	return READ_ONCE(src->sgc->max_capacity) + SCHED_CAPACITY_SCALE / 4 <
+	       READ_ONCE(dst->sgc->max_capacity);
+}
+
+static inline bool idle_groups_balanced(struct lb_env *env,
+				       struct sd_lb_stats *sds)
+{
+	struct sg_lb_stats *busiest = &sds->busiest_stat;
+
+	if (sds->local_stat.idle_cpus > busiest->idle_cpus + 1)
+		return false;
+	if (osborn_sched_active() && env->idle == CPU_IDLE)
+		return !osborn_smaller_group(sds->busiest, sds->local);
+	return busiest->group_weight > 1;
+}
 
 /**
  * sched_balance_find_src_group - Returns the busiest group within the sched_domain
@@ -12071,16 +12126,15 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
 			goto force_balance;
 		}
 
-		if (busiest->group_weight > 1 &&
-		    local->idle_cpus <= (busiest->idle_cpus + 1)) {
+		if (idle_groups_balanced(env, &sds)) {
 			/*
 			 * If the busiest group is not overloaded
 			 * and there is no imbalance between this and busiest
 			 * group wrt idle CPUs, it is balanced. The imbalance
 			 * becomes significant if the diff is greater than 1
 			 * otherwise we might end up to just move the imbalance
-			 * on another group. Of course this applies only if
-			 * there is more than 1 CPU per group.
+			 * on another group. Osborn also considers the
+			 * difference between the two peak CPU capacities.
 			 */
 			goto out_balanced;
 		}

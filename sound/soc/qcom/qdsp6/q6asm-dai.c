@@ -912,6 +912,21 @@ static int __q6asm_dai_compr_set_codec_params(struct snd_soc_component *componen
 	codec_options = &codec->options;
 
 	switch (codec->id) {
+	case SND_AUDIOCODEC_PCM: {
+		struct snd_compr_osborn *mix = stream->device->osborn;
+		u16 word = prtd->bits_per_sample;
+
+		if (!prtd->osborn_component || !mix)
+			return -EINVAL;
+		if (codec->format == SNDRV_PCM_FORMAT_S24_LE)
+			word = 32;
+		ret = q6asm_osborn_pcm_v4(prtd->audio_client, stream_id, codec->sample_rate,
+					  codec->ch_in, prtd->bits_per_sample, word,
+					  mix->mapped ? mix->map : NULL);
+		if (ret)
+			return ret;
+		break;
+	}
 	case OSBORN44_SND_AUDIOCODEC_DSD:
 	case OSBORN44_SND_AUDIOCODEC_APTX:
 		if (!prtd->osborn_component)
@@ -1108,6 +1123,7 @@ static int q6asm_osborn_next_options(struct snd_compr_stream *stream,
 	case OSBORN44_SND_AUDIOCODEC_AC3:
 	case OSBORN44_SND_AUDIOCODEC_EAC3:
 	case OSBORN44_SND_AUDIOCODEC_DTS:
+	case 0x01: /* SND_AUDIOCODEC_PCM */
 	case SND_AUDIOCODEC_MP3:
 		/* These decoders need no next-track media format block. */
 		return 0;
@@ -1174,6 +1190,19 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 	prtd->pcm_count = runtime->fragment_size;
 	prtd->pcm_size = runtime->fragments * runtime->fragment_size;
 	prtd->bits_per_sample = 16;
+	if (params->codec.id == SND_AUDIOCODEC_PCM) {
+		if (!prtd->osborn_component)
+			return -EINVAL;
+		switch (params->codec.format) {
+		case SNDRV_PCM_FORMAT_S24_LE:
+		case SNDRV_PCM_FORMAT_S24_3LE:
+			prtd->bits_per_sample = 24;
+			break;
+		case SNDRV_PCM_FORMAT_S32_LE:
+			prtd->bits_per_sample = 32;
+			break;
+		}
+	}
 
 	if (dir == SND_COMPRESS_PLAYBACK) {
 		ret = q6asm_open_write(prtd->audio_client, prtd->stream_id, params->codec.id,
@@ -1494,8 +1523,19 @@ static int q6asm_dai_compr_get_caps(struct snd_soc_component *component,
 	caps->codecs[3] = SND_AUDIOCODEC_ALAC;
 	caps->codecs[4] = SND_AUDIOCODEC_APE;
 	if (stream->osborn_next_options) {
-		caps->codecs[caps->num_codecs++] = SND_AUDIOCODEC_AAC;
-		caps->codecs[caps->num_codecs++] = SND_AUDIOCODEC_VORBIS;
+		static const u32 codecs[] = {
+			OSBORN44_SND_AUDIOCODEC_MP3, OSBORN44_SND_AUDIOCODEC_AAC,
+			OSBORN44_SND_AUDIOCODEC_AC3, OSBORN44_SND_AUDIOCODEC_EAC3,
+			OSBORN44_SND_AUDIOCODEC_MP2, OSBORN44_SND_AUDIOCODEC_PCM,
+			OSBORN44_SND_AUDIOCODEC_WMA, OSBORN44_SND_AUDIOCODEC_WMA_PRO,
+			OSBORN44_SND_AUDIOCODEC_FLAC, OSBORN44_SND_AUDIOCODEC_VORBIS,
+			OSBORN44_SND_AUDIOCODEC_ALAC, OSBORN44_SND_AUDIOCODEC_APE,
+			OSBORN44_SND_AUDIOCODEC_DTS, OSBORN44_SND_AUDIOCODEC_DSD,
+			OSBORN44_SND_AUDIOCODEC_APTX,
+		};
+
+		caps->num_codecs = ARRAY_SIZE(codecs);
+		memcpy(caps->codecs, codecs, sizeof(codecs));
 	}
 
 	return 0;
@@ -1505,6 +1545,47 @@ static int q6asm_dai_compr_get_codec_caps(struct snd_soc_component *component,
 					  struct snd_compr_stream *stream,
 					  struct snd_compr_codec_caps *codec)
 {
+	if (stream->osborn_next_options) {
+		static const u32 rates[] = {
+			8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+			64000, 88200, 96000, 128000, 176400, 192000,
+			352800, 384000, 2822400, 5644800,
+		};
+		struct snd_codec_desc *desc;
+
+		switch (codec->codec) {
+		case OSBORN44_SND_AUDIOCODEC_MP3:
+			desc = &codec->descriptor[0];
+			desc->modes = OSBORN44_SND_AUDIOCHANMODE_MP3_STEREO;
+			break;
+		case OSBORN44_SND_AUDIOCODEC_AAC:
+			desc = &codec->descriptor[1];
+			desc->formats = OSBORN44_SND_AUDIOSTREAMFORMAT_MP4ADTS |
+					OSBORN44_SND_AUDIOSTREAMFORMAT_RAW;
+			break;
+		case OSBORN44_SND_AUDIOCODEC_AC3:
+		case OSBORN44_SND_AUDIOCODEC_EAC3:
+		case OSBORN44_SND_AUDIOCODEC_FLAC:
+		case OSBORN44_SND_AUDIOCODEC_VORBIS:
+		case OSBORN44_SND_AUDIOCODEC_ALAC:
+		case OSBORN44_SND_AUDIOCODEC_APE:
+		case OSBORN44_SND_AUDIOCODEC_DTS:
+		case OSBORN44_SND_AUDIOCODEC_DSD:
+		case OSBORN44_SND_AUDIOCODEC_APTX:
+			return 0;
+		default:
+			return -EINVAL;
+		}
+		codec->num_descriptors = 2;
+		desc->max_ch = 2;
+		memcpy(desc->sample_rates, rates, sizeof(rates));
+		desc->num_sample_rates = ARRAY_SIZE(rates);
+		desc->bit_rate[0] = 320;
+		desc->bit_rate[1] = 128;
+		desc->num_bitrates = 2;
+		return 0;
+	}
+
 	switch (codec->codec) {
 	case SND_AUDIOCODEC_MP3:
 		*codec = q6asm_compr_caps;

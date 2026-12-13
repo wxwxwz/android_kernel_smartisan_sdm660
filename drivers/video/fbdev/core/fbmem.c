@@ -14,6 +14,7 @@
 #include <linux/console.h>
 #include <linux/export.h>
 #include <linux/fb.h>
+#include <drm/panel-osborn.h>
 #include <linux/fbcon.h>
 #include <linux/lcd.h>
 #include <linux/leds.h>
@@ -405,6 +406,11 @@ int fb_blank(struct fb_info *info, int blank)
 
 	if (notify && old_blank != FB_BLANK_UNBLANK && blank == FB_BLANK_UNBLANK)
 		fb_notifier_call_chain(LCD_EVENT_ON, &event);
+
+	if (notify) {
+		event.data = &blank;
+		fb_notifier_call_chain(OSBORN_FB_EVENT_BLANK, &event);
+	}
 
 	fb_bl_notify_blank(info, old_blank);
 	fb_lcd_notify_blank(info);

@@ -447,6 +447,8 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 	}
 
 	card->ext_csd.strobe_support = ext_csd[EXT_CSD_STROBE_SUPPORT];
+	if (osborn && card->ext_csd.rev < 7)
+		card->ext_csd.strobe_support = 0;
 	card->ext_csd.raw_card_type = ext_csd[EXT_CSD_CARD_TYPE];
 
 	card->ext_csd.raw_s_a_timeout = ext_csd[EXT_CSD_S_A_TIMEOUT];
@@ -690,8 +692,8 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 			ext_csd[EXT_CSD_DEVICE_LIFE_TIME_EST_TYP_B];
 	}
 
-	/* eMMC v5.1 or later */
-	if (card->ext_csd.rev >= 8) {
+	/* Some Osborn eMMC 5.0 devices already expose 5.1 queue features. */
+	if (card->ext_csd.rev >= 8 || (osborn && card->ext_csd.rev == 7)) {
 		card->ext_csd.cmdq_support = ext_csd[EXT_CSD_CMDQ_SUPPORT] &
 					     EXT_CSD_CMDQ_SUPPORTED;
 		card->ext_csd.cmdq_depth = (ext_csd[EXT_CSD_CMDQ_DEPTH] &
@@ -709,7 +711,9 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 		card->ext_csd.enhanced_rpmb_supported =
 					(card->ext_csd.rel_param &
 					 EXT_CSD_WR_REL_PARAM_EN_RPMB_REL_WR);
+	}
 
+	if (card->ext_csd.rev >= 8) {
 		if (card->ext_csd.rev >= 9) {
 			/* Adjust production date as per JEDEC JESD84-B51B September 2025 */
 			if (card->cid.year < 2023)
@@ -1431,9 +1435,21 @@ static void mmc_select_driver_type(struct mmc_card *card)
 		mmc_set_driver_type(card->host, drv_type);
 }
 
+static int mmc_select_strobe_width(struct mmc_card *card)
+{
+	int width = mmc_select_bus_width(card);
+
+	if (width == MMC_BUS_WIDTH_8)
+		return 0;
+	pr_err("%s: switch to 8bit bus width failed, err:%d\n",
+	       mmc_hostname(card->host), width);
+	return width < 0 ? width : -ENOTSUPP;
+}
+
 static int mmc_select_hs400es(struct mmc_card *card)
 {
 	struct mmc_host *host = card->host;
+	bool osborn_es = mmc_is_osborn && host->ops->execute_hs400_tuning;
 	int err = -EINVAL;
 	u8 val;
 
@@ -1447,12 +1463,10 @@ static int mmc_select_hs400es(struct mmc_card *card)
 	if (err)
 		goto out_err;
 
-	err = mmc_select_bus_width(card);
-	if (err != MMC_BUS_WIDTH_8) {
-		pr_err("%s: switch to 8bit bus width failed, err:%d\n",
-			mmc_hostname(host), err);
-		err = err < 0 ? err : -ENOTSUPP;
-		goto out_err;
+	if (!osborn_es) {
+		err = mmc_select_strobe_width(card);
+		if (err)
+			goto out_err;
 	}
 
 	/* Switch card to HS mode */
@@ -1473,9 +1487,16 @@ static int mmc_select_hs400es(struct mmc_card *card)
 	mmc_set_timing(host, MMC_TIMING_MMC_HS);
 	mmc_set_bus_speed(card);
 
-	err = mmc_switch_status(card, true);
+	err = mmc_switch_status(card, !osborn_es);
 	if (err)
 		goto out_err;
+
+	/* The factory host selects the eight-bit bus after entering HS. */
+	if (osborn_es) {
+		err = mmc_select_strobe_width(card);
+		if (err)
+			goto out_err;
+	}
 
 	/* Switch card to DDR with strobe bit */
 	val = EXT_CSD_DDR_BUS_WIDTH_8 | EXT_CSD_BUS_WIDTH_STROBE;
@@ -1505,14 +1526,25 @@ static int mmc_select_hs400es(struct mmc_card *card)
 	}
 
 	/* Set host controller to HS400 timing and frequency */
+	if (osborn_es)
+		host->ios.enhanced_strobe = true;
 	mmc_set_timing(host, MMC_TIMING_MMC_HS400);
 
 	/* Controller enable enhanced strobe function */
-	host->ios.enhanced_strobe = true;
+	if (!osborn_es)
+		host->ios.enhanced_strobe = true;
 	if (host->ops->hs400_enhanced_strobe)
 		host->ops->hs400_enhanced_strobe(host, &host->ios);
 
-	err = mmc_switch_status(card, true);
+	if (osborn_es) {
+		/* The first HS400 status command needs a calibrated command DLL. */
+		mmc_set_bus_speed(card);
+		err = host->ops->execute_hs400_tuning(host, card);
+		if (err)
+			goto out_err;
+	}
+
+	err = mmc_switch_status(card, !osborn_es);
 	if (err)
 		goto out_err;
 
@@ -1617,6 +1649,8 @@ static int mmc_select_timing(struct mmc_card *card)
 
 	if (card->mmc_avail_type & EXT_CSD_CARD_TYPE_HS400ES) {
 		err = mmc_select_hs400es(card);
+		if (mmc_is_osborn && card->host->ops->execute_hs400_tuning)
+			return err;
 		goto out;
 	}
 
@@ -1662,6 +1696,30 @@ static int mmc_hs200_tuning(struct mmc_card *card)
 			host->ops->prepare_hs400_tuning(host, &host->ios);
 
 	return mmc_execute_tuning(card);
+}
+
+static int mmc_osborn_enable_barrier(struct mmc_card *card)
+{
+	struct mmc_osborn_card *p = card->osborn;
+	int err;
+
+	if (!p)
+		return 0;
+	/* CMD6 is repeated after a power cycle, including CMDQ fallback. */
+	p->barrier_enabled = false;
+	if (!card->ext_csd.cache_ctrl || !p->barrier_support)
+		return 0;
+
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_BARRIER_CTRL,
+			 1, card->ext_csd.generic_cmd6_time);
+	if (err == -EBADMSG) {
+		pr_warn("%s: cache barrier rejected, keeping normal flush\n",
+			mmc_hostname(card->host));
+		return 0;
+	}
+	if (!err)
+		p->barrier_enabled = true;
+	return err;
 }
 
 /* AUTO_EN is volatile. Read the live byte on reinitialization as well. */
@@ -1964,7 +2022,8 @@ reinit:
 		if (err)
 			goto err;
 	} else if (mmc_card_hs400es(card)) {
-		if (host->ops->execute_hs400_tuning) {
+		/* Osborn calibrated before the first HS400 CMD13. */
+		if (!mmc_is_osborn && host->ops->execute_hs400_tuning) {
 			err = host->ops->execute_hs400_tuning(host, card);
 			if (err)
 				goto err;
@@ -2035,6 +2094,9 @@ reinit:
 	}
 
 	mmc_osborn_auto_bkops(card);
+	err = mmc_osborn_enable_barrier(card);
+	if (err)
+		goto err;
 
 	/*
 	 * Enable Command Queue if supported. Note that Packed Commands cannot

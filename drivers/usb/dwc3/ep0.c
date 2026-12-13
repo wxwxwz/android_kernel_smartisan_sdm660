@@ -507,10 +507,13 @@ static int dwc3_ep0_handle_device(struct dwc3 *dwc,
 
 	switch (wValue) {
 	case USB_DEVICE_REMOTE_WAKEUP:
-		if (dwc->wakeup_configured)
+		if (dwc->wakeup_configured) {
 			dwc->gadget->wakeup_armed = set;
-		else
+			if (!set)
+				dwc3_osborn_disarm_wake(dwc);
+		} else {
 			ret = -EINVAL;
+		}
 		break;
 	/*
 	 * 9.4.1 says only for SS, in AddressState only for

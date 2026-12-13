@@ -98,6 +98,8 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev,
 void q6asm_audio_client_free(struct audio_client *ac);
 int q6asm_osborn_compr_gain(struct audio_client *ac, u32 stream_id,
 			   u32 channels, u32 left, u32 right, const u8 *map);
+int q6asm_osborn_pcm_v4(struct audio_client *ac, u32 stream_id, u32 rate,
+			u32 channels, u16 bits, u16 word, const u8 *map);
 int q6asm_osborn_ddp(struct audio_client *ac, u32 stream_id, u32 id, u32 value);
 int q6asm_osborn_set_volume(struct audio_client *ac, u32 stream_id, unsigned int gain);
 u32 q6asm_path_delay(struct audio_client *ac, u32 stream_id, bool reset);

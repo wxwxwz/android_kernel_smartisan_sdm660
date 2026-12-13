@@ -13,9 +13,15 @@
 #include <linux/rtnetlink.h>
 #include <linux/pm_runtime.h>
 
-static int n_msi = 3;
+#ifdef CONFIG_IP_OSBORN_COMPAT
+static bool use_msi = true;
+module_param(use_msi, bool, 0444);
+MODULE_PARM_DESC(use_msi, "Enable MSI on Osborn (default true)");
+#endif
+
+static int n_msi = -1;
 module_param(n_msi, int, 0444);
-MODULE_PARM_DESC(n_msi, " Use MSI interrupt: 0 - use INTx, 1 - single, or 3 - (default) ");
+MODULE_PARM_DESC(n_msi, "MSI count: 0, 1 or 3 (default 1 on Osborn, 3 elsewhere)");
 
 bool ftm_mode;
 module_param(ftm_mode, bool, 0444);
@@ -663,10 +669,25 @@ static struct pci_driver wil6210_driver = {
 	},
 };
 
+static int __init wil_msi_count(int requested)
+{
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	if (wil_on_osborn()) {
+		if (!use_msi)
+			return 0;
+		return requested == -1 ? 1 : requested;
+	}
+#endif
+	return requested == -1 ? 3 : requested;
+}
+
 static int __init wil6210_driver_init(void)
 {
 	int rc;
 
+	n_msi = wil_msi_count(n_msi);
+	if (wil_on_osborn() && max_assoc_sta > WIL6210_RX_DESC_MAX_CID)
+		max_assoc_sta = WIL6210_RX_DESC_MAX_CID;
 	rc = wil_platform_modinit();
 	if (rc)
 		return rc;

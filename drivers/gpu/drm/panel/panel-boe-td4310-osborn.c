@@ -7,6 +7,7 @@
 #include <linux/osborn_hwinfo.h>
 #include <linux/backlight.h>
 #include <linux/leds.h>
+#include <linux/fb.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/mod_devicetable.h>
@@ -35,6 +36,9 @@ struct td4310 {
 	/* Serialize panel command sequences with the image controls. */
 	struct mutex lock;
 	struct delayed_work status_work;
+	struct notifier_block fb_notifier;
+	bool panel_dead;
+	bool fb_blanked;
 	bool initialized;
 	bool active;
 	bool eye_care;
@@ -745,8 +749,71 @@ power_off:
 	return ret;
 }
 
-/* U3ProKernel checks DCS power mode in HS video mode on all three panels. */
 #define TD4310_STATUS_MS 3000
+#define TD4310_STATUS_MIN_MS 50
+
+static int td4310_interval = TD4310_STATUS_MS;
+static int td4310_status_disable = -1;
+
+static int td4310_set_interval(const char *val, const struct kernel_param *kp)
+{
+	int interval, ret;
+
+	ret = kstrtoint(val, 0, &interval);
+	if (ret)
+		return ret;
+	if (interval < TD4310_STATUS_MIN_MS)
+		return -EINVAL;
+
+	WRITE_ONCE(*(int *)kp->arg, interval);
+	return 0;
+}
+
+static const struct kernel_param_ops td4310_interval_ops = {
+	.set = td4310_set_interval,
+	.get = param_get_int,
+};
+module_param_cb(interval, &td4310_interval_ops, &td4310_interval, 0644);
+MODULE_PARM_DESC(interval, "Panel status polling interval in ms (minimum 50)");
+module_param_named(dsi_status_disable, td4310_status_disable, int, 0644);
+MODULE_PARM_DESC(dsi_status_disable, "Disable periodic panel status checks when set to 1");
+
+static void td4310_arm_status(struct td4310 *ctx)
+{
+	if (READ_ONCE(td4310_status_disable) != 1)
+		schedule_delayed_work(&ctx->status_work,
+				      msecs_to_jiffies(READ_ONCE(td4310_interval)));
+}
+
+/* Handle successful fbdev DPMS changes as well as native DRM power cycles. */
+static int td4310_fb_event(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct td4310 *ctx = container_of(nb, struct td4310, fb_notifier);
+	struct fb_event *ev = data;
+	int blank;
+
+	if (event != OSBORN_FB_EVENT_BLANK || !ev || !ev->info || !ev->data ||
+	    ev->info->node || !(ev->info->flags & FBINFO_OSBORN_LCD))
+		return NOTIFY_DONE;
+
+	blank = *(int *)ev->data;
+	guard(mutex)(&ctx->lock);
+	ctx->fb_blanked = blank != FB_BLANK_UNBLANK;
+	if (ctx->fb_blanked || READ_ONCE(td4310_status_disable) == 1) {
+		cancel_delayed_work(&ctx->status_work);
+	} else if (ctx->active && ctx->initialized) {
+		ctx->panel_dead = false;
+		td4310_arm_status(ctx);
+	}
+	return NOTIFY_OK;
+}
+
+static void td4310_unregister_fb(void *data)
+{
+	fb_unregister_client(data);
+}
+
+/* U3ProKernel checks DCS power mode in HS video mode on all three panels. */
 
 static void td4310_check_status(struct work_struct *work)
 {
@@ -757,13 +824,13 @@ static void td4310_check_status(struct work_struct *work)
 	int ret;
 
 	guard(mutex)(&ctx->lock);
-	if (!ctx->active || !ctx->initialized)
+	if (!ctx->active || !ctx->initialized || ctx->fb_blanked ||
+	    READ_ONCE(td4310_status_disable) == 1)
 		return;
 
 	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
 	if (!ret && mode == 0x1c) {
-		schedule_delayed_work(&ctx->status_work,
-				      msecs_to_jiffies(TD4310_STATUS_MS));
+		td4310_arm_status(ctx);
 		/* A simulated failure leaves the next check armed, as on MDSS. */
 		if (!ctx->panel_force_dead || --ctx->panel_force_dead)
 			return;
@@ -773,7 +840,9 @@ static void td4310_check_status(struct work_struct *work)
 			ret, mode);
 	}
 
-	kobject_uevent_env(&ctx->dsi->dev.kobj, KOBJ_CHANGE, envp);
+	ctx->panel_dead = true;
+	if (!osborn_fb_report_panel_dead())
+		kobject_uevent_env(&ctx->dsi->dev.kobj, KOBJ_CHANGE, envp);
 }
 
 static int td4310_enable(struct drm_panel *panel)
@@ -808,10 +877,11 @@ static int td4310_enable(struct drm_panel *panel)
 		ctx->pending_level = 0;
 	}
 
+	ctx->panel_dead = false;
+	ctx->fb_blanked = false;
 	ctx->active = true;
 	sysfs_notify(&ctx->dsi->dev.kobj, NULL, "show_blank_event");
-	schedule_delayed_work(&ctx->status_work,
-			      msecs_to_jiffies(TD4310_STATUS_MS));
+	td4310_arm_status(ctx);
 	return 0;
 }
 
@@ -968,6 +1038,13 @@ static int td4310_probe(struct mipi_dsi_device *dsi)
 	ret = td4310_register_lcd_led(ctx);
 	if (ret)
 		dev_warn(dev, "Failed to register lcd-backlight alias: %d\n", ret);
+
+	ctx->fb_notifier.notifier_call = td4310_fb_event;
+	ret = fb_register_client(&ctx->fb_notifier);
+	if (!ret)
+		ret = devm_add_action_or_reset(dev, td4310_unregister_fb, &ctx->fb_notifier);
+	if (ret)
+		dev_warn(dev, "Failed to register fbdev ESD notifier: %d\n", ret);
 
 	osborn_hwinfo_set_panel(td4310_panel_name(ctx));
 	scoped_guard(mutex, &td4310_primary_lock) {

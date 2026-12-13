@@ -17,10 +17,20 @@
 #include "wmi.h"
 #ifdef CONFIG_IP_OSBORN_COMPAT
 #include <net/netlink.h>
+#include <linux/osborn_napi.h>
 #include "ftm.h"
 #endif
 #include "wil_platform.h"
 #include "fw.h"
+
+static inline bool wil_on_osborn(void)
+{
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	return osborn_softnet;
+#else
+	return false;
+#endif
+}
 
 extern bool no_fw_recovery;
 extern unsigned int mtu_max;

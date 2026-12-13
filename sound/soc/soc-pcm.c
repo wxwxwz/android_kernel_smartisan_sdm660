@@ -1131,13 +1131,21 @@ static int __soc_pcm_hw_params(struct snd_pcm_substream *substream,
 
 	snd_soc_dpcm_mutex_assert_held(rtd);
 
+	/* The factory hostless FE fixes up both sides of symmetry checking.
+	 * soc_link_ret logs failed fixups, but only the symmetry and link
+	 * operations decide whether setup continues on this board.
+	 */
+	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST &&
+	    soc_card_is_osborn(rtd->card))
+		snd_soc_link_be_hw_params_fixup(rtd, params);
+
 	ret = soc_pcm_params_symmetry(substream, params);
 	if (ret)
 		goto out;
 
 	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST) {
 		ret = snd_soc_link_be_hw_params_fixup(rtd, params);
-		if (ret < 0)
+		if (ret < 0 && !soc_card_is_osborn(rtd->card))
 			goto out;
 	}
 

@@ -543,6 +543,11 @@ snd_compr_get_codec_caps(struct snd_compr_stream *stream, unsigned long arg)
 	if (!caps)
 		return -ENOMEM;
 
+	/* The old platform callback switches on the caller's codec id. */
+	if (stream->osborn_next_options &&
+	    get_user(caps->codec, (u32 __user *)arg))
+		return -EFAULT;
+
 	retval = stream->ops->get_codec_caps(stream, caps);
 	if (retval)
 		return retval;

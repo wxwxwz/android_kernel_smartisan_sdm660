@@ -1103,6 +1103,50 @@ err:
 	return rc;
 }
 
+int q6asm_osborn_pcm_v4(struct audio_client *ac, u32 stream_id, u32 rate,
+			u32 channels, u16 bits, u16 word, const u8 *map)
+{
+	struct {
+		struct apr_hdr hdr;
+		u32 size;
+		u16 channels, bits;
+		u32 rate;
+		u16 is_signed, word;
+		u8 map[8];
+		u16 endian, mode;
+	} __packed pkt = {};
+
+	static_assert(sizeof(pkt) == APR_HDR_SIZE + 28);
+	if (!ac || !stream_id || stream_id > 2 || channels < 1 || channels > 8 || !rate)
+		return -EINVAL;
+	if (!((bits == 16 && word == 16) || (bits == 24 && (word == 24 || word == 32)) ||
+	      (bits == 32 && word == 32)))
+		return -EINVAL;
+	if (map) {
+		memcpy(pkt.map, map, sizeof(pkt.map));
+	} else {
+		if (q6dsp_map_channels(pkt.map, channels))
+			return -EINVAL;
+		/* OEM PCM v4 uses FC before LFE, and rear before side. */
+		if (channels == 6 || channels == 8)
+			swap(pkt.map[2], pkt.map[3]);
+		if (channels == 8) {
+			swap(pkt.map[4], pkt.map[6]);
+			swap(pkt.map[5], pkt.map[7]);
+		}
+	}
+	q6asm_add_hdr(ac, &pkt.hdr, sizeof(pkt), true, stream_id);
+	pkt.hdr.opcode = ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2;
+	pkt.size = sizeof(pkt) - APR_HDR_SIZE - sizeof(pkt.size);
+	pkt.channels = channels;
+	pkt.bits = bits;
+	pkt.rate = rate;
+	pkt.is_signed = 1;
+	pkt.word = word;
+	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_osborn_pcm_v4);
+
 #define OSBORN_ASM_PARAM_ID_MULTICHANNEL_GAIN	0x00010713
 
 int q6asm_osborn_compr_gain(struct audio_client *ac, u32 stream_id,
@@ -1276,6 +1320,9 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 		break;
 	case SND_AUDIOCODEC_MP3:
 		open->dec_fmt_id = ASM_MEDIA_FMT_MP3;
+		break;
+	case SND_AUDIOCODEC_PCM:
+		open->dec_fmt_id = 0x0001320c; /* ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4 */
 		break;
 	case FORMAT_LINEAR_PCM:
 		open->dec_fmt_id = ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2;

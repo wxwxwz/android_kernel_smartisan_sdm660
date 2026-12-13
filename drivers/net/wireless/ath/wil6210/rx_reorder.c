@@ -323,8 +323,8 @@ __acquires(&sta->tid_rx_lock) __releases(&sta->tid_rx_lock)
 	might_sleep();
 
 	/* sanity checks */
-	if (cid >= wil->max_assoc_sta) {
-		wil_err(wil, "BACK: invalid CID %d\n", cid);
+	if (cid >= wil->max_assoc_sta || tid >= WIL_STA_TID_NUM) {
+		wil_err(wil, "BACK: invalid CID %d or TID %d\n", cid, tid);
 		rc = -EINVAL;
 		goto out;
 	}
@@ -341,8 +341,20 @@ __acquires(&sta->tid_rx_lock) __releases(&sta->tid_rx_lock)
 		    cid, sta->addr, tid, req_agg_wsize, agg_timeout,
 		    agg_amsdu ? "+" : "-", !!ba_policy, dialog_token, ssn);
 
-	/* apply policies */
-	if (req_agg_wsize == 0) {
+	/* Mirror the request bit on the original Sparrow RX path. */
+	if (wil_on_osborn() && !wil->use_enhanced_dma_hw) {
+		agg_amsdu = !!(param_set & BIT(0));
+		if (ba_policy) {
+			rc = wil->txrx_ops.wmi_addba_rx_resp(wil, mid, cid, tid,
+							dialog_token,
+							WLAN_STATUS_INVALID_QOS_PARAM,
+							agg_amsdu, 0, agg_timeout);
+			goto out;
+		}
+		agg_wsize = req_agg_wsize ?
+			min_t(u16, WIL_MAX_AGG_WSIZE, req_agg_wsize) :
+			WIL_MAX_AGG_WSIZE;
+	} else if (req_agg_wsize == 0) {
 		wil_dbg_misc(wil, "Suggest BACK wsize %d\n",
 			     wil->max_agg_wsize);
 		agg_wsize = wil->max_agg_wsize;

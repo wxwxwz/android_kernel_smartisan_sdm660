@@ -15,7 +15,30 @@
 
 /* set the default max assoc sta to max supported by driver */
 uint max_assoc_sta = WIL6210_MAX_CID;
+#ifdef CONFIG_IP_OSBORN_COMPAT
+/* A running interface keeps its station table. Apply changes on AP start. */
+static int wil_set_max_sta(const char *val, const struct kernel_param *kp)
+{
+	unsigned int limit;
+	int rc = kstrtouint(val, 0, &limit);
+
+	if (rc)
+		return rc;
+	if (!limit || limit > WIL6210_MAX_CID ||
+	    (wil_on_osborn() && limit > WIL6210_RX_DESC_MAX_CID))
+		return -ERANGE;
+	WRITE_ONCE(*(unsigned int *)kp->arg, limit);
+	return 0;
+}
+
+static const struct kernel_param_ops wil_max_sta_ops = {
+	.set = wil_set_max_sta,
+	.get = param_get_uint,
+};
+module_param_cb(max_assoc_sta, &wil_max_sta_ops, &max_assoc_sta, 0644);
+#else
 module_param(max_assoc_sta, uint, 0444);
+#endif
 MODULE_PARM_DESC(max_assoc_sta, " Max number of stations associated to the AP");
 
 int agg_wsize; /* = 0; */
@@ -803,7 +826,12 @@ static void wmi_evt_ready(struct wil6210_vif *vif, int id, void *d, int len)
 		}
 	}
 
-	wil->max_assoc_sta = min_t(uint, max_assoc_sta, fw_max_assoc_sta);
+	if (wil_on_osborn())
+		wil->max_assoc_sta = min_t(uint, WIL6210_RX_DESC_MAX_CID,
+					   fw_max_assoc_sta);
+	else
+		wil->max_assoc_sta = min_t(uint, READ_ONCE(max_assoc_sta),
+					   fw_max_assoc_sta);
 	wil_dbg_wmi(wil, "setting max assoc sta to %d\n", wil->max_assoc_sta);
 
 	wil_set_recovery_state(wil, fw_recovery_idle);
@@ -2237,6 +2265,10 @@ int wmi_pcp_start(struct wil6210_vif *vif, int bi, u8 wmi_nettype,
 
 	if (!vif->privacy)
 		cmd.disable_sec = 1;
+
+	if (wil_on_osborn())
+		cmd.pcp_max_assoc_sta = min_t(uint, READ_ONCE(max_assoc_sta),
+					      wil->max_assoc_sta);
 
 	if ((cmd.pcp_max_assoc_sta > WIL6210_MAX_CID) ||
 	    (cmd.pcp_max_assoc_sta <= 0)) {

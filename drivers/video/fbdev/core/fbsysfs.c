@@ -7,6 +7,7 @@
 
 #include <linux/console.h>
 #include <linux/fb.h>
+#include <drm/panel-osborn.h>
 #include <linux/fbcon.h>
 #include <linux/major.h>
 
@@ -459,6 +460,25 @@ static struct attribute *fb_device_attrs[] = {
 
 ATTRIBUTE_GROUPS(fb_device);
 
+/*
+ * ESD work can run while the framebuffer is being unregistered. Avoid
+ * registration_lock here: fb teardown may wait for panel work to drain.
+ */
+static DEFINE_MUTEX(osborn_fb_lock);
+static struct device *osborn_fb_device;
+
+bool osborn_fb_report_panel_dead(void)
+{
+	char *envp[] = { "PANEL_ALIVE=0", NULL };
+
+	guard(mutex)(&osborn_fb_lock);
+	if (!osborn_fb_device)
+		return false;
+
+	return !kobject_uevent_env(&osborn_fb_device->kobj, KOBJ_CHANGE, envp);
+}
+EXPORT_SYMBOL_GPL(osborn_fb_report_panel_dead);
+
 int fb_device_create(struct fb_info *fb_info)
 {
 	int node = fb_info->node;
@@ -472,6 +492,9 @@ int fb_device_create(struct fb_info *fb_info)
 		ret = PTR_ERR(fb_info->dev);
 		pr_warn("Unable to create device for framebuffer %d; error %d\n", node, ret);
 		fb_info->dev = NULL;
+	} else if (!node && (fb_info->flags & FBINFO_OSBORN_LCD)) {
+		guard(mutex)(&osborn_fb_lock);
+		osborn_fb_device = fb_info->dev;
 	}
 
 	return 0;
@@ -484,6 +507,11 @@ void fb_device_destroy(struct fb_info *fb_info)
 	if (!fb_info->dev)
 		return;
 
+	if (!fb_info->node && (fb_info->flags & FBINFO_OSBORN_LCD)) {
+		guard(mutex)(&osborn_fb_lock);
+		if (osborn_fb_device == fb_info->dev)
+			osborn_fb_device = NULL;
+	}
 	device_destroy(fb_class, devt);
 	fb_info->dev = NULL;
 }

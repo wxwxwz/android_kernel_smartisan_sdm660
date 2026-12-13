@@ -29,6 +29,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/osborn_binder.h>
+#include <linux/osborn_compat.h>
+#include <linux/of.h>
 #include "cgroup-internal.h"
 
 #include <linux/bpf-cgroup.h>
@@ -235,6 +237,7 @@ static u16 have_release_callback __read_mostly;
 static u16 have_canfork_callback __read_mostly;
 
 static bool have_favordynmods __ro_after_init = IS_ENABLED(CONFIG_CGROUP_FAVOR_DYNMODS);
+static bool __initdata favordynmods_explicit;
 
 /*
  * Write protected by cgroup_mutex and write-lock of cgroup_threadgroup_rwsem,
@@ -6461,6 +6464,17 @@ int __init cgroup_init(void)
 	BUG_ON(cgroup_init_cftypes(NULL, cgroup_psi_files));
 	BUG_ON(cgroup_init_cftypes(NULL, cgroup1_base_files));
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	/*
+	 * U3Pro keeps one permanent slow-reader reference so the first
+	 * migration writer need not wait for a grace period. Do this once
+	 * before publishing the hierarchy. Explicit ACK boot policy wins.
+	 */
+	if (!favordynmods_explicit && !have_favordynmods &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		rcu_sync_enter_start(&cgroup_threadgroup_rwsem.rss);
+#endif
+
 	BUG_ON(ss_rstat_init(NULL));
 
 	get_user_ns(init_cgroup_ns.user_ns);
@@ -7183,7 +7197,10 @@ __setup("cgroup_debug", enable_cgroup_debug);
 
 static int __init cgroup_favordynmods_setup(char *str)
 {
-	return (kstrtobool(str, &have_favordynmods) == 0);
+	if (kstrtobool(str, &have_favordynmods))
+		return 0;
+	favordynmods_explicit = true;
+	return 1;
 }
 __setup("cgroup_favordynmods=", cgroup_favordynmods_setup);
 

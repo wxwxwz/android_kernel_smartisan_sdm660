@@ -2455,6 +2455,16 @@ int wil6210_debugfs_init(struct wil6210_priv *wil)
 	wil_pmc_init(wil);
 
 	wil6210_debugfs_init_files(wil, dbg);
+	if (wil_on_osborn()) {
+		struct wil6210_vif *vif = ndev_to_vif(wil->main_ndev);
+
+		debugfs_create_file("vrings", 0444, dbg, wil, &ring_fops);
+		debugfs_create_u32("vring_index", 0644, dbg, &dbg_ring_index);
+		debugfs_create_u32("vring_idle_trsh", 0644, dbg,
+				   &wil->ring_idle_trsh);
+		debugfs_create_u32("privacy", 0444, dbg, &vif->privacy);
+		debugfs_create_u32("ap_isolate", 0444, dbg, &vif->ap_isolate);
+	}
 	wil6210_debugfs_init_isr(wil, dbg);
 	wil6210_debugfs_init_blobs(wil, dbg);
 	wil6210_debugfs_init_offset(wil, dbg, wil, dbg_wil_off);

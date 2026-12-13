@@ -13,6 +13,8 @@
 #include <linux/firmware.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/memblock.h>
+#include <linux/of.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -332,6 +334,30 @@ static bool qcom_mdt_bins_are_split(const struct firmware *fw)
 	return false;
 }
 
+/* Osborn PIL removed its firmware pools from RAM. On arm64 the same
+ * ranges are retained as NOMAP. Only normal mapped RAM must be excluded.
+ */
+static bool osborn_mdt_overlaps_ram(phys_addr_t start, phys_addr_t size)
+{
+#if defined(CONFIG_ARCH_KEEP_MEMBLOCK) && defined(CONFIG_OSBORN_CORE_COMPAT) && !defined(MODULE)
+	struct memblock_region *r;
+
+	if (!size || !of_machine_is_compatible("smartisan,osborn"))
+		return false;
+	if (size > PHYS_ADDR_MAX - start)
+		return true;
+
+	for_each_mem_region(r) {
+		if (r->base >= start + size)
+			break;
+		if (!memblock_is_nomap(r) && r->size &&
+		    (r->base >= start || start - r->base < r->size))
+			return true;
+	}
+#endif
+	return false;
+}
+
 static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 			   const char *fw_name, void *mem_region,
 			   phys_addr_t mem_phys, size_t mem_size,
@@ -367,6 +393,8 @@ static int __qcom_mdt_load(struct device *dev, const struct firmware *fw,
 
 		if (phdr->p_flags & QCOM_MDT_RELOCATABLE)
 			relocate = true;
+		else if (osborn_mdt_overlaps_ram(phdr->p_paddr, phdr->p_memsz))
+			return dev_err_probe(dev, -EPERM, "fixed segment overlaps RAM\n");
 
 		if (phdr->p_paddr < min_addr)
 			min_addr = phdr->p_paddr;

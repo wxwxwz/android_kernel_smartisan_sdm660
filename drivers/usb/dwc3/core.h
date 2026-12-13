@@ -1227,6 +1227,7 @@ struct dwc3_int_stats {
  *		    fifo resized.
  * @is_osborn: Smartisan SDM630/660 board register and USB2 L1 policy
  * @osborn_qos: optional per-controller CPU latency sample state
+ * @osborn_wake: optional per-controller remote wake state
  * @int_stats: optional debugfs interrupt counters protected by lock
  * @debug_root: root debugfs directory for this device to put its files in.
  * @gsbuscfg0_reqinfo: store GSBUSCFG0.DATRDREQINFO, DESRDREQINFO,
@@ -1479,7 +1480,7 @@ struct dwc3 {
 	ANDROID_KABI_USE(1, struct dwc3_int_stats *int_stats);
 	ANDROID_KABI_USE(2, struct dwc3_osborn_qos *osborn_qos);
 	ANDROID_KABI_USE(3, bool is_osborn);
-	ANDROID_KABI_RESERVE(4);
+	ANDROID_KABI_USE(4, struct dwc3_osborn_wake *osborn_wake);
 };
 
 #include "osborn-qos.h"

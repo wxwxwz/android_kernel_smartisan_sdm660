@@ -1926,10 +1926,17 @@ static int osborn_lowest_rt_cpu(struct task_struct *p, const struct cpumask *mas
 	unsigned long best_load = ULONG_MAX;
 	int prev = task_cpu(p), best = -1, cpu;
 	bool big = osborn_full_boost();
+#ifdef CONFIG_OSBORN_CPU_QOS
+	bool restricted = osborn_spill_restricted();
+#endif
 
 	for_each_cpu(cpu, mask) {
 		struct rq *rq = cpu_rq(cpu);
 		unsigned long capacity, load;
+#ifdef CONFIG_OSBORN_CPU_QOS
+		unsigned long irq;
+		int order;
+#endif
 
 		if (!cpu_active(cpu) || osborn_sched_isolated(cpu) ||
 		    !sched_core_cookie_match(rq, p))
@@ -1939,9 +1946,24 @@ static int osborn_lowest_rt_cpu(struct task_struct *p, const struct cpumask *mas
 		if (!capacity || (big && capacity < SCHED_CAPACITY_SCALE))
 			continue;
 
-		load = cpu_util_cfs(cpu) + cpu_util_rt(rq) + cpu_util_dl(rq) +
-		       cpu_util_irq(rq);
-		load = (load << SCHED_CAPACITY_SHIFT) / capacity;
+		load = cpu_util_cfs(cpu) + cpu_util_rt(rq) + cpu_util_dl(rq);
+#ifdef CONFIG_OSBORN_CPU_QOS
+		irq = cpu_util_irq(rq);
+		if (osborn_rt_high_irqload(irq))
+			continue;
+		load += irq;
+		if (restricted) {
+			order = best < 0 ? -1 : osborn_rt_cluster_order(cpu, best);
+			if (order > 0)
+				continue;
+			if (order < 0)
+				best_load = ULONG_MAX;
+		} else {
+			load = (load << SCHED_CAPACITY_SHIFT) / capacity;
+		}
+#else
+		load = ((load + cpu_util_irq(rq)) << SCHED_CAPACITY_SHIFT) / capacity;
+#endif
 		if (load < best_load ||
 		    (load == best_load &&
 		     (cpu == prev || (best != prev && cpus_share_cache(prev, cpu))))) {
