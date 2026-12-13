@@ -41,6 +41,8 @@
 #include "arm-smmu.h"
 #include "arm-smmu-osborn.h"
 #include "../../dma-iommu.h"
+#include "../../io-pgtable-arm.h"
+#include "../../iommu-debug.h"
 
 /*
  * Apparently, some Qualcomm arm64 platforms which appear to expose their SMMU
@@ -1597,7 +1599,7 @@ static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
 }
 
 static phys_addr_t arm_smmu_iova_to_phys_hard(struct iommu_domain *domain,
-					      dma_addr_t iova)
+					      dma_addr_t iova, bool fallback)
 {
 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
@@ -1626,6 +1628,10 @@ static phys_addr_t arm_smmu_iova_to_phys_hard(struct iommu_domain *domain,
 	if (readl_poll_timeout_atomic(reg, tmp, !(tmp & ARM_SMMU_CB_ATSR_ACTIVE),
 				      5, 50)) {
 		spin_unlock_irqrestore(&smmu_domain->cb_lock, flags);
+		if (!fallback) {
+			arm_smmu_rpm_put(smmu);
+			return 0;
+		}
 		dev_err(dev,
 			"iova to phys timed out on %pad. Falling back to software table walk.\n",
 			&iova);
@@ -1659,10 +1665,44 @@ static phys_addr_t arm_smmu_iova_to_phys(struct iommu_domain *domain,
 
 	if (smmu_domain->smmu->features & ARM_SMMU_FEAT_TRANS_OPS &&
 			smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
-		return arm_smmu_iova_to_phys_hard(domain, iova);
+		return arm_smmu_iova_to_phys_hard(domain, iova, true);
 
 	return ops->iova_to_phys(ops, iova);
 }
+
+#ifdef CONFIG_ARM_SMMU
+static struct arm_smmu_domain *osborn_smmu_debug_domain(struct iommu_domain *domain,
+							dma_addr_t iova)
+{
+	struct arm_smmu_domain *smmu_domain;
+
+	if (!domain || domain->ops != arm_smmu_ops.default_domain_ops ||
+	    !iommu_debug_domain_paging(domain) || iova > ULONG_MAX ||
+	    iova < domain->geometry.aperture_start || iova > domain->geometry.aperture_end)
+		return NULL;
+	smmu_domain = to_smmu_domain(domain);
+	if (!smmu_domain->smmu || !smmu_domain->smmu->osborn_v2 || !smmu_domain->pgtbl_ops)
+		return NULL;
+	return smmu_domain;
+}
+
+phys_addr_t iommu_iova_to_phys_hard(struct iommu_domain *domain, dma_addr_t iova)
+{
+	struct arm_smmu_domain *d = osborn_smmu_debug_domain(domain, iova);
+
+	if (!d || d->stage != ARM_SMMU_DOMAIN_S1 ||
+	    !(d->smmu->features & ARM_SMMU_FEAT_TRANS_OPS))
+		return 0;
+	return arm_smmu_iova_to_phys_hard(domain, iova, false);
+}
+
+bool iommu_is_iova_coherent(struct iommu_domain *domain, dma_addr_t iova)
+{
+	struct arm_smmu_domain *d = osborn_smmu_debug_domain(domain, iova);
+
+	return d && arm_lpae_is_iova_coherent(d->pgtbl_ops, iova);
+}
+#endif
 
 static bool arm_smmu_capable(struct device *dev, enum iommu_cap cap)
 {

@@ -1043,6 +1043,9 @@ int mmc_sd_setup_card(struct mmc_host *host, struct mmc_card *card,
 	if (err)
 		return err;
 
+	if (card->state & MMC_CARD_SDR104_BLOCKED)
+		card->sw_caps.sd3_bus_mode &= ~SD_MODE_UHS_SDR104;
+
 	/*
 	 * For SPI, enable CRC as appropriate.
 	 * This CRC enable is located AFTER the reading of the

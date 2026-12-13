@@ -54,6 +54,9 @@ struct ufs_dev_quirk {
  */
 #define UFS_DEVICE_QUIRK_RECOVERY_FROM_DL_NAC_ERRORS (1 << 2)
 
+/* Osborn devices that cannot resume from a link-off PM level. */
+#define UFS_DEVICE_QUIRK_NO_LINK_OFF	(1 << 3)
+
 /*
  * Few Toshiba UFS device models advertise RX_MIN_ACTIVATETIME_CAPABILITY as
  * 600us which may not be enough for reliable hibern8 exit hardware sequence

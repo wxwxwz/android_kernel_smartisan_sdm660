@@ -1024,6 +1024,58 @@ tmc_etr_buf_insert_barrier_packet(struct etr_buf *etr_buf, u64 offset)
 }
 
 /*
+ * The Osborn sysfs ABI starts a wrapped capture at RWP, not RRP.
+ * Translate scatter-gather addresses through the DMA page vector, which
+ * excludes table links. Use the actual allocation, not a pending resize.
+ */
+static void tmc_osborn_sync_etr(struct etr_buf *buf, u64 rwp)
+{
+	struct tmc_sg_table *table = NULL;
+	long written;
+
+	buf->offset = 0;
+	buf->len = 0;
+	if (buf->mode == ETR_MODE_ETR_SG) {
+		struct etr_sg_table *sg = buf->private;
+
+		table = sg->sg_table;
+		if ((dma_addr_t)rwp != rwp)
+			goto invalid;
+		written = tmc_sg_get_data_page_offset(table, rwp);
+		if (written < 0 || written >= buf->size)
+			goto invalid;
+	} else {
+		if (rwp < buf->hwaddr || rwp - buf->hwaddr > buf->size)
+			goto invalid;
+		written = rwp - buf->hwaddr;
+	}
+
+	if (buf->full) {
+		buf->offset = written == buf->size ? 0 : written;
+		buf->len = buf->size;
+	} else {
+		buf->len = written;
+		buf->osborn_pad = true;
+	}
+
+	if (!buf->len)
+		return;
+
+	if (table) {
+		tmc_sg_table_sync_data_range(table, 0, buf->len);
+	} else {
+		struct etr_flat_buf *flat = buf->private;
+
+		dma_sync_single_for_cpu(flat->dev->parent, flat->daddr,
+					buf->len, DMA_FROM_DEVICE);
+	}
+	return;
+
+invalid:
+	buf->full = false;
+}
+
+/*
  * tmc_sync_etr_buf: Sync the trace buffer availability with drvdata.
  * Makes sure the trace data is synced to the memory for consumption.
  * @etr_buf->offset will hold the offset to the beginning of the trace data
@@ -1038,6 +1090,7 @@ static void tmc_sync_etr_buf(struct tmc_drvdata *drvdata)
 	rrp = tmc_read_rrp(drvdata);
 	rwp = tmc_read_rwp(drvdata);
 	status = readl_relaxed(drvdata->base + TMC_STS);
+	etr_buf->osborn_pad = false;
 
 	/*
 	 * If there were memory errors in the session, truncate the
@@ -1052,6 +1105,11 @@ static void tmc_sync_etr_buf(struct tmc_drvdata *drvdata)
 	}
 
 	etr_buf->full = !!(status & TMC_STS_FULL);
+	if (drvdata->osborn && etr_buf == drvdata->sysfs_buf &&
+	    (etr_buf->mode == ETR_MODE_FLAT || etr_buf->mode == ETR_MODE_ETR_SG)) {
+		tmc_osborn_sync_etr(etr_buf, rwp);
+		return;
+	}
 
 	WARN_ON(!etr_buf->ops || !etr_buf->ops->sync);
 
@@ -1204,7 +1262,9 @@ static void tmc_etr_sync_sysfs_buf(struct tmc_drvdata *drvdata)
 		 * Insert barrier packets at the beginning, if there was
 		 * an overflow.
 		 */
-		if (etr_buf->full)
+		if (etr_buf->full && !(drvdata->osborn &&
+				       (etr_buf->mode == ETR_MODE_FLAT ||
+					etr_buf->mode == ETR_MODE_ETR_SG)))
 			tmc_etr_buf_insert_barrier_packet(etr_buf,
 							  etr_buf->offset);
 	}
@@ -1977,7 +2037,7 @@ int tmc_read_prepare_etr(struct tmc_drvdata *drvdata)
 	 * If drvdata::sysfs_data is NULL the trace data has been read already.
 	 */
 	if (!drvdata->sysfs_buf) {
-		ret = -EINVAL;
+		ret = drvdata->osborn ? -ENOMEM : -EINVAL;
 		goto out;
 	}
 

@@ -1952,6 +1952,12 @@ int xhci_queue_vendor_command(struct xhci_hcd *xhci, struct xhci_command *cmd,
 		u32 field1, u32 field2, u32 field3, u32 field4);
 int xhci_queue_stop_endpoint(struct xhci_hcd *xhci, struct xhci_command *cmd,
 		int slot_id, unsigned int ep_index, int suspend);
+enum xhci_ehset_stage {
+	XHCI_EHSET_NONE,
+	XHCI_EHSET_SETUP,
+	XHCI_EHSET_DATA_STATUS,
+};
+enum xhci_ehset_stage xhci_ehset_urb_stage(struct urb *urb);
 int xhci_queue_ctrl_tx(struct xhci_hcd *xhci, gfp_t mem_flags, struct urb *urb,
 		int slot_id, unsigned int ep_index);
 int xhci_queue_bulk_tx(struct xhci_hcd *xhci, gfp_t mem_flags, struct urb *urb,

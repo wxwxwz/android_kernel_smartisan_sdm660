@@ -552,6 +552,7 @@ static int osborn_err_stats_show(struct seq_file *s, void *data)
 	static const char * const names[] = {
 		[OSB_H8_EXIT] = "hibern8 exit",
 		[OSB_VOPS_SUSPEND] = "vops suspend",
+		[OSB_EH] = "error handler reset",
 		[OSB_CLEAR_PENDING] = "clear xfer/tm",
 		[OSB_FATAL] = "fatal interrupt",
 		[OSB_UIC] = "uic interrupt error",
@@ -585,6 +586,25 @@ static ssize_t osborn_err_stats_write(struct file *file, const char __user *buf,
 }
 DEFINE_SHOW_STORE_ATTRIBUTE(osborn_err_stats);
 
+/* Publish only once the tag array and dev_cmd.lock are initialized. */
+void ufs_osborn_debugfs_init(struct ufs_hba *hba)
+{
+	struct dentry *root = hba->debugfs_root;
+
+	if (IS_ERR_OR_NULL(root) || !to_hba_priv(hba)->osborn)
+		return;
+
+	osborn_ufs_stats_debugfs(hba);
+	debugfs_create_file("query_stats", 0600, root, hba,
+			    &osborn_query_stats_fops);
+	debugfs_create_file("dbg_print_en", 0600, root, to_hba_priv(hba),
+			    &osborn_dbg_fops);
+	debugfs_create_file("err_state", 0600, root, to_hba_priv(hba),
+			    &osborn_err_state_fops);
+	debugfs_create_file("err_stats", 0600, root, to_hba_priv(hba),
+			    &osborn_err_stats_fops);
+}
+
 void ufs_debugfs_hba_init(struct ufs_hba *hba)
 {
 	const struct ufs_debugfs_attr *attr;
@@ -599,17 +619,6 @@ void ufs_debugfs_hba_init(struct ufs_hba *hba)
 		return;
 	hba->debugfs_root = root;
 	d_inode(root)->i_private = hba;
-	if (to_hba_priv(hba)->osborn) {
-		osborn_ufs_stats_debugfs(hba);
-		debugfs_create_file("query_stats", 0600, root, hba,
-				    &osborn_query_stats_fops);
-		debugfs_create_file("dbg_print_en", 0600, root, to_hba_priv(hba),
-				    &osborn_dbg_fops);
-		debugfs_create_file("err_state", 0600, root, to_hba_priv(hba),
-				    &osborn_err_state_fops);
-		debugfs_create_file("err_stats", 0600, root, to_hba_priv(hba),
-				    &osborn_err_stats_fops);
-	}
 	for (attr = ufs_attrs; attr->name; attr++)
 		debugfs_create_file(attr->name, attr->mode, root, (void *)attr,
 				    attr->fops);

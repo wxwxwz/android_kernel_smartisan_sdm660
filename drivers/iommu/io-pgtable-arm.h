@@ -49,6 +49,9 @@ void arm_lpae_free_pgtable(struct io_pgtable *iop);
 void arm_lpae_restrict_pgsizes(struct io_pgtable_cfg *cfg);
 
 #ifndef __KVM_NVHE_HYPERVISOR__
+#ifdef CONFIG_ARM_SMMU
+bool arm_lpae_is_iova_coherent(struct io_pgtable_ops *ops, unsigned long iova);
+#endif
 #define __arm_lpae_virt_to_phys	__pa
 #define __arm_lpae_phys_to_virt	__va
 #else

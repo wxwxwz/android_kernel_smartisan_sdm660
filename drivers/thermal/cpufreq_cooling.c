@@ -60,7 +60,10 @@ struct time_in_idle {
  * @policy: cpufreq policy.
  * @cooling_ops: cpufreq callbacks to thermal cooling device ops
  * @idle_time: idle time stats
- * @qos_req: PM QoS contraint to apply
+ * @qos_req: PM QoS constraint for ordinary CPUFreq devices
+ * @plat_ops: optional Osborn hardware cooling callbacks
+ * @plat_cpu: representative CPU in the hardware domain
+ * @plat_freqs: descending frequency snapshot for hardware cooling
  *
  * This structure is required for keeping information of each registered
  * cpufreq_cooling_device.
@@ -76,6 +79,9 @@ struct cpufreq_cooling_device {
 	struct time_in_idle *idle_time;
 #endif
 	struct freq_qos_request qos_req;
+	struct cpu_cooling_ops plat_ops;
+	unsigned int plat_cpu;
+	unsigned int *plat_freqs;
 };
 
 #ifdef CONFIG_THERMAL_GOV_POWER_ALLOCATOR
@@ -449,12 +455,29 @@ static int cpufreq_get_max_state(struct thermal_cooling_device *cdev,
  * Callback for the thermal cooling device to return the cpufreq
  * current cooling state.
  *
- * Return: 0 on success, this function doesn't fail.
+ * Return: 0 on success or a platform read error.
  */
 static int cpufreq_get_cur_state(struct thermal_cooling_device *cdev,
 				 unsigned long *state)
 {
 	struct cpufreq_cooling_device *cpufreq_cdev = cdev->devdata;
+
+	if (cpufreq_cdev->plat_freqs && cpufreq_cdev->plat_ops.get_cur_state) {
+		unsigned long khz;
+		unsigned int level = 0;
+		int ret;
+
+		ret = cpufreq_cdev->plat_ops.get_cur_state(cpufreq_cdev->plat_cpu, &khz);
+		if (ret)
+			return ret;
+
+		/* Floor to a valid OPP and clamp readings below the lowest OPP. */
+		while (level < cpufreq_cdev->max_level &&
+		       cpufreq_cdev->plat_freqs[level] > khz)
+			level++;
+		*state = level;
+		return 0;
+	}
 
 	*state = cpufreq_cdev->cpufreq_state;
 
@@ -486,9 +509,13 @@ static int cpufreq_set_cur_state(struct thermal_cooling_device *cdev,
 	if (cpufreq_cdev->cpufreq_state == state)
 		return 0;
 
-	frequency = get_state_freq(cpufreq_cdev, state);
-
-	ret = freq_qos_update_request(&cpufreq_cdev->qos_req, frequency);
+	if (cpufreq_cdev->plat_freqs) {
+		frequency = cpufreq_cdev->plat_freqs[state];
+		ret = cpufreq_cdev->plat_ops.ceil_limit(cpufreq_cdev->plat_cpu, frequency);
+	} else {
+		frequency = get_state_freq(cpufreq_cdev, state);
+		ret = freq_qos_update_request(&cpufreq_cdev->qos_req, frequency);
+	}
 	if (ret >= 0) {
 		cpufreq_cdev->cpufreq_state = state;
 		ret = 0;
@@ -612,6 +639,86 @@ free_cdev:
 }
 
 /**
+ * cpufreq_platform_cooling_register - register an Osborn hardware ceiling
+ * @clip_cpus: CPUs covered by one CPUFreq policy
+ * @ops: limit setter and optional readback, both in kHz
+ *
+ * The provider must unregister before its callbacks become unavailable.
+ * Return: the cooling device or an error pointer.
+ */
+struct thermal_cooling_device *
+cpufreq_platform_cooling_register(const struct cpumask *clip_cpus,
+				  struct cpu_cooling_ops *ops)
+{
+	struct cpufreq_policy *policy;
+	struct cpufreq_cooling_device *priv;
+	struct thermal_cooling_device *cdev;
+	struct cpufreq_frequency_table *entry;
+	unsigned int cpu, count, i = 0;
+	char name[THERMAL_NAME_LENGTH];
+
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return ERR_PTR(-ENODEV);
+	if (!clip_cpus || cpumask_empty(clip_cpus) || !ops || !ops->ceil_limit)
+		return ERR_PTR(-EINVAL);
+
+	cpu = cpumask_first(clip_cpus);
+	policy = cpufreq_cpu_get(cpu);
+	if (!policy)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	cdev = ERR_PTR(-EINVAL);
+	down_read(&policy->rwsem);
+	if (!cpumask_subset(clip_cpus, policy->related_cpus) || !policy->freq_table ||
+	    policy->freq_table_sorted == CPUFREQ_TABLE_UNSORTED)
+		goto put_policy;
+	count = cpufreq_table_count_valid_entries(policy);
+	if (!count)
+		goto put_policy;
+
+	cdev = ERR_PTR(-ENOMEM);
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		goto put_policy;
+	priv->plat_freqs = kcalloc(count, sizeof(*priv->plat_freqs), GFP_KERNEL);
+	if (!priv->plat_freqs) {
+		kfree(priv);
+		goto put_policy;
+	}
+
+	/* Copy valid entries so no policy or table reference outlives registration. */
+	cpufreq_for_each_valid_entry(entry, policy->freq_table) {
+		unsigned int idx = policy->freq_table_sorted == CPUFREQ_TABLE_SORTED_ASCENDING ?
+				   count - 1 - i : i;
+
+		priv->plat_freqs[idx] = entry->frequency;
+		i++;
+	}
+	up_read(&policy->rwsem);
+	cpufreq_cpu_put(policy);
+
+	priv->plat_cpu = cpu;
+	priv->plat_ops = *ops;
+	priv->max_level = count - 1;
+	priv->cooling_ops.get_max_state = cpufreq_get_max_state;
+	priv->cooling_ops.get_cur_state = cpufreq_get_cur_state;
+	priv->cooling_ops.set_cur_state = cpufreq_set_cur_state;
+	snprintf(name, sizeof(name), "cpufreq-lmh-%u", cpu);
+	cdev = thermal_cooling_device_register(name, priv, &priv->cooling_ops);
+	if (IS_ERR(cdev)) {
+		kfree(priv->plat_freqs);
+		kfree(priv);
+	}
+	return cdev;
+
+put_policy:
+	up_read(&policy->rwsem);
+	cpufreq_cpu_put(policy);
+	return cdev;
+}
+EXPORT_SYMBOL_GPL(cpufreq_platform_cooling_register);
+
+/**
  * cpufreq_cooling_register - function to create cpufreq cooling device.
  * @policy: cpufreq policy
  *
@@ -689,7 +796,14 @@ void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev)
 	cpufreq_cdev = cdev->devdata;
 
 	thermal_cooling_device_unregister(cdev);
-	freq_qos_remove_request(&cpufreq_cdev->qos_req);
+	if (cpufreq_cdev->plat_freqs) {
+		if (cpufreq_cdev->cpufreq_state)
+			cpufreq_cdev->plat_ops.ceil_limit(cpufreq_cdev->plat_cpu,
+							 cpufreq_cdev->plat_freqs[0]);
+		kfree(cpufreq_cdev->plat_freqs);
+	} else {
+		freq_qos_remove_request(&cpufreq_cdev->qos_req);
+	}
 	free_idle_time(cpufreq_cdev);
 	kfree(cpufreq_cdev);
 }

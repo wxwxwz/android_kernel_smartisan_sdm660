@@ -278,9 +278,24 @@ static int tmc_open(struct inode *inode, struct file *file)
 	struct tmc_drvdata *drvdata = container_of(file->private_data,
 						   struct tmc_drvdata, miscdev);
 
-	ret = tmc_read_prepare(drvdata);
-	if (ret)
-		return ret;
+	if (drvdata->osborn) {
+		guard(mutex)(&drvdata->osborn_read_lock);
+
+		if (drvdata->osborn_readers == UINT_MAX)
+			return -EMFILE;
+		if (!drvdata->osborn_readers) {
+			ret = tmc_read_prepare(drvdata);
+			if (ret)
+				return ret;
+		}
+		drvdata->osborn_readers++;
+		/* Independent opens share data, duplicated files share position. */
+		file->f_mode |= FMODE_ATOMIC_POS;
+	} else {
+		ret = tmc_read_prepare(drvdata);
+		if (ret)
+			return ret;
+	}
 
 	nonseekable_open(inode, file);
 
@@ -309,6 +324,23 @@ static ssize_t tmc_read(struct file *file, char __user *data, size_t len,
 	ssize_t actual;
 	struct tmc_drvdata *drvdata = container_of(file->private_data,
 						   struct tmc_drvdata, miscdev);
+
+	/*
+	 * Factory readers consume the entire ETR allocation. Never expose
+	 * unwritten DMA memory when a capture ends before the first wrap.
+	 */
+	if (drvdata->osborn && drvdata->config_type == TMC_CONFIG_TYPE_ETR) {
+		struct etr_buf *buf = drvdata->sysfs_buf;
+
+		if (buf->osborn_pad && *ppos >= buf->len && *ppos < buf->size) {
+			len = min_t(size_t, len, buf->size - *ppos);
+			len = min_t(size_t, len, PAGE_SIZE - offset_in_page(*ppos));
+			if (clear_user(data, len))
+				return -EFAULT;
+			*ppos += len;
+			return len;
+		}
+	}
 	actual = tmc_get_sysfs_trace(drvdata, *ppos, len, &bufp);
 	if (actual <= 0)
 		return 0;
@@ -331,7 +363,15 @@ static int tmc_release(struct inode *inode, struct file *file)
 	struct tmc_drvdata *drvdata = container_of(file->private_data,
 						   struct tmc_drvdata, miscdev);
 
-	ret = tmc_read_unprepare(drvdata);
+	if (drvdata->osborn) {
+		guard(mutex)(&drvdata->osborn_read_lock);
+
+		if (--drvdata->osborn_readers)
+			return 0;
+		ret = tmc_read_unprepare(drvdata);
+	} else {
+		ret = tmc_read_unprepare(drvdata);
+	}
 	if (ret)
 		return ret;
 
@@ -807,6 +847,7 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 	desc.access = CSDEV_ACCESS_IOMEM(base);
 
 	raw_spin_lock_init(&drvdata->spinlock);
+	mutex_init(&drvdata->osborn_read_lock);
 
 	devid = readl_relaxed(drvdata->base + CORESIGHT_DEVID);
 	drvdata->config_type = BMVAL(devid, 6, 7);

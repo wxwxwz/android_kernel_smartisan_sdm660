@@ -503,7 +503,7 @@ struct usb_bus {
 	int monitored;			/* non-zero when monitored */
 #endif
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, bool skip_resume); /* Retain suspended ports across sleep */
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
