@@ -4,6 +4,7 @@
 #ifndef __AUDIO_SSR_H_
 #define __AUDIO_SSR_H_
 
+#include <linux/kconfig.h>
 #include <linux/notifier.h>
 
 enum {
@@ -12,7 +13,19 @@ enum {
 	AUDIO_SSR_DOMAIN_MAX
 };
 
+#if IS_REACHABLE(CONFIG_SND_SOC_OSBORN)
 void *audio_ssr_register(int domain_id, struct notifier_block *nb);
 int audio_ssr_deregister(void *handle, struct notifier_block *nb);
+#else
+static inline void *audio_ssr_register(int domain_id, struct notifier_block *nb)
+{
+	return NULL;
+}
+
+static inline int audio_ssr_deregister(void *handle, struct notifier_block *nb)
+{
+	return 0;
+}
+#endif
 
 #endif

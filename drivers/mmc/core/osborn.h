@@ -2,6 +2,7 @@
 #ifndef MMC_OSBORN_H
 #define MMC_OSBORN_H
 
+#include <linux/mmc/host.h>
 #include <linux/spinlock.h>
 
 #define EXT_CSD_BARRIER_CTRL		31
@@ -23,6 +24,13 @@ struct mmc_osborn_pack_stats {
 };
 
 struct mmc_osborn_card {
+	struct mmc_ios cached_ios;
+	u8 bkops_en;
+	u8 raw_ext_csd_cmdq;
+	u8 raw_ext_csd_cache_ctrl;
+	u8 raw_ext_csd_bus_width;
+	u8 raw_ext_csd_hs_timing;
+	bool cached_ext_csd_valid;
 	unsigned long clk_scaling_lowest;
 	unsigned long clk_scaling_highest;
 	u8 max_packed_writes;

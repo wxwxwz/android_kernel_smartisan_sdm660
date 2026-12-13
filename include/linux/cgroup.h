@@ -26,6 +26,7 @@
 #include <linux/refcount.h>
 #include <linux/kernel_stat.h>
 #include <linux/android_kabi.h>
+#include <linux/osborn_binder.h>
 
 #include <linux/cgroup-defs.h>
 #include <linux/cgroup_namespace.h>
@@ -42,6 +43,14 @@ struct kernel_clone_args;
 #define CGROUP_WEIGHT_MAX		10000
 
 #ifdef CONFIG_CGROUPS
+
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+static inline int cgroup_get_bg_released_pids(int *pids, int length)
+{
+	/* The queue owner checks the count before acquiring css_set_lock. */
+	return __cgroup_get_bg_released_pids(pids, length);
+}
+#endif
 
 /*
  * To avoid confusing the compiler (and generating warnings) with code

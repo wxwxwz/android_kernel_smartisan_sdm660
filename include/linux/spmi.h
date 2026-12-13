@@ -173,6 +173,20 @@ static inline void spmi_driver_unregister(struct spmi_driver *sdrv)
 struct device_node;
 
 struct spmi_device *spmi_find_device_by_of_node(struct device_node *np);
+#if IS_REACHABLE(CONFIG_QCOM_SHOW_RESUME_IRQ)
+bool osborn_show_resume_irq(void);
+
+static inline bool spmi_show_resume_irq(void)
+{
+	return osborn_show_resume_irq();
+}
+#else
+static inline bool spmi_show_resume_irq(void)
+{
+	return false;
+}
+#endif
+
 int spmi_register_read(struct spmi_device *sdev, u8 addr, u8 *buf);
 int spmi_ext_register_read(struct spmi_device *sdev, u8 addr, u8 *buf,
 			   size_t len);

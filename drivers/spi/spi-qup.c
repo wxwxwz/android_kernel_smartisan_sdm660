@@ -1093,6 +1093,8 @@ static int spi_qup_probe(struct platform_device *pdev)
 	host->mode_bits = SPI_CPOL | SPI_CPHA | SPI_CS_HIGH | SPI_LOOP;
 	host->bits_per_word_mask = SPI_BPW_RANGE_MASK(4, 32);
 	host->max_speed_hz = max_freq;
+	if (of_machine_is_compatible("smartisan,osborn"))
+		host->rt = of_property_read_bool(dev->of_node, "qcom,rt-priority");
 	host->transfer_one = spi_qup_transfer_one;
 	host->dev.of_node = pdev->dev.of_node;
 	host->auto_runtime_pm = true;

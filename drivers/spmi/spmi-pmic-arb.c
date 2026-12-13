@@ -19,7 +19,6 @@
 #include <linux/slab.h>
 #include <linux/spmi.h>
 #include <linux/syscore_ops.h>
-#include "../irqchip/osborn-resume.h"
 
 /* PMIC Arbiter configuration registers */
 #define PMIC_ARB_VERSION		0x0000
@@ -803,7 +802,7 @@ static struct spmi_pmic_arb_bus *osborn_resume_bus;
 
 static void osborn_spmi_resume(void)
 {
-	if (osborn_show_resume_irq())
+	if (spmi_show_resume_irq())
 		pmic_arb_scan_irqs(osborn_resume_bus, true);
 }
 

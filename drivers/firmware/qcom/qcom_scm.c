@@ -421,6 +421,10 @@ static int qcom_scm_set_boot_addr_mc(void *entry, unsigned int flags)
 	if (!__scm || __get_convention() == SMC_CONVENTION_LEGACY)
 		return -EOPNOTSUPP;
 
+	/* Osborn firmware needs the HLOS execution state in the MC flags. */
+	if (IS_ENABLED(CONFIG_ARM64) && of_machine_is_compatible("smartisan,osborn"))
+		desc.args[5] |= QCOM_SCM_BOOT_MC_FLAG_AARCH64;
+
 	return qcom_scm_call(__scm->dev, &desc, NULL);
 }
 

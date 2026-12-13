@@ -44,6 +44,7 @@ struct mempolicy;
 struct anon_vma;
 struct anon_vma_chain;
 struct user_struct;
+struct super_block;
 struct pt_regs;
 struct folio_batch;
 
@@ -3696,6 +3697,9 @@ extern unsigned long vm_unmapped_area(struct vm_unmapped_area_info *info);
 extern void truncate_inode_pages(struct address_space *, loff_t);
 extern void truncate_inode_pages_range(struct address_space *,
 				       loff_t lstart, loff_t lend);
+void truncate_inode_pages_range_fill_zero(struct address_space *mapping,
+					  loff_t lstart, loff_t lend);
+void truncate_inode_pages_fill_zero(struct address_space *mapping, loff_t lstart);
 extern void truncate_inode_pages_final(struct address_space *);
 
 /* generic vm_area_ops exported for stackable file systems */
@@ -4089,6 +4093,18 @@ static inline int in_gate_area(struct mm_struct *mm, unsigned long addr)
 bool process_shares_mm(const struct task_struct *p, const struct mm_struct *mm);
 
 void drop_slab(void);
+void drop_pagecache_sb(struct super_block *sb, void *unused);
+
+#ifdef CONFIG_PROCESS_RECLAIM
+struct reclaim_param {
+	struct vm_area_struct *vma;	/* Only valid with mmap_lock held */
+	unsigned long nr_scanned;
+	unsigned long nr_to_reclaim;
+	unsigned long nr_reclaimed;
+};
+
+struct reclaim_param reclaim_task_anon(struct task_struct *task, int nr_to_reclaim);
+#endif
 
 #ifndef CONFIG_MMU
 #define randomize_va_space 0

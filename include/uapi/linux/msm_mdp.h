@@ -2,12 +2,7 @@
 #define _UAPI_MSM_MDP_H_
 
 #include <linux/ioctl.h>
-
-#ifndef __KERNEL__
-
-#else
 #include <linux/types.h>
-#endif
 #include <linux/fb.h>
 
 #define MSMFB_IOCTL_MAGIC 'm'

@@ -451,8 +451,9 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 	}
 
 	card->ext_csd.strobe_support = ext_csd[EXT_CSD_STROBE_SUPPORT];
-	if (osborn && card->ext_csd.rev < 7)
-		card->ext_csd.strobe_support = 0;
+	if (osborn)
+		card->ext_csd.strobe_support = card->ext_csd.rev < 7 ? 0 :
+			ext_csd[EXT_CSD_STROBE_SUPPORT] & MMC_STROBE_SUPPORT;
 	card->ext_csd.raw_card_type = ext_csd[EXT_CSD_CARD_TYPE];
 
 	card->ext_csd.raw_s_a_timeout = ext_csd[EXT_CSD_S_A_TIMEOUT];
@@ -2383,6 +2384,60 @@ static unsigned int mmc_poweroff_notify_type(enum mmc_poweroff_type pm_type)
 	return EXT_CSD_POWER_OFF_LONG;
 }
 
+/* Called with the host claimed and the card still selected. */
+static void mmc_cache_card_ext_csd(struct mmc_host *host)
+{
+	struct mmc_card *card = host->card;
+	struct mmc_osborn_card *p = card->osborn;
+	u8 *ext;
+
+	if (!p)
+		return;
+
+	p->cached_ext_csd_valid = false;
+	if (!host->ios.clock || mmc_host_is_spi(host) || host->cqe_enabled ||
+	    card->ext_csd.cmdq_en)
+		return;
+	if (mmc_get_ext_csd(card, &ext))
+		return;
+
+	p->cached_ios = host->ios;
+	p->bkops_en = ext[EXT_CSD_BKOPS_EN];
+	p->raw_ext_csd_cmdq = ext[EXT_CSD_CMDQ_MODE_EN];
+	p->raw_ext_csd_cache_ctrl = ext[EXT_CSD_CACHE_CTRL];
+	p->raw_ext_csd_bus_width = ext[EXT_CSD_BUS_WIDTH];
+	p->raw_ext_csd_hs_timing = ext[EXT_CSD_HS_TIMING];
+	p->cached_ext_csd_valid = true;
+	kfree(ext);
+}
+
+/* A full re-init may negotiate a different bus mode. Never force the old one. */
+static void mmc_test_awake_ext_csd(struct mmc_host *host)
+{
+	struct mmc_card *card = host->card;
+	struct mmc_osborn_card *p = card->osborn;
+	u8 *ext;
+
+	if (!p || !p->cached_ext_csd_valid)
+		return;
+	p->cached_ext_csd_valid = false;
+	if (!host->ios.clock || mmc_host_is_spi(host) || host->cqe_enabled ||
+	    card->ext_csd.cmdq_en)
+		return;
+	if (mmc_get_ext_csd(card, &ext))
+		return;
+
+	if (p->bkops_en != ext[EXT_CSD_BKOPS_EN] ||
+	    p->raw_ext_csd_cmdq != ext[EXT_CSD_CMDQ_MODE_EN] ||
+	    p->raw_ext_csd_cache_ctrl != ext[EXT_CSD_CACHE_CTRL] ||
+	    p->raw_ext_csd_bus_width != ext[EXT_CSD_BUS_WIDTH] ||
+	    p->raw_ext_csd_hs_timing != ext[EXT_CSD_HS_TIMING])
+		pr_debug("%s: EXT_CSD changed after resume, clock %u -> %u, timing %u -> %u\n",
+			 mmc_hostname(host), p->cached_ios.clock, host->ios.clock,
+			 p->cached_ios.timing, host->ios.timing);
+	kfree(ext);
+}
+
 static int _mmc_suspend(struct mmc_host *host, enum mmc_poweroff_type pm_type)
 {
 	unsigned int notify_type = mmc_poweroff_notify_type(pm_type);
@@ -2410,12 +2465,17 @@ static int _mmc_suspend(struct mmc_host *host, enum mmc_poweroff_type pm_type)
 	}
 
 	if (mmc_card_can_poweroff_notify(host->card) &&
-	    mmc_host_can_poweroff_notify(host, pm_type))
+	    mmc_host_can_poweroff_notify(host, pm_type)) {
 		err = mmc_poweroff_notify(host->card, notify_type);
-	else if (mmc_card_can_sleep(host->card))
+	} else if (mmc_card_can_sleep(host->card)) {
+		if (pm_type == MMC_POWEROFF_SUSPEND)
+			mmc_cache_card_ext_csd(host);
 		err = mmc_sleep(host);
-	else if (!mmc_host_is_spi(host))
+		if (err && host->card->osborn)
+			host->card->osborn->cached_ext_csd_valid = false;
+	} else if (!mmc_host_is_spi(host)) {
 		err = mmc_deselect_cards(host);
+	}
 
 	if (!err) {
 		mmc_power_off(host);
@@ -2509,6 +2569,7 @@ static int _mmc_resume(struct mmc_host *host)
 	err = mmc_resume_reinit(host);
 	if (!err) {
 		mmc_card_clr_suspended(host->card);
+		mmc_test_awake_ext_csd(host);
 		err = mmc_resume_clk_scaling(host->card);
 	} else if (!mmc_is_osborn) {
 		mmc_card_clr_suspended(host->card);
