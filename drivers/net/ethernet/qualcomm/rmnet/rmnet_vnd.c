@@ -9,13 +9,18 @@
 #include <linux/if_arp.h>
 #include <linux/uaccess.h>
 #include <uapi/linux/msm_rmnet.h>
+#include <uapi/linux/rmnet_data.h>
 #include <net/pkt_sched.h>
 #include <net/osborn_pkt_sched.h>
 #include "rmnet_config.h"
+#include "rmnet_data_stats.h"
+#include "rmnet_data_trace.h"
 #include "rmnet_handlers.h"
 #include "rmnet_private.h"
 #include "rmnet_map.h"
 #include "rmnet_vnd.h"
+
+RMNET_LOG_MODULE(RMNET_DATA_LOGMASK_VND);
 
 /* RX/TX Fixup */
 
@@ -50,6 +55,148 @@ void rmnet_vnd_tx_fixup(struct sk_buff *skb, struct net_device *dev)
 	rmnet_vnd_tx_fixup_len(skb->len, dev);
 }
 
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+#define RMNET_MAP_FLOW_NUM_TC_HANDLE 3
+
+struct rmnet_map_flow_mapping_s {
+	struct list_head list;
+	u32 map_flow_id;
+	u32 tc_flow_id[RMNET_MAP_FLOW_NUM_TC_HANDLE];
+	u16 v4_seq;
+	u8 count;
+	bool enable;
+	bool pending;
+};
+
+static struct rmnet_map_flow_mapping_s *
+_rmnet_vnd_get_flow_map(struct rmnet_priv *priv, u32 map_flow)
+{
+	struct rmnet_map_flow_mapping_s *itm;
+
+	lockdep_assert_held(&priv->flow_map_lock);
+	list_for_each_entry(itm, &priv->flow_head, list)
+		if (itm->map_flow_id == map_flow)
+			return itm;
+	return NULL;
+}
+
+int rmnet_vnd_add_tc_flow(struct net_device *dev, u32 map_flow, u32 tc_flow)
+{
+	struct rmnet_priv *priv = netdev_priv(dev);
+	struct rmnet_map_flow_mapping_s *itm;
+	int i, rc = RMNET_CONFIG_OK;
+
+	ASSERT_RTNL();
+	if (map_flow == U32_MAX)
+		return RMNET_CONFIG_INVALID_REQUEST;
+	spin_lock_bh(&priv->flow_map_lock);
+	itm = _rmnet_vnd_get_flow_map(priv, map_flow);
+	if (!itm) {
+		itm = kzalloc(sizeof(*itm), GFP_ATOMIC);
+		if (!itm) {
+			rc = RMNET_CONFIG_NOMEM;
+			goto out;
+		}
+		itm->map_flow_id = map_flow;
+		list_add(&itm->list, &priv->flow_head);
+	}
+	for (i = 0; i < itm->count; i++)
+		if (itm->tc_flow_id[i] == tc_flow)
+			goto out;
+	if (itm->count == RMNET_MAP_FLOW_NUM_TC_HANDLE)
+		rc = RMNET_CONFIG_TC_HANDLE_FULL;
+	else
+		itm->tc_flow_id[itm->count++] = tc_flow;
+out:
+	spin_unlock_bh(&priv->flow_map_lock);
+	return rc;
+}
+
+int rmnet_vnd_del_tc_flow(struct net_device *dev, u32 map_flow, u32 tc_flow)
+{
+	struct rmnet_priv *priv = netdev_priv(dev);
+	struct rmnet_map_flow_mapping_s *itm;
+	int i, rc = RMNET_CONFIG_OK;
+
+	ASSERT_RTNL();
+	spin_lock_bh(&priv->flow_map_lock);
+	itm = _rmnet_vnd_get_flow_map(priv, map_flow);
+	if (!itm) {
+		rc = RMNET_CONFIG_INVALID_REQUEST;
+		goto out;
+	}
+	for (i = 0; i < itm->count; i++) {
+		if (itm->tc_flow_id[i] != tc_flow)
+			continue;
+		itm->tc_flow_id[i] = itm->tc_flow_id[--itm->count];
+		if (!itm->count) {
+			list_del(&itm->list);
+			kfree(itm);
+		}
+		break;
+	}
+out:
+	spin_unlock_bh(&priv->flow_map_lock);
+	return rc;
+}
+
+/* RTNL serializes map membership with netlink. RX only changes the
+ * pending state and sequence. Never wait for RTNL during ndo_uninit.
+ */
+static void _rmnet_vnd_wq_flow_control(struct work_struct *work)
+{
+	struct rmnet_priv *priv = container_of(to_delayed_work(work), struct rmnet_priv, fc_work);
+	struct rmnet_map_flow_mapping_s *itm;
+	bool enable;
+	int i, rc;
+
+	if (!rtnl_trylock()) {
+		spin_lock_bh(&priv->flow_map_lock);
+		if (!priv->flow_dead)
+			schedule_delayed_work(&priv->fc_work, 1);
+		spin_unlock_bh(&priv->flow_map_lock);
+		return;
+	}
+	list_for_each_entry(itm, &priv->flow_head, list) {
+		spin_lock_bh(&priv->flow_map_lock);
+		if (!itm->pending) {
+			spin_unlock_bh(&priv->flow_map_lock);
+			continue;
+		}
+		enable = itm->enable;
+		itm->pending = false;
+		spin_unlock_bh(&priv->flow_map_lock);
+		for (i = 0; i < itm->count; i++) {
+			rc = tc_qdisc_flow_control(priv->vnd, itm->tc_flow_id[i], enable);
+			LOGD("tc handle %08x en %d",
+			     itm->tc_flow_id[i], enable);
+			trace_rmnet_fc_map(itm->tc_flow_id[i], rc, enable);
+		}
+	}
+	rtnl_unlock();
+}
+
+static int rmnet_vnd_add_qos_header(struct sk_buff *skb, u32 qos_version)
+{
+	struct qmi_qos_hdr8_s hdr = {};
+	unsigned int size = sizeof(hdr);
+
+	if (qos_version == RMNET_IOCTL_QOS_MODE_6) {
+		hdr.hdr.version = 1;
+		size = sizeof(hdr.hdr);
+	}
+	hdr.hdr.flow_id = skb->mark;
+	/* The MAP checksum parser expects IP immediately after its header. */
+	if (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb))
+		return -EINVAL;
+	if (skb_cow_head(skb, size + sizeof(struct rmnet_map_header) +
+			 sizeof(struct rmnet_map_ul_csum_header)))
+		return -ENOMEM;
+	memcpy(skb_push(skb, size), &hdr, size);
+	return 0;
+}
+#endif
+
 /* Network Device Operations */
 
 static netdev_tx_t rmnet_vnd_start_xmit(struct sk_buff *skb,
@@ -57,12 +204,22 @@ static netdev_tx_t rmnet_vnd_start_xmit(struct sk_buff *skb,
 {
 	struct rmnet_priv *priv;
 
+	trace_rmnet_vnd_start_xmit(skb);
 	priv = netdev_priv(dev);
 	if (priv->real_dev) {
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+		u32 qos = READ_ONCE(priv->qos_version);
+
+		if (qos && rmnet_vnd_add_qos_header(skb, qos)) {
+			this_cpu_inc(priv->pcpu_stats->stats.tx_drops);
+			rmnet_kfree_skb(skb, RMNET_STATS_SKBFREE_EGR_MAPFAIL);
+			return NETDEV_TX_OK;
+		}
+#endif
 		rmnet_egress_handler(skb);
 	} else {
 		this_cpu_inc(priv->pcpu_stats->stats.tx_drops);
-		kfree_skb(skb);
+		rmnet_kfree_skb(skb, RMNET_STATS_SKBFREE_VND_NO_EGRESS);
 	}
 	return NETDEV_TX_OK;
 }
@@ -112,6 +269,12 @@ static int rmnet_vnd_init(struct net_device *dev)
 	priv->pcpu_stats = alloc_percpu(struct rmnet_pcpu_stats);
 	if (!priv->pcpu_stats)
 		return -ENOMEM;
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+	spin_lock_init(&priv->flow_map_lock);
+	INIT_LIST_HEAD(&priv->flow_head);
+	INIT_DELAYED_WORK(&priv->fc_work, _rmnet_vnd_wq_flow_control);
+	priv->vnd = dev;
+#endif
 
 	err = gro_cells_init(&priv->gro_cells, dev);
 	if (err) {
@@ -126,6 +289,18 @@ static void rmnet_vnd_uninit(struct net_device *dev)
 {
 	struct rmnet_priv *priv = netdev_priv(dev);
 
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+	struct rmnet_map_flow_mapping_s *itm, *next;
+
+	spin_lock_bh(&priv->flow_map_lock);
+	priv->flow_dead = true;
+	spin_unlock_bh(&priv->flow_map_lock);
+	cancel_delayed_work_sync(&priv->fc_work);
+	list_for_each_entry_safe(itm, next, &priv->flow_head, list) {
+		list_del(&itm->list);
+		kfree(itm);
+	}
+#endif
 	gro_cells_destroy(&priv->gro_cells);
 	free_percpu(priv->pcpu_stats);
 }
@@ -162,21 +337,80 @@ static void rmnet_get_stats64(struct net_device *dev,
 }
 
 #if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+static int rmnet_vnd_ioctl_extended(struct rmnet_priv *priv, void __user *data)
+{
+	struct rmnet_ioctl_extended_s ext;
+
+	if (copy_from_user(&ext, data, sizeof(ext)))
+		return -EFAULT;
+	switch (ext.extended_ioctl) {
+	case RMNET_IOCTL_GET_SUPPORTED_FEATURES:
+		ext.u.data = 0;
+		break;
+	case RMNET_IOCTL_GET_DRIVER_NAME:
+		strscpy((char *)ext.u.if_name, "rmnet_data", sizeof(ext.u.if_name));
+		break;
+	case RMNET_IOCTL_GET_SUPPORTED_QOS_MODES:
+		ext.u.data = RMNET_IOCTL_QOS_MODE_6 | RMNET_IOCTL_QOS_MODE_8;
+		break;
+	case RMNET_IOCTL_GET_QOS_VERSION:
+		ext.u.data = READ_ONCE(priv->qos_version);
+		break;
+	case RMNET_IOCTL_SET_QOS_VERSION:
+		if (ext.u.data && ext.u.data != RMNET_IOCTL_QOS_MODE_6 &&
+		    ext.u.data != RMNET_IOCTL_QOS_MODE_8)
+			return -EINVAL;
+		WRITE_ONCE(priv->qos_version, ext.u.data);
+		break;
+	default:
+		return -EINVAL;
+	}
+	return copy_to_user(data, &ext, sizeof(ext)) ? -EFAULT : 0;
+}
+
 static int rmnet_osborn_flow_ioctl(struct net_device *dev, struct ifreq *ifr,
 				   void __user *data, int cmd)
 {
-	struct rmnet_ioctl_data_s req;
+	struct rmnet_priv *priv = netdev_priv(dev);
+	struct rmnet_ioctl_data_s req = {};
 	int ret;
 
-	if (cmd != RMNET_IOCTL_FLOW_ENABLE && cmd != RMNET_IOCTL_FLOW_DISABLE)
-		return -EOPNOTSUPP;
 	if (!ns_capable(dev_net(dev)->user_ns, CAP_NET_ADMIN))
 		return -EPERM;
-	if (copy_from_user(&req, data, sizeof(req)))
-		return -EFAULT;
-	ret = tc_qdisc_flow_control(dev, req.u.tcm_handle,
-				    cmd == RMNET_IOCTL_FLOW_ENABLE);
-	return ret < 0 ? ret : 0;
+	if (cmd == RMNET_IOCTL_FLOW_ENABLE || cmd == RMNET_IOCTL_FLOW_DISABLE) {
+		if (copy_from_user(&req, data, sizeof(req)))
+			return -EFAULT;
+		ret = tc_qdisc_flow_control(dev, req.u.tcm_handle, cmd == RMNET_IOCTL_FLOW_ENABLE);
+		trace_rmnet_fc_qmi(req.u.tcm_handle, ret, cmd == RMNET_IOCTL_FLOW_ENABLE);
+		return ret < 0 ? ret : 0;
+	}
+	if (rmnet_map_protocol != htons(RMNET_OSBORN_MAP_PROTO))
+		return -EOPNOTSUPP;
+
+	switch (cmd) {
+	case RMNET_IOCTL_OPEN:
+	case RMNET_IOCTL_CLOSE:
+	case RMNET_IOCTL_SET_LLP_IP:
+		return 0;
+	case RMNET_IOCTL_GET_LLP:
+		req.u.operation_mode = RMNET_MODE_LLP_IP;
+		break;
+	case RMNET_IOCTL_SET_QOS_ENABLE:
+		if (!READ_ONCE(priv->qos_version))
+			WRITE_ONCE(priv->qos_version, RMNET_IOCTL_QOS_MODE_6);
+		return 0;
+	case RMNET_IOCTL_SET_QOS_DISABLE:
+		WRITE_ONCE(priv->qos_version, 0);
+		return 0;
+	case RMNET_IOCTL_GET_QOS:
+		req.u.operation_mode = READ_ONCE(priv->qos_version) == RMNET_IOCTL_QOS_MODE_6;
+		break;
+	case RMNET_IOCTL_EXTENDED:
+		return rmnet_vnd_ioctl_extended(priv, data);
+	default:
+		return -EINVAL;
+	}
+	return copy_to_user(data, &req, sizeof(req)) ? -EFAULT : 0;
 }
 #endif
 
@@ -376,18 +610,37 @@ int rmnet_vnd_dellink(u8 id, struct rmnet_port *port,
 	return 0;
 }
 
-int rmnet_vnd_do_flow_control(struct net_device *rmnet_dev, int enable)
+int rmnet_vnd_do_flow_control(struct net_device *rmnet_dev, u32 map_flow_id,
+			      u16 v4_seq, u16 v6_seq, int enable)
 {
-	netdev_dbg(rmnet_dev, "Setting VND TX queue state to %d\n", enable);
-	/* Although we expect similar number of enable/disable
-	 * commands, optimize for the disable. That is more
-	 * latency sensitive than enable
-	 */
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+	struct rmnet_priv *priv = netdev_priv(rmnet_dev);
+	struct rmnet_map_flow_mapping_s *itm;
+
+	guard(spinlock_bh)(&priv->flow_map_lock);
+	if (priv->flow_dead)
+		return -ENODEV;
+	if (rmnet_map_protocol == htons(RMNET_OSBORN_MAP_PROTO)) {
+		if (map_flow_id != U32_MAX) {
+			itm = _rmnet_vnd_get_flow_map(priv, map_flow_id);
+			if (itm && (!v4_seq || v4_seq >= itm->v4_seq)) {
+				itm->v4_seq = v4_seq;
+				itm->enable = enable;
+				itm->pending = true;
+				schedule_delayed_work(&priv->fc_work, 0);
+			}
+			return 0;
+		}
+		if (v4_seq && v4_seq < priv->root_seq)
+			return 0;
+		priv->root_seq = v4_seq;
+		trace_rmnet_fc_map(U32_MAX, 0, enable);
+	}
+#endif
 	if (unlikely(enable))
 		netif_wake_queue(rmnet_dev);
 	else
 		netif_stop_queue(rmnet_dev);
-
 	return 0;
 }
 

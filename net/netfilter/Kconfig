@@ -1530,6 +1530,18 @@ config NETFILTER_XT_MATCH_PKTTYPE
 
 	  To compile it as a module, choose M here.  If unsure, say N.
 
+config NETFILTER_XT_MATCH_QTAGUID
+	bool '"quota, tag, owner" match and stats support'
+	depends on IP_OSBORN_COMPAT && NETFILTER_XT_MATCH_SOCKET=y
+	depends on NETFILTER_XT_MATCH_OWNER=n && PROC_FS
+	help
+	  Replace the owner match on Smartisan Osborn with socket accounting.
+	  Collect per-interface UID and tag counters via /proc/net/xt_qtaguid.
+	  Control is restricted to host network administrators. Use only for
+	  legacy Android userspace that installs owner accounting rules.
+
+	  If unsure, say N.
+
 config NETFILTER_XT_MATCH_QUOTA
 	tristate '"quota" match support'
 	depends on NETFILTER_ADVANCED

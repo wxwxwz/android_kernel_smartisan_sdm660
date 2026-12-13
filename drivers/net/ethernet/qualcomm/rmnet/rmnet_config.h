@@ -8,6 +8,7 @@
 #include <linux/skbuff.h>
 #include <linux/time.h>
 #include <net/gro_cells.h>
+#include <net/rmnet_config.h>
 
 #ifndef _RMNET_CONFIG_H_
 #define _RMNET_CONFIG_H_
@@ -33,8 +34,11 @@ struct rmnet_egress_agg_params {
  * with rmnet.
  */
 struct rmnet_port {
+	struct rmnet_phys_ep_conf_s phys_ep;
 	struct net_device *dev;
 	u32 data_format;
+	u8 tail_spacing;
+	bool ingress_csum_v3;
 	u8 nr_rmnet_devs;
 	u8 rmnet_mode;
 	struct hlist_head muxed_ep[RMNET_MAX_LOGICAL_EP];
@@ -85,6 +89,15 @@ struct rmnet_priv_stats {
 };
 
 struct rmnet_priv {
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+	spinlock_t flow_map_lock; /* protects flow list and sequence numbers */
+	struct list_head flow_head;
+	struct delayed_work fc_work;
+	struct net_device *vnd;
+	u16 root_seq;
+	bool flow_dead;
+	u32 qos_version;
+#endif
 	u8 mux_id;
 	struct net_device *real_dev;
 	struct rmnet_pcpu_stats __percpu *pcpu_stats;

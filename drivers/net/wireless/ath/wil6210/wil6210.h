@@ -245,6 +245,9 @@ struct RGF_ICR {
 #define RGF_USER_XPM_IFC_RD_TIME10	(0x880d10)
 #define RGF_USER_XPM_RD_DOUT_SAMPLE_TIME (0x880d64)
 
+#define RGF_DMA_PEDI_DIF		(0x8812C4) /* struct RGF_PEDI_DIF */
+	#define BIT_DMA_WR_CMD_ATTR_NO_SNOOP		BIT(4)
+	#define BIT_DMA_WR_CMD_ATTR_RELAXED_ORDERING	BIT(5)
 #define RGF_DMA_EP_TX_ICR		(0x881bb4) /* struct RGF_ICR */
 	#define BIT_DMA_EP_TX_ICR_TX_DONE	BIT(0)
 	#define BIT_DMA_EP_TX_ICR_TX_DONE_N(n)	BIT(n+1) /* n = [0..23] */
@@ -1041,6 +1044,7 @@ struct wil6210_priv {
 	void *platform_handle;
 	struct wil_platform_ops platform_ops;
 	bool keep_radio_on_during_sleep;
+	bool suspended_keep_radio_on;
 
 	struct pmc_ctx pmc;
 
@@ -1375,6 +1379,10 @@ int wmi_pcp_start(struct wil6210_vif *vif, int bi, u8 wmi_nettype, u8 chan,
 		  u8 edmg_chan, u8 hidden_ssid, u8 is_go);
 int wmi_pcp_stop(struct wil6210_vif *vif);
 int wmi_led_cfg(struct wil6210_priv *wil, bool enable);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+int wmi_aoa_meas(struct wil6210_priv *wil, const void *mac_addr, u8 chan,
+		 u8 type);
+#endif
 int wmi_abort_scan(struct wil6210_vif *vif);
 void wil_abort_scan(struct wil6210_vif *vif, bool sync);
 void wil_abort_scan_all_vifs(struct wil6210_priv *wil, bool sync);

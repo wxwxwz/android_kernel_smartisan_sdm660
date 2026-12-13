@@ -8,6 +8,8 @@
  */
 
 #include <linux/export.h>
+#include <linux/of.h>
+#include <net/cnss_prealloc.h>
 
 #include "core.h"
 #include "htc.h"
@@ -286,6 +288,33 @@ int ath10k_htt_rx_ring_refill(struct ath10k *ar)
 	return ret;
 }
 
+/* Only the CPU-owned pointer array is eligible, never the DMA ring. */
+static struct sk_buff **ath10k_htt_alloc_netbufs_ring(struct ath10k_htt *htt)
+{
+	struct ath10k *ar = htt->ar;
+	size_t size = array_size(htt->rx_ring.size, sizeof(struct sk_buff *));
+	void *ring;
+
+	if (ar->hif.bus == ATH10K_BUS_SNOC &&
+	    of_device_is_compatible(ar->dev->of_node, "smartisan,osborn-wcn3990-wifi") &&
+	    size >= WCNSS_PRE_ALLOC_GET_THRESHOLD && size <= UINT_MAX) {
+		ring = wcnss_prealloc_get(size);
+		if (ring)
+			return memset(ring, 0, size);
+	}
+
+	return kcalloc(htt->rx_ring.size, sizeof(struct sk_buff *), GFP_KERNEL);
+}
+
+static void ath10k_htt_free_netbufs_ring(struct ath10k_htt *htt)
+{
+	struct sk_buff **ring = htt->rx_ring.netbufs_ring;
+
+	htt->rx_ring.netbufs_ring = NULL;
+	if (htt->ar->hif.bus != ATH10K_BUS_SNOC || !wcnss_prealloc_put(ring))
+		kfree(ring);
+}
+
 void ath10k_htt_rx_free(struct ath10k_htt *htt)
 {
 	if (htt->ar->bus_param.dev_type == ATH10K_DEV_TYPE_HL)
@@ -314,8 +343,7 @@ void ath10k_htt_rx_free(struct ath10k_htt *htt)
 			  htt->rx_ring.alloc_idx.paddr);
 	htt->rx_ring.alloc_idx.vaddr = NULL;
 
-	kfree(htt->rx_ring.netbufs_ring);
-	htt->rx_ring.netbufs_ring = NULL;
+	ath10k_htt_free_netbufs_ring(htt);
 }
 
 static inline struct sk_buff *ath10k_htt_rx_netbuf_pop(struct ath10k_htt *htt)
@@ -806,9 +834,7 @@ int ath10k_htt_rx_alloc(struct ath10k_htt *htt)
 		return -EINVAL;
 	}
 
-	htt->rx_ring.netbufs_ring =
-		kcalloc(htt->rx_ring.size, sizeof(struct sk_buff *),
-			GFP_KERNEL);
+	htt->rx_ring.netbufs_ring = ath10k_htt_alloc_netbufs_ring(htt);
 	if (!htt->rx_ring.netbufs_ring)
 		goto err_netbuf;
 
@@ -857,8 +883,7 @@ err_dma_idx:
 			  htt->rx_ring.base_paddr);
 	ath10k_htt_config_paddrs_ring(htt, NULL);
 err_dma_ring:
-	kfree(htt->rx_ring.netbufs_ring);
-	htt->rx_ring.netbufs_ring = NULL;
+	ath10k_htt_free_netbufs_ring(htt);
 err_netbuf:
 	return -ENOMEM;
 }

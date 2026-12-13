@@ -5,16 +5,22 @@
  */
 
 #include <net/sock.h>
+#include <net/netlink.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/if_rmnet.h>
+#include <uapi/linux/rmnet_data.h>
 #include "rmnet_config.h"
+#include "rmnet_data_stats.h"
+#include "rmnet_data_trace.h"
 #include "rmnet_handlers.h"
 #include "rmnet_vnd.h"
 #include "rmnet_private.h"
 #include "rmnet_map.h"
+
+RMNET_LOG_MODULE(RMNET_DATA_LOGMASK_CONFIG);
 
 /* Local Definitions and Declarations */
 
@@ -45,6 +51,7 @@ static int rmnet_unregister_real_device(struct net_device *real_dev)
 	rmnet_map_tx_aggregate_exit(port);
 
 	netdev_rx_handler_unregister(real_dev);
+	trace_rmnet_unassociate(real_dev);
 
 	kfree(port);
 
@@ -75,6 +82,8 @@ static int rmnet_register_real_device(struct net_device *real_dev,
 		return -ENOMEM;
 
 	port->dev = real_dev;
+	port->phys_ep.recycle = kfree_skb;
+	port->phys_ep.config = port;
 	rc = netdev_rx_handler_register(real_dev, rmnet_rx_handler, port);
 	if (rc) {
 		kfree(port);
@@ -85,6 +94,7 @@ static int rmnet_register_real_device(struct net_device *real_dev,
 		INIT_HLIST_HEAD(&port->muxed_ep[entry]);
 
 	rmnet_map_tx_aggregate_init(port);
+	trace_rmnet_associate(real_dev);
 
 	netdev_dbg(real_dev, "registered with rmnet\n");
 	return 0;
@@ -237,6 +247,7 @@ static void rmnet_force_unassociate_device(struct net_device *real_dev)
 	if (port->nr_rmnet_devs) {
 		/* real device */
 		rmnet_unregister_bridge(port);
+		trace_rmnet_unregister_cb_clear_lepcs(real_dev);
 		hash_for_each_safe(port->muxed_ep, bkt_ep, tmp_ep, ep, hlnode) {
 			unregister_netdevice_queue(ep->egress_dev, &list);
 			netdev_upper_dev_unlink(real_dev, ep->egress_dev);
@@ -246,6 +257,7 @@ static void rmnet_force_unassociate_device(struct net_device *real_dev)
 		}
 		rmnet_unregister_real_device(real_dev);
 		unregister_netdevice_many(&list);
+		trace_rmnet_unregister_cb_clear_vnds(real_dev);
 	} else {
 		rmnet_unregister_bridge(port);
 	}
@@ -256,13 +268,18 @@ static int rmnet_config_notify_cb(struct notifier_block *nb,
 {
 	struct net_device *real_dev = netdev_notifier_info_to_dev(data);
 
-	if (!rmnet_is_real_dev_registered(real_dev))
+	if (!rmnet_is_real_dev_registered(real_dev)) {
+		if (event == NETDEV_UNREGISTER)
+			trace_rmnet_unregister_cb_unhandled(real_dev);
 		return NOTIFY_DONE;
+	}
 
 	switch (event) {
 	case NETDEV_UNREGISTER:
+		trace_rmnet_unregister_cb_entry(real_dev);
 		netdev_dbg(real_dev, "Kernel unregister\n");
 		rmnet_force_unassociate_device(real_dev);
+		trace_rmnet_unregister_cb_exit(real_dev);
 		break;
 	case NETDEV_CHANGEMTU:
 		if (rmnet_vnd_validate_real_dev_mtu(real_dev))
@@ -502,6 +519,212 @@ int rmnet_del_bridge(struct net_device *rmnet_dev,
 
 __be16 rmnet_map_protocol __ro_after_init = cpu_to_be16(ETH_P_MAP);
 
+unsigned int rmnet_data_log_level = RMNET_LOG_LVL_ERR | RMNET_LOG_LVL_HI;
+module_param(rmnet_data_log_level, uint, 0644);
+MODULE_PARM_DESC(rmnet_data_log_level, "Logging level");
+
+unsigned int rmnet_data_log_module_mask;
+module_param(rmnet_data_log_module_mask, uint, 0644);
+MODULE_PARM_DESC(rmnet_data_log_module_mask, "Logging module mask");
+
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+static struct sock *nl_socket_handle;
+
+/* The ACK link manager owns VND creation. Resolve only the factory's
+ * default rmnet_data%d names and never accept a foreign netdev's private
+ * data as an rmnet_priv.
+ */
+static struct net_device *rmnet_vnd_get_by_id(u32 id)
+{
+	struct net_device *dev;
+	char name[IFNAMSIZ];
+
+	ASSERT_RTNL();
+	if (id >= RMNET_DATA_MAX_VND)
+		return NULL;
+	snprintf(name, sizeof(name), RMNET_DATA_DEV_NAME_STR "%u", id);
+	dev = __dev_get_by_name(&init_net, name);
+	if (!dev || dev->rtnl_link_ops != &rmnet_link_ops)
+		return NULL;
+	return dev;
+}
+
+/* Both factory checksum revisions use the same downlink trailer.
+ * Keep the negotiated version for GET while sharing the v4 parser.
+ */
+static int rmnet_set_ingress_data_format(struct rmnet_port *port, u32 flags, u8 tail_spacing)
+{
+	u32 required = RMNET_INGRESS_FORMAT_MAP | RMNET_INGRESS_FORMAT_DEMUXING;
+	u32 allowed = required | RMNET_INGRESS_FORMAT_DEAGGREGATION |
+		      RMNET_INGRESS_FORMAT_MAP_COMMANDS | RMNET_INGRESS_FORMAT_MAP_CKSUMV3 |
+		      RMNET_INGRESS_FORMAT_MAP_CKSUMV4;
+	u32 format = port->data_format;
+
+	if ((flags & required) != required || (flags & ~allowed) ||
+	    (format & RMNET_FLAGS_INGRESS_MAP_CKSUMV5))
+		return RMNET_CONFIG_BAD_ARGUMENTS;
+
+	format &= ~(RMNET_FLAGS_INGRESS_DEAGGREGATION | RMNET_FLAGS_INGRESS_MAP_COMMANDS |
+		    RMNET_FLAGS_INGRESS_MAP_CKSUMV4);
+	if (flags & RMNET_INGRESS_FORMAT_DEAGGREGATION)
+		format |= RMNET_FLAGS_INGRESS_DEAGGREGATION;
+	if (flags & RMNET_INGRESS_FORMAT_MAP_COMMANDS)
+		format |= RMNET_FLAGS_INGRESS_MAP_COMMANDS;
+	if (flags & (RMNET_INGRESS_FORMAT_MAP_CKSUMV3 | RMNET_INGRESS_FORMAT_MAP_CKSUMV4))
+		format |= RMNET_FLAGS_INGRESS_MAP_CKSUMV4;
+	port->ingress_csum_v3 = flags & RMNET_INGRESS_FORMAT_MAP_CKSUMV3;
+	WRITE_ONCE(port->tail_spacing, tail_spacing);
+	WRITE_ONCE(port->data_format, format);
+	return RMNET_CONFIG_OK;
+}
+
+static void _rmnet_netlink_get_link_ingress_data_format(struct rmnet_port *port,
+							struct rmnet_nl_msg_s *resp)
+{
+	u32 flags = RMNET_INGRESS_FORMAT_MAP | RMNET_INGRESS_FORMAT_DEMUXING;
+
+	if (port->data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV5)
+		return;
+	if (port->data_format & RMNET_FLAGS_INGRESS_DEAGGREGATION)
+		flags |= RMNET_INGRESS_FORMAT_DEAGGREGATION;
+	if (port->data_format & RMNET_FLAGS_INGRESS_MAP_COMMANDS)
+		flags |= RMNET_INGRESS_FORMAT_MAP_COMMANDS;
+	if (port->data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV4)
+		flags |= port->ingress_csum_v3 ? RMNET_INGRESS_FORMAT_MAP_CKSUMV3 :
+						RMNET_INGRESS_FORMAT_MAP_CKSUMV4;
+	resp->crd = RMNET_NETLINK_MSG_RETURNDATA;
+	resp->arg_length = sizeof(resp->data_format);
+	resp->data_format.flags = flags;
+	resp->data_format.tail_spacing = port->tail_spacing;
+}
+
+static void rmnet_config_netlink_msg_handler(struct sk_buff *skb)
+{
+	struct nlmsghdr *hdr = nlmsg_hdr(skb);
+	struct rmnet_nl_msg_s *req, *resp;
+	struct rmnet_port *port;
+	struct net_device *dev;
+	struct sk_buff *reply;
+	struct nlmsghdr *nlh;
+
+	if (!netlink_capable(skb, CAP_NET_ADMIN) || !nlmsg_ok(hdr, skb->len) ||
+	    nlmsg_len(hdr) < sizeof(*req))
+		return;
+
+	req = nlmsg_data(hdr);
+	if (req->crd != RMNET_NETLINK_MSG_COMMAND)
+		return;
+	reply = nlmsg_new(sizeof(*resp), GFP_KERNEL);
+	if (!reply)
+		return;
+	nlh = nlmsg_put(reply, 0, hdr->nlmsg_seq, NLMSG_DONE, sizeof(*resp), 0);
+	if (!nlh) {
+		kfree_skb(reply);
+		return;
+	}
+	resp = nlmsg_data(nlh);
+	memset(resp, 0, sizeof(*resp));
+	resp->message_type = req->message_type;
+	resp->crd = RMNET_NETLINK_MSG_RETURNCODE;
+	resp->return_code = RMNET_CONFIG_INVALID_REQUEST;
+
+	rtnl_lock();
+	switch (req->message_type) {
+	case RMNET_NETLINK_GET_NETWORK_DEVICE_ASSOCIATED:
+		if (!memchr(req->data, 0, IFNAMSIZ))
+			break;
+		dev = __dev_get_by_name(&init_net, (const char *)req->data);
+		if (!dev) {
+			resp->return_code = RMNET_CONFIG_NO_SUCH_DEVICE;
+			break;
+		}
+		resp->crd = RMNET_NETLINK_MSG_RETURNDATA;
+		resp->return_code = rmnet_is_real_dev_registered(dev);
+		break;
+	case RMNET_NETLINK_GET_LINK_INGRESS_DATA_FORMAT:
+	case RMNET_NETLINK_SET_LINK_INGRESS_DATA_FORMAT:
+		if (!memchr(req->data_format.dev, 0, IFNAMSIZ))
+			break;
+		dev = __dev_get_by_name(&init_net, (const char *)req->data_format.dev);
+		if (!dev) {
+			resp->return_code = RMNET_CONFIG_NO_SUCH_DEVICE;
+			break;
+		}
+		if (!rmnet_is_real_dev_registered(dev))
+			break;
+		port = rmnet_get_port_rtnl(dev);
+		if (port->rmnet_mode != RMNET_EPMODE_VND)
+			break;
+		if (req->message_type == RMNET_NETLINK_GET_LINK_INGRESS_DATA_FORMAT)
+			_rmnet_netlink_get_link_ingress_data_format(port, resp);
+		else
+			resp->return_code =
+				rmnet_set_ingress_data_format(port, req->data_format.flags,
+							      req->data_format.tail_spacing);
+		break;
+	case RMNET_NETLINK_GET_VND_NAME:
+		dev = rmnet_vnd_get_by_id(req->vnd.id);
+		if (!dev)
+			break;
+		resp->crd = RMNET_NETLINK_MSG_RETURNDATA;
+		resp->arg_length = sizeof(resp->vnd);
+		resp->vnd.id = req->vnd.id;
+		strscpy((char *)resp->vnd.vnd_name, dev->name, sizeof(resp->vnd.vnd_name));
+		break;
+	case RMNET_NETLINK_ADD_VND_TC_FLOW:
+	case RMNET_NETLINK_DEL_VND_TC_FLOW:
+		dev = rmnet_vnd_get_by_id(req->flow_control.id);
+		if (!dev)
+			break;
+		if (req->message_type == RMNET_NETLINK_ADD_VND_TC_FLOW)
+			resp->return_code = rmnet_vnd_add_tc_flow(dev,
+								  req->flow_control.map_flow_id,
+								  req->flow_control.tc_flow_id);
+		else
+			resp->return_code = rmnet_vnd_del_tc_flow(dev,
+								  req->flow_control.map_flow_id,
+								  req->flow_control.tc_flow_id);
+		break;
+	default:
+		resp->return_code = RMNET_CONFIG_UNKNOWN_MESSAGE;
+		break;
+	}
+	rtnl_unlock();
+	LOGD("netlink type %u", req->message_type);
+	nlmsg_unicast(skb->sk, reply, NETLINK_CB(skb).portid);
+}
+
+static int rmnet_config_init(void)
+{
+	struct netlink_kernel_cfg cfg = { .input = rmnet_config_netlink_msg_handler };
+
+	if (rmnet_map_protocol != htons(RMNET_OSBORN_MAP_PROTO))
+		return 0;
+	nl_socket_handle = netlink_kernel_create(&init_net, RMNET_NETLINK_PROTO, &cfg);
+	if (!nl_socket_handle) {
+		LOGE("Failed to init netlink socket");
+		return -EADDRINUSE;
+	}
+	return 0;
+}
+
+static void rmnet_config_exit(void)
+{
+	if (nl_socket_handle)
+		netlink_kernel_release(nl_socket_handle);
+}
+MODULE_ALIAS_NET_PF_PROTO(PF_NETLINK, RMNET_NETLINK_PROTO);
+#else
+static int rmnet_config_init(void)
+{
+	return 0;
+}
+
+static void rmnet_config_exit(void)
+{
+}
+#endif
+
 static int __init rmnet_init(void)
 {
 	int rc;
@@ -518,11 +741,20 @@ static int __init rmnet_init(void)
 		unregister_netdevice_notifier(&rmnet_dev_notifier);
 		return rc;
 	}
+	rc = rmnet_config_init();
+	if (rc) {
+		LOGH("Failed to register RMNET control interface");
+		rtnl_link_unregister(&rmnet_link_ops);
+		unregister_netdevice_notifier(&rmnet_dev_notifier);
+	} else {
+		LOGL("RMNET Data driver loaded successfully");
+	}
 	return rc;
 }
 
 static void __exit rmnet_exit(void)
 {
+	rmnet_config_exit();
 	rtnl_link_unregister(&rmnet_link_ops);
 	unregister_netdevice_notifier(&rmnet_dev_notifier);
 }

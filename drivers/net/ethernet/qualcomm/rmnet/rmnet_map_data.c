@@ -10,12 +10,28 @@
 #include <net/ip6_checksum.h>
 #include <linux/bitfield.h>
 #include "rmnet_config.h"
+#include "rmnet_data_stats.h"
+#include "rmnet_data_trace.h"
 #include "rmnet_map.h"
 #include "rmnet_private.h"
 #include "rmnet_vnd.h"
 
+RMNET_LOG_MODULE(RMNET_DATA_LOGMASK_MAPD);
+
 #define RMNET_MAP_DEAGGR_SPACING  64
 #define RMNET_MAP_DEAGGR_HEADROOM (RMNET_MAP_DEAGGR_SPACING / 2)
+
+static void rmnet_map_dl_stats(struct sk_buff *skb, int result)
+{
+	rmnet_stats_dl_checksum(result);
+	trace_rmnet_map_checksum_downlink_packet(skb, result);
+}
+
+static void rmnet_map_ul_stats(struct net_device *dev, int result)
+{
+	rmnet_stats_ul_checksum(result);
+	trace_rmnet_map_checksum_uplink_packet(dev, result);
+}
 
 static __sum16 *rmnet_map_get_csum_field(unsigned char protocol,
 					 const void *txporthdr)
@@ -45,12 +61,14 @@ rmnet_map_ipv4_dl_csum_trailer(struct sk_buff *skb,
 	 */
 	if (ip_fast_csum(ip4h, ip4h->ihl)) {
 		priv->stats.csum_ip4_header_bad++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_VALIDATION_FAILED);
 		return -EINVAL;
 	}
 
 	/* We don't support checksum offload on IPv4 fragments */
 	if (ip_is_fragment(ip4h)) {
 		priv->stats.csum_fragmented_pkt++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_FRAGMENTED_PACKET);
 		return -EOPNOTSUPP;
 	}
 
@@ -58,12 +76,14 @@ rmnet_map_ipv4_dl_csum_trailer(struct sk_buff *skb,
 	csum_field = rmnet_map_get_csum_field(ip4h->protocol, txporthdr);
 	if (!csum_field) {
 		priv->stats.csum_err_invalid_transport++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_ERR_UNKNOWN_TRANSPORT);
 		return -EPROTONOSUPPORT;
 	}
 
 	/* RFC 768: UDP checksum is optional for IPv4, and is 0 if unused */
 	if (!*csum_field && ip4h->protocol == IPPROTO_UDP) {
 		priv->stats.csum_skipped++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_SKIPPED);
 		return 0;
 	}
 
@@ -97,10 +117,12 @@ rmnet_map_ipv4_dl_csum_trailer(struct sk_buff *skb,
 	/* The cast is required to ensure only the low 16 bits are examined */
 	if (ip_payload_csum != (__sum16)~pseudo_csum) {
 		priv->stats.csum_validation_failed++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_VALIDATION_FAILED);
 		return -EINVAL;
 	}
 
 	priv->stats.csum_ok++;
+	rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_OK);
 	return 0;
 }
 
@@ -122,6 +144,7 @@ rmnet_map_ipv6_dl_csum_trailer(struct sk_buff *skb,
 	csum_field = rmnet_map_get_csum_field(ip6h->nexthdr, txporthdr);
 	if (!csum_field) {
 		priv->stats.csum_err_invalid_transport++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_ERR_UNKNOWN_TRANSPORT);
 		return -EPROTONOSUPPORT;
 	}
 
@@ -148,10 +171,12 @@ rmnet_map_ipv6_dl_csum_trailer(struct sk_buff *skb,
 	 */
 	if (ip6_payload_csum != (__sum16)~pseudo_csum) {
 		priv->stats.csum_validation_failed++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_VALIDATION_FAILED);
 		return -EINVAL;
 	}
 
 	priv->stats.csum_ok++;
+	rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_OK);
 	return 0;
 }
 #else
@@ -280,12 +305,14 @@ static void rmnet_map_v5_checksum_uplink_packet(struct sk_buff *skb,
 			/* Ask for checksum offloading */
 			ul_header->csum_info |= MAPV5_CSUMINFO_VALID_FLAG;
 			priv->stats.csum_hw++;
+			rmnet_map_ul_stats(orig_dev, RMNET_MAP_CHECKSUM_OK);
 			return;
 		}
 	}
 
 sw_csum:
 	priv->stats.csum_sw++;
+	rmnet_map_ul_stats(orig_dev, RMNET_MAP_CHECKSUM_SW);
 }
 
 /* Adds MAP header to front of skb->data
@@ -351,9 +378,14 @@ struct sk_buff *rmnet_map_deaggregate(struct sk_buff *skb,
 
 	if (skb->len == 0)
 		return NULL;
+	if (skb->len < sizeof(*maph)) {
+		rmnet_kfree_skb(NULL, RMNET_STATS_SKBFREE_DEAGG_MALFORMED);
+		return NULL;
+	}
 
 	maph = (struct rmnet_map_header *)skb->data;
 	packet_len = ntohs(maph->pkt_len) + sizeof(*maph);
+	LOGD("mux %u length %u", maph->mux_id, packet_len);
 
 	if (port->data_format & RMNET_FLAGS_INGRESS_MAP_CKSUMV4) {
 		packet_len += sizeof(struct rmnet_map_dl_csum_trailer);
@@ -368,12 +400,17 @@ struct sk_buff *rmnet_map_deaggregate(struct sk_buff *skb,
 		}
 	}
 
-	if (((int)skb->len - (int)packet_len) < 0)
+	if (skb->len < packet_len) {
+		LOGM("Got malformed packet. Dropping");
+		rmnet_kfree_skb(NULL, RMNET_STATS_SKBFREE_DEAGG_MALFORMED);
 		return NULL;
+	}
 
 	/* Some hardware can send us empty frames. Catch them */
-	if (!maph->pkt_len)
+	if (!maph->pkt_len) {
+		rmnet_kfree_skb(NULL, RMNET_STATS_SKBFREE_DEAGG_DATA_LEN_0);
 		return NULL;
+	}
 
 	if (next_hdr) {
 		nexthdr_type = u8_get_bits(next_hdr->header_info,
@@ -383,8 +420,11 @@ struct sk_buff *rmnet_map_deaggregate(struct sk_buff *skb,
 	}
 
 	skbn = alloc_skb(packet_len + RMNET_MAP_DEAGGR_SPACING, GFP_ATOMIC);
-	if (!skbn)
+	if (!skbn) {
+		rmnet_kfree_skb(NULL, RMNET_STATS_SKBFREE_DEAGG_CLONE_FAIL);
 		return NULL;
+	}
+	skbn->dev = skb->dev;
 
 	skb_reserve(skbn, RMNET_MAP_DEAGGR_HEADROOM);
 	skb_put(skbn, packet_len);
@@ -404,9 +444,27 @@ int rmnet_map_checksum_downlink_packet(struct sk_buff *skb, u16 len)
 {
 	struct rmnet_priv *priv = netdev_priv(skb->dev);
 	struct rmnet_map_dl_csum_trailer *csum_trailer;
+	unsigned int payload = len;
+
+	if (len + sizeof(*csum_trailer) > skb->len)
+		goto bad_buffer;
+	if (skb->protocol == htons(ETH_P_IP)) {
+		const struct iphdr *iph = (const void *)skb->data;
+
+		if (len < sizeof(*iph) || iph->ihl < 5 || iph->ihl * 4 > len ||
+		    ntohs(iph->tot_len) < iph->ihl * 4 || ntohs(iph->tot_len) > len)
+			goto bad_buffer;
+		payload -= iph->ihl * 4;
+		if ((iph->protocol == IPPROTO_TCP && payload < sizeof(struct tcphdr)) ||
+		    (iph->protocol == IPPROTO_UDP && payload < sizeof(struct udphdr)))
+			goto bad_buffer;
+	} else if (skb->protocol == htons(ETH_P_IPV6) && len < sizeof(struct ipv6hdr)) {
+		goto bad_buffer;
+	}
 
 	if (unlikely(!(skb->dev->features & NETIF_F_RXCSUM))) {
 		priv->stats.csum_sw++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_SW);
 		return -EOPNOTSUPP;
 	}
 
@@ -414,6 +472,7 @@ int rmnet_map_checksum_downlink_packet(struct sk_buff *skb, u16 len)
 
 	if (!(csum_trailer->flags & MAP_CSUM_DL_VALID_FLAG)) {
 		priv->stats.csum_valid_unset++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_VALID_FLAG_NOT_SET);
 		return -EINVAL;
 	}
 
@@ -424,8 +483,14 @@ int rmnet_map_checksum_downlink_packet(struct sk_buff *skb, u16 len)
 		return rmnet_map_ipv6_dl_csum_trailer(skb, csum_trailer, priv);
 
 	priv->stats.csum_err_invalid_ip_version++;
+	rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_ERR_UNKNOWN_IP_VERSION);
 
 	return -EPROTONOSUPPORT;
+
+bad_buffer:
+	priv->stats.csum_err_bad_buffer++;
+	rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_ERR_BAD_BUFFER);
+	return -EBADMSG;
 }
 
 static void rmnet_map_v4_checksum_uplink_packet(struct sk_buff *skb,
@@ -451,12 +516,14 @@ static void rmnet_map_v4_checksum_uplink_packet(struct sk_buff *skb,
 	if (skb->protocol == htons(ETH_P_IP)) {
 		rmnet_map_ipv4_ul_csum_header(iphdr, ul_header, skb);
 		priv->stats.csum_hw++;
+		rmnet_map_ul_stats(orig_dev, RMNET_MAP_CHECKSUM_OK);
 		return;
 	}
 
 	if (IS_ENABLED(CONFIG_IPV6) && skb->protocol == htons(ETH_P_IPV6)) {
 		rmnet_map_ipv6_ul_csum_header(iphdr, ul_header, skb);
 		priv->stats.csum_hw++;
+		rmnet_map_ul_stats(orig_dev, RMNET_MAP_CHECKSUM_OK);
 		return;
 	}
 
@@ -466,6 +533,7 @@ sw_csum:
 	memset(ul_header, 0, sizeof(*ul_header));
 
 	priv->stats.csum_sw++;
+	rmnet_map_ul_stats(orig_dev, RMNET_MAP_CHECKSUM_SW);
 }
 
 /* Generates UL checksum meta info header for IPv4 and IPv6 over TCP and UDP
@@ -507,11 +575,14 @@ int rmnet_map_process_next_hdr_packet(struct sk_buff *skb,
 
 	if (unlikely(!(skb->dev->features & NETIF_F_RXCSUM))) {
 		priv->stats.csum_sw++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_SW);
 	} else if (next_hdr->csum_info & MAPV5_CSUMINFO_VALID_FLAG) {
 		priv->stats.csum_ok++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_OK);
 		skb->ip_summed = CHECKSUM_UNNECESSARY;
 	} else {
 		priv->stats.csum_valid_unset++;
+		rmnet_map_dl_stats(skb, RMNET_MAP_CHECKSUM_VALID_FLAG_NOT_SET);
 	}
 
 	/* Pull csum v5 header */
@@ -530,7 +601,7 @@ static void reset_aggr_params(struct rmnet_port *port)
 	memset(&port->agg_time, 0, sizeof(struct timespec64));
 }
 
-static void rmnet_send_skb(struct rmnet_port *port, struct sk_buff *skb)
+static void rmnet_send_skb(struct rmnet_port *port, struct sk_buff *skb, unsigned int reason)
 {
 	if (skb_needs_linearize(skb, port->dev->features)) {
 		if (unlikely(__skb_linearize(skb))) {
@@ -543,7 +614,7 @@ static void rmnet_send_skb(struct rmnet_port *port, struct sk_buff *skb)
 		}
 	}
 
-	dev_queue_xmit(skb);
+	rmnet_stats_queue_xmit(dev_queue_xmit(skb), reason);
 }
 
 static void rmnet_map_flush_tx_packet_work(struct work_struct *work)
@@ -558,6 +629,8 @@ static void rmnet_map_flush_tx_packet_work(struct work_struct *work)
 		/* Buffer may have already been shipped out */
 		if (likely(port->skbagg_head)) {
 			skb = port->skbagg_head;
+			trace_rmnet_map_flush_packet_queue(skb, port->agg_count);
+			rmnet_stats_agg_pkts(port->agg_count);
 			reset_aggr_params(port);
 		}
 		port->agg_state = 0;
@@ -565,7 +638,7 @@ static void rmnet_map_flush_tx_packet_work(struct work_struct *work)
 
 	spin_unlock_bh(&port->agg_lock);
 	if (skb)
-		rmnet_send_skb(port, skb);
+		rmnet_send_skb(port, skb, RMNET_STATS_QUEUE_XMIT_AGG_TIMEOUT);
 }
 
 static enum hrtimer_restart rmnet_map_flush_tx_packet_queue(struct hrtimer *t)
@@ -585,6 +658,7 @@ unsigned int rmnet_map_tx_aggregate(struct sk_buff *skb, struct rmnet_port *port
 	struct timespec64 diff, last;
 	unsigned int len = skb->len;
 	struct sk_buff *agg_skb;
+	unsigned int reason = RMNET_STATS_QUEUE_XMIT_AGG_SKIP;
 	int size;
 
 	spin_lock_bh(&port->agg_lock);
@@ -610,10 +684,13 @@ new_packet:
 			goto no_aggr;
 
 		port->skbagg_head = skb_copy_expand(skb, 0, size, GFP_ATOMIC);
-		if (!port->skbagg_head)
+		if (!port->skbagg_head) {
+			reason = RMNET_STATS_QUEUE_XMIT_AGG_CPY_EXP_FAIL;
 			goto no_aggr;
+		}
 
-		dev_kfree_skb_any(skb);
+		trace_rmnet_start_aggregation(skb);
+		rmnet_kfree_skb(skb, RMNET_STATS_SKBFREE_AGG_CPY_EXPAND);
 		port->skbagg_head->protocol = rmnet_map_protocol;
 		port->agg_count = 1;
 		ktime_get_real_ts64(&port->agg_time);
@@ -625,10 +702,12 @@ new_packet:
 
 	if (skb->len > size) {
 		agg_skb = port->skbagg_head;
+		trace_rmnet_map_aggregate(agg_skb, port->agg_count);
+		rmnet_stats_agg_pkts(port->agg_count);
 		reset_aggr_params(port);
 		spin_unlock_bh(&port->agg_lock);
 		hrtimer_cancel(&port->hrtimer);
-		rmnet_send_skb(port, agg_skb);
+		rmnet_send_skb(port, agg_skb, RMNET_STATS_QUEUE_XMIT_AGG_FILL_BUFFER);
 		spin_lock_bh(&port->agg_lock);
 		goto new_packet;
 	}
@@ -648,10 +727,12 @@ new_packet:
 	    port->agg_count >= port->egress_agg_params.count ||
 	    port->skbagg_head->len == port->egress_agg_params.bytes) {
 		agg_skb = port->skbagg_head;
+		trace_rmnet_map_aggregate(agg_skb, port->agg_count);
+		rmnet_stats_agg_pkts(port->agg_count);
 		reset_aggr_params(port);
 		spin_unlock_bh(&port->agg_lock);
 		hrtimer_cancel(&port->hrtimer);
-		rmnet_send_skb(port, agg_skb);
+		rmnet_send_skb(port, agg_skb, RMNET_STATS_QUEUE_XMIT_AGG_FILL_BUFFER);
 		return len;
 	}
 
@@ -669,7 +750,7 @@ schedule:
 no_aggr:
 	spin_unlock_bh(&port->agg_lock);
 	skb->protocol = rmnet_map_protocol;
-	dev_queue_xmit(skb);
+	rmnet_stats_queue_xmit(dev_queue_xmit(skb), reason);
 
 	return len;
 }

@@ -2316,6 +2316,16 @@ config MFD_STMFX
 	  additional drivers must be enabled in order to use the functionality
 	  of the device.
 
+config MSM_CDC_PINCTRL
+	tristate "MSM Codec Pinctrl"
+	depends on OF && GPIOLIB && PINCTRL
+	select MFD_CORE
+	help
+	  Provide aud_active and aud_sleep pin selection and reset GPIO
+	  level reporting for Qualcomm WCD and WSA codec drivers.
+	  The controller uses the qcom,msm-cdc-pinctrl device tree binding.
+	  If built as a module it will be called msm-cdc-pinctrl.
+
 config MFD_WCD934X
 	tristate "Support for WCD9340/WCD9341 Codec"
 	depends on SLIMBUS

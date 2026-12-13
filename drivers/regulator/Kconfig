@@ -25,6 +25,16 @@ menuconfig REGULATOR
 
 if REGULATOR
 
+config REGULATOR_PROXY_CONSUMER
+	bool "Boot time regulator proxy consumer support"
+	depends on OF
+	default y if REGULATOR_OSBORN_LCDB
+	help
+	  Apply firmware-specified temporary regulator requests on Osborn
+	  until late init, when normal consumers take over the supplies.
+	  The boot requests can set a voltage range, current load and
+	  enable state within the regulator's normal constraints.
+
 config REGULATOR_DEBUG
 	bool "Regulator debug support"
 	help

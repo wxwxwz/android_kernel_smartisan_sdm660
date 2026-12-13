@@ -1187,6 +1187,16 @@ config ZONE_DMA
 	bool "Support DMA zone" if ARCH_HAS_ZONE_DMA_SET
 	default y if ARM64 || X86
 
+config FORCE_ALLOC_FROM_DMA_ZONE
+	bool "Allocate Osborn network packet data from ZONE_DMA"
+	depends on ZONE_DMA && IP_OSBORN_COMPAT && OF
+	default y
+	help
+	  Keep network receive buffers and page fragments in the DMA zone
+	  on the Smartisan Osborn board. The sk_buff metadata continues to
+	  use normal memory. Other machines retain the caller's zone flags.
+	  Disable this option when testing unrestricted packet allocations.
+
 config ZONE_DMA32
 	bool "Support DMA32 zone" if ARCH_HAS_ZONE_DMA_SET
 	depends on !X86_32

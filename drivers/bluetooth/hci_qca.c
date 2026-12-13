@@ -2313,10 +2313,24 @@ static int qca_osborn_vote(struct qca_power *power, int i, bool on)
 {
 	const struct qca_vreg *v = &qca_soc_data_osborn.vregs[i];
 	struct regulator *reg = power->vreg_bulk[i].consumer;
+	int ret, load_ret;
 
 	if (!v->max_uV)
 		return 0;
-	return regulator_set_voltage(reg, on ? v->min_uV : 0, v->max_uV);
+
+	/*
+	 * Stock bt_vreg_enable votes voltage, then load, before enable.
+	 * Clear both consumer votes when unwinding a failed power-up.
+	 */
+	ret = regulator_set_voltage(reg, on ? v->min_uV : 0, v->max_uV);
+	if (on && ret)
+		return ret;
+
+	load_ret = regulator_set_load(reg, on ? v->load_uA : 0);
+	if (on && load_ret && regulator_set_voltage(reg, 0, v->max_uV))
+		dev_warn(power->dev, "failed to release %s voltage\n", v->name);
+
+	return ret ?: load_ret;
 }
 
 static int qca_disable_vregs(struct qca_power *power, int count)
@@ -2427,10 +2441,12 @@ static int qca_init_regulators(struct qca_power *qca,
 	if (ret < 0)
 		return ret;
 
-	for (i = 0; i < num_vregs; i++) {
-		ret = regulator_set_load(bulk[i].consumer, vregs[i].load_uA);
-		if (ret)
-			return ret;
+	if (!qca->ordered_vregs) {
+		for (i = 0; i < num_vregs; i++) {
+			ret = regulator_set_load(bulk[i].consumer, vregs[i].load_uA);
+			if (ret)
+				return ret;
+		}
 	}
 
 	qca->vreg_bulk = bulk;

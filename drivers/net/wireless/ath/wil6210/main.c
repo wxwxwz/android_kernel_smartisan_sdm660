@@ -786,8 +786,13 @@ out_wmi_wq:
 void wil6210_bus_request(struct wil6210_priv *wil, u32 kbps)
 {
 	if (wil->platform_ops.bus_request) {
+		int rc = wil->platform_ops.bus_request(wil->platform_handle, kbps);
+
+		if (rc) {
+			wil_err(wil, "bus request %u KB/s failed: %d\n", kbps, rc);
+			return;
+		}
 		wil->bus_request_kbps = kbps;
-		wil->platform_ops.bus_request(wil->platform_handle, kbps);
 	}
 }
 
@@ -1632,8 +1637,13 @@ int wil_reset(struct wil6210_priv *wil, bool load_fw)
 	if (wil->hw_version == HW_VER_UNKNOWN)
 		return -ENODEV;
 
-	if (test_bit(WIL_PLATFORM_CAPA_T_PWR_ON_0, wil->platform_capa) &&
-	    wil->hw_version < HW_VER_TALYN_MB) {
+	if (wil->platform_ops.keep_radio_on_during_sleep &&
+	    wil->hw_version < HW_VER_TALYN) {
+		/* Factory Sparrow bootloader requires both flags before reset. */
+		wil_s(wil, RGF_USER_USAGE_8, BIT_USER_PREVENT_DEEP_SLEEP |
+		      BIT_USER_SUPPORT_T_POWER_ON_0);
+	} else if (test_bit(WIL_PLATFORM_CAPA_T_PWR_ON_0, wil->platform_capa) &&
+		   wil->hw_version < HW_VER_TALYN_MB) {
 		wil_dbg_misc(wil, "Notify FW to set T_POWER_ON=0\n");
 		wil_s(wil, RGF_USER_USAGE_8, BIT_USER_SUPPORT_T_POWER_ON_0);
 	}
@@ -1788,12 +1798,17 @@ int wil_reset(struct wil6210_priv *wil, bool load_fw)
 			return rc;
 		}
 
+		if (wil->platform_ops.keep_radio_on_during_sleep &&
+		    wil->ps_profile != WMI_PS_PROFILE_TYPE_DEFAULT)
+			wil_ps_update(wil, wil->ps_profile);
+
 		if (wil->tt_data_set)
 			wil_set_tt_cfg(wil, &wil->tt_data);
 
 		wil_collect_fw_info(wil);
 
-		if (wil->ps_profile != WMI_PS_PROFILE_TYPE_DEFAULT)
+		if (!wil->platform_ops.keep_radio_on_during_sleep &&
+		    wil->ps_profile != WMI_PS_PROFILE_TYPE_DEFAULT)
 			wil_ps_update(wil, wil->ps_profile);
 
 		if (wil->platform_ops.notify) {

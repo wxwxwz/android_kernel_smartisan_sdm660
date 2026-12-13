@@ -7,7 +7,12 @@
 #ifndef _RMNET_VND_H_
 #define _RMNET_VND_H_
 
-int rmnet_vnd_do_flow_control(struct net_device *dev, int enable);
+int rmnet_vnd_do_flow_control(struct net_device *dev, u32 map_flow_id,
+			      u16 v4_seq, u16 v6_seq, int enable);
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+int rmnet_vnd_add_tc_flow(struct net_device *dev, u32 map_flow, u32 tc_flow);
+int rmnet_vnd_del_tc_flow(struct net_device *dev, u32 map_flow, u32 tc_flow);
+#endif
 int rmnet_vnd_newlink(u8 id, struct net_device *rmnet_dev,
 		      struct rmnet_port *port,
 		      struct net_device *real_dev,

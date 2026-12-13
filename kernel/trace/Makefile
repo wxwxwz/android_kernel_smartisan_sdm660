@@ -114,4 +114,5 @@ libftrace-y := ftrace.o
 
 ifeq ($(CONFIG_TRACING),y)
 obj-$(CONFIG_OSBORN_CORE_COMPAT) += ipc_logging.o ipc_logging_debug.o
+obj-$(CONFIG_QCOM_RTB) += msm_rtb.o
 endif

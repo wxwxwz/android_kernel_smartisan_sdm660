@@ -140,7 +140,13 @@ static void __uart_start(struct uart_state *state)
 	struct serial_port_device *port_dev;
 	int err;
 
-	if (!port || port->flags & UPF_DEAD || uart_tx_stopped(port))
+	if (!port || port->flags & UPF_DEAD)
+		return;
+
+	if (port->ops->wake_peer)
+		port->ops->wake_peer(port);
+
+	if (uart_tx_stopped(port))
 		return;
 
 	port_dev = port->port_dev;

@@ -5195,6 +5195,9 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
 #ifdef CONFIG_CGROUP_SCHEDTUNE
 	/* The child inherits the idle hint, never its parent's queue slot. */
 	p->osborn_st_slot &= OSBORN_WAKE_IDLE;
+	p->init_load_pct = 0;
+	p->osborn_group_id = 0;
+	p->osborn_group_util = 0;
 #endif
 	p->on_rq			= 0;
 
@@ -5499,6 +5502,10 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 	}
 
 	init_entity_runnable_average(&p->se);
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+	if (osborn_sched_active())
+		init_new_task_load(p, false);
+#endif
 	trace_android_rvh_finish_prio_fork(p);
 
 
@@ -5588,6 +5595,10 @@ void wake_up_new_task(struct task_struct *p)
 	trace_android_rvh_wake_up_new_task(p);
 
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+	if (osborn_sched_active())
+		add_new_task_to_grp(p);
+#endif
 	WRITE_ONCE(p->__state, TASK_RUNNING);
 	/*
 	 * Fork balancing, do it here and not earlier because:

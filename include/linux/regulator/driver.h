@@ -16,6 +16,7 @@
 #include <linux/linear_range.h>
 #include <linux/notifier.h>
 #include <linux/regulator/consumer.h>
+#include <linux/regulator/proxy-consumer.h>
 #include <linux/ww_mutex.h>
 #include <linux/android_kabi.h>
 
@@ -664,7 +665,7 @@ struct regulator_dev {
 
 	int pw_requested_mW;
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, struct proxy_consumer *proxy_consumer);
 };
 
 /*

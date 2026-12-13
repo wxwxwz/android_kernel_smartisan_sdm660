@@ -31,8 +31,36 @@
 struct osborn_lcdb {
 	struct regmap *map;
 	u32 base;
+	u32 poll_us;
 	const struct qcom_spmi_pmic *pmic;
 };
+
+/* BST, LDO and NCP each contribute soft start plus VREG_OK debounce. */
+static int osborn_lcdb_read_timing(struct osborn_lcdb *lcdb)
+{
+	static const u8 vreg_ok_ctl[] = { 0x55, 0x75, 0x85 };
+	static const u8 soft_start_ctl[] = { 0x5f, 0x7f, 0x8f };
+	static const u32 soft_start_us[] = { 0, 500, 1000, 2000 };
+	static const u32 dbc_us[] = { 2, 4, 16, 32 };
+	unsigned int i, value;
+	u32 delay = 0;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(vreg_ok_ctl); i++) {
+		ret = regmap_read(lcdb->map, lcdb->base + vreg_ok_ctl[i], &value);
+		if (ret)
+			return ret;
+		delay += dbc_us[value & GENMASK(1, 0)];
+
+		ret = regmap_read(lcdb->map, lcdb->base + soft_start_ctl[i], &value);
+		if (ret)
+			return ret;
+		value &= GENMASK(1, 0);
+		delay += i ? soft_start_us[value] : (value + 1) * 200;
+	}
+	lcdb->poll_us = delay;
+	return 0;
+}
 
 static int osborn_lcdb_enabled(struct regulator_dev *rdev)
 {
@@ -78,31 +106,46 @@ static int osborn_lcdb_enable(struct regulator_dev *rdev)
 	/* PM660L requires an enable/disable cycle before final enable. */
 	ret = regmap_write(map, base + LCDB_ENABLE, LCDB_ON);
 	if (ret)
-		return ret;
+		goto disable;
 	ret = regmap_write(map, base + LCDB_ENABLE, 0);
 	if (ret)
-		return ret;
+		goto disable;
 	if (lcdb->pmic->major == 1 && lcdb->pmic->minor == 1) {
 		/* Stock v1.1 workaround, with the output disabled. */
 		usleep_range(10000, 10100);
 		ret = regmap_update_bits(map, base + LCDB_MISC, LCDB_DIS_SCP,
 					 LCDB_DIS_SCP);
 		if (ret)
-			return ret;
+			goto restore_scp;
 		usleep_range(1000, 1100);
 		ret = regmap_update_bits(map, base + LCDB_MISC, LCDB_DIS_SCP, 0);
 		if (ret)
-			return ret;
+			goto restore_scp;
 		usleep_range(1000, 1100);
 	}
 
 	ret = regmap_write(map, base + LCDB_ENABLE, LCDB_ON);
 	if (ret)
-		return ret;
-	ret = regmap_read_poll_timeout(map, base + LCDB_INT_STATUS, value,
-				       value & LCDB_VREG_OK, 1000, 100000);
-	if (ret)
-		osborn_lcdb_disable(rdev);
+		goto disable;
+
+	for (int i = 0; i < 10; i++) {
+		ret = regmap_read(map, base + LCDB_INT_STATUS, &value);
+		if (ret)
+			goto disable;
+		if (value & LCDB_VREG_OK)
+			return 0;
+		if (i != 9)
+			usleep_range(lcdb->poll_us, lcdb->poll_us + 100);
+	}
+	ret = -ETIMEDOUT;
+	goto disable;
+
+restore_scp:
+	if (regmap_write_bits(map, base + LCDB_MISC, LCDB_DIS_SCP, 0))
+		dev_err(&rdev->dev, "failed to restore LCDB short circuit protection\n");
+disable:
+	if (osborn_lcdb_disable(rdev))
+		dev_err(&rdev->dev, "failed to turn off LCDB after startup error\n");
 	return ret;
 }
 
@@ -143,6 +186,10 @@ static int osborn_lcdb_probe(struct platform_device *pdev)
 	ret = device_property_read_u32(dev, "reg", &lcdb->base);
 	if (ret)
 		return ret;
+
+	ret = osborn_lcdb_read_timing(lcdb);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to read LCDB timing\n");
 
 	config.dev = dev;
 	config.of_node = dev->of_node;

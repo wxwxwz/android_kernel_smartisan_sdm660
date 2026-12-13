@@ -4,6 +4,7 @@
 
 #include <linux/capability.h>
 #include <linux/cred.h>
+#include <linux/osborn_napi.h>
 
 /* Factory AID_INET is an absolute Android GID. */
 static inline bool osborn_inet_allowed(void)
@@ -14,6 +15,11 @@ static inline bool osborn_inet_allowed(void)
 
 static inline bool osborn_raw_allowed(void)
 {
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	/* Raw sockets had a separate init-userns check even without AID_INET. */
+	if (osborn_softnet)
+		return capable(CAP_NET_RAW);
+#endif
 	return !IS_ENABLED(CONFIG_IP_OSBORN_PARANOID_NETWORK) ||
 	       capable(CAP_NET_RAW);
 }

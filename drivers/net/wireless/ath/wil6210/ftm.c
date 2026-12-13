@@ -490,7 +490,6 @@ wil_aoa_cfg80211_start_measurement(struct wil6210_priv *wil,
 				   struct wil_aoa_meas_request *request)
 {
 	int rc = 0;
-	struct wmi_aoa_meas_cmd cmd;
 	u8 channel;
 
 	mutex_lock(&wil->ftm.lock);
@@ -512,12 +511,7 @@ wil_aoa_cfg80211_start_measurement(struct wil6210_priv *wil,
 		goto out;
 	}
 
-	memset(&cmd, 0, sizeof(cmd));
-	ether_addr_copy(cmd.mac_addr, request->mac_addr);
-	cmd.channel = channel - 1;
-	cmd.aoa_meas_type = request->type;
-
-	rc = wmi_send(wil, WMI_AOA_MEAS_CMDID, 0, &cmd, sizeof(cmd));
+	rc = wmi_aoa_meas(wil, request->mac_addr, channel, request->type);
 	if (rc)
 		goto out;
 

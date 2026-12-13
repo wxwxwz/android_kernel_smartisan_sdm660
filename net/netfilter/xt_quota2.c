@@ -11,7 +11,10 @@
  *	it under the terms of the GNU General Public License; either
  *	version 2 of the License, as published by the Free Software Foundation.
  */
+#include <linux/device.h>
 #include <linux/list.h>
+#include <linux/of.h>
+#include <linux/workqueue.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
 #include <linux/skbuff.h>
@@ -54,7 +57,36 @@ struct xt_quota_counter {
 	atomic_t ref;
 	char name[sizeof(((struct xt_quota_mtinfo2 *)NULL)->name)];
 	struct proc_dir_entry *procfs_entry;
+	char last_iface[IFNAMSIZ];
+	struct work_struct work;
 };
+
+static struct class *quota_class;
+static struct device *quota_device;
+
+static void quota2_work(struct work_struct *work)
+{
+	struct xt_quota_counter *counter = container_of(work, struct xt_quota_counter, work);
+	char alert_msg[sizeof("ALERT_NAME=") + sizeof(counter->name)];
+	char iface_name[sizeof("INTERFACE=") + IFNAMSIZ];
+	char *envp[3] = { alert_msg, iface_name, NULL };
+
+	snprintf(alert_msg, sizeof(alert_msg), "ALERT_NAME=%s", counter->name);
+	spin_lock_bh(&counter->lock);
+	snprintf(iface_name, sizeof(iface_name), "INTERFACE=%s", counter->last_iface);
+	spin_unlock_bh(&counter->lock);
+	kobject_uevent_env(&quota_device->kobj, KOBJ_CHANGE, envp);
+}
+
+/* Anonymous counters end before the list field and have no work item. */
+static void quota2_alert(struct xt_quota_counter *counter, struct xt_action_param *par)
+{
+	const struct net_device *dev = xt_in(par) ?: xt_out(par);
+
+	if (!dev || netdev_get_name(&init_net, counter->last_iface, dev->ifindex))
+		strscpy(counter->last_iface, "UNKNOWN");
+	schedule_work(&counter->work);
+}
 
 #ifdef CONFIG_NETFILTER_XT_MATCH_QUOTA2_LOG
 /* Harald's favorite number +1 :D From ipt_ULOG.C */
@@ -67,7 +99,7 @@ static struct sock *nflognl;
 #endif
 
 static LIST_HEAD(counter_list);
-static DEFINE_SPINLOCK(counter_list_lock);
+static DEFINE_MUTEX(counter_list_lock);
 
 static struct proc_dir_entry *proc_xt_quota;
 static unsigned int quota_list_perms = S_IRUGO | S_IWUSR;
@@ -188,6 +220,7 @@ q2_new_counter(const struct xt_quota_mtinfo2 *q, bool anon)
 		INIT_LIST_HEAD(&e->list);
 		atomic_set(&e->ref, 1);
 		strscpy(e->name, q->name, sizeof(e->name));
+		INIT_WORK(&e->work, quota2_work);
 	}
 	return e;
 }
@@ -211,43 +244,28 @@ q2_get_counter(const struct xt_quota_mtinfo2 *q)
 	if (new_e == NULL)
 		return NULL;
 
-	spin_lock_bh(&counter_list_lock);
+	mutex_lock(&counter_list_lock);
 	list_for_each_entry(e, &counter_list, list)
 		if (strcmp(e->name, q->name) == 0) {
 			atomic_inc(&e->ref);
-			spin_unlock_bh(&counter_list_lock);
+			mutex_unlock(&counter_list_lock);
 			kfree(new_e);
 			pr_debug("xt_quota2: old counter name=%s", e->name);
 			return e;
 		}
 	e = new_e;
 	pr_debug("xt_quota2: new_counter name=%s", e->name);
-	list_add_tail(&e->list, &counter_list);
-	/* The entry having a refcount of 1 is not directly destructible.
-	 * This func has not yet returned the new entry, thus iptables
-	 * has not references for destroying this entry.
-	 * For another rule to try to destroy it, it would 1st need for this
-	 * func* to be re-invoked, acquire a new ref for the same named quota.
-	 * Nobody will access the e->procfs_entry either.
-	 * So release the lock. */
-	spin_unlock_bh(&counter_list_lock);
-
-	/* create_proc_entry() is not spin_lock happy */
-	p = e->procfs_entry = proc_create_data(e->name, quota_list_perms,
-	                      proc_xt_quota, &q2_counter_fops, e);
-
+	/* Publish the counter only after its proc entry is ready. */
+	p = proc_create_data(e->name, quota_list_perms, proc_xt_quota, &q2_counter_fops, e);
 	if (IS_ERR_OR_NULL(p)) {
-		spin_lock_bh(&counter_list_lock);
-		if (atomic_dec_and_test(&e->ref)) {
-			list_del(&e->list);
-			kfree(e);
-		} else {
-			e->procfs_entry = NULL;
-		}
-		spin_unlock_bh(&counter_list_lock);
+		mutex_unlock(&counter_list_lock);
+		kfree(e);
 		return NULL;
 	}
+	e->procfs_entry = p;
 	proc_set_user(p, quota_list_uid, quota_list_gid);
+	list_add_tail(&e->list, &counter_list);
+	mutex_unlock(&counter_list_lock);
 	return e;
 }
 
@@ -257,6 +275,9 @@ static int quota_mt2_check(const struct xt_mtchk_param *par)
 
 	pr_debug("xt_quota2: check() flags=0x%04x", q->flags);
 
+	/* A named Android counter is global and publishes host uevents. */
+	if (quota_device && q->name[0] && !net_eq(par->net, &init_net))
+		return -EPERM;
 	if (q->flags & ~XT_QUOTA_MASK)
 		return -EINVAL;
 
@@ -285,15 +306,16 @@ static void quota_mt2_destroy(const struct xt_mtdtor_param *par)
 		return;
 	}
 
-	spin_lock_bh(&counter_list_lock);
+	mutex_lock(&counter_list_lock);
 	if (!atomic_dec_and_test(&e->ref)) {
-		spin_unlock_bh(&counter_list_lock);
+		mutex_unlock(&counter_list_lock);
 		return;
 	}
 
 	list_del(&e->list);
-	spin_unlock_bh(&counter_list_lock);
-	remove_proc_entry(e->name, proc_xt_quota);
+	proc_remove(e->procfs_entry);
+	flush_work(&e->work);
+	mutex_unlock(&counter_list_lock);
 	kfree(e);
 }
 
@@ -302,7 +324,7 @@ quota_mt2(const struct sk_buff *skb, struct xt_action_param *par)
 {
 	struct xt_quota_mtinfo2 *q = (void *)par->matchinfo;
 	struct xt_quota_counter *e = q->master;
-	int charge = (q->flags & XT_QUOTA_PACKET) ? 1 : skb->len;
+	unsigned int charge = (q->flags & XT_QUOTA_PACKET) ? 1 : skb->len;
 	bool no_change = q->flags & XT_QUOTA_NO_CHANGE;
 	bool ret = q->flags & XT_QUOTA_INVERT;
 
@@ -316,12 +338,15 @@ quota_mt2(const struct sk_buff *skb, struct xt_action_param *par)
 			e->quota += charge;
 		ret = true; /* note: does not respect inversion (bug??) */
 	} else {
-		if (e->quota > charge) {
+		/* U3 compares wire bytes even when decrementing by packet. */
+		if (quota_device ? e->quota >= skb->len : e->quota > charge) {
 			if (!no_change)
 				e->quota -= charge;
 			ret = !ret;
 		} else if (e->quota) {
 			/* We are transitioning, log that fact. */
+			if (quota_device && q->name[0])
+				quota2_alert(e, par);
 			quota2_log(xt_hooknum(par),
 				   skb,
 				   xt_in(par),
@@ -360,32 +385,60 @@ static struct xt_match quota_mt2_reg[] __read_mostly = {
 	},
 };
 
+static void quota_mt2_cleanup(void)
+{
+	proc_remove(proc_xt_quota);
+#ifdef CONFIG_NETFILTER_XT_MATCH_QUOTA2_LOG
+	netlink_kernel_release(nflognl);
+#endif
+	if (quota_device)
+		device_unregister(quota_device);
+	if (quota_class)
+		class_destroy(quota_class);
+}
+
 static int __init quota_mt2_init(void)
 {
 	int ret;
-	pr_debug("xt_quota2: init()");
+
+	if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) &&
+	    of_machine_is_compatible("smartisan,osborn")) {
+		quota_class = class_create("xt_quota2");
+		if (IS_ERR(quota_class))
+			return PTR_ERR(quota_class);
+
+		quota_device = device_create(quota_class, NULL, MKDEV(0, 0), NULL, "counters");
+		if (IS_ERR(quota_device)) {
+			class_destroy(quota_class);
+			return PTR_ERR(quota_device);
+		}
+	}
 
 #ifdef CONFIG_NETFILTER_XT_MATCH_QUOTA2_LOG
 	nflognl = netlink_kernel_create(&init_net, NETLINK_NFLOG, NULL);
-	if (!nflognl)
-		return -ENOMEM;
+	if (!nflognl) {
+		ret = -ENOMEM;
+		goto fail;
+	}
 #endif
-
 	proc_xt_quota = proc_mkdir("xt_quota", init_net.proc_net);
-	if (proc_xt_quota == NULL)
-		return -EACCES;
+	if (!proc_xt_quota) {
+		ret = -EACCES;
+		goto fail;
+	}
 
 	ret = xt_register_matches(quota_mt2_reg, ARRAY_SIZE(quota_mt2_reg));
-	if (ret < 0)
-		remove_proc_entry("xt_quota", init_net.proc_net);
-	pr_debug("xt_quota2: init() %d", ret);
+	if (!ret)
+		return 0;
+fail:
+	quota_mt2_cleanup();
 	return ret;
 }
 
 static void __exit quota_mt2_exit(void)
 {
 	xt_unregister_matches(quota_mt2_reg, ARRAY_SIZE(quota_mt2_reg));
-	remove_proc_entry("xt_quota", init_net.proc_net);
+	quota_mt2_cleanup();
 }
 
 module_init(quota_mt2_init);
