@@ -433,6 +433,9 @@ struct sdhci_osborn_diag {
 	ktime_t data_start;
 	struct ratelimit_state dump_rs;
 	bool sdr104_wa;
+	bool sdio_async_enabled;
+	bool sdio_irq_async_status;
+	u16 auto_cmd_err_sts;
 };
 
 struct sdhci_host {
@@ -584,6 +587,7 @@ struct sdhci_host {
 #define SDHCI_SIGNALING_330	(1<<14)	/* Host is capable of 3.3V signaling */
 #define SDHCI_SIGNALING_180	(1<<15)	/* Host is capable of 1.8V signaling */
 #define SDHCI_SIGNALING_120	(1<<16)	/* Host is capable of 1.2V signaling */
+#define SDHCI_HOST_IRQ_STATUS	BIT(20) /* Dedicated SDCC interrupt enabled */
 #define SDHCI_OSBORN_SLOW_INT_CLR (1<<19) /* Vendor version 0x2b */
 #define SDHCI_OSBORN_SDCC	(1<<18)	/* SDM630/660 Osborn host */
 #define SDHCI_OSBORN_TRACE	(1<<17)	/* Record SDHCI events in the MMC ring */
@@ -897,6 +901,7 @@ void sdhci_set_ios_common(struct mmc_host *mmc, struct mmc_ios *ios);
 void sdhci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios);
 int sdhci_start_signal_voltage_switch(struct mmc_host *mmc,
 				      struct mmc_ios *ios);
+void sdhci_cfg_irq(struct sdhci_host *host, bool enable, bool sync);
 void sdhci_enable_sdio_irq(struct mmc_host *mmc, int enable);
 void sdhci_request_done_dma(struct sdhci_host *host, struct mmc_request *mrq);
 void sdhci_complete_work(struct work_struct *work);

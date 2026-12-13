@@ -12,6 +12,9 @@
 #include <linux/pm_runtime.h>
 #include <linux/reset-controller.h>
 #include <linux/of.h>
+#include <linux/seq_file.h>
+
+#include "../clk.h"
 
 #include "common.h"
 #include "clk-alpha-pll.h"
@@ -20,6 +23,83 @@
 #include "clk-regmap.h"
 #include "reset.h"
 #include "gdsc.h"
+
+/* All three Osborn clock controllers use fast_io MMIO regmaps. */
+static void clock_debug_output(struct seq_file *s, struct regmap *map,
+			       unsigned int reg, const char *name)
+{
+	unsigned int val;
+	int ret = regmap_read(map, reg, &val);
+
+	if (ret) {
+		if (s)
+			seq_printf(s, "%20s: error %d\n", name, ret);
+		else
+			pr_err("%20s: error %d\n", name, ret);
+	} else if (s) {
+		seq_printf(s, "%20s: 0x%08x\n", name, val);
+	} else {
+		pr_err("%20s: 0x%08x\n", name, val);
+	}
+}
+
+static void list_registers(struct seq_file *s, struct clk_hw *hw,
+			   const struct clk_ops *ops)
+{
+	struct device *dev = clk_hw_get_dev(hw);
+	struct clk_regmap *clkr = to_clk_regmap(hw);
+	int active = 0;
+	unsigned int i;
+
+	if (!dev || !clkr->regmap)
+		return;
+
+	/* Do not wake a suspended provider or access its gated registers. */
+	if (pm_runtime_enabled(dev)) {
+		active = pm_runtime_get_if_active(dev);
+		if (active <= 0)
+			return;
+	}
+
+	if (ops == &clk_branch2_ops) {
+		struct clk_branch *br = to_clk_branch(hw);
+
+		if (br->halt_reg)
+			clock_debug_output(s, clkr->regmap, br->halt_reg, "CBCR");
+		if (clkr->enable_mask && clkr->enable_reg != br->halt_reg)
+			clock_debug_output(s, clkr->regmap, clkr->enable_reg, "APSS_VOTE");
+	} else if (ops == &clk_rcg2_ops || ops == &clk_rcg2_floor_ops ||
+		   ops == &clk_osborn_ahb_ops || ops == &clk_osborn_video_ops ||
+		   ops == &clk_osborn_gfx3d_ops || ops == &clk_byte2_ops ||
+		   ops == &clk_pixel_ops || ops == &clk_dp_ops) {
+		static const char * const names[] = {
+			"CMD_RCGR", "CFG_RCGR", "M_VAL", "N_VAL", "D_VAL",
+		};
+		struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+		unsigned int num = rcg->mnd_width ? ARRAY_SIZE(names) : 2;
+
+		for (i = 0; i < num; i++)
+			clock_debug_output(s, clkr->regmap, rcg->cmd_rcgr +
+					   (i ? rcg->cfg_off : 0) + i * 4, names[i]);
+	} else if (ops == &clk_alpha_pll_ops) {
+		static const char * const names[] = {
+			"PLL_MODE", "PLL_L_VAL", "PLL_ALPHA_VAL", "PLL_ALPHA_VAL_U",
+			"PLL_USER_CTL", "PLL_USER_CTL_U", "PLL_CONFIG_CTL",
+			"PLL_TEST_CTL", "PLL_TEST_CTL_U", "PLL_STATUS",
+		};
+		struct clk_alpha_pll *pll = container_of(clkr, struct clk_alpha_pll, clkr);
+
+		if (pll->regs == clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_DEFAULT]) {
+			for (i = 0; i < ARRAY_SIZE(names); i++)
+				clock_debug_output(s, clkr->regmap, pll->offset + 4 * i, names[i]);
+			if (clkr->enable_mask)
+				clock_debug_output(s, clkr->regmap, clkr->enable_reg,
+						   "APSS_PLL_VOTE");
+		}
+	}
+	if (active)
+		pm_runtime_put(dev);
+}
 
 struct qcom_cc {
 	struct qcom_reset_controller reset;
@@ -418,6 +498,7 @@ int qcom_cc_really_probe(struct device *dev,
 		ret = devm_clk_register_regmap(dev, rclks[i]);
 		if (ret)
 			goto put_rpm;
+		clk_debug_set_registers(&rclks[i]->hw, list_registers);
 	}
 
 	ret = devm_of_clk_add_hw_provider(dev, qcom_cc_clk_hw_get, cc);

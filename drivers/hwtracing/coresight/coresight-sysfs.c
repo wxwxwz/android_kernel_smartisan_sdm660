@@ -213,8 +213,10 @@ int coresight_enable_sysfs(struct coresight_device *csdev)
 	}
 
 	coresight_path_assign_trace_id(path, CS_MODE_SYSFS);
-	if (!IS_VALID_CS_TRACE_ID(path->trace_id))
+	if (!IS_VALID_CS_TRACE_ID(path->trace_id)) {
+		ret = -EINVAL;
 		goto err_path;
+	}
 
 	ret = coresight_enable_path(path, CS_MODE_SYSFS, NULL);
 	if (ret)
@@ -245,8 +247,10 @@ int coresight_enable_sysfs(struct coresight_device *csdev)
 		 */
 		hash = hashlen_hash(hashlen_string(NULL, dev_name(&csdev->dev)));
 		ret = idr_alloc_u32(&path_idr, path, &hash, hash, GFP_KERNEL);
-		if (ret)
+		if (ret) {
+			coresight_disable_source_sysfs(csdev, NULL);
 			goto err_source;
+		}
 		break;
 	default:
 		/* We can't be here */
@@ -319,30 +323,6 @@ static ssize_t enable_sink_show(struct device *dev,
 
 	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(csdev->sysfs_sink_activated));
 }
-
-static ssize_t enable_sink_store(struct device *dev,
-				 struct device_attribute *attr,
-				 const char *buf, size_t size)
-{
-	int ret;
-	unsigned long val;
-	struct coresight_device *csdev = to_coresight_device(dev);
-
-	ret = kstrtoul(buf, 10, &val);
-	if (ret)
-		return ret;
-
-	if (of_machine_is_compatible("smartisan,osborn")) {
-		guard(mutex)(&coresight_mutex);
-		WRITE_ONCE(csdev->sysfs_sink_activated, !!val);
-	} else {
-		WRITE_ONCE(csdev->sysfs_sink_activated, !!val);
-	}
-
-	return size;
-
-}
-static DEVICE_ATTR_RW(enable_sink);
 
 static ssize_t enable_source_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
@@ -423,6 +403,53 @@ static ssize_t curr_sink_store(struct device *dev, struct device_attribute *attr
 	return size;
 }
 static DEVICE_ATTR(curr_sink, 0644, enable_sink_show, curr_sink_store);
+
+static int osborn_replace_sink(struct device *dev, void *selected)
+{
+	struct coresight_device *csdev = to_coresight_device(dev);
+
+	if (dev != selected && csdev->sysfs_sink_activated)
+		dev_warn(dev, "replacing current sink with %s\n",
+			 dev_name(selected));
+	return osborn_select_sink(dev, selected);
+}
+
+void coresight_set_default_sink(struct coresight_device *csdev)
+{
+	lockdep_assert_held(&coresight_mutex);
+	bus_for_each_dev(&coresight_bustype, NULL, &csdev->dev, osborn_replace_sink);
+}
+
+static ssize_t enable_sink_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t size)
+{
+	struct coresight_device *csdev = to_coresight_device(dev);
+	unsigned long val;
+	int ret;
+
+	ret = kstrtoul(buf, 10, &val);
+	if (ret)
+		return ret;
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		if (val)
+			return curr_sink_store(dev, attr, buf, size);
+
+		guard(mutex)(&coresight_mutex);
+		if (!csdev->sysfs_sink_activated)
+			return size;
+		ret = bus_for_each_dev(&coresight_bustype, NULL, NULL, osborn_source_active);
+		if (ret)
+			return ret;
+		WRITE_ONCE(csdev->sysfs_sink_activated, false);
+	} else {
+		WRITE_ONCE(csdev->sysfs_sink_activated, !!val);
+	}
+
+	return size;
+}
+static DEVICE_ATTR_RW(enable_sink);
 static DEVICE_ATTR(enable, 0644, enable_source_show, enable_source_store);
 
 static ssize_t label_show(struct device *dev,

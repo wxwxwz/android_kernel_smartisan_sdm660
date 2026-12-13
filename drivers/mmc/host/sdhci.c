@@ -32,6 +32,7 @@
 #include <linux/mmc/sdio.h>
 #include <linux/mmc/slot-gpio.h>
 
+#include "../core/host.h"
 #include "../sdhci-log.h"
 #include "sdhci.h"
 #include "../core/osborn-trace.h"
@@ -51,8 +52,29 @@ static unsigned int debug_quirks2;
 
 static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd);
 
+static void sdhci_enable_sdio_irq_nolock(struct sdhci_host *host, int enable);
+
+static bool sdhci_check_state(struct sdhci_host *host)
+{
+	return !host->clock || !host->pwr;
+}
+
 static void sdhci_osborn_dump_state(struct sdhci_host *host)
 {
+	struct mmc_host *mmc = host->mmc;
+	char claimer[TASK_COMM_LEN] = "<busy>";
+	unsigned long flags;
+
+	if (spin_trylock_irqsave(&mmc->lock, flags)) {
+		if (mmc->claimer && mmc->claimer->task)
+			get_task_comm(claimer, mmc->claimer->task);
+		else
+			strscpy(claimer, mmc->claimer ? "<context>" : "<none>");
+		spin_unlock_irqrestore(&mmc->lock, flags);
+	}
+	SDHCI_DUMP("Claimer: %s, clock gated: %d\n", claimer, !host->clock);
+	if (mmc->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE)
+		SDHCI_DUMP("IRQ enabled: %d\n", !!(host->flags & SDHCI_HOST_IRQ_STATUS));
 	SDHCI_DUMP("Clock: %u Hz, power: %#x, IRQ: %d, suspended: %d\n",
 		   host->clock, host->pwr, host->irq, host->runtime_suspended);
 #ifdef CONFIG_PM
@@ -99,6 +121,8 @@ void sdhci_dumpregs(struct sdhci_host *host)
 		   sdhci_readl(host, SDHCI_INT_ENABLE),
 		   sdhci_readl(host, SDHCI_SIGNAL_ENABLE));
 	SDHCI_DUMP("ACmd stat: 0x%08x | Slot int: 0x%08x\n",
+		   (host->flags & SDHCI_OSBORN_SDCC) ?
+		   READ_ONCE(host->osborn_diag->auto_cmd_err_sts) :
 		   sdhci_readw(host, SDHCI_AUTO_CMD_STATUS),
 		   sdhci_readw(host, SDHCI_SLOT_INT_STATUS));
 	SDHCI_DUMP("Caps:      0x%08x | Caps_1:   0x%08x\n",
@@ -1740,6 +1764,8 @@ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
 
 	host->cmd = cmd;
 	host->data_timeout = 0;
+	if ((host->flags & SDHCI_OSBORN_SDCC) && cmd == cmd->mrq->cmd)
+		WRITE_ONCE(host->osborn_diag->auto_cmd_err_sts, 0);
 	if (sdhci_data_line_cmd(cmd)) {
 		WARN_ON(host->data_cmd);
 		host->data_cmd = cmd;
@@ -2289,7 +2315,7 @@ void sdhci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	bool present;
 
 	/* Avoid register accesses while SDCC has no card clock or power. */
-	if ((host->flags & SDHCI_OSBORN_SDCC) && (!host->clock || !host->pwr)) {
+	if ((host->flags & SDHCI_OSBORN_SDCC) && sdhci_check_state(host)) {
 		sdhci_osborn_dump_state(host);
 		mrq->cmd->error = -EIO;
 		if (mrq->data)
@@ -2433,6 +2459,28 @@ static bool sdhci_presetable_values_change(struct sdhci_host *host, struct mmc_i
 	       (sdhci_preset_needed(host, ios->timing) || host->drv_type != ios->drv_type);
 }
 
+/* Only a dedicated Osborn IRQ may be masked at the interrupt controller.
+ * Callers serialize transitions. Never request synchronous disable from IRQ.
+ */
+void sdhci_cfg_irq(struct sdhci_host *host, bool enable, bool sync)
+{
+	if (!(host->flags & SDHCI_OSBORN_SDCC) ||
+	    !(host->mmc->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE))
+		return;
+
+	if (enable && !(host->flags & SDHCI_HOST_IRQ_STATUS)) {
+		host->flags |= SDHCI_HOST_IRQ_STATUS;
+		enable_irq(host->irq);
+	} else if (!enable && (host->flags & SDHCI_HOST_IRQ_STATUS)) {
+		host->flags &= ~SDHCI_HOST_IRQ_STATUS;
+		if (sync)
+			disable_irq(host->irq);
+		else
+			disable_irq_nosync(host->irq);
+	}
+}
+EXPORT_SYMBOL_GPL(sdhci_cfg_irq);
+
 void sdhci_set_ios_common(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct sdhci_host *host = mmc_priv(mmc);
@@ -2491,6 +2539,17 @@ void sdhci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 				1 << 27;
 			mmc->max_busy_timeout /= host->timeout_clk;
 		}
+	}
+
+	if ((host->flags & SDHCI_OSBORN_SDCC) && ios->clock) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&host->lock, flags);
+		if (host->osborn_diag->sdio_irq_async_status) {
+			sdhci_enable_sdio_irq_nolock(host, false);
+			sdhci_cfg_irq(host, true, false);
+		}
+		spin_unlock_irqrestore(&host->lock, flags);
 	}
 
 	if (host->ops->set_power)
@@ -2679,6 +2738,17 @@ static void sdhci_hw_reset(struct mmc_host *mmc)
 static void sdhci_enable_sdio_irq_nolock(struct sdhci_host *host, int enable)
 {
 	if (!(host->flags & SDHCI_DEVICE_DEAD)) {
+		if ((host->flags & SDHCI_OSBORN_SDCC) &&
+		    host->osborn_diag->sdio_async_enabled) {
+			u16 ctrl = sdhci_readw(host, SDHCI_HOST_CONTROL2);
+
+			if (enable)
+				ctrl |= SDHCI_CTRL_ASYNC_INT_ENABLE;
+			else
+				ctrl &= ~SDHCI_CTRL_ASYNC_INT_ENABLE;
+			/* No voltage change: bypass MSM's sleeping power IRQ wait. */
+			writew(ctrl, host->ioaddr + SDHCI_HOST_CONTROL2);
+		}
 		if (enable)
 			host->ier |= SDHCI_INT_CARD_INT;
 		else
@@ -2698,7 +2768,14 @@ void sdhci_enable_sdio_irq(struct mmc_host *mmc, int enable)
 		pm_runtime_get_noresume(mmc_dev(mmc));
 
 	spin_lock_irqsave(&host->lock, flags);
+	if (enable && (host->flags & SDHCI_OSBORN_SDCC))
+		host->osborn_diag->sdio_async_enabled = mmc_card_and_host_support_async_int(mmc);
 	sdhci_enable_sdio_irq_nolock(host, enable);
+	if (!enable && (host->flags & SDHCI_OSBORN_SDCC)) {
+		host->osborn_diag->sdio_async_enabled = false;
+		host->osborn_diag->sdio_irq_async_status = false;
+		sdhci_cfg_irq(host, true, false);
+	}
 	spin_unlock_irqrestore(&host->lock, flags);
 
 	if (!enable)
@@ -2712,6 +2789,8 @@ static void sdhci_ack_sdio_irq(struct mmc_host *mmc)
 	unsigned long flags;
 
 	spin_lock_irqsave(&host->lock, flags);
+	if (host->flags & SDHCI_OSBORN_SDCC)
+		host->osborn_diag->sdio_irq_async_status = false;
 	sdhci_enable_sdio_irq_nolock(host, true);
 	spin_unlock_irqrestore(&host->lock, flags);
 }
@@ -3761,6 +3840,15 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
 		return IRQ_NONE;
 	}
 
+	if ((host->flags & SDHCI_OSBORN_SDCC) && !host->clock &&
+	    host->osborn_diag->sdio_async_enabled && (host->ier & SDHCI_INT_CARD_INT)) {
+		sdhci_cfg_irq(host, false, false);
+		host->osborn_diag->sdio_irq_async_status = true;
+		host->thread_isr |= SDHCI_INT_CARD_INT;
+		spin_unlock(&host->lock);
+		return IRQ_WAKE_THREAD;
+	}
+
 	intmask = sdhci_readl(host, SDHCI_INT_STATUS);
 	if (!intmask || intmask == 0xffffffff) {
 		result = IRQ_NONE;
@@ -3781,8 +3869,10 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
 
 		/* SDCC can lose the AUTO CMD status on the W1C below. */
 		if ((host->flags & SDHCI_OSBORN_SDCC) &&
-		    (intmask & SDHCI_INT_AUTO_CMD_ERR))
+		    (intmask & SDHCI_INT_AUTO_CMD_ERR)) {
 			auto_cmd_status = sdhci_readw(host, SDHCI_AUTO_CMD_STATUS);
+			WRITE_ONCE(host->osborn_diag->auto_cmd_err_sts, auto_cmd_status);
+		}
 
 		/* Clear selected interrupts. */
 		mask = intmask & (SDHCI_INT_CMD_MASK | SDHCI_INT_DATA_MASK |
@@ -3917,6 +4007,15 @@ irqreturn_t sdhci_thread_irq(int irq, void *dev_id)
 
 	isr = host->thread_isr;
 	host->thread_isr = 0;
+	if ((isr & SDHCI_INT_CARD_INT) && (host->flags & SDHCI_OSBORN_SDCC) &&
+	    host->osborn_diag->sdio_irq_async_status) {
+		/* CMD52 needs the command IRQ before the function can acknowledge. */
+		if (!host->runtime_suspended) {
+			sdhci_enable_sdio_irq_nolock(host, false);
+			sdhci_cfg_irq(host, true, false);
+		}
+		sdio_signal_irq(host->mmc);
+	}
 
 	cmd = host->deferred_cmd;
 	if (cmd && !sdhci_send_command_retry(host, cmd, flags))
@@ -4054,7 +4153,9 @@ int sdhci_resume_host(struct sdhci_host *host)
 		sdhci_disable_irq_wakeups(host);
 	} else {
 		ret = request_threaded_irq(host->irq, sdhci_irq,
-					   sdhci_thread_irq, IRQF_SHARED,
+					   sdhci_thread_irq,
+					   mmc->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE ?
+					   0 : IRQF_SHARED,
 					   mmc_hostname(mmc), host);
 		if (ret)
 			return ret;
@@ -4719,6 +4820,8 @@ int sdhci_setup_host(struct sdhci_host *host)
 
 	mmc->caps |= MMC_CAP_SDIO_IRQ | MMC_CAP_CMD23;
 	mmc->caps2 |= MMC_CAP2_SDIO_IRQ_NOTHREAD;
+	if ((host->flags & SDHCI_OSBORN_SDCC) && (host->caps & SDHCI_CAN_ASYNC_INT))
+		mmc->caps2 |= MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE;
 
 	if (host->quirks & SDHCI_QUIRK_MULTIBLOCK_READ_ACMD12)
 		host->flags |= SDHCI_AUTO_CMD12;
@@ -5091,8 +5194,11 @@ int __sdhci_add_host(struct sdhci_host *host)
 
 	sdhci_init(host, 0);
 
+	if (mmc->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE)
+		host->flags |= SDHCI_HOST_IRQ_STATUS;
 	ret = request_threaded_irq(host->irq, sdhci_irq, host->thread_irq_fn,
-				   IRQF_SHARED,	mmc_hostname(mmc), host);
+				   host->flags & SDHCI_HOST_IRQ_STATUS ? 0 : IRQF_SHARED,
+				   mmc_hostname(mmc), host);
 	if (ret) {
 		pr_err("%s: Failed to request IRQ %d: %d\n",
 		       mmc_hostname(mmc), host->irq, ret);

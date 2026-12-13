@@ -65,6 +65,16 @@ config REGMAP_IRQ
 	bool
 	select IRQ_DOMAIN
 
+config REGMAP_ALLOW_WRITE_DEBUGFS
+	bool "Allow privileged debugfs register writes on Osborn"
+	depends on REGMAP && DEBUG_FS && ARCH_QCOM && OF
+	default n
+	help
+	  Enable the factory registers and data write operations for controlled
+	  board diagnostics. Register writes can damage hardware. Leave this
+	  disabled on production devices.
+	  Writes require CAP_SYS_RAWIO and mark the kernel as user-tainted.
+
 config REGMAP_RAM
 	tristate
 

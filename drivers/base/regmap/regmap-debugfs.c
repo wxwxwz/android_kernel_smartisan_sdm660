@@ -7,6 +7,7 @@
 // Author: Mark Brown <broonie@opensource.wolfsonmicro.com>
 
 #include <linux/slab.h>
+#include <linux/capability.h>
 #include <linux/mutex.h>
 #include <linux/debugfs.h>
 #include <linux/of.h>
@@ -292,48 +293,67 @@ static ssize_t regmap_map_read_file(struct file *file, char __user *user_buf,
 				   count, ppos);
 }
 
-#undef REGMAP_ALLOW_WRITE_DEBUGFS
-#ifdef REGMAP_ALLOW_WRITE_DEBUGFS
-/*
- * This can be dangerous especially when we have clients such as
- * PMICs, therefore don't provide any real compile time configuration option
- * for this feature, people who want to use this will need to modify
- * the source code directly.
- */
-static ssize_t regmap_map_write_file(struct file *file,
-				     const char __user *user_buf,
-				     size_t count, loff_t *ppos)
+#ifdef CONFIG_REGMAP_ALLOW_WRITE_DEBUGFS
+static ssize_t osborn_reg_write(struct regmap *map, const char __user *user_buf,
+				size_t count, bool use_address)
 {
-	char buf[32];
-	size_t buf_size;
-	char *start = buf;
-	unsigned long reg, value;
-	struct regmap *map = file->private_data;
+	char buf[32], *start, *value;
+	unsigned int reg, val;
 	int ret;
 
-	buf_size = min(count, (sizeof(buf)-1));
-	if (copy_from_user(buf, user_buf, buf_size))
-		return -EFAULT;
-	buf[buf_size] = 0;
-
-	while (*start == ' ')
-		start++;
-	reg = simple_strtoul(start, &start, 16);
-	while (*start == ' ')
-		start++;
-	if (kstrtoul(start, 16, &value))
+	if (!of_machine_is_compatible("smartisan,osborn") || !capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if (!count || count >= sizeof(buf))
 		return -EINVAL;
+	if (copy_from_user(buf, user_buf, count))
+		return -EFAULT;
+	if (memchr(buf, 0, count))
+		return -EINVAL;
+	buf[count] = 0;
+	start = strim(buf);
+	if (use_address) {
+		reg = READ_ONCE(map->osborn_address);
+		value = start;
+	} else {
+		value = strpbrk(start, " \t");
+		if (!value)
+			return -EINVAL;
+		*value++ = 0;
+		if (kstrtouint(start, 16, &reg))
+			return -EINVAL;
+		value = skip_spaces(value);
+	}
+	if (kstrtouint(value, 16, &val) || !map->reg_stride ||
+	    reg % map->reg_stride || reg > map->max_register ||
+	    !regmap_writeable(map, reg))
+		return -EINVAL;
+	if (map->format.val_bytes < sizeof(val) &&
+	    val >= BIT(map->format.val_bytes * 8))
+		return -ERANGE;
 
-	/* Userspace has been fiddling around behind the kernel's back */
 	add_taint(TAINT_USER, LOCKDEP_STILL_OK);
-
-	ret = regmap_write(map, reg, value);
-	if (ret < 0)
+	ret = regmap_write(map, reg, val);
+	if (ret)
 		return ret;
-	return buf_size;
+	return count;
+}
+
+static ssize_t regmap_map_write_file(struct file *file, const char __user *user_buf,
+				     size_t count, loff_t *ppos)
+{
+	return osborn_reg_write(file->private_data, user_buf, count, false);
+}
+
+static ssize_t regmap_data_write_file(struct file *file, const char __user *user_buf,
+				      size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+
+	return osborn_reg_write(s->private, user_buf, count, true);
 }
 #else
 #define regmap_map_write_file NULL
+#define regmap_data_write_file NULL
 #endif
 
 /* Count physical register slots, including unreadable ones. */
@@ -409,6 +429,7 @@ static int osborn_reg_open(struct inode *inode, struct file *file)
 static const struct file_operations osborn_reg_fops = {
 	.owner = THIS_MODULE,
 	.open = osborn_reg_open,
+	.write = regmap_data_write_file,
 	.read = seq_read,
 	.llseek = seq_lseek,
 	.release = seq_release,
@@ -684,8 +705,8 @@ void regmap_debugfs_init(struct regmap *map)
 	if (map->max_register || regmap_readable(map, 0)) {
 		umode_t registers_mode;
 
-#if defined(REGMAP_ALLOW_WRITE_DEBUGFS)
-		registers_mode = 0600;
+#ifdef CONFIG_REGMAP_ALLOW_WRITE_DEBUGFS
+		registers_mode = of_machine_is_compatible("smartisan,osborn") ? 0600 : 0400;
 #else
 		registers_mode = 0400;
 #endif
@@ -698,7 +719,7 @@ void regmap_debugfs_init(struct regmap *map)
 					   &map->osborn_address);
 			debugfs_create_u32("count", 0600, map->debugfs,
 					   &map->osborn_count);
-			debugfs_create_file("data", 0400, map->debugfs, map,
+			debugfs_create_file("data", registers_mode, map->debugfs, map,
 					    &osborn_reg_fops);
 		}
 		debugfs_create_file("access", 0400, map->debugfs,

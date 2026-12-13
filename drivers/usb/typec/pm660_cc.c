@@ -2,15 +2,23 @@
 /* Cable detection and USB2 host power for the PM660 on the Osborn. */
 #include <linux/delay.h>
 #include <linux/extcon-provider.h>
-#include <linux/devm-helpers.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/usb/typec.h>
+#include <linux/usb/class-dual-role.h>
 #include <linux/gpio/consumer.h>
 #include <linux/workqueue.h>
+
+#include "../phy/otg-wakelock.h"
+
+#define APSD_STATUS_REG		0x07
+#define APSD_DTC_STATUS_DONE_BIT	BIT(0)
+#define APSD_RESULT_STATUS_MASK	GENMASK(6, 0)
+#define CDP_CHARGER_BIT		BIT(2)
+#define SDP_CHARGER_BIT		BIT(0)
 
 /* USBIN peripheral base + 0x0b is TYPE_C_STATUS_1 in the factory map. */
 #define PM660_TYPEC_STATUS_1	0x0b
@@ -79,7 +87,99 @@ struct pm660_cc {
 	bool pending_off;
 	bool resume_input;
 	bool host;
+	struct otgwl_lock *vbus_lock;
+	struct dual_role_phy_instance *dual_role;
+	struct dual_role_phy_desc dr_desc;
+	unsigned int dual_role_state;
 };
+
+/*
+ * Keep the role tuple in one word. The cable worker publishes a new
+ * snapshot only after host power and the USB data mux have settled.
+ */
+#define PM660_ROLE_HOST	BIT(0)
+#define PM660_ROLE_DEVICE	BIT(1)
+#define PM660_ROLE_SOURCE	BIT(2)
+#define PM660_ROLE_SINK	BIT(3)
+
+static const enum dual_role_property usbpd_dr_properties[] = {
+	DUAL_ROLE_PROP_SUPPORTED_MODES,
+	DUAL_ROLE_PROP_MODE,
+	DUAL_ROLE_PROP_PR,
+	DUAL_ROLE_PROP_DR,
+};
+
+static int usbpd_dr_get_property(struct dual_role_phy_instance *dual_role,
+				 enum dual_role_property prop, unsigned int *val)
+{
+	struct pm660_cc *cc = dual_role_get_drvdata(dual_role);
+	unsigned int state;
+
+	if (!cc)
+		return -ENODEV;
+	state = READ_ONCE(cc->dual_role_state);
+	switch (prop) {
+	case DUAL_ROLE_PROP_MODE:
+		*val = state & PM660_ROLE_HOST ? DUAL_ROLE_PROP_MODE_DFP :
+		       state & PM660_ROLE_DEVICE ? DUAL_ROLE_PROP_MODE_UFP :
+		       DUAL_ROLE_PROP_MODE_NONE;
+		break;
+	case DUAL_ROLE_PROP_PR:
+		*val = state & PM660_ROLE_SOURCE ? DUAL_ROLE_PROP_PR_SRC :
+		       state & PM660_ROLE_SINK ? DUAL_ROLE_PROP_PR_SNK :
+		       DUAL_ROLE_PROP_PR_NONE;
+		break;
+	case DUAL_ROLE_PROP_DR:
+		*val = state & PM660_ROLE_HOST ? DUAL_ROLE_PROP_DR_HOST :
+		       state & PM660_ROLE_DEVICE ? DUAL_ROLE_PROP_DR_DEVICE :
+		       DUAL_ROLE_PROP_DR_NONE;
+		break;
+	default:
+		return -ENODATA;
+	}
+	return 0;
+}
+
+/* Do not advertise PD role swaps without a policy engine. */
+static const struct dual_role_phy_desc dr_desc = {
+	.name = "otg_default",
+	.supported_modes = DUAL_ROLE_SUPPORTED_MODES_DFP_AND_UFP,
+	.properties = usbpd_dr_properties,
+	.num_properties = ARRAY_SIZE(usbpd_dr_properties),
+	.get_property = usbpd_dr_get_property,
+};
+
+static void pm660_report_usb_role(struct pm660_cc *cc, bool sink)
+{
+	enum usb_phy_events event = USB_EVENT_NONE;
+	unsigned int state = 0;
+	u8 apsd[2];
+
+	if (cc->host) {
+		state = PM660_ROLE_HOST | PM660_ROLE_SOURCE;
+		event = USB_EVENT_ID;
+	} else if (sink) {
+		/* A wall charger must not leave a permanent data wake lock. */
+		state = PM660_ROLE_SINK;
+		event = USB_EVENT_CHARGER;
+		if (!regmap_bulk_read(cc->map, cc->base + APSD_STATUS_REG, apsd,
+				      sizeof(apsd)) && (apsd[0] & APSD_DTC_STATUS_DONE_BIT)) {
+			u8 result = apsd[1] & APSD_RESULT_STATUS_MASK;
+
+			if (result == SDP_CHARGER_BIT || result == CDP_CHARGER_BIT) {
+				state |= PM660_ROLE_DEVICE;
+				event = USB_EVENT_VBUS;
+			}
+		}
+	}
+
+	otgwl_handle_event(cc->vbus_lock, event);
+	if (state != READ_ONCE(cc->dual_role_state)) {
+		WRITE_ONCE(cc->dual_role_state, state);
+		if (cc->dual_role)
+			dual_role_instance_changed(cc->dual_role);
+	}
+}
 
 /* PM660 requires a peripheral unlock immediately before each trim write. */
 static int pm660_trim(struct pm660_cc *cc, u16 reg, u8 mask, u8 value)
@@ -386,6 +486,8 @@ report:
 			    !atomic_read(&cc->fault)))
 		dev_err_ratelimited(cc->dev, "Analog headset mux did not settle\n");
 	pm660_report_cable(cc, status);
+	if (cc->dual_role || cc->vbus_lock)
+		pm660_report_usb_role(cc, sink);
 	/* Also catch a lost IRQ and retry an incomplete power-down. */
 	queue_delayed_work(system_freezable_wq, &cc->work,
 			   msecs_to_jiffies(cc->pending_off ? 200 : 2000));
@@ -407,6 +509,14 @@ static irqreturn_t pm660_cc_irq(int irq, void *data)
 
 	mod_delayed_work(system_freezable_wq, &cc->work, 0);
 	return IRQ_HANDLED;
+}
+
+static void pm660_cc_disable_work(void *data)
+{
+	struct pm660_cc *cc = data;
+
+	/* Keep late IRQs from requeuing work while the providers unwind. */
+	disable_delayed_work_sync(&cc->work);
 }
 
 static int pm660_cc_probe(struct platform_device *pdev)
@@ -457,9 +567,7 @@ static int pm660_cc_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, pm660_cc_cleanup, cc);
 	if (ret)
 		return ret;
-	ret = devm_delayed_work_autocancel(dev, &cc->work, pm660_cc_update);
-	if (ret)
-		return ret;
+	INIT_DELAYED_WORK(&cc->work, pm660_cc_update);
 	disable_delayed_work_sync(&cc->work);
 	for (i = 0; i < ARRAY_SIZE(pm660_fault_names); i++) {
 		irq = platform_get_irq_byname(pdev, pm660_fault_names[i]);
@@ -487,6 +595,20 @@ static int pm660_cc_probe(struct platform_device *pdev)
 		if (ret)
 			dev_warn(dev, "CC interrupt unavailable (%d), polling\n", ret);
 	}
+	cc->vbus_lock = otg_wakelock_init(dev);
+	if (IS_ENABLED(CONFIG_DUAL_ROLE_USB_INTF)) {
+		cc->dr_desc = dr_desc;
+		if (!cc->can_source)
+			cc->dr_desc.supported_modes = DUAL_ROLE_SUPPORTED_MODES_UFP;
+		cc->dual_role = devm_dual_role_instance_register(dev, &cc->dr_desc);
+		if (IS_ERR(cc->dual_role)) {
+			dev_warn(dev, "dual_role_usb unavailable: %ld\n", PTR_ERR(cc->dual_role));
+			cc->dual_role = NULL;
+		}
+	}
+	ret = devm_add_action_or_reset(dev, pm660_cc_disable_work, cc);
+	if (ret)
+		return ret;
 	enable_delayed_work(&cc->work);
 	mod_delayed_work(system_freezable_wq, &cc->work, 0);
 	return 0;

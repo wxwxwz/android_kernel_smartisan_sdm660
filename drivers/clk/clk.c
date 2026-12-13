@@ -20,6 +20,7 @@
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/sched.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -107,6 +108,8 @@ struct clk_core {
 	bool			osborn_rate_errors;
 	bool			osborn_handoff_enable;
 	bool			osborn_handoff_prepare;
+	void (*list_registers)(struct seq_file *s, struct clk_hw *hw,
+			       const struct clk_ops *ops);
 };
 
 #define CREATE_TRACE_POINTS
@@ -407,6 +410,53 @@ struct clk_hw *clk_hw_get_parent(const struct clk_hw *hw)
 	return hw->core->parent ? hw->core->parent->hw : NULL;
 }
 EXPORT_SYMBOL_GPL(clk_hw_get_parent);
+
+/*
+ * Osborn providers register only fast MMIO readers. A timeout can occur
+ * under enable_lock, where neither a prepare mutex nor a runtime resume
+ * is possible. The enable lock also protects parent changes and teardown.
+ */
+void clk_debug_set_registers(struct clk_hw *hw,
+			     void (*show)(struct seq_file *, struct clk_hw *,
+					  const struct clk_ops *))
+{
+	unsigned long flags;
+
+	if (!hw->core->osborn_rate_errors)
+		return;
+	flags = clk_enable_lock();
+	hw->core->list_registers = show;
+	clk_enable_unlock(flags);
+}
+EXPORT_SYMBOL_GPL(clk_debug_set_registers);
+
+void clk_debug_print_hw(struct clk_core *core, struct seq_file *s)
+{
+	struct clk_core *chain[32];
+	unsigned long flags;
+	unsigned int n = 0;
+
+	if (IS_ERR_OR_NULL(core) || !core->osborn_rate_errors)
+		return;
+
+	flags = clk_enable_lock();
+	while (core && n < ARRAY_SIZE(chain)) {
+		chain[n++] = core;
+		core = core->parent;
+	}
+
+	while (n) {
+		core = chain[--n];
+		if (s)
+			seq_printf(s, "%s\n", core->name);
+		else
+			pr_err("%s\n", core->name);
+		if (core->list_registers)
+			core->list_registers(s, core->hw, core->ops);
+	}
+	clk_enable_unlock(flags);
+}
+EXPORT_SYMBOL_GPL(clk_debug_print_hw);
 
 static struct clk_core *clk_core_lookup(const char *name)
 {
@@ -3995,6 +4045,13 @@ static int clk_max_rate_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(clk_max_rate);
 
+static int print_hw_show(struct seq_file *s, void *unused)
+{
+	clk_debug_print_hw(s->private, s);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(print_hw);
+
 static void clk_debug_create_one(struct clk_core *core, struct dentry *pdentry)
 {
 	struct dentry *root;
@@ -4035,6 +4092,9 @@ static void clk_debug_create_one(struct clk_core *core, struct dentry *pdentry)
 	if (core->num_parents > 1)
 		debugfs_create_file("clk_possible_parents", 0444, root, core,
 				    &possible_parents_fops);
+
+	if (core->osborn_rate_errors && !core->ops->debug_init)
+		debugfs_create_file("clk_print_regs", 0444, root, core, &print_hw_fops);
 
 	if (core->ops->debug_init)
 		core->ops->debug_init(core->hw, core->dentry);
@@ -4894,6 +4954,7 @@ void clk_unregister(struct clk *clk)
 	 * a reference to this clock.
 	 */
 	flags = clk_enable_lock();
+	clk->core->list_registers = NULL;
 	clk->core->ops = &clk_nodrv_ops;
 	clk_enable_unlock(flags);
 

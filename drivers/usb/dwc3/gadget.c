@@ -24,6 +24,7 @@
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
 
+#include "../phy/otg-wakelock.h"
 #include "debug.h"
 #include "core.h"
 #include "gadget.h"
@@ -1462,6 +1463,9 @@ static bool dwc3_needs_extra_trb(struct dwc3_ep *dep, struct dwc3_request *req)
 	unsigned int maxp = usb_endpoint_maxp(dep->endpoint.desc);
 	unsigned int rem = req->request.length % maxp;
 
+	/* Keep the ZLP on this request's TRB chain so allocation cannot fail
+	 * after the controller has accepted ownership of the data request.
+	 */
 	if ((req->request.length && req->request.zero && !rem &&
 			!usb_endpoint_xfer_isoc(dep->endpoint.desc)) ||
 			(!req->direction && rem))
@@ -2022,6 +2026,13 @@ static int __dwc3_gadget_start_isoc(struct dwc3_ep *dep)
 	return ret;
 }
 
+static int dwc3_osborn_queue_wakeup(struct dwc3 *dwc);
+
+static bool dwc3_gadget_is_suspended(struct dwc3 *dwc)
+{
+	return pm_runtime_suspended(dwc->dev) || dwc->link_state == DWC3_LINK_STATE_U3;
+}
+
 static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 {
 	struct dwc3		*dwc = dep->dwc;
@@ -2033,13 +2044,13 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 		return -ESHUTDOWN;
 	}
 
+	if (WARN(req->dep != dep, "request %pK belongs to '%s'\n",
+				&req->request, req->dep->name))
+		return -EINVAL;
+
 	/* An offload endpoint is owned by its data path, not usb_ep_queue(). */
 	if (dwc->is_osborn && (dep->endpoint.endless || dep->endpoint.ep_type == EP_TYPE_GSI))
 		return -EPERM;
-
-	if (WARN(req->dep != dep, "request %p belongs to '%s'\n",
-				&req->request, req->dep->name))
-		return -EINVAL;
 
 	/* Match the factory return code before taking a second PM reference. */
 	if (dwc->is_osborn && req->request.status == -EINPROGRESS) {
@@ -2051,6 +2062,17 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 				"%s: request %p already in flight\n",
 				dep->name, &req->request))
 		return -EINVAL;
+
+	if (dwc->osborn_wake) {
+		/* The caller retains the request until it retries after resume. */
+		if (dwc3_gadget_is_suspended(dwc))
+			return dwc3_osborn_queue_wakeup(dwc);
+
+		if (!dep->direction && dep->endpoint.maxpacket &&
+		    req->request.length % dep->endpoint.maxpacket)
+			dev_dbg_ratelimited(dwc->dev, "%s: unaligned OUT request (%u)\n",
+					    dep->name, req->request.length);
+	}
 
 	pm_runtime_get(dwc->dev);
 
@@ -2521,6 +2543,7 @@ static int __dwc3_gadget_wakeup(struct dwc3 *dwc)
 
 struct dwc3_osborn_wake {
 	struct dwc3 *dwc;
+	struct otgwl_lock *vbus_lock;
 	struct work_struct work;
 	wait_queue_head_t wait;
 	/* Protected by dwc->lock. A new session invalidates the old waiter. */
@@ -2678,6 +2701,21 @@ static int dwc3_gadget_wakeup(struct usb_gadget *g)
 }
 
 static void dwc3_resume_gadget(struct dwc3 *dwc);
+
+/* Called with dwc->lock held. dwc3_gadget_wakeup() takes that lock itself. */
+static int dwc3_osborn_queue_wakeup(struct dwc3 *dwc)
+{
+	struct dwc3_osborn_wake *wake = dwc->osborn_wake;
+
+	if (!dwc->gadget->wakeup_armed || !dwc3_osborn_can_wake(dwc))
+		return -ENOTSUPP;
+	if (!wake->pending) {
+		wake->pending = true;
+		schedule_work(&wake->work);
+	}
+
+	return -EAGAIN;
+}
 
 static int dwc3_gadget_func_wakeup(struct usb_gadget *g, int intf_id)
 {
@@ -2997,6 +3035,8 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 	}
 
 	dwc->connected = false;
+	if (dwc->osborn_wake)
+		otgwl_handle_event(dwc->osborn_wake->vbus_lock, USB_EVENT_NONE);
 	dwc3_osborn_finish_wake(dwc);
 
 	/*
@@ -3359,6 +3399,8 @@ static int dwc3_gadget_stop(struct usb_gadget *g)
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->gadget_driver	= NULL;
+	if (dwc->osborn_wake)
+		otgwl_handle_event(dwc->osborn_wake->vbus_lock, USB_EVENT_NONE);
 	dwc3_osborn_finish_wake(dwc);
 	dwc->max_cfg_eps = 0;
 	spin_unlock_irqrestore(&dwc->lock, flags);
@@ -4489,6 +4531,8 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 {
 	int			reg;
 
+	if (dwc->osborn_wake)
+		otgwl_handle_event(dwc->osborn_wake->vbus_lock, USB_EVENT_NONE);
 	dwc3_osborn_finish_wake(dwc);
 	dwc3_osborn_event(dwc, 0xff, "DISCONNECT", 0, 0);
 
@@ -4749,6 +4793,10 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 		dev_err(dwc->dev, "failed to enable %s\n", dep->name);
 		return;
 	}
+
+	/* Peripheral-only boards have no PM660 CC provider. */
+	if (dwc->osborn_wake && dwc->pullups_connected && dwc->gadget_driver)
+		otgwl_handle_event(dwc->osborn_wake->vbus_lock, USB_EVENT_ENUMERATED);
 
 	/*
 	 * Configure PHY via GUSB3PIPECTLn if required.
@@ -5294,6 +5342,7 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 		if (!wake)
 			return -ENOMEM;
 		wake->dwc = dwc;
+		wake->vbus_lock = otg_wakelock_init(dwc->dev);
 		INIT_WORK(&wake->work, dwc3_osborn_wakeup_work);
 		init_waitqueue_head(&wake->wait);
 		dwc->osborn_wake = wake;
