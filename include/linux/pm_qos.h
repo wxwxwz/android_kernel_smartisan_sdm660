@@ -12,6 +12,7 @@
 #ifndef _LINUX_PM_QOS_H
 #define _LINUX_PM_QOS_H
 
+#include <linux/cpumask.h>
 #include <linux/plist.h>
 #include <linux/notifier.h>
 #include <linux/device.h>
@@ -35,6 +36,20 @@ enum pm_qos_flags_status {
 #define PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE	0
 #define PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE	FREQ_QOS_MAX_DEFAULT_VALUE
 #define PM_QOS_LATENCY_TOLERANCE_NO_CONSTRAINT	(-1)
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+/* Class numbers in the 4.4 /dev PM QoS interface. */
+#define PM_QOS_CPU_DMA_LATENCY			1
+#define PM_QOS_NETWORK_LATENCY			2
+#define PM_QOS_NETWORK_THROUGHPUT		3
+#define PM_QOS_MEMORY_BANDWIDTH			4
+#define PM_QOS_NETWORK_LAT_DEFAULT_VALUE	(2000 * USEC_PER_SEC)
+#define PM_QOS_NETWORK_THROUGHPUT_DEFAULT_VALUE	0
+#define PM_QOS_MEMORY_BANDWIDTH_DEFAULT_VALUE	0
+
+int pm_qos_request_for_cpu(int pm_qos_class, int cpu);
+int pm_qos_request_for_cpumask(int pm_qos_class, struct cpumask *mask);
+#endif
 
 #define PM_QOS_FLAG_NO_POWER_OFF	(1 << 0)
 

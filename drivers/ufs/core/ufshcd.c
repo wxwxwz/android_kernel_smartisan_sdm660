@@ -527,7 +527,7 @@ static void ufshcd_add_command_trace(struct ufs_hba *hba, unsigned int tag,
 	u32 hwq_id = 0;
 	struct ufshcd_lrb *lrbp = &hba->lrb[tag];
 	struct scsi_cmnd *cmd = lrbp->cmd;
-	struct request *rq = scsi_cmd_to_rq(cmd);
+	struct request *rq;
 	int transfer_len = -1;
 
 	if (!cmd)
@@ -538,6 +538,7 @@ static void ufshcd_add_command_trace(struct ufs_hba *hba, unsigned int tag,
 	if (!trace_ufshcd_command_enabled())
 		return;
 
+	rq = scsi_cmd_to_rq(cmd);
 	opcode = cmd->cmnd[0];
 
 	if (opcode == READ_10 || opcode == WRITE_10 || opcode == READ_16 ||
@@ -2073,6 +2074,14 @@ static void ufshcd_exit_clk_scaling(struct ufs_hba *hba)
 	hba->clk_scaling.is_initialized = false;
 }
 
+/* Report manual idle transitions only. AHIT runs without host callbacks. */
+static void ufshcd_trace_hibern8_on_idle(struct ufs_hba *hba,
+					 enum ufshcd_hibern8_on_idle_state state)
+{
+	if (to_hba_priv(hba)->osborn && trace_ufshcd_hibern8_on_idle_enabled())
+		trace_ufshcd_hibern8_on_idle(dev_name(hba->dev), state);
+}
+
 static void ufshcd_ungate_work(struct work_struct *work)
 {
 	int ret;
@@ -2098,12 +2107,15 @@ static void ufshcd_ungate_work(struct work_struct *work)
 		/* Prevent gating in this path */
 		hba->clk_gating.is_suspended = true;
 		if (ufshcd_is_link_hibern8(hba)) {
+			ufshcd_trace_hibern8_on_idle(hba, REQ_HIBERN8_EXIT);
 			ret = ufshcd_uic_hibern8_exit(hba);
 			if (ret)
 				dev_err(hba->dev, "%s: hibern8 exit failed %d\n",
 					__func__, ret);
-			else
+			else {
 				ufshcd_set_link_active(hba);
+				ufshcd_trace_hibern8_on_idle(hba, HIBERN8_EXITED);
+			}
 		}
 		hba->clk_gating.is_suspended = false;
 	}
@@ -2234,6 +2246,7 @@ static void ufshcd_gate_work(struct work_struct *work)
 	if (ufshcd_can_hibern8_during_gating(hba) &&
 	    !(to_hba_priv(hba)->osborn && ufshcd_is_auto_hibern8_supported(hba) &&
 	      ufshcd_is_auto_hibern8_enabled(hba))) {
+		ufshcd_trace_hibern8_on_idle(hba, REQ_HIBERN8_ENTER);
 		ret = ufshcd_uic_hibern8_enter(hba);
 		if (ret) {
 			hba->clk_gating.state = CLKS_ON;
@@ -2244,6 +2257,7 @@ static void ufshcd_gate_work(struct work_struct *work)
 			return;
 		}
 		ufshcd_set_link_hibern8(hba);
+		ufshcd_trace_hibern8_on_idle(hba, HIBERN8_ENTERED);
 	}
 
 	ufshcd_disable_irq(hba);

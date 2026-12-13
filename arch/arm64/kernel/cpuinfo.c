@@ -257,7 +257,7 @@ static const char *osborn_hardware_id(void)
 		}
 	}
 #endif
-	return osborn_cpuinfo_soc;
+	return NULL;
 }
 
 static int c_show(struct seq_file *m, void *v)
@@ -328,9 +328,17 @@ static int c_show(struct seq_file *m, void *v)
 
 	trace_android_rvh_cpuinfo_c_show(m);
 
-	if (osborn_cpuinfo_soc && cpu == cpumask_last(cpu_present_mask))
-		seq_printf(m, "Hardware\t: Qualcomm Technologies, Inc %s\n",
-			   osborn_hardware_id());
+	if (osborn_cpuinfo_soc && cpu == cpumask_last(cpu_present_mask)) {
+		const char *id = osborn_hardware_id();
+
+#ifdef CONFIG_OSBORN_HWINFO
+		if (!id && machine_name)
+			seq_printf(m, "Hardware\t: %s\n", machine_name);
+		else
+#endif
+			seq_printf(m, "Hardware\t: Qualcomm Technologies, Inc %s\n",
+				   id ?: osborn_cpuinfo_soc);
+	}
 
 	return 0;
 }

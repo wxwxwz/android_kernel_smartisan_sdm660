@@ -4373,6 +4373,103 @@ static struct scsi_driver sd_template = {
 	.eh_reset		= sd_eh_reset,
 };
 
+/*
+ * The caller releases by SCSI device, even if sd has since unbound.
+ * Pin the original disk (and hence its private data) until the last put.
+ * Don't mix two bindings of the same device during a reprobe.
+ */
+struct sd_gendisk_ref {
+	struct list_head node;
+	struct scsi_disk *sdkp;
+	refcount_t users;
+};
+
+static DEFINE_MUTEX(sd_ref_mutex);
+static LIST_HEAD(sd_gendisk_refs);
+
+static struct sd_gendisk_ref *sd_find_gendisk_ref(struct device *dev)
+{
+	struct sd_gendisk_ref *ref;
+
+	lockdep_assert_held(&sd_ref_mutex);
+	list_for_each_entry(ref, &sd_gendisk_refs, node)
+		if (&ref->sdkp->device->sdev_gendev == dev)
+			return ref;
+	return NULL;
+}
+
+/* Call in process context without holding the SCSI device lock. */
+struct scsi_disk *scsi_disk_get_from_dev(struct device *dev)
+{
+	struct scsi_disk *sdkp;
+	struct sd_gendisk_ref *ref;
+
+	if (!dev)
+		return NULL;
+
+	device_lock(dev);
+	sdkp = dev->driver == &sd_template.gendrv ? dev_get_drvdata(dev) : NULL;
+	if (!sdkp || !disk_live(sdkp->disk)) {
+		device_unlock(dev);
+		return NULL;
+	}
+
+	mutex_lock(&sd_ref_mutex);
+	ref = sd_find_gendisk_ref(dev);
+	if (ref) {
+		if (ref->sdkp == sdkp)
+			refcount_inc(&ref->users);
+		else
+			sdkp = NULL;
+		goto out;
+	}
+
+	ref = kmalloc(sizeof(*ref), GFP_KERNEL);
+	if (!ref || scsi_device_get(sdkp->device)) {
+		kfree(ref);
+		sdkp = NULL;
+		goto out;
+	}
+
+	get_device(disk_to_dev(sdkp->disk));
+	ref->sdkp = sdkp;
+	refcount_set(&ref->users, 1);
+	list_add(&ref->node, &sd_gendisk_refs);
+out:
+	mutex_unlock(&sd_ref_mutex);
+	device_unlock(dev);
+	return sdkp;
+}
+
+struct gendisk *scsi_gendisk_get_from_dev(struct device *dev)
+{
+	struct scsi_disk *sdkp = scsi_disk_get_from_dev(dev);
+
+	return sdkp ? sdkp->disk : NULL;
+}
+EXPORT_SYMBOL(scsi_gendisk_get_from_dev);
+
+void scsi_gendisk_put(struct device *dev)
+{
+	struct sd_gendisk_ref *ref;
+	struct scsi_device *sdev;
+
+	mutex_lock(&sd_ref_mutex);
+	ref = sd_find_gendisk_ref(dev);
+	if (!ref || !refcount_dec_and_test(&ref->users)) {
+		mutex_unlock(&sd_ref_mutex);
+		return;
+	}
+	list_del(&ref->node);
+	mutex_unlock(&sd_ref_mutex);
+
+	sdev = ref->sdkp->device;
+	put_disk(ref->sdkp->disk);
+	scsi_device_put(sdev);
+	kfree(ref);
+}
+EXPORT_SYMBOL(scsi_gendisk_put);
+
 /**
  *	init_sd - entry point for this driver (both when built in or when
  *	a module).

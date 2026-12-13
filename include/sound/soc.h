@@ -707,7 +707,11 @@ struct snd_soc_dai_link_ch_map {
 #define SND_SOC_DAI_LINK_OPT_HOST 2
 
 enum snd_soc_async_ops {
+	ASYNC_DPCM_SND_SOC_OPEN = BIT(0),
+	ASYNC_DPCM_SND_SOC_CLOSE = BIT(1),
+	ASYNC_DPCM_SND_SOC_PREPARE = BIT(2),
 	ASYNC_DPCM_SND_SOC_HW_PARAMS = BIT(3),
+	ASYNC_DPCM_SND_SOC_FREE = BIT(4),
 };
 
 struct snd_soc_dai_link {

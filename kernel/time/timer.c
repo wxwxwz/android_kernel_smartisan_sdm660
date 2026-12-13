@@ -40,6 +40,7 @@
 #include <linux/irq_work.h>
 #include <linux/sched/sysctl.h>
 #include <linux/sched/nohz.h>
+#include <linux/sched/isolation.h>
 #include <linux/sched/debug.h>
 #include <linux/slab.h>
 #include <linux/compat.h>
@@ -2559,6 +2560,61 @@ static void migrate_timer_list(struct timer_base *new_base, struct hlist_head *h
 		internal_add_timer(new_base, timer);
 	}
 }
+
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_CPUSETS)
+/*
+ * The cpuset mutex serializes these IPIs and cpus_read_lock() excludes
+ * timers_dead_cpu(). Use its destination -> source order for each pair.
+ * A callback can rearm itself before returning. Keep it on its original
+ * base so timer_delete_sync() can still see running_timer.
+ */
+void timer_quiesce_cpu(void *cpup)
+{
+	int src = *(int *)cpup;
+	struct timer_base *old_base, *new_base;
+	struct timer_list *timer;
+	struct hlist_node *tmp;
+	unsigned long idx;
+	int b;
+
+	lockdep_assert_irqs_disabled();
+	if (src == smp_processor_id() || !cpu_active(src) || !cpu_is_isolated(src))
+		return;
+
+	/*
+	 * With NO_HZ, BASE_LOCAL contains only pinned timers. A shared
+	 * Osborn deferrable base is not part of the per-CPU wheels.
+	 */
+	for (b = BASE_GLOBAL; b < NR_BASES; b++) {
+		old_base = per_cpu_ptr(&timer_bases[b], src);
+		new_base = this_cpu_ptr(&timer_bases[b]);
+		raw_spin_lock(&new_base->lock);
+		raw_spin_lock_nested(&old_base->lock, SINGLE_DEPTH_NESTING);
+		forward_timer_base(new_base);
+
+		for_each_set_bit(idx, old_base->pending_map, WHEEL_SIZE) {
+			struct hlist_head *head = &old_base->vectors[idx];
+
+			hlist_for_each_entry_safe(timer, tmp, head, entry) {
+				if ((timer->flags & TIMER_PINNED_ON_CPU) ||
+				    timer == old_base->running_timer)
+					continue;
+
+				detach_if_pending(timer, old_base, false);
+				WRITE_ONCE(timer->flags, (timer->flags & ~TIMER_BASEMASK) |
+					   new_base->cpu);
+				debug_timer_activate(timer);
+				internal_add_timer(new_base, timer);
+			}
+		}
+		if (old_base->next_expiry_recalc)
+			timer_recalc_next_expiry(old_base);
+
+		raw_spin_unlock(&old_base->lock);
+		raw_spin_unlock(&new_base->lock);
+	}
+}
+#endif
 
 int timers_prepare_cpu(unsigned int cpu)
 {

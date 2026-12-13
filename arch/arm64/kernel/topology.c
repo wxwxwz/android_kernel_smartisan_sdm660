@@ -281,6 +281,9 @@ void arch_cpu_idle_enter(void)
 
 	/* Polling and default WFI are shallow until cpuidle selects a state. */
 	osborn_idle_record(0);
+#ifdef CONFIG_OSBORN_CPU_QOS
+	osborn_idle_notify_enter();
+#endif
 	if (!amu_fie_cpu_supported(cpu))
 		return;
 

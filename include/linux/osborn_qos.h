@@ -17,10 +17,6 @@ struct osborn_qos_request {
 };
 
 #ifdef CONFIG_OSBORN_CPU_QOS
-/* Legacy class one is CPU DMA latency. Other classes must not alias it. */
-#define PM_QOS_CPU_DMA_LATENCY	1
-int pm_qos_request_for_cpu(int pm_qos_class, int cpu);
-int pm_qos_request_for_cpumask(int pm_qos_class, struct cpumask *mask);
 void osborn_qos_add_mask(struct osborn_qos_request *req,
 			 const struct cpumask *mask, s32 value);
 void osborn_qos_add_irq(struct osborn_qos_request *req, unsigned int irq, s32 value);

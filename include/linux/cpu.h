@@ -172,6 +172,18 @@ void cpu_idle_poll_ctrl(bool enable);
 
 bool cpu_in_idle(unsigned long pc);
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+struct notifier_block;
+
+#define IDLE_START	1
+#define IDLE_END	2
+
+void idle_notifier_register(struct notifier_block *n);
+void idle_notifier_unregister(struct notifier_block *n);
+void idle_notifier_call_chain(unsigned long val);
+void osborn_idle_notify_enter(void);
+#endif
+
 void arch_cpu_idle(void);
 void arch_cpu_idle_prepare(void);
 void arch_cpu_idle_enter(void);

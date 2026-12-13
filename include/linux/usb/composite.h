@@ -334,6 +334,9 @@ struct usb_configuration {
 	unsigned		highspeed:1;
 	unsigned		fullspeed:1;
 	unsigned		superspeed_plus:1;
+	/* Descriptor counts fit in the arm64 alignment gap before interface. */
+	u16			num_ineps_used;
+	u16			num_outeps_used;
 	struct usb_function	*interface[MAX_CONFIG_INTERFACES];
 };
 

@@ -275,6 +275,7 @@ long vread_iter(struct iov_iter *iter, const char *addr, size_t count);
 /*
  *	Internals.  Don't use..
  */
+__init int vm_area_check_early(struct vm_struct *vm);
 __init void vm_area_add_early(struct vm_struct *vm);
 __init void vm_area_register_early(struct vm_struct *vm, size_t align);
 

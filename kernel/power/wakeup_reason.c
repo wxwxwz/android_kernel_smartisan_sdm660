@@ -25,6 +25,7 @@
 #include <linux/init.h>
 #include <linux/spinlock.h>
 #include <linux/notifier.h>
+#include <linux/of.h>
 #include <linux/suspend.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -41,6 +42,21 @@ struct wakeup_irq_node {
 	int irq;
 	const char *irq_name;
 };
+
+#define MAX_WAKEUP_REASON_IRQS 32
+
+struct wakeup_irq_snapshot {
+	int irq;
+	char irq_name[MAX_WAKEUP_REASON_IRQ_NAME_LEN];
+};
+
+/* PM660 can report nested interrupts while the allocator is unavailable. */
+static struct osborn_wakeup_irqs {
+	struct wakeup_irq_node irq_list[MAX_WAKEUP_REASON_IRQS];
+	char names[MAX_WAKEUP_REASON_IRQS][MAX_WAKEUP_REASON_IRQ_NAME_LEN];
+	struct wakeup_irq_snapshot resume[MAX_WAKEUP_REASON_IRQS];
+	unsigned int irqcount;
+} *osborn_irqs __ro_after_init;
 
 enum wakeup_reason_flag {
 	RESUME_NONE = 0,
@@ -87,6 +103,22 @@ static struct wakeup_irq_node *create_node(int irq)
 {
 	struct wakeup_irq_node *result;
 
+	if (osborn_irqs) {
+		unsigned int i = osborn_irqs->irqcount;
+
+		if (i == MAX_WAKEUP_REASON_IRQS) {
+			pr_warn_ratelimited("Resume caused by more than %u IRQs\n", i);
+			return NULL;
+		}
+		result = &osborn_irqs->irq_list[i];
+		init_node(result, irq);
+		/* Do not retain an action name after its driver can unbind. */
+		strscpy(osborn_irqs->names[i], result->irq_name);
+		result->irq_name = osborn_irqs->names[i];
+		osborn_irqs->irqcount++;
+		return result;
+	}
+
 	result = kmem_cache_alloc(wakeup_irq_nodes_cache, GFP_ATOMIC);
 	if (unlikely(!result))
 		pr_warn("Failed to log wakeup IRQ %d\n", irq);
@@ -103,7 +135,8 @@ static void delete_list(struct list_head *head)
 	while (!list_empty(head)) {
 		n = list_first_entry(head, struct wakeup_irq_node, siblings);
 		list_del(&n->siblings);
-		kmem_cache_free(wakeup_irq_nodes_cache, n);
+		if (!osborn_irqs)
+			kmem_cache_free(wakeup_irq_nodes_cache, n);
 	}
 }
 
@@ -197,7 +230,7 @@ void log_threaded_irq_wakeup_reason(int irq, int parent_irq)
 	 * both highly improbable - given the set/clear timing - and very low
 	 * impact (parent IRQ gets logged instead of the specific child).
 	 */
-	if (!capture_reasons)
+	if (!READ_ONCE(capture_reasons))
 		return;
 
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
@@ -217,11 +250,9 @@ void log_threaded_irq_wakeup_reason(int irq, int parent_irq)
 		add_sibling_node_sorted(&leaf_irqs, irq);
 	else {
 		parent = find_node_in_list(&leaf_irqs, parent_irq);
-		if (parent != NULL) {
-			list_del_init(&parent->siblings);
-			list_add_tail(&parent->siblings, &parent_irqs);
-			add_sibling_node_sorted(&leaf_irqs, irq);
-		}
+		/* Keep the parent visible when the IRQ log is full. */
+		if (parent && add_sibling_node_sorted(&leaf_irqs, irq))
+			list_move_tail(&parent->siblings, &parent_irqs);
 	}
 
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
@@ -236,7 +267,8 @@ static void __log_abort_or_abnormal_wake(bool abort, const char *fmt,
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
 	/* Suspend abort or abnormal wake reason has already been logged. */
-	if (wakeup_reason != RESUME_NONE) {
+	if (wakeup_reason != RESUME_NONE &&
+	    !(osborn_irqs && abort && wakeup_reason == RESUME_IRQ)) {
 		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		return;
 	}
@@ -279,8 +311,10 @@ void clear_wakeup_reasons(void)
 
 	delete_list(&leaf_irqs);
 	delete_list(&parent_irqs);
+	if (osborn_irqs)
+		osborn_irqs->irqcount = 0;
 	wakeup_reason = RESUME_NONE;
-	capture_reasons = true;
+	WRITE_ONCE(capture_reasons, true);
 
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 }
@@ -291,24 +325,23 @@ static void print_wakeup_sources(void)
 	unsigned long flags;
 	int reason;
 	char non_irq_buf[MAX_SUSPEND_ABORT_LEN];
-	struct {
-		int irq;
-		char irq_name[MAX_WAKEUP_REASON_IRQ_NAME_LEN];
-	} irqs[8];
+	struct wakeup_irq_snapshot local[8];
+	struct wakeup_irq_snapshot *irqs = osborn_irqs ? osborn_irqs->resume : local;
+	size_t capacity = osborn_irqs ? MAX_WAKEUP_REASON_IRQS : ARRAY_SIZE(local);
 	int count = 0;
 	bool truncated = false;
 	int i;
 
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
-	capture_reasons = false;
+	WRITE_ONCE(capture_reasons, false);
 	reason = wakeup_reason;
 
 	if (reason == RESUME_ABORT || reason == RESUME_ABNORMAL) {
 		strscpy(non_irq_buf, non_irq_wake_reason, sizeof(non_irq_buf));
 	} else if (reason == RESUME_IRQ) {
 		list_for_each_entry(n, &leaf_irqs, siblings) {
-			if (count < ARRAY_SIZE(irqs)) {
+			if (count < capacity) {
 				irqs[count].irq = n->irq;
 				strscpy(irqs[count].irq_name, n->irq_name,
 					sizeof(irqs[count].irq_name));
@@ -323,14 +356,18 @@ static void print_wakeup_sources(void)
 
 	if (truncated)
 		pr_warn_once("Truncated wakeup IRQ list (exceeded %zu)\n",
-			     ARRAY_SIZE(irqs));
+			     capacity);
 
 	if (reason == RESUME_ABORT) {
 		pr_info("Abort: %s\n", non_irq_buf);
 	} else if (reason == RESUME_IRQ && count > 0) {
-		for (i = 0; i < count; i++)
-			pr_info("Resume caused by IRQ %d, %s\n", irqs[i].irq,
-				irqs[i].irq_name);
+		for (i = 0; i < count; i++) {
+			if (osborn_irqs && !strcmp(irqs[i].irq_name, default_irq_name))
+				pr_info("Resume caused by IRQ %d\n", irqs[i].irq);
+			else
+				pr_info("Resume caused by IRQ %d, %s\n", irqs[i].irq,
+					irqs[i].irq_name);
+		}
 	} else if (reason == RESUME_ABNORMAL) {
 		pr_info("Resume caused by %s\n", non_irq_buf);
 	} else {
@@ -354,12 +391,15 @@ static ssize_t last_resume_reason_show(struct kobject *kobj,
 		return buf_offset;
 	}
 
-	if (wakeup_reason == RESUME_IRQ && !list_empty(&leaf_irqs))
-		list_for_each_entry(n, &leaf_irqs, siblings)
-			buf_offset += scnprintf(buf + buf_offset,
-						PAGE_SIZE - buf_offset,
-						"%d %s\n", n->irq, n->irq_name);
-	else if (wakeup_reason == RESUME_ABNORMAL)
+	if (wakeup_reason == RESUME_IRQ && !list_empty(&leaf_irqs)) {
+		list_for_each_entry(n, &leaf_irqs, siblings) {
+			if (osborn_irqs && !strcmp(n->irq_name, default_irq_name))
+				buf_offset += sysfs_emit_at(buf, buf_offset, "%d\n", n->irq);
+			else
+				buf_offset += sysfs_emit_at(buf, buf_offset, "%d %s\n",
+							    n->irq, n->irq_name);
+		}
+	} else if (wakeup_reason == RESUME_ABNORMAL)
 		buf_offset = scnprintf(buf, PAGE_SIZE, "-1 %s",
 				       non_irq_wake_reason);
 
@@ -448,6 +488,10 @@ static struct notifier_block wakeup_reason_pm_notifier_block = {
 
 static int __init wakeup_reason_init(void)
 {
+	if (IS_ENABLED(CONFIG_OSBORN_PM_DIAGNOSTICS) &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		osborn_irqs = kzalloc(sizeof(*osborn_irqs), GFP_KERNEL);
+
 	if (register_pm_notifier(&wakeup_reason_pm_notifier_block)) {
 		pr_warn("[%s] failed to register PM notifier\n", __func__);
 		goto fail;
@@ -464,6 +508,9 @@ static int __init wakeup_reason_init(void)
 		goto fail_kobject_put;
 	}
 
+	if (osborn_irqs)
+		return 0;
+
 	wakeup_irq_nodes_cache =
 		kmem_cache_create("wakeup_irq_node_cache",
 				  sizeof(struct wakeup_irq_node), 0, 0, NULL);
@@ -479,6 +526,8 @@ fail_kobject_put:
 fail_unregister_pm_notifier:
 	unregister_pm_notifier(&wakeup_reason_pm_notifier_block);
 fail:
+	kfree(osborn_irqs);
+	osborn_irqs = NULL;
 	return 1;
 }
 

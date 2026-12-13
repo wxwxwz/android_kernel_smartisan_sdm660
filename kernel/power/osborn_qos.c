@@ -12,6 +12,8 @@
 #include <linux/sched/idle.h>
 #include <linux/sched/isolation.h>
 
+#include "osborn_misc_qos.h"
+
 static bool osborn_enabled __ro_after_init;
 static LIST_HEAD(requests);
 static DEFINE_RAW_SPINLOCK(vote_lock);
@@ -209,13 +211,16 @@ bool osborn_track_idle __ro_after_init;
 
 int pm_qos_request_for_cpu(int pm_qos_class, int cpu)
 {
-	if (!osborn_enabled || pm_qos_class != PM_QOS_CPU_DMA_LATENCY)
+	if (!osborn_enabled)
 		return -EOPNOTSUPP;
 	if (cpu < 0 || cpu >= nr_cpu_ids || !cpu_possible(cpu))
 		return -EINVAL;
+	if (pm_qos_class != PM_QOS_CPU_DMA_LATENCY)
+		return osborn_misc_qos_cpu_limit(pm_qos_class, cpu);
 	if (cpu_is_isolated(cpu))
 		return S32_MAX;
-	return min(cpu_latency_qos_limit(), osborn_qos_cpu_limit(cpu));
+	return min_t(s32, PM_QOS_CPU_LATENCY_DEFAULT_VALUE,
+		     min(cpu_latency_qos_limit(), osborn_qos_cpu_limit(cpu)));
 }
 EXPORT_SYMBOL(pm_qos_request_for_cpu);
 
@@ -226,10 +231,12 @@ int pm_qos_request_for_cpumask(int pm_qos_class, struct cpumask *mask)
 	unsigned long flags;
 	int cpu;
 
-	if (!osborn_enabled || pm_qos_class != PM_QOS_CPU_DMA_LATENCY)
+	if (!osborn_enabled)
 		return -EOPNOTSUPP;
 	if (!mask)
 		return -EINVAL;
+	if (pm_qos_class != PM_QOS_CPU_DMA_LATENCY)
+		return osborn_misc_qos_mask_limit(pm_qos_class, mask);
 	/* The 4.4 interface considered offline possible CPUs too. Empty and
 	 * fully isolated masks keep the class default, even with a global vote.
 	 */

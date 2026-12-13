@@ -1584,6 +1584,28 @@ const struct bus_type coresight_bustype = {
 	.name	= "coresight",
 };
 
+static int coresight_abort_sink(struct device *dev, void *data)
+{
+	struct coresight_device *csdev = container_of(dev, struct coresight_device, dev);
+
+	if ((csdev->type == CORESIGHT_DEV_TYPE_SINK ||
+	     csdev->type == CORESIGHT_DEV_TYPE_LINKSINK) &&
+	    coresight_get_mode(csdev) != CS_MODE_DISABLED &&
+	    sink_ops(csdev) && sink_ops(csdev)->abort)
+		sink_ops(csdev)->abort(csdev);
+	return 0;
+}
+
+/* Process context only. Panic notification keeps its own lockless path. */
+void coresight_abort(void)
+{
+	if (!mutex_trylock(&coresight_mutex))
+		return;
+	bus_for_each_dev(&coresight_bustype, NULL, NULL, coresight_abort_sink);
+	mutex_unlock(&coresight_mutex);
+}
+EXPORT_SYMBOL_GPL(coresight_abort);
+
 static int coresight_panic_sync(struct device *dev, void *data)
 {
 	int mode;

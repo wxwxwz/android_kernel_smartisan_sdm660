@@ -15,6 +15,24 @@
 
 #include "card.h"
 
+static const struct mmc_fixup __maybe_unused mmc_osborn_fixups[] = {
+	MMC_FIXUP_EXT_CSD_REV("MMC16G", CID_MANFID_KINGSTON, CID_OEMID_ANY,
+			      add_quirk, MMC_QUIRK_BROKEN_HPI, 5),
+	MMC_FIXUP("MMC16G", CID_MANFID_KINGSTON, CID_OEMID_ANY,
+		  add_quirk_mmc, MMC_QUIRK_CACHE_DISABLE),
+	MMC_FIXUP(CID_NAME_ANY, CID_MANFID_TOSHIBA, CID_OEMID_ANY,
+		  add_quirk_mmc, MMC_QUIRK_CMDQ_EMPTY_BEFORE_DCMD),
+	END_FIXUP
+};
+
+static const struct mmc_fixup __maybe_unused sdio_osborn_fixups[] = {
+	SDIO_FIXUP(SDIO_VENDOR_ID_ATHEROS, SDIO_DEVICE_ID_ATHEROS_AR6005,
+		   add_quirk, MMC_QUIRK_QCA6574_SETTINGS),
+	SDIO_FIXUP(SDIO_VENDOR_ID_ATHEROS, SDIO_DEVICE_ID_ATHEROS_QCA9377,
+		   add_quirk, MMC_QUIRK_QCA9377_SETTINGS),
+	END_FIXUP
+};
+
 static const struct mmc_fixup __maybe_unused mmc_sd_fixups[] = {
 	/*
 	 * Kingston Canvas Go! Plus microSD cards never finish SD cache flush.

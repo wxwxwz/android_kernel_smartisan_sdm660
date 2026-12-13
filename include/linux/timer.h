@@ -46,6 +46,8 @@
 #define TIMER_BASEMASK		(TIMER_CPUMASK | TIMER_MIGRATING)
 #define TIMER_DEFERRABLE	0x00080000
 #define TIMER_PINNED		0x00100000
+/* The original 0x00400000 is now part of the wheel index. */
+#define TIMER_PINNED_ON_CPU	TIMER_PINNED
 #define TIMER_IRQSAFE		0x00200000
 #define TIMER_INIT_FLAGS	(TIMER_DEFERRABLE | TIMER_PINNED | TIMER_IRQSAFE)
 #define TIMER_ARRAYSHIFT	22
@@ -183,6 +185,10 @@ unsigned long round_jiffies_up_relative(unsigned long j);
 #ifdef CONFIG_HOTPLUG_CPU
 int timers_prepare_cpu(unsigned int cpu);
 int timers_dead_cpu(unsigned int cpu);
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_CPUSETS)
+/* Called by cpuset on the destination CPU with hotplug excluded. */
+void timer_quiesce_cpu(void *cpup);
+#endif
 #else
 #define timers_prepare_cpu	NULL
 #define timers_dead_cpu		NULL

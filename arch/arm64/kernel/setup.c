@@ -26,6 +26,7 @@
 #include <linux/panic_notifier.h>
 #include <linux/proc_fs.h>
 #include <linux/memblock.h>
+#include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/efi.h>
 #include <linux/psci.h>
@@ -57,6 +58,10 @@
 
 static int num_standard_resources;
 static struct resource *standard_resources;
+
+#ifdef CONFIG_OSBORN_HWINFO
+const char *machine_name __ro_after_init;
+#endif
 
 phys_addr_t __fdt_pointer __initdata;
 u64 mmu_enabled_at_boot __initdata;
@@ -341,6 +346,13 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 
 	if (acpi_disabled)
 		unflatten_device_tree();
+
+#ifdef CONFIG_OSBORN_HWINFO
+	/* Use the live tree, with the same fallback as of_flat_dt_get_machine_name(). */
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    of_property_read_string(of_root, "model", &machine_name))
+		of_property_read_string(of_root, "compatible", &machine_name);
+#endif
 
 	bootmem_init();
 

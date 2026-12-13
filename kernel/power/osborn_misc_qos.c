@@ -6,8 +6,11 @@
 #include <linux/of.h>
 #include <linux/plist.h>
 #include <linux/pm_qos.h>
+#include <linux/sched/isolation.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+
+#include "osborn_misc_qos.h"
 
 enum osborn_rule { LATENCY_MIN, THROUGHPUT_MAX, BANDWIDTH_SUM };
 
@@ -17,6 +20,8 @@ struct osborn_class {
 	struct plist_head requests;
 	enum osborn_rule rule;
 	s32 default_value;
+	/* Keep board-only state out of generic frequency and device QoS. */
+	s32 target_per_cpu[NR_CPUS];
 	u32 total;
 };
 
@@ -24,6 +29,37 @@ struct osborn_vote {
 	struct osborn_class *class;
 	struct plist_node node;
 };
+
+static s32 vote_value_locked(struct osborn_class *c)
+{
+	lockdep_assert_held(&c->lock);
+	if (plist_head_empty(&c->requests))
+		return c->default_value;
+	if (c->rule == LATENCY_MIN)
+		return plist_first(&c->requests)->prio;
+	if (c->rule == THROUGHPUT_MAX)
+		return plist_last(&c->requests)->prio;
+	return (s32)c->total;
+}
+
+static void pm_qos_set_value_for_cpus(struct osborn_class *c)
+{
+	s32 value = vote_value_locked(c);
+	int cpu;
+
+	/*
+	 * All misc-device votes cover every possible CPU, including offline
+	 * ones. The factory per-CPU fold starts at the class default whereas
+	 * read(2) continues to report the raw aggregate.
+	 */
+	if (c->rule == LATENCY_MIN)
+		value = min(value, c->default_value);
+	else if (c->rule == THROUGHPUT_MAX)
+		value = max(value, c->default_value);
+
+	for_each_possible_cpu(cpu)
+		WRITE_ONCE(c->target_per_cpu[cpu], value);
+}
 
 /* Serialize updates on shared and duplicated file descriptors. */
 static void vote_set(struct osborn_vote *v, s32 value, bool drop)
@@ -42,6 +78,7 @@ static void vote_set(struct osborn_vote *v, s32 value, bool drop)
 		plist_add(&v->node, &c->requests);
 		c->total += (u32)value;
 	}
+	pm_qos_set_value_for_cpus(c);
 	mutex_unlock(&c->lock);
 }
 
@@ -50,14 +87,7 @@ static s32 vote_read(struct osborn_class *c)
 	s32 value;
 
 	mutex_lock(&c->lock);
-	if (plist_head_empty(&c->requests))
-		value = c->default_value;
-	else if (c->rule == LATENCY_MIN)
-		value = plist_first(&c->requests)->prio;
-	else if (c->rule == THROUGHPUT_MAX)
-		value = plist_last(&c->requests)->prio;
-	else
-		value = (s32)c->total;
+	value = vote_value_locked(c);
 	mutex_unlock(&c->lock);
 	return value;
 }
@@ -124,15 +154,53 @@ static struct osborn_class classes[] = {
 	{
 		.misc.name = "network_latency",
 		.rule = LATENCY_MIN,
-		.default_value = 2000 * USEC_PER_SEC,
+		.default_value = PM_QOS_NETWORK_LAT_DEFAULT_VALUE,
+		.target_per_cpu = { [0 ... NR_CPUS - 1] = PM_QOS_NETWORK_LAT_DEFAULT_VALUE },
 	}, {
 		.misc.name = "network_throughput",
 		.rule = THROUGHPUT_MAX,
+		.default_value = PM_QOS_NETWORK_THROUGHPUT_DEFAULT_VALUE,
+		.target_per_cpu = { [0 ... NR_CPUS - 1] = PM_QOS_NETWORK_THROUGHPUT_DEFAULT_VALUE },
 	}, {
 		.misc.name = "memory_bandwidth",
 		.rule = BANDWIDTH_SUM,
+		.default_value = PM_QOS_MEMORY_BANDWIDTH_DEFAULT_VALUE,
 	},
 };
+
+static struct osborn_class *osborn_misc_class(int qos_class)
+{
+	if (qos_class < PM_QOS_NETWORK_LATENCY || qos_class > PM_QOS_MEMORY_BANDWIDTH)
+		return NULL;
+	return &classes[qos_class - PM_QOS_NETWORK_LATENCY];
+}
+
+int osborn_misc_qos_cpu_limit(int qos_class, int cpu)
+{
+	struct osborn_class *c = osborn_misc_class(qos_class);
+
+	if (!c)
+		return -EOPNOTSUPP;
+	if (cpu_is_isolated(cpu))
+		return S32_MAX;
+	return READ_ONCE(c->target_per_cpu[cpu]);
+}
+
+int osborn_misc_qos_mask_limit(int qos_class, const struct cpumask *mask)
+{
+	struct osborn_class *c = osborn_misc_class(qos_class);
+	int cpu;
+
+	/* The original mask API defines only MIN and MAX, never SUM. */
+	if (!c || c->rule == BANDWIDTH_SUM)
+		return -EOPNOTSUPP;
+
+	/* All eligible CPUs share one vote. Read exactly one generation. */
+	for_each_cpu_and(cpu, mask, cpu_possible_mask)
+		if (!cpu_is_isolated(cpu))
+			return READ_ONCE(c->target_per_cpu[cpu]);
+	return c->default_value;
+}
 
 static int __init osborn_misc_qos_init(void)
 {

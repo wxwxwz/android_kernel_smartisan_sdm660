@@ -14,6 +14,7 @@
 #include <linux/sched.h>
 #include <linux/sched/hotplug.h>
 #include <linux/mm_types.h>
+#include <linux/msm_rtb.h>
 #include <linux/pgtable.h>
 #include <linux/pkeys.h>
 
@@ -30,11 +31,16 @@ extern bool rodata_full;
 
 static inline void contextidr_thread_switch(struct task_struct *next)
 {
-	if (!IS_ENABLED(CONFIG_PID_IN_CONTEXTIDR))
-		return;
+	pid_t pid = task_pid_nr(next);
 
-	write_sysreg(task_pid_nr(next), contextidr_el1);
-	isb();
+	if (IS_ENABLED(CONFIG_PID_IN_CONTEXTIDR)) {
+		write_sysreg(pid, contextidr_el1);
+		isb();
+	}
+
+	/* Osborn RTB records context switches even when CONTEXTIDR is unused. */
+	if (IS_ENABLED(CONFIG_QCOM_RTB))
+		uncached_logk(LOGK_CTXID, (void *)(uintptr_t)pid);
 }
 
 /*

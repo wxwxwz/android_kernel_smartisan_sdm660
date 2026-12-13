@@ -34,6 +34,7 @@
 #include <linux/usb.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
+#include <linux/usb/msm_hsusb.h>
 #include <linux/usb/of.h>
 #include <linux/usb/otg.h>
 
@@ -137,6 +138,17 @@ void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
 	}
 }
 
+static void dwc3_osborn_phy_role(struct usb_phy *phy, u32 mode)
+{
+	if (!phy)
+		return;
+
+	if (mode == DWC3_GCTL_PRTCAP_HOST)
+		phy->flags |= PHY_HOST_MODE;
+	else
+		phy->flags &= ~PHY_HOST_MODE;
+}
+
 void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
 {
 	unsigned int hw_mode;
@@ -158,6 +170,9 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
 	reg &= ~(DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_OTG));
 	reg |= DWC3_GCTL_PRTCAPDIR(mode);
 	if (dwc->is_osborn) {
+		dwc3_osborn_phy_role(dwc->usb2_phy, mode);
+		dwc3_osborn_phy_role(dwc->usb3_phy, mode);
+
 		/* Use the factory suspend-clock divisor for both roles. */
 		reg &= ~(DWC3_GCTL_PWRDNSCALE_MASK | DWC3_GCTL_SOFITPSYNC);
 		reg |= DWC3_GCTL_PWRDNSCALE(2) | DWC3_GCTL_U2RSTECN |
@@ -959,6 +974,17 @@ static int dwc3_phy_init(struct dwc3 *dwc)
 	int ret;
 	int i;
 	int j;
+
+	if (dwc->is_osborn) {
+		ret = usb_phy_reset(dwc->usb2_phy);
+		if (ret)
+			return ret;
+		if (dwc->maximum_speed == USB_SPEED_SUPER) {
+			ret = usb_phy_reset(dwc->usb3_phy);
+			if (ret)
+				return ret;
+		}
+	}
 
 	ret = usb_phy_init(dwc->usb2_phy);
 	if (dwc->is_osborn && ret)

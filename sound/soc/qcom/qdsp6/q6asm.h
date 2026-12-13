@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #ifndef __Q6_ASM_H__
 #define __Q6_ASM_H__
+#include <sound/q6audio-v2.h>
 #include "q6dsp-common.h"
 
 /* ASM client callback events */
@@ -23,13 +24,6 @@
 #define ASM_WRITE_TOKEN_MASK			GENMASK(7, 0)
 #define ASM_WRITE_TOKEN_LEN_MASK		GENMASK(31, 8)
 #define ASM_WRITE_TOKEN_LEN_SHIFT		8
-
-enum {
-	LEGACY_PCM_MODE = 0,
-	LOW_LATENCY_PCM_MODE,
-	ULTRA_LOW_LATENCY_PCM_MODE,
-	ULL_POST_PROCESSING_PCM_MODE,
-};
 
 #define MAX_SESSIONS	8
 #define FORMAT_LINEAR_PCM   0x0000

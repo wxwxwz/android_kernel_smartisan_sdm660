@@ -160,7 +160,8 @@ struct usb_phy {
 	 */
 	enum usb_charger_type (*charger_detect)(struct usb_phy *x);
 
-	ANDROID_KABI_RESERVE(1);
+	/* Reset legacy PHY clocks before initialization. */
+	ANDROID_KABI_USE(1, int (*reset)(struct usb_phy *x));
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
@@ -220,6 +221,15 @@ usb_phy_vbus_off(struct usb_phy *x)
 		return 0;
 
 	return x->set_vbus(x, false);
+}
+
+static inline int
+usb_phy_reset(struct usb_phy *x)
+{
+	if (x && x->reset)
+		return x->reset(x);
+
+	return 0;
 }
 
 /* for usb host and peripheral controller drivers */

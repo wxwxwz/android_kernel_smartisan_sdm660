@@ -730,7 +730,7 @@ static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
 	 */
 	if ((MMC_EXTRACT_INDEX_FROM_ARG(cmd.arg) == EXT_CSD_PART_CONFIG) &&
 	    (cmd.opcode == MMC_SWITCH)) {
-		struct mmc_blk_data *main_md = dev_get_drvdata(&card->dev);
+		struct mmc_blk_data *main_md = mmc_get_drvdata(card);
 		u8 value = MMC_EXTRACT_VALUE_FROM_ARG(cmd.arg);
 
 		/*
@@ -1065,7 +1065,7 @@ static inline int mmc_blk_part_switch(struct mmc_card *card,
 				      unsigned int part_type)
 {
 	int ret = 0;
-	struct mmc_blk_data *main_md = dev_get_drvdata(&card->dev);
+	struct mmc_blk_data *main_md = mmc_get_drvdata(card);
 
 	if (main_md->part_curr == part_type)
 		return 0;
@@ -1205,7 +1205,10 @@ static int mmc_blk_reset(struct mmc_blk_data *md, struct mmc_host *host,
 		return -EEXIST;
 
 	md->reset_done |= type;
-	err = mmc_hw_reset(host->card);
+	if (md->queue.osborn && type == MMC_BLK_CQE_RECOVERY)
+		err = mmc_cmdq_hw_reset(host);
+	else
+		err = mmc_hw_reset(host->card);
 	/*
 	 * A successful reset will leave the card in the main partition, but
 	 * upon failure it might not be, so set it to MMC_BLK_PART_INVALID
@@ -1594,7 +1597,7 @@ static void mmc_blk_data_prep(struct mmc_queue *mq, struct mmc_queue_req *mqrq,
 		brq->stop.flags = MMC_RSP_SPI_R1B | MMC_RSP_R1B | MMC_CMD_AC;
 	}
 
-	brq->data.blksz = 512;
+	brq->data.blksz = MMC_CARD_CMDQ_BLK_SIZE;
 	brq->data.blocks = blk_rq_sectors(req);
 	brq->data.blk_addr = blk_rq_pos(req);
 
@@ -1847,7 +1850,7 @@ static int mmc_blk_cqe_issue_rw_rq(struct mmc_queue *mq, struct request *req)
 
 	/* Capture request fields before handing ownership to CQE. */
 	small_read = mmc_card_mmc(mq->card) &&
-		     mq->card->cid.manfid == CID_MANFID_TOSHIBA &&
+		     (mq->card->quirks & MMC_QUIRK_CMDQ_EMPTY_BEFORE_DCMD) &&
 		     req_op(req) == REQ_OP_READ && blk_rq_sectors(req) &&
 		     blk_rq_sectors(req) < 8;
 	ret = mmc_blk_cqe_start_req(host, &mqrq->brq.mrq);
@@ -2668,7 +2671,7 @@ static int mmc_blk_drain_small_reads(struct mmc_queue *mq, struct request *req)
 	ret = mmc_blk_wait_for_idle(mq, host);
 	if (ret)
 		return ret;
-	udelay(6);
+	udelay(MMC_QUIRK_CMDQ_DELAY_BEFORE_DCMD);
 	mq->small_read_pending = false;
 	return 0;
 }
@@ -2970,7 +2973,7 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 
 	/* used in ->open, must be set before add_disk: */
 	if (area_type == MMC_BLK_DATA_AREA_MAIN)
-		dev_set_drvdata(&card->dev, md);
+		mmc_set_drvdata(card, md);
 	disk_fwnode = mmc_blk_get_partitions_node(parent, subname);
 	ret = add_disk_fwnode(md->parent, md->disk, mmc_disk_attr_groups,
 			      disk_fwnode);
@@ -3417,7 +3420,7 @@ static void mmc_blk_remove_parts(struct mmc_card *card,
 static int mmc_dbg_card_status_get(void *data, u64 *val)
 {
 	struct mmc_card *card = data;
-	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
+	struct mmc_blk_data *md = mmc_get_drvdata(card);
 	struct mmc_queue *mq = &md->queue;
 	struct request *req;
 	int ret;
@@ -3447,7 +3450,7 @@ DEFINE_DEBUGFS_ATTRIBUTE(mmc_dbg_card_status_fops, mmc_dbg_card_status_get,
 static int mmc_ext_csd_open(struct inode *inode, struct file *filp)
 {
 	struct mmc_card *card = inode->i_private;
-	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
+	struct mmc_blk_data *md = mmc_get_drvdata(card);
 	struct mmc_queue *mq = &md->queue;
 	struct request *req;
 	char *buf;
@@ -3568,7 +3571,7 @@ static void mmc_blk_remove_debugfs(struct mmc_card *card,
 
 static void mmc_blk_rpmb_add(struct mmc_card *card)
 {
-	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
+	struct mmc_blk_data *md = mmc_get_drvdata(card);
 	struct mmc_rpmb_data *rpmb;
 	struct rpmb_dev *rdev;
 	unsigned int n;
@@ -3635,7 +3638,7 @@ static int mmc_blk_probe(struct mmc_card *card)
 	/* Add two debugfs entries */
 	mmc_blk_add_debugfs(card, md);
 
-	pm_runtime_set_autosuspend_delay(&card->dev, 3000);
+	pm_runtime_set_autosuspend_delay(&card->dev, MMC_AUTOSUSPEND_DELAY_MS);
 	pm_runtime_use_autosuspend(&card->dev);
 
 	/*
@@ -3664,7 +3667,7 @@ out_free:
 
 static void mmc_blk_remove(struct mmc_card *card)
 {
-	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
+	struct mmc_blk_data *md = mmc_get_drvdata(card);
 
 	mmc_blk_remove_debugfs(card, md);
 	mmc_blk_remove_parts(card, md);
@@ -3684,7 +3687,7 @@ static void mmc_blk_remove(struct mmc_card *card)
 static int _mmc_blk_suspend(struct mmc_card *card, bool wait)
 {
 	struct mmc_blk_data *part_md;
-	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
+	struct mmc_blk_data *md = mmc_get_drvdata(card);
 	int ret;
 
 	if (!md)
