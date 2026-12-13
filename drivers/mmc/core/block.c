@@ -1810,12 +1810,8 @@ static int mmc_blk_cqe_issue_flush(struct mmc_queue *mq, struct request *req)
 	struct mmc_queue_req *mqrq = req_to_mmc_queue_req(req);
 	struct mmc_request *mrq = mmc_blk_cqe_prep_dcmd(mqrq, req);
 
-	mrq->cmd->opcode = MMC_SWITCH;
-	mrq->cmd->arg = (MMC_SWITCH_MODE_WRITE_BYTE << 24) |
-			(EXT_CSD_FLUSH_CACHE << 16) |
-			(1 << 8) |
-			EXT_CSD_CMD_SET_NORMAL;
-	mrq->cmd->flags = MMC_CMD_AC | MMC_RSP_R1B;
+	__mmc_switch_cmdq_mode(mrq->cmd, EXT_CSD_CMD_SET_NORMAL,
+			       EXT_CSD_FLUSH_CACHE, 1, 0, true, true);
 
 	return mmc_blk_cqe_start_req(mq->card->host, mrq);
 }

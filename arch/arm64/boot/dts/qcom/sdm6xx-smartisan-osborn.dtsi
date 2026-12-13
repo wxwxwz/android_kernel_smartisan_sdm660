@@ -786,6 +786,18 @@
 };
 
 &{/soc@0} {
+	lmh_dcvs0: qcom,limits-dcvs@179ce808 {
+		compatible = "qcom,msm-hw-limits";
+		reg = <0x179ce808 0x4>;
+		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	lmh_dcvs1: qcom,limits-dcvs@179cc808 {
+		compatible = "qcom,msm-hw-limits";
+		reg = <0x179cc808 0x4>;
+		interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
 	avtimer@150f700c {
 		compatible = "qcom,avtimer";
 		reg = <0x150f700c 0x4>, <0x150f7010 0x4>;

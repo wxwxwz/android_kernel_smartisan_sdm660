@@ -229,6 +229,9 @@ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
 	struct mmc_command *cmd = mrq->cmd;
 	int err = cmd->error;
 
+	if (mmc_is_osborn && mrq->data)
+		mmc_clk_scaling_stop_busy(host, mrq);
+
 	/* Flag re-tuning needed on CRC errors */
 	if (!mmc_op_tuning(cmd->opcode) &&
 	    !host->retune_crc_disable &&
@@ -355,6 +358,8 @@ static void __mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 		host->cqe_ops->cqe_off(host);
 
 	mmc_factory_perf_start(host, mrq);
+	if (mmc_is_osborn && mrq->data)
+		mmc_clk_scaling_start_busy(host, mrq);
 	host->ops->request(host, mrq);
 }
 
@@ -434,6 +439,9 @@ int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 	int err;
 
 	mmc_factory_perf_clear(mrq);
+
+	if (mmc_is_osborn && mrq->data)
+		mmc_deferred_scaling(host, mrq);
 
 	if (mrq->cmd->has_ext_addr)
 		mmc_send_ext_addr(host, mrq->cmd->ext_addr);
@@ -710,7 +718,7 @@ int mmc_cqe_recovery(struct mmc_host *host)
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.opcode       = MMC_CMDQ_TASK_MGMT;
-	cmd.arg          = 1; /* Discard entire queue */
+	cmd.arg          = DISCARD_QUEUE;
 	cmd.flags        = MMC_RSP_R1B_NO_CRC | MMC_CMD_AC; /* Ignore CRC */
 	cmd.busy_timeout = MMC_CQE_RECOVERY_TIMEOUT;
 	err = mmc_wait_for_cmd(host, &cmd, MMC_CMD_RETRIES);
@@ -998,6 +1006,34 @@ int __mmc_claim_host(struct mmc_host *host, struct mmc_ctx *ctx,
 	return stop;
 }
 EXPORT_SYMBOL(__mmc_claim_host);
+
+/* The timeout bounds contention, not the controller's runtime resume. */
+int mmc_try_claim_host(struct mmc_host *host, unsigned int delay_ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(delay_ms);
+	unsigned long flags;
+	bool pm;
+
+	might_sleep();
+	for (;;) {
+		spin_lock_irqsave(&host->lock, flags);
+		if (!host->claimed || mmc_ctx_matches(host, NULL, current)) {
+			host->claimed = 1;
+			mmc_ctx_set_claimer(host, NULL, current);
+			pm = !host->claim_cnt++;
+			spin_unlock_irqrestore(&host->lock, flags);
+			if (pm)
+				pm_runtime_get_sync(mmc_dev(host));
+			return 1;
+		}
+		spin_unlock_irqrestore(&host->lock, flags);
+
+		if (time_after_eq(jiffies, deadline))
+			return 0;
+		mmc_delay(10);
+	}
+}
+EXPORT_SYMBOL(mmc_try_claim_host);
 
 /**
  *	mmc_release_host - release a host

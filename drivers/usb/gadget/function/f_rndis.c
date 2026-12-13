@@ -410,6 +410,15 @@ static enum hrtimer_restart rndis_flush_timeout(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+static void rndis_flush_pending(struct gether *port)
+{
+	struct f_rndis *rndis = func_to_rndis(&port->func);
+
+	/* Run the regular serialized sender as soon as a request is free. */
+	if (rndis->batch && READ_ONCE(rndis->params->state) != RNDIS_UNINITIALIZED)
+		hrtimer_start(&rndis->tx_timer, 0, HRTIMER_MODE_REL_SOFT);
+}
+
 static struct sk_buff *rndis_take_batch(struct f_rndis *rndis)
 {
 	struct sk_buff *out = rndis->batch;
@@ -1199,6 +1208,7 @@ static struct usb_function *rndis_alloc(struct usb_function_instance *fi)
 	hrtimer_setup(&rndis->tx_timer, rndis_flush_timeout, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL_SOFT);
 	rndis->port.supports_multi_frame = true;
+	rndis->port.flush_pending = rndis_flush_pending;
 #endif
 	rndis->port.wrap = rndis_add_header;
 	rndis->port.unwrap = rndis_rm_hdr;

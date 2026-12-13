@@ -43,6 +43,44 @@ static bool cpufreq_osborn __ro_after_init;
 #include <trace/events/osborn_cpufreq.h>
 #undef CREATE_TRACE_POINTS
 
+/* Preserve the factory ratios independently of ACK scheduler invariance. */
+static DEFINE_PER_CPU(unsigned long, freq_scale) = SCHED_CAPACITY_SCALE;
+static DEFINE_PER_CPU(unsigned long, max_freq_scale) = SCHED_CAPACITY_SCALE;
+
+unsigned long cpufreq_scale_freq_capacity(struct sched_domain *sd, int cpu)
+{
+	return READ_ONCE(per_cpu(freq_scale, cpu));
+}
+
+unsigned long cpufreq_scale_max_freq_capacity(int cpu)
+{
+	return READ_ONCE(per_cpu(max_freq_scale, cpu));
+}
+
+static void scale_freq_capacity(struct cpufreq_policy *policy, struct cpufreq_freqs *freqs)
+{
+	unsigned int cur, limit, maximum, cpu;
+	unsigned long scale, max_scale;
+
+	if (!cpufreq_osborn)
+		return;
+
+	limit = READ_ONCE(policy->max);
+	maximum = READ_ONCE(policy->cpuinfo.max_freq);
+	if (!limit || !maximum)
+		return;
+
+	cur = freqs ? freqs->new : READ_ONCE(policy->cur);
+	scale = div_u64((u64)cur << SCHED_CAPACITY_SHIFT, limit);
+	if (!freqs)
+		max_scale = div_u64((u64)limit << SCHED_CAPACITY_SHIFT, maximum);
+	for_each_cpu(cpu, policy->cpus) {
+		if (!freqs)
+			WRITE_ONCE(per_cpu(max_freq_scale, cpu), max_scale);
+		WRITE_ONCE(per_cpu(freq_scale, cpu), scale);
+	}
+}
+
 /* Reproduce the two rounding steps from 4.4 without changing ACK's
  * scheduler frequency invariance or publishing an unconfirmed rate.
  */
@@ -424,6 +462,10 @@ static void cpufreq_notify_post_transition(struct cpufreq_policy *policy,
 		return;
 
 	swap(freqs->old, freqs->new);
+#ifdef CONFIG_OSBORN_CPU_QOS
+	/* The reverse notification also needs the restored ratio. */
+	scale_freq_capacity(policy, freqs);
+#endif
 	cpufreq_notify_transition(policy, freqs, CPUFREQ_PRECHANGE);
 	cpufreq_notify_transition(policy, freqs, CPUFREQ_POSTCHANGE);
 }
@@ -459,6 +501,7 @@ wait:
 	spin_unlock(&policy->transition_lock);
 
 #ifdef CONFIG_OSBORN_CPU_QOS
+	scale_freq_capacity(policy, freqs);
 	osborn_trace_capacity(policy, freqs->new);
 #endif
 	cpufreq_notify_transition(policy, freqs, CPUFREQ_PRECHANGE);
@@ -2292,6 +2335,13 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
 		return 0;
 
 	policy->cur = freq;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (cpufreq_osborn) {
+		struct cpufreq_freqs freqs = { .new = freq };
+
+		scale_freq_capacity(policy, &freqs);
+	}
+#endif
 	arch_set_freq_scale(policy->related_cpus, freq,
 			    arch_scale_freq_ref(policy->cpu));
 	cpufreq_stats_record_transition(policy, freq);
@@ -2749,6 +2799,9 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 				      new_data.max, CPUFREQ_RELATION_L);
 	WRITE_ONCE(policy->min, new_data.min > policy->max ? policy->max : new_data.min);
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+	scale_freq_capacity(policy, NULL);
+#endif
 	trace_cpu_frequency_limits(policy);
 
 	cpufreq_update_pressure(policy);

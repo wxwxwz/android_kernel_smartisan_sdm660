@@ -2519,7 +2519,10 @@ struct dwc3_osborn_wake {
 	bool pending;
 	bool signalled;
 	bool recover_only;
+	bool func_wakeup_pending;
 };
+
+static void dwc3_osborn_resume_link(struct dwc3 *dwc);
 
 static void dwc3_osborn_finish_wake(struct dwc3 *dwc)
 {
@@ -2530,6 +2533,7 @@ static void dwc3_osborn_finish_wake(struct dwc3 *dwc)
 	wake->pending = false;
 	wake->signalled = false;
 	wake->recover_only = false;
+	wake->func_wakeup_pending = false;
 	WRITE_ONCE(wake->generation, wake->generation + 1);
 	wake_up_all(&wake->wait);
 }
@@ -2546,7 +2550,8 @@ void dwc3_osborn_disarm_wake(struct dwc3 *dwc)
 static bool dwc3_osborn_can_wake(struct dwc3 *dwc)
 {
 	return dwc->gadget_driver && dwc->pullups_connected && dwc->connected &&
-	       dwc->wakeup_configured && dwc->gadget->wakeup_armed;
+	       dwc->wakeup_configured && (dwc->gadget->wakeup_armed ||
+					   dwc->osborn_wake->func_wakeup_pending);
 }
 
 static void dwc3_osborn_wakeup_work(struct work_struct *work)
@@ -2594,6 +2599,11 @@ static void dwc3_osborn_wakeup_work(struct work_struct *work)
 		goto finish;
 
 	state = dwc3_gadget_get_link_state(dwc);
+	if (state == DWC3_LINK_STATE_U0 && wake->func_wakeup_pending) {
+		/* Runtime resume may have completed before the worker ran. */
+		dwc3_osborn_resume_link(dwc);
+		goto put;
+	}
 	wake->recover_only = state == DWC3_LINK_STATE_U1 &&
 			     dwc->gadget->speed < USB_SPEED_SUPER;
 	if (!wake->recover_only && state != DWC3_LINK_STATE_U3 &&
@@ -2674,6 +2684,40 @@ static int dwc3_gadget_func_wakeup(struct usb_gadget *g, int intf_id)
 		return -EINVAL;
 	}
 
+	if (dwc->osborn_wake && IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT)) {
+		struct dwc3_osborn_wake *wake = dwc->osborn_wake;
+
+		if (g->speed != USB_SPEED_SUPER) {
+			ret = -ENOTSUPP;
+			goto out;
+		}
+		if (!dwc->connected || !dwc->pullups_connected || !dwc->gadget_driver) {
+			ret = -ESHUTDOWN;
+			goto out;
+		}
+		if (pm_runtime_suspended(dwc->dev) ||
+		    dwc->link_state == DWC3_LINK_STATE_U3) {
+			/*
+			 * The host arms each SuperSpeed function separately.
+			 * Let composite_resume() retry once, in function order;
+			 * don't also queue a notification in the U0 bitmap.
+			 */
+			wake->func_wakeup_pending = true;
+			if (!wake->pending) {
+				wake->pending = true;
+				schedule_work(&wake->work);
+			}
+			ret = -EAGAIN;
+			goto out;
+		}
+		if (DWC3_VER_IS_PRIOR(DWC3, 220A)) {
+			ret = dwc3_send_gadget_generic_command(dwc,
+					DWC3_DGCMD_XMIT_FUNCTION, intf_id);
+			goto out;
+		}
+		goto notify;
+	}
+
 	/*
 	 * If the link is in U3, signal for remote wakeup and wait for the
 	 * link to transition to U0 before sending device notification.
@@ -2686,12 +2730,14 @@ static int dwc3_gadget_func_wakeup(struct usb_gadget *g, int intf_id)
 		return ret;
 	}
 
+notify:
 	ret = dwc3_send_gadget_generic_command(dwc, DWC3_DGCMD_DEV_NOTIFICATION,
 					       DWC3_DGCMDPAR_DN_FUNC_WAKE |
 					       DWC3_DGCMDPAR_INTF_SEL(intf_id));
 	if (ret)
 		dev_err(dwc->dev, "function remote wakeup failed, ret:%d\n", ret);
 
+out:
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	return ret;
@@ -2705,8 +2751,11 @@ static int dwc3_gadget_set_remote_wakeup(struct usb_gadget *g, int set)
 	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->wakeup_configured = !!set;
 	if (!set && IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) &&
-	    of_machine_is_compatible("smartisan,osborn"))
+	    of_machine_is_compatible("smartisan,osborn")) {
 		dwc->wakeup_pending_funcs = 0;
+		if (dwc->osborn_wake && dwc->osborn_wake->func_wakeup_pending)
+			dwc3_osborn_disarm_wake(dwc);
+	}
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	return 0;
@@ -4705,7 +4754,7 @@ static void dwc3_osborn_resume_link(struct dwc3 *dwc)
 {
 	struct dwc3_osborn_wake *wake = dwc->osborn_wake;
 	bool resume = dwc->link_state == DWC3_LINK_STATE_U3 ||
-		      dwc->suspended || wake->signalled;
+		      dwc->suspended || wake->signalled || wake->func_wakeup_pending;
 
 	/* An HS L1 recovery is not a function-level resume. */
 	if (wake->recover_only || !dwc->connected || !dwc->pullups_connected ||

@@ -816,12 +816,74 @@ void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx)
 		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR, reg);
 }
 
+struct static_cbndx_entry {
+	struct list_head list;
+	u16 sid;
+	u8 cbndx;
+};
+
+/*
+ * Record firmware's exact SID-to-bank preferences before the ACK reset.
+ * Never import translation tables or bypass permissions. The Adreno allocator
+ * and banks reserved by the implementation take precedence.
+ */
+static int arm_smmu_init_static_cbndx_list(struct arm_smmu_device *smmu)
+{
+	unsigned int i;
+
+	if (!smmu->smrs || (smmu->features & ARM_SMMU_FEAT_EXIDS) ||
+	    (smmu->impl && smmu->impl->alloc_context_bank))
+		return 0;
+
+	for (i = 0; i < min(smmu->num_mapping_groups, 128U); i++) {
+		struct static_cbndx_entry *entry;
+		u32 smr, s2cr, cbndx;
+
+		smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
+		if (!(smr & ARM_SMMU_SMR_VALID) ||
+		    (smr & (ARM_SMMU_SMR_MASK & ~ARM_SMMU_SMR_VALID)))
+			continue;
+		s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+		if (FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr) != S2CR_TYPE_TRANS)
+			continue;
+		cbndx = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+		if (cbndx >= smmu->num_context_banks || test_bit(cbndx, smmu->context_map))
+			continue;
+		entry = devm_kzalloc(smmu->dev, sizeof(*entry), GFP_KERNEL);
+		if (!entry)
+			return -ENOMEM;
+		entry->cbndx = cbndx;
+		entry->sid = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+		list_add_tail(&entry->list, &smmu->static_cbndx_list);
+	}
+	return 0;
+}
+
+static int arm_smmu_alloc_context_idx(struct arm_smmu_device *smmu, unsigned int start,
+				      struct iommu_fwspec *fwspec)
+{
+	struct static_cbndx_entry *entry;
+	unsigned int i;
+
+	for (i = 0; i < fwspec->num_ids; i++) {
+		list_for_each_entry(entry, &smmu->static_cbndx_list, list) {
+			if (entry->sid != fwspec->ids[i] || entry->cbndx < start)
+				continue;
+			if (!test_and_set_bit(entry->cbndx, smmu->context_map))
+				return entry->cbndx;
+		}
+	}
+	return __arm_smmu_alloc_bitmap(smmu->context_map, start, smmu->num_context_banks);
+}
+
 static int arm_smmu_alloc_context_bank(struct arm_smmu_domain *smmu_domain,
 				       struct arm_smmu_device *smmu,
 				       struct device *dev, unsigned int start)
 {
 	if (smmu->impl && smmu->impl->alloc_context_bank)
 		return smmu->impl->alloc_context_bank(smmu_domain, smmu, dev, start);
+	if (smmu->osborn_v2 && dev_iommu_fwspec_get(dev))
+		return arm_smmu_alloc_context_idx(smmu, start, dev_iommu_fwspec_get(dev));
 
 	return __arm_smmu_alloc_bitmap(smmu->context_map, start, smmu->num_context_banks);
 }
@@ -1347,9 +1409,22 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	}
 }
 
+/* Each master contributes at most one translating attachment. */
+static void arm_smmu_detach_master(struct arm_smmu_master_cfg *cfg)
+{
+	struct arm_smmu_device *smmu = cfg->smmu;
+
+	lockdep_assert_held(&smmu->attach_lock);
+	if (!cfg->osborn_attached)
+		return;
+	cfg->osborn_attached = false;
+	if (!--smmu->attach_count)
+		smmu->osborn_programmed = false;
+}
+
 /*
- * Both Osborn DTs set qcom,register-save. Program the controller once,
- * with runtime power held and before the first translating context.
+ * Both Osborn DTs set qcom,register-save. Program the controller once
+ * per attach cycle, with power held and before the first translation.
  * Only the MMSS table depends on the SoC variant. Do not accept offsets
  * from clients or program other implementations sharing these addresses.
  */
@@ -1452,6 +1527,7 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 		return ret;
 
 	if (smmu->osborn_v2) {
+		mutex_lock(&smmu->attach_lock);
 		ret = osborn_smmu_first_attach(smmu);
 		if (ret) {
 			dev_err(smmu->dev, "SMMU attach setup failed: %d\n", ret);
@@ -1476,7 +1552,16 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 	/* Looks ok, so add the device to the domain */
 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
 				      smmu_domain->cfg.cbndx, fwspec);
+	if (smmu->osborn_v2 && !cfg->osborn_attached) {
+		cfg->osborn_attached = true;
+		smmu->attach_count++;
+	}
 rpm_put:
+	if (smmu->osborn_v2) {
+		if (!smmu->attach_count)
+			smmu->osborn_programmed = false;
+		mutex_unlock(&smmu->attach_lock);
+	}
 	arm_smmu_rpm_put(smmu);
 	return ret;
 }
@@ -1497,7 +1582,13 @@ static int arm_smmu_attach_dev_type(struct device *dev,
 	if (ret < 0)
 		return ret;
 
+	if (smmu->osborn_v2)
+		mutex_lock(&smmu->attach_lock);
 	arm_smmu_master_install_s2crs(cfg, type, 0, fwspec);
+	if (smmu->osborn_v2) {
+		arm_smmu_detach_master(cfg);
+		mutex_unlock(&smmu->attach_lock);
+	}
 	arm_smmu_rpm_put(smmu);
 	return 0;
 }
@@ -1543,7 +1634,9 @@ static int arm_smmu_map_pages(struct iommu_domain *domain, unsigned long iova,
 	if (!ops)
 		return -ENODEV;
 
-	arm_smmu_rpm_get(smmu);
+	ret = arm_smmu_rpm_get(smmu);
+	if (ret < 0 && smmu->osborn_v2)
+		return ret;
 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, gfp, mapped);
 	arm_smmu_rpm_put(smmu);
 
@@ -1561,7 +1654,8 @@ static size_t arm_smmu_unmap_pages(struct iommu_domain *domain, unsigned long io
 	if (!ops)
 		return 0;
 
-	arm_smmu_rpm_get(smmu);
+	if (arm_smmu_rpm_get(smmu) < 0 && smmu->osborn_v2)
+		return 0;
 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, iotlb_gather);
 	arm_smmu_rpm_put(smmu);
 
@@ -1573,8 +1667,11 @@ static void arm_smmu_flush_iotlb_all(struct iommu_domain *domain)
 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 
-	if (smmu_domain->flush_ops) {
-		arm_smmu_rpm_get(smmu);
+	if (smmu && smmu_domain->flush_ops) {
+		if (arm_smmu_rpm_get(smmu) < 0 && smmu->osborn_v2) {
+			dev_err_ratelimited(smmu->dev, "Cannot resume SMMU for TLB flush\n");
+			return;
+		}
 		smmu_domain->flush_ops->tlb_flush_all(smmu_domain);
 		arm_smmu_rpm_put(smmu);
 	}
@@ -1589,7 +1686,10 @@ static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
 	if (!smmu)
 		return;
 
-	arm_smmu_rpm_get(smmu);
+	if (arm_smmu_rpm_get(smmu) < 0 && smmu->osborn_v2) {
+		dev_err_ratelimited(smmu->dev, "Cannot resume SMMU for TLB sync\n");
+		return;
+	}
 	if (smmu->version == ARM_SMMU_V2 ||
 	    smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
 		arm_smmu_tlb_sync_context(smmu_domain);
@@ -1617,7 +1717,10 @@ static phys_addr_t arm_smmu_iova_to_phys_hard(struct iommu_domain *domain,
 	if (ret < 0)
 		return 0;
 
+	/* Keep the CB lock for TLB syncs, serialize Osborn ATOS device-wide. */
 	spin_lock_irqsave(&smmu_domain->cb_lock, flags);
+	if (smmu->osborn_v2)
+		spin_lock(&smmu->atos_lock);
 	va = iova & ~0xfffUL;
 	if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH64)
 		arm_smmu_cb_writeq(smmu, idx, ARM_SMMU_CB_ATS1PR, va);
@@ -1627,6 +1730,8 @@ static phys_addr_t arm_smmu_iova_to_phys_hard(struct iommu_domain *domain,
 	reg = arm_smmu_page(smmu, ARM_SMMU_CB(smmu, idx)) + ARM_SMMU_CB_ATSR;
 	if (readl_poll_timeout_atomic(reg, tmp, !(tmp & ARM_SMMU_CB_ATSR_ACTIVE),
 				      5, 50)) {
+		if (smmu->osborn_v2)
+			spin_unlock(&smmu->atos_lock);
 		spin_unlock_irqrestore(&smmu_domain->cb_lock, flags);
 		if (!fallback) {
 			arm_smmu_rpm_put(smmu);
@@ -1640,6 +1745,8 @@ static phys_addr_t arm_smmu_iova_to_phys_hard(struct iommu_domain *domain,
 	}
 
 	phys = arm_smmu_cb_readq(smmu, idx, ARM_SMMU_CB_PAR);
+	if (smmu->osborn_v2)
+		spin_unlock(&smmu->atos_lock);
 	spin_unlock_irqrestore(&smmu_domain->cb_lock, flags);
 	if (phys & ARM_SMMU_CB_PAR_F) {
 		dev_err(dev, "translation fault!\n");
@@ -1816,7 +1923,13 @@ static void arm_smmu_release_device(struct device *dev)
 	if (ret < 0)
 		return;
 
+	if (cfg->smmu->osborn_v2)
+		mutex_lock(&cfg->smmu->attach_lock);
 	arm_smmu_master_free_smes(cfg, fwspec);
+	if (cfg->smmu->osborn_v2) {
+		arm_smmu_detach_master(cfg);
+		mutex_unlock(&cfg->smmu->attach_lock);
+	}
 
 	arm_smmu_rpm_put(cfg->smmu);
 
@@ -2436,6 +2549,13 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
 	iort_put_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
 }
 
+static void arm_smmu_unprepare_clocks(void *data)
+{
+	struct arm_smmu_device *smmu = data;
+
+	clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
+}
+
 static int arm_smmu_device_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -2511,9 +2631,24 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	if (err)
 		return err;
 
+	if (smmu->osborn_v2) {
+		err = devm_add_action_or_reset(dev, arm_smmu_unprepare_clocks, smmu);
+		if (err)
+			return err;
+		mutex_init(&smmu->attach_lock);
+		spin_lock_init(&smmu->atos_lock);
+		INIT_LIST_HEAD(&smmu->static_cbndx_list);
+	}
+
 	err = arm_smmu_device_cfg_probe(smmu);
 	if (err)
 		return err;
+
+	if (smmu->osborn_v2) {
+		err = arm_smmu_init_static_cbndx_list(smmu);
+		if (err)
+			return err;
+	}
 
 	if (smmu->version == ARM_SMMU_V2) {
 		if (smmu->num_context_banks > smmu->num_context_irqs) {
@@ -2575,6 +2710,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	 * can serve as an ideal proxy for that decision. So, conditionally
 	 * enable pm_runtime.
 	 */
+	if (smmu->osborn_v2)
+		devm_remove_action(dev, arm_smmu_unprepare_clocks, smmu);
 	if (dev->pm_domain) {
 		pm_runtime_set_active(dev);
 		pm_runtime_enable(dev);
@@ -2591,10 +2728,18 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
 	if (!bitmap_empty(smmu->context_map, ARM_SMMU_MAX_CBS))
 		dev_notice(&pdev->dev, "disabling translation\n");
 
-	arm_smmu_rpm_get(smmu);
-	/* Turn the thing off */
-	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
-	arm_smmu_rpm_put(smmu);
+	if (arm_smmu_rpm_get(smmu) < 0 && smmu->osborn_v2) {
+		dev_err(smmu->dev, "Cannot power up SMMU for shutdown\n");
+	} else {
+		if (smmu->osborn_v2)
+			mutex_lock(&smmu->attach_lock);
+		arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
+		if (smmu->osborn_v2) {
+			smmu->osborn_programmed = false;
+			mutex_unlock(&smmu->attach_lock);
+		}
+		arm_smmu_rpm_put(smmu);
+	}
 
 	if (pm_runtime_enabled(smmu->dev))
 		pm_runtime_force_suspend(smmu->dev);
@@ -2612,6 +2757,13 @@ static void arm_smmu_device_remove(struct platform_device *pdev)
 	iommu_device_sysfs_remove(&smmu->iommu);
 
 	arm_smmu_device_shutdown(pdev);
+	if (smmu->osborn_v2) {
+		mutex_lock(&smmu->attach_lock);
+		if (smmu->attach_count)
+			dev_warn(smmu->dev, "%u attachments left at removal\n", smmu->attach_count);
+		smmu->attach_count = 0;
+		mutex_unlock(&smmu->attach_lock);
+	}
 }
 
 static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)

@@ -68,6 +68,8 @@ struct gether {
 	u8				ul_max_pkts_per_xfer;
 	u8				tx_frames; /* returned by wrap under link lock */
 	bool				tx_batch; /* may retain a frame until flush */
+	/* Called under the link lock when a transmit request becomes free. */
+	void				(*flush_pending)(struct gether *port);
 	/* NCM requires fixed size bundles */
 	bool				is_fixed;
 	u32				fixed_out_len;

@@ -142,7 +142,7 @@ static inline ssize_t ufs_sysfs_pm_lvl_store(struct device *dev,
 	if (kstrtoul(buf, 0, &value))
 		return -EINVAL;
 
-	if (value >= UFS_PM_LVL_MAX)
+	if (value >= UFS_PM_LVL_MAX || (to_hba_priv(hba)->osborn && value > UFS_PM_LVL_5))
 		return -EINVAL;
 
 	if (ufs_pm_lvl_states[value].dev_state == UFS_DEEPSLEEP_PWR_MODE &&
@@ -160,11 +160,35 @@ static inline ssize_t ufs_sysfs_pm_lvl_store(struct device *dev,
 	return count;
 }
 
+/* The two Osborn attributes include the table of six legacy levels. */
+static ssize_t ufshcd_pm_lvl_show(struct ufs_hba *hba, char *buf, bool rpm)
+{
+	const char *type = rpm ? "Runtime" : "System";
+	enum ufs_pm_level level = rpm ? READ_ONCE(hba->rpm_lvl) : READ_ONCE(hba->spm_lvl);
+	const struct ufs_pm_lvl_states *state = &ufs_pm_lvl_states[level];
+	int len, i;
+
+	len = sysfs_emit(buf, "\nCurrent %s PM level [%d] => dev_state [%s] link_state [%s]\n",
+			 type, level, ufshcd_ufs_dev_pwr_mode_to_string(state->dev_state),
+			 ufshcd_uic_link_state_to_string(state->link_state));
+	len += sysfs_emit_at(buf, len, "\nAll available %s PM levels info:\n", type);
+	for (i = UFS_PM_LVL_0; i <= UFS_PM_LVL_5; i++) {
+		state = &ufs_pm_lvl_states[i];
+		len += sysfs_emit_at(buf, len,
+				     "\t%s PM level [%d] => dev_state [%s] link_state [%s]\n",
+				     type, i, ufshcd_ufs_dev_pwr_mode_to_string(state->dev_state),
+				     ufshcd_uic_link_state_to_string(state->link_state));
+	}
+	return len;
+}
+
 static ssize_t rpm_lvl_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 
+	if (to_hba_priv(hba)->osborn)
+		return ufshcd_pm_lvl_show(hba, buf, true);
 	return sysfs_emit(buf, "%d\n", hba->rpm_lvl);
 }
 
@@ -197,6 +221,8 @@ static ssize_t spm_lvl_show(struct device *dev,
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 
+	if (to_hba_priv(hba)->osborn)
+		return ufshcd_pm_lvl_show(hba, buf, false);
 	return sysfs_emit(buf, "%d\n", hba->spm_lvl);
 }
 
@@ -306,12 +332,92 @@ static ssize_t auto_hibern8_store(struct device *dev,
 		goto out;
 	}
 
+	if (to_hba_priv(hba)->osborn) {
+		if (!hba->ufs_device_wlun) {
+			ret = -EBUSY;
+			goto out;
+		}
+		if (timer)
+			WRITE_ONCE(to_hba_priv(hba)->osborn_ahit, ufshcd_us_to_ahit(timer));
+		WRITE_ONCE(to_hba_priv(hba)->osborn_ahit_enabled, !!timer);
+	}
 	ufshcd_auto_hibern8_update(hba, ufshcd_us_to_ahit(timer));
 
 out:
 	up(&hba->host_sem);
 	return ret ? ret : count;
 }
+
+static ssize_t ufshcd_hibern8_on_idle_delay_show(struct device *dev,
+						struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u32 ahit = READ_ONCE(to_hba_priv(hba)->osborn_ahit);
+
+	return sysfs_emit(buf, "%d\n", ufshcd_ahit_to_us(ahit) / 1000);
+}
+
+static ssize_t ufshcd_hibern8_on_idle_enable_show(struct device *dev,
+						 struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(to_hba_priv(hba)->osborn_ahit_enabled));
+}
+
+static ssize_t ufshcd_hibern8_on_idle_store(struct device *dev, const char *buf,
+					   size_t count, bool delay)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+	u32 value;
+	int ret = 0;
+
+	if (kstrtou32(buf, 0, &value))
+		return -EINVAL;
+	if (delay && value > UFSHCI_AHIBERN8_TIMER_MASK)
+		return -ERANGE;
+
+	down(&hba->host_sem);
+	if (!hba->ufs_device_wlun || !ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!ufshcd_is_auto_hibern8_supported(hba)) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	if (delay)
+		WRITE_ONCE(priv->osborn_ahit, FIELD_PREP(UFSHCI_AHIBERN8_SCALE_MASK, 3) |
+			   FIELD_PREP(UFSHCI_AHIBERN8_TIMER_MASK, value));
+	else
+		WRITE_ONCE(priv->osborn_ahit_enabled, !!value);
+
+	ufshcd_auto_hibern8_update(hba, priv->osborn_ahit_enabled ? priv->osborn_ahit : 0);
+out:
+	up(&hba->host_sem);
+	return ret ? ret : count;
+}
+
+static ssize_t ufshcd_hibern8_on_idle_delay_store(struct device *dev,
+						 struct device_attribute *attr,
+						 const char *buf, size_t count)
+{
+	return ufshcd_hibern8_on_idle_store(dev, buf, count, true);
+}
+
+static ssize_t ufshcd_hibern8_on_idle_enable_store(struct device *dev,
+						  struct device_attribute *attr,
+						  const char *buf, size_t count)
+{
+	return ufshcd_hibern8_on_idle_store(dev, buf, count, false);
+}
+
+static DEVICE_ATTR(hibern8_on_idle_delay_ms, 0644, ufshcd_hibern8_on_idle_delay_show,
+		   ufshcd_hibern8_on_idle_delay_store);
+static DEVICE_ATTR(hibern8_on_idle_enable, 0644, ufshcd_hibern8_on_idle_enable_show,
+		   ufshcd_hibern8_on_idle_enable_store);
 
 static ssize_t wb_on_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
@@ -2050,12 +2156,22 @@ static DEVICE_ATTR_RO(ufs_provision);
 static umode_t ufs_osborn_attr_visible(struct kobject *kobj,
 				      struct attribute *attr, int n)
 {
-	return of_machine_is_compatible("smartisan,osborn") ? attr->mode : 0;
+	struct ufs_hba *hba = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+	if ((attr == &dev_attr_hibern8_on_idle_delay_ms.attr ||
+	     attr == &dev_attr_hibern8_on_idle_enable.attr) &&
+	    !ufshcd_is_auto_hibern8_supported(hba))
+		return 0;
+	return attr->mode;
 }
 
 static struct attribute *ufs_osborn_attrs[] = {
 	&dev_attr_ufs_version.attr,
 	&dev_attr_ufs_provision.attr,
+	&dev_attr_hibern8_on_idle_delay_ms.attr,
+	&dev_attr_hibern8_on_idle_enable.attr,
 	NULL,
 };
 

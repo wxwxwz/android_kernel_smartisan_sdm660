@@ -267,6 +267,7 @@ static void mmc_release_card(struct device *dev)
 
 	sdio_free_common_cis(card);
 
+	kfree(card->clk_scaling);
 	kfree(card->osborn);
 	kfree(card->info);
 

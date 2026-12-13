@@ -85,32 +85,40 @@
 
 &cpu0 {
 	qcom,freq-domain = <&osborn_osm 1>;
+	qcom,lmh-dcvs = <&lmh_dcvs1>;
 };
 
 &cpu1 {
 	qcom,freq-domain = <&osborn_osm 1>;
+	qcom,lmh-dcvs = <&lmh_dcvs1>;
 };
 
 &cpu2 {
 	qcom,freq-domain = <&osborn_osm 1>;
+	qcom,lmh-dcvs = <&lmh_dcvs1>;
 };
 
 &cpu3 {
 	qcom,freq-domain = <&osborn_osm 1>;
+	qcom,lmh-dcvs = <&lmh_dcvs1>;
 };
 
 &cpu4 {
 	qcom,freq-domain = <&osborn_osm 0>;
+	qcom,lmh-dcvs = <&lmh_dcvs0>;
 };
 
 &cpu5 {
 	qcom,freq-domain = <&osborn_osm 0>;
+	qcom,lmh-dcvs = <&lmh_dcvs0>;
 };
 
 &cpu6 {
 	qcom,freq-domain = <&osborn_osm 0>;
+	qcom,lmh-dcvs = <&lmh_dcvs0>;
 };
 
 &cpu7 {
 	qcom,freq-domain = <&osborn_osm 0>;
+	qcom,lmh-dcvs = <&lmh_dcvs0>;
 };

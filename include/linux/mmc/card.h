@@ -386,7 +386,7 @@ struct mmc_card {
 	struct workqueue_struct *complete_wq;	/* Private workqueue */
 
 	ANDROID_KABI_USE(1, struct mmc_osborn_card *osborn);
-	ANDROID_KABI_RESERVE(2);
+	ANDROID_KABI_USE(2, struct mmc_devfeq_clk_scaling *clk_scaling);
 };
 
 static inline bool mmc_large_sector(struct mmc_card *card)

@@ -1258,4 +1258,9 @@ static inline void cpufreq_register_em_with_opp(struct cpufreq_policy *policy)
 	dev_pm_opp_of_register_em(get_cpu_device(policy->cpu),
 				  policy->related_cpus);
 }
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_CPU_FREQ)
+struct sched_domain;
+unsigned long cpufreq_scale_freq_capacity(struct sched_domain *sd, int cpu);
+unsigned long cpufreq_scale_max_freq_capacity(int cpu);
+#endif
 #endif /* _LINUX_CPUFREQ_H */

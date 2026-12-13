@@ -604,6 +604,27 @@ bool mmc_prepare_busy_cmd(struct mmc_host *host, struct mmc_command *cmd,
 }
 EXPORT_SYMBOL_GPL(mmc_prepare_busy_cmd);
 
+static void mmc_prepare_switch(struct mmc_command *cmd, u8 index, u8 value,
+			       u8 set, unsigned int timeout_ms, bool use_busy_signal)
+{
+	cmd->opcode = MMC_SWITCH;
+	cmd->arg = (MMC_SWITCH_MODE_WRITE_BYTE << 24) | (index << 16) |
+		   (value << 8) | set;
+	cmd->busy_timeout = timeout_ms;
+	cmd->flags = MMC_CMD_AC | (use_busy_signal ?
+		     MMC_RSP_SPI_R1B | MMC_RSP_R1B : MMC_RSP_SPI_R1 | MMC_RSP_R1);
+}
+
+/* Build a CQE direct command without issuing a synchronous CMD6. */
+int __mmc_switch_cmdq_mode(struct mmc_command *cmd, u8 set, u8 index, u8 value,
+			   unsigned int timeout_ms, bool use_busy_signal,
+			   bool ignore_timeout)
+{
+	mmc_prepare_switch(cmd, index, value, set, timeout_ms, use_busy_signal);
+	return 0;
+}
+EXPORT_SYMBOL(__mmc_switch_cmdq_mode);
+
 /**
  *	__mmc_switch - modify EXT_CSD register
  *	@card: the MMC card associated with the data transfer
@@ -1207,3 +1228,18 @@ int mmc_read_tuning(struct mmc_host *host, unsigned int blksz, unsigned int bloc
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mmc_read_tuning);
+
+/* Caller must own the host and halt CQE before issuing task management. */
+int mmc_discard_queue(struct mmc_host *host, u32 tasks)
+{
+	struct mmc_command cmd = {
+		.opcode = MMC_CMDQ_TASK_MGMT,
+		.flags = MMC_RSP_R1B | MMC_CMD_AC,
+	};
+
+	if (tasks > 0x1f)
+		return -EINVAL;
+	cmd.arg = tasks ? (tasks << 16) | DISCARD_TASK : DISCARD_QUEUE;
+	return mmc_wait_for_cmd(host, &cmd, 0);
+}
+EXPORT_SYMBOL(mmc_discard_queue);
