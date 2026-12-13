@@ -2505,6 +2505,8 @@ void sdhci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct sdhci_host *host = mmc_priv(mmc);
 	bool reinit_uhs = host->reinit_uhs;
+	bool restore_irq = false;
+	unsigned long flags;
 	bool turning_on_clk;
 	u8 ctrl;
 
@@ -2522,9 +2524,22 @@ void sdhci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	turning_on_clk = ios->clock != host->clock && ios->clock && !host->clock;
 
+	/* Keep the dedicated SDIO line quiet while changing the bus mode. */
+	if ((host->flags & SDHCI_OSBORN_SDCC) &&
+	    (mmc->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE) &&
+	    mmc->card && mmc_card_sdio(mmc->card)) {
+		spin_lock_irqsave(&host->lock, flags);
+		if (host->flags & SDHCI_HOST_IRQ_STATUS) {
+			sdhci_cfg_irq(host, false, false);
+			restore_irq = true;
+		}
+		spin_unlock_irqrestore(&host->lock, flags);
+	}
+
 	sdhci_set_ios_common(mmc, ios);
 
-	if (!ios->clock || ios->clock != host->clock) {
+	if (!ios->clock || ios->clock != host->clock ||
+	    ((host->flags & SDHCI_OSBORN_SDCC) && ios->timing != host->timing)) {
 		host->ops->set_clock(host, ios->clock);
 		host->clock = ios->clock;
 
@@ -2542,12 +2557,10 @@ void sdhci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	}
 
 	if ((host->flags & SDHCI_OSBORN_SDCC) && ios->clock) {
-		unsigned long flags;
-
 		spin_lock_irqsave(&host->lock, flags);
 		if (host->osborn_diag->sdio_irq_async_status) {
 			sdhci_enable_sdio_irq_nolock(host, false);
-			sdhci_cfg_irq(host, true, false);
+			restore_irq = true;
 		}
 		spin_unlock_irqrestore(&host->lock, flags);
 	}
@@ -2571,7 +2584,7 @@ void sdhci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	    host->timing == ios->timing &&
 	    host->version >= SDHCI_SPEC_300 &&
 	    !sdhci_presetable_values_change(host, ios))
-		return;
+		goto out;
 
 	ctrl = sdhci_readb(host, SDHCI_HOST_CONTROL);
 
@@ -2649,6 +2662,13 @@ void sdhci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		host->ops->set_clock(host, host->clock);
 	} else
 		sdhci_writeb(host, ctrl, SDHCI_HOST_CONTROL);
+
+out:
+	if (restore_irq) {
+		spin_lock_irqsave(&host->lock, flags);
+		sdhci_cfg_irq(host, true, false);
+		spin_unlock_irqrestore(&host->lock, flags);
+	}
 }
 EXPORT_SYMBOL_GPL(sdhci_set_ios);
 
@@ -4135,6 +4155,10 @@ int sdhci_suspend_host(struct sdhci_host *host)
 		sdhci_writel(host, 0, SDHCI_INT_ENABLE);
 		sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
 		free_irq(host->irq, host);
+		if (host->flags & SDHCI_OSBORN_SDCC) {
+			host->flags &= ~SDHCI_HOST_IRQ_STATUS;
+			host->osborn_diag->sdio_irq_async_status = false;
+		}
 	}
 
 	return 0;
@@ -4168,13 +4192,19 @@ int sdhci_resume_host(struct sdhci_host *host)
 	if (host->irq_wake_enabled) {
 		sdhci_disable_irq_wakeups(host);
 	} else {
+		if ((host->flags & SDHCI_OSBORN_SDCC) &&
+		    (mmc->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE))
+			host->flags |= SDHCI_HOST_IRQ_STATUS;
 		ret = request_threaded_irq(host->irq, sdhci_irq,
 					   sdhci_thread_irq,
 					   mmc->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE ?
 					   0 : IRQF_SHARED,
 					   mmc_hostname(mmc), host);
-		if (ret)
+		if (ret) {
+			if (host->flags & SDHCI_OSBORN_SDCC)
+				host->flags &= ~SDHCI_HOST_IRQ_STATUS;
 			return ret;
+		}
 	}
 
 	sdhci_enable_card_detection(host);

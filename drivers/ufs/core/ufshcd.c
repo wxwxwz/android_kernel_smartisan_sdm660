@@ -847,6 +847,8 @@ static void ufshcd_device_reset(struct ufs_hba *hba)
 	int err;
 
 	err = ufshcd_vops_device_reset(hba);
+	if (err && err != -EOPNOTSUPP && to_hba_priv(hba)->osborn)
+		dev_warn(hba->dev, "%s: device reset failed: %d\n", __func__, err);
 
 	if (!err) {
 		ufshcd_set_ufs_dev_active(hba);
@@ -8927,6 +8929,13 @@ static int ufshcd_reset_and_restore(struct ufs_hba *hba)
 		spin_lock_irqsave(hba->host->host_lock, flags);
 		if (err)
 			continue;
+		/* Osborn requires an operational host before completing recovery. */
+		if (to_hba_priv(hba)->osborn &&
+		    hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL) {
+			err = -EIO;
+			continue;
+		}
+
 		/* Do not exit unless operational or dead */
 		if (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL &&
 		    hba->ufshcd_state != UFSHCD_STATE_ERROR &&
@@ -11250,10 +11259,8 @@ vops_suspend:
 	 * host clocks are ON.
 	 */
 	ret = ufshcd_vops_suspend(hba, pm_op, POST_CHANGE);
-	if (ret) {
-		osborn_ufs_error(hba, OSB_VOPS_SUSPEND);
+	if (ret)
 		goto set_link_active;
-	}
 
 	goto out;
 
@@ -11267,10 +11274,12 @@ set_link_active:
 		ufshcd_device_reset(hba);
 		WARN_ON(!ufshcd_is_link_off(hba));
 	}
-	if (ufshcd_is_link_hibern8(hba) && !ufshcd_uic_hibern8_exit(hba))
+	if (ufshcd_is_link_hibern8(hba) && !ufshcd_uic_hibern8_exit(hba)) {
 		ufshcd_set_link_active(hba);
-	else if (ufshcd_is_link_off(hba))
+	} else if (ufshcd_is_link_off(hba)) {
+		osborn_ufs_error(hba, OSB_VOPS_SUSPEND);
 		ufshcd_host_reset_and_restore(hba);
+	}
 set_dev_active:
 	/* Can also get here needing to exit DeepSleep */
 	if (ufshcd_is_ufs_dev_deepsleep(hba)) {

@@ -2635,6 +2635,10 @@ static int clk_change_rate(struct clk_core *core)
 		}
 	}
 
+	/* A combined set_rate_and_parent can change the rate during reparenting. */
+	if (strict)
+		trace_clk_set_rate(core, core->new_rate);
+
 	if (core->new_parent && core->new_parent != core->parent) {
 		old_parent = __clk_set_parent_before(core, core->new_parent);
 		trace_clk_set_parent(core, core->new_parent);
@@ -2667,12 +2671,11 @@ static int clk_change_rate(struct clk_core *core)
 			goto ungate;
 	}
 
-	trace_clk_set_rate(core, core->new_rate);
+	if (!strict)
+		trace_clk_set_rate(core, core->new_rate);
 
 	if (!skip_set_rate && core->ops->set_rate)
 		ret = core->ops->set_rate(core->hw, core->new_rate, best_parent_rate);
-
-	trace_clk_set_rate_complete(core, core->new_rate);
 
 	if (strict && ret) {
 		if (core->flags & CLK_OPS_PARENT_ENABLE)
@@ -2680,6 +2683,7 @@ static int clk_change_rate(struct clk_core *core)
 		goto ungate;
 	}
 
+	trace_clk_set_rate_complete(core, core->new_rate);
 	core->rate = clk_recalc(core, best_parent_rate);
 
 	if (core->flags & CLK_SET_RATE_UNGATE) {
@@ -2723,6 +2727,7 @@ static int clk_change_rate(struct clk_core *core)
 	return err;
 
 ungate:
+	trace_clk_set_rate_complete(core, core->new_rate);
 	if (core->flags & CLK_SET_RATE_UNGATE) {
 		clk_core_disable_lock(core);
 		clk_core_unprepare(core);
