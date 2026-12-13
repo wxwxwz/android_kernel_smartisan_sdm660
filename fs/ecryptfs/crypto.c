@@ -647,11 +647,20 @@ static void ecryptfs_generate_new_key(struct ecryptfs_crypt_stat *crypt_stat)
 	get_random_bytes(crypt_stat->key, crypt_stat->key_size);
 	crypt_stat->flags |= ECRYPTFS_KEY_VALID;
 	ecryptfs_compute_root_iv(crypt_stat);
-	if (unlikely(ecryptfs_verbosity > 0)) {
-		ecryptfs_printk(KERN_DEBUG, "Generated new session key:\n");
-		ecryptfs_dump_hex(crypt_stat->key,
-				  crypt_stat->key_size);
+}
+
+static int ecryptfs_generate_new_salt(struct ecryptfs_crypt_stat *crypt_stat)
+{
+	size_t bytes = ecryptfs_record_bytes(crypt_stat);
+
+	if (bytes < crypt_stat->key_size || bytes > sizeof(crypt_stat->key)) {
+		crypt_stat->flags |= ECRYPTFS_SECURITY_WARNING;
+		return -EINVAL;
 	}
+	if (bytes > crypt_stat->key_size)
+		get_random_bytes(crypt_stat->key + crypt_stat->key_size,
+				 bytes - crypt_stat->key_size);
+	return 0;
 }
 
 /**
@@ -782,7 +791,17 @@ int ecryptfs_new_file_context(struct inode *ecryptfs_inode)
 	}
 	crypt_stat->key_size =
 		mount_crypt_stat->global_default_cipher_key_size;
+	if (!crypt_stat->key_size || crypt_stat->key_size > sizeof(crypt_stat->key)) {
+		rc = -EINVAL;
+		goto out;
+	}
 	ecryptfs_generate_new_key(crypt_stat);
+	rc = ecryptfs_generate_new_salt(crypt_stat);
+	if (rc) {
+		crypt_stat->flags &= ~ECRYPTFS_KEY_VALID;
+		memzero_explicit(crypt_stat->key, sizeof(crypt_stat->key));
+		goto out;
+	}
 	rc = ecryptfs_init_crypt_ctx(crypt_stat);
 	if (rc)
 		ecryptfs_printk(KERN_ERR, "Error initializing cryptographic "
@@ -886,7 +905,7 @@ void ecryptfs_write_crypt_stat_flags(char *page_virt,
 }
 
 /* Private 4.4 header code, not a generic OpenPGP algorithm. */
-#define OSBORN_CIPHER_AES_XTS_256 0x0c
+#define OSBORN_CIPHER_AES_XTS_256 RFC2440_CIPHER_AES_XTS_256
 
 struct ecryptfs_cipher_code_str_map_elem {
 	char cipher_str[16];

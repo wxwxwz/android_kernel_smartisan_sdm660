@@ -1757,6 +1757,42 @@ static void osborn_ahb_disable(struct clk_hw *hw)
 		pr_err("%s: failed to park on CXO\n", clk_hw_get_name(hw));
 }
 
+static int osborn_video_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
+{
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	struct clk_rate_request parent_req;
+	const struct freq_tbl *f;
+	int ret;
+
+	ret = clk_rcg2_determine_rate(hw, req);
+	if (ret)
+		return ret;
+
+	f = qcom_find_freq(rcg->freq_tbl, req->rate);
+	if (!f)
+		return -EINVAL;
+	if (f->src_freq == FIXED_FREQ_SRC)
+		return 0;
+
+	/*
+	 * Query the PLL with its own constraints. Never retune a shared PLL
+	 * from determine_rate(). Without a voltage vote only use a matching
+	 * live source, otherwise the requested output would be misreported.
+	 */
+	clk_hw_init_rate_request(req->best_parent_hw, &parent_req, f->src_freq);
+	ret = __clk_determine_rate(req->best_parent_hw, &parent_req);
+	if (ret)
+		return ret;
+	if (parent_req.rate != f->src_freq || req->best_parent_rate != f->src_freq)
+		return -ERANGE;
+
+	return 0;
+#else
+	return clk_rcg2_determine_rate(hw, req);
+#endif
+}
+
 static int osborn_mmcc_set_rate(struct clk_hw *hw, unsigned long rate,
 				unsigned long parent_rate)
 {
@@ -1769,8 +1805,13 @@ static int osborn_mmcc_set_rate(struct clk_hw *hw, unsigned long rate,
 		return -EINVAL;
 
 	/* CCF keeps the video root forced throughout CLK_SET_RATE_UNGATE. */
-	if (rcg->cmd_rcgr != 0x5000)
+	if (rcg->cmd_rcgr != 0x5000) {
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+		if (f->src_freq != FIXED_FREQ_SRC && parent_rate != f->src_freq)
+			return -ERANGE;
+#endif
 		return clk_rcg2_configure(rcg, f);
+	}
 
 	/*
 	 * The AHB source has no M/N registers. Stage the complete mux and
@@ -1838,7 +1879,7 @@ const struct clk_ops clk_osborn_video_ops = {
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
 	.recalc_rate = clk_rcg2_recalc_rate,
-	.determine_rate = clk_rcg2_determine_rate,
+	.determine_rate = osborn_video_determine_rate,
 	.set_rate = osborn_mmcc_set_rate,
 	.set_rate_and_parent = osborn_mmcc_set_rate_and_parent,
 };

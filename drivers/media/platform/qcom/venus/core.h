@@ -120,6 +120,11 @@ enum venus_fmt {
 	VENUS_FMT_MPEG2			= 11,
 	VENUS_FMT_H263			= 12,
 	VENUS_FMT_XVID			= 13,
+	VENUS_FMT_DIVX_311,
+	VENUS_FMT_DIVX,
+	VENUS_FMT_HEVC_HYBRID,
+	VENUS_FMT_NV12_UBWC,
+	VENUS_FMT_NV12_TP10_UBWC,
 };
 
 struct venus_format {
@@ -454,6 +459,8 @@ enum venus_inst_modes {
  * @next_buf_last: a flag to mark next queued capture buffer as last
  * @drain_active:	Drain sequence is in progress
  * @flags:	bitmask flags describing current instance mode
+ * @colour_space: Osborn VIDC colour primaries from sequence changes
+ * @osborn_pic_struct: picture structure reported on the private NV12 event path
  * @dpb_ids:	DPB buffer ID's
  */
 struct venus_inst {
@@ -526,6 +533,8 @@ struct venus_inst {
 	bool drain_active;
 	enum venus_inst_modes flags;
 	struct ida dpb_ids;
+	u32 colour_space;
+	u32 osborn_pic_struct;
 };
 
 #define IS_V1(core)	((core)->res->hfi_version == HFI_VERSION_1XX)

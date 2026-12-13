@@ -47,6 +47,7 @@ static struct inode *ecryptfs_alloc_inode(struct super_block *sb)
 	}
 	mutex_init(&inode_info->lower_file_mutex);
 	atomic_set(&inode_info->lower_file_count, 0);
+	inode_info->events_handle = ECRYPTFS_INVALID_EVENTS_HANDLE;
 	inode_info->lower_file = NULL;
 	inode = &inode_info->vfs_inode;
 out:

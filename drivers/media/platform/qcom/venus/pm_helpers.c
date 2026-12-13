@@ -219,8 +219,10 @@ static void mbs_to_bw(struct venus_inst *inst, u32 mbs, u32 *avg, u32 *peak)
 		const struct venus_format *raw = inst->session_type == VIDC_SESSION_TYPE_ENC ?
 						 inst->fmt_out : inst->fmt_cap;
 
-		ten_bit = raw && raw->pixfmt == V4L2_PIX_FMT_QC10C;
-		if (ten_bit || (raw && raw->pixfmt == V4L2_PIX_FMT_QC08C)) {
+		ten_bit = raw && (raw->pixfmt == V4L2_PIX_FMT_QC10C ||
+				  raw->pixfmt == V4L2_PIX_FMT_NV12_TP10_UBWC);
+		if (ten_bit || (raw && (raw->pixfmt == V4L2_PIX_FMT_QC08C ||
+					raw->pixfmt == V4L2_PIX_FMT_NV12_UBWC))) {
 			bw_tbl = osborn_ubwc_bw;
 			num_rows = ARRAY_SIZE(osborn_ubwc_bw);
 		}

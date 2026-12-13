@@ -32,6 +32,8 @@
  * if the IOMMU page table format is equivalent.
  */
 #define IOMMU_PRIV	(1 << 5)
+/* Source compatibility only: preserve ACK permission bit assignments. */
+#define IOMMU_DEVICE	IOMMU_MMIO
 
 struct iommu_ops;
 struct iommu_group;
@@ -158,6 +160,14 @@ struct iopf_queue {
 /* iommu fault flags */
 #define IOMMU_FAULT_READ	0x0
 #define IOMMU_FAULT_WRITE	0x1
+
+/* U3ProKernel trace encoding. ACK fault callbacks retain the values above. */
+#define OSBORN_IOMMU_FAULT_READ			(1 << 0)
+#define OSBORN_IOMMU_FAULT_WRITE		(1 << 1)
+#define IOMMU_FAULT_TRANSLATION			(1 << 2)
+#define IOMMU_FAULT_PERMISSION			(1 << 3)
+#define IOMMU_FAULT_EXTERNAL			(1 << 4)
+#define IOMMU_FAULT_TRANSACTION_STALLED		(1 << 5)
 
 typedef int (*iommu_fault_handler_t)(struct iommu_domain *,
 			struct device *, unsigned long, int, void *);
@@ -727,6 +737,11 @@ struct iommu_map_cookie_sg {
 	struct iommu_domain *domain;
 };
 
+struct iommu_config_clock_ops {
+	int (*enable_config_clocks)(struct iommu_domain *domain);
+	void (*disable_config_clocks)(struct iommu_domain *domain);
+};
+
 /**
  * struct iommu_domain_ops - domain specific operations
  * @attach_dev: attach an iommu domain to a device
@@ -767,6 +782,8 @@ struct iommu_map_cookie_sg {
  * @alloc_cookie_sg: Allocate a cookie that would be used to create
  *		     a sg list, filled from the next functions
  * @add_deferred_map_sg: Add a mapping to a cookie of a sg list.
+ * @dma_supported: Legacy DMA mask query, independent of dma_map_ops.
+ * @config_clocks: Paired configuration access with the domain held.
  * @consume_deferred_map_sg: Consume the sg list as now all mappings are added,
  *			     it should also release the cookie as it's not used.
  */
@@ -808,8 +825,9 @@ struct iommu_domain_ops {
 							      dma_addr_t iova));
 	ANDROID_KABI_USE(2, bool (*is_iova_coherent)(struct iommu_domain *domain,
 						     dma_addr_t iova));
-	ANDROID_KABI_RESERVE(3);
-	ANDROID_KABI_RESERVE(4);
+	ANDROID_KABI_USE(3, int (*dma_supported)(struct iommu_domain *domain,
+						struct device *dev, u64 mask));
+	ANDROID_KABI_USE(4, const struct iommu_config_clock_ops *config_clocks);
 };
 
 /**
@@ -1000,6 +1018,24 @@ void iommu_set_dma_strict(void);
 
 extern int report_iommu_fault(struct iommu_domain *domain, struct device *dev,
 			      unsigned long iova, int flags);
+
+int iommu_dma_supported(struct iommu_domain *domain, struct device *dev, u64 mask);
+
+/* Keep the domain alive across a successful enable and its matching disable. */
+static inline int iommu_enable_config_clocks(struct iommu_domain *domain)
+{
+	const struct iommu_config_clock_ops *ops = domain->ops->config_clocks;
+
+	return ops ? ops->enable_config_clocks(domain) : 0;
+}
+
+static inline void iommu_disable_config_clocks(struct iommu_domain *domain)
+{
+	const struct iommu_config_clock_ops *ops = domain->ops->config_clocks;
+
+	if (ops)
+		ops->disable_config_clocks(domain);
+}
 
 static inline void iommu_flush_iotlb_all(struct iommu_domain *domain)
 {
@@ -1293,6 +1329,19 @@ static inline ssize_t iommu_map_sg(struct iommu_domain *domain,
 	return -ENODEV;
 }
 
+static inline int iommu_dma_supported(struct iommu_domain *domain,
+				      struct device *dev, u64 mask)
+{
+	return -EINVAL;
+}
+
+static inline int iommu_enable_config_clocks(struct iommu_domain *domain)
+{
+	return 0;
+}
+
+static inline void iommu_disable_config_clocks(struct iommu_domain *domain) {}
+
 static inline void iommu_flush_iotlb_all(struct iommu_domain *domain)
 {
 }
@@ -1544,6 +1593,11 @@ static inline ioasid_t iommu_alloc_global_pasid(struct device *dev)
 
 static inline void iommu_free_global_pasid(ioasid_t pasid) {}
 #endif /* CONFIG_IOMMU_API */
+
+static inline void iommu_tlbiall(struct iommu_domain *domain)
+{
+	iommu_flush_iotlb_all(domain);
+}
 
 #ifdef CONFIG_IRQ_MSI_IOMMU
 #ifdef CONFIG_IOMMU_API

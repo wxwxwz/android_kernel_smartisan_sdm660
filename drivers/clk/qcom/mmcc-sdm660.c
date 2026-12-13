@@ -178,7 +178,7 @@ static struct clk_alpha_pll mmpll4 = {
 static const struct alpha_pll_config mmpll5_config = {
 	.l = 0x2a,
 	.config_ctl_val = 0x4001055b,
-	.alpha_hi = 0xf8,
+	.alpha_u = 0xf8,
 	.alpha_en_mask = BIT(24),
 	.vco_val = 0x2 << 20,
 	.vco_mask = 0x3 << 20,
@@ -229,7 +229,7 @@ static struct clk_alpha_pll mmpll7 = {
 
 static const struct alpha_pll_config mmpll8_config = {
 	.l = 0x30,
-	.alpha_hi = 0x70,
+	.alpha_u = 0x70,
 	.alpha_en_mask = BIT(24),
 	.config_ctl_val = 0x4001055b,
 	.vco_val = 0x2 << 20,
@@ -1069,15 +1069,26 @@ static struct clk_rcg2 vfe1_clk_src = {
 	},
 };
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+#define F_SLEW(f, s, h, m, n, r) { (f), (s), (2 * (h) - 1), (m), (n), (r) }
+#endif
+
 static const struct freq_tbl ftbl_video_core_clk_src[] = {
 	F(133333333, P_GPLL0, 4.5, 0, 0),
 	F(269333333, P_MMPLL0, 3, 0, 0),
 	F(320000000, P_MMPLL7, 3, 0, 0),
 	F(404000000, P_MMPLL0, 2, 0, 0),
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	F_SLEW(441600000, P_MMPLL3, 2, 0, 0, 883200000),
+	F_SLEW(518400000, P_MMPLL3, 2, 0, 0, 1036800000),
+#else
 	F(441600000, P_MMPLL3, 2, 0, 0),
 	F(518400000, P_MMPLL3, 2, 0, 0),
+#endif
 	{ }
 };
+
+#undef F_SLEW
 
 static struct clk_init_data video_core_clk_src_init = {
 	.name = "video_core_clk_src",

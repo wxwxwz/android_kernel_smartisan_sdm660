@@ -3,6 +3,12 @@
 #define _DMABUF_OSBORN_ION_H
 
 struct dma_buf;
+struct dma_heap;
+struct dma_heap_ops;
+
+bool osborn_ion_heap_ops(const struct dma_heap_ops *ops, u32 flags);
+struct dma_buf *osborn_ion_buffer_alloc(struct dma_heap *heap, size_t len, u32 flags);
+unsigned long osborn_ion_buffer_flags(struct dma_buf *buf);
 
 #ifdef CONFIG_DEBUG_FS
 struct osborn_ion_totals {

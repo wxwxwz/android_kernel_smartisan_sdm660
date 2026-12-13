@@ -70,6 +70,13 @@ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
 	case V4L2_PIX_FMT_VP9:
 		codec = HFI_VIDEO_CODEC_VP9;
 		break;
+	case V4L2_PIX_FMT_DIVX_311:
+		codec = HFI_VIDEO_CODEC_DIVX_311;
+		break;
+	case V4L2_PIX_FMT_HEVC_HYBRID:
+		codec = HFI_VIDEO_CODEC_HEVC_HYBRID;
+		break;
+	case V4L2_PIX_FMT_DIVX:
 	case V4L2_PIX_FMT_XVID:
 		codec = HFI_VIDEO_CODEC_DIVX;
 		break;
@@ -79,6 +86,11 @@ bool venus_helper_check_codec(struct venus_inst *inst, u32 v4l2_pixfmt)
 	default:
 		return false;
 	}
+
+	if (v4l2_pixfmt == V4L2_PIX_FMT_DIVX || v4l2_pixfmt == V4L2_PIX_FMT_DIVX_311 ||
+	    v4l2_pixfmt == V4L2_PIX_FMT_HEVC_HYBRID)
+		return core->is_osborn && session_type == VIDC_SESSION_TYPE_DEC &&
+		       (core->dec_codecs & codec) && venus_caps_by_codec(core, codec, session_type);
 
 	if (session_type == VIDC_SESSION_TYPE_ENC && core->enc_codecs & codec)
 		return true;
@@ -603,8 +615,10 @@ static u32 to_hfi_raw_fmt(u32 v4l2_fmt)
 		return HFI_COLOR_FORMAT_NV12;
 	case V4L2_PIX_FMT_NV21:
 		return HFI_COLOR_FORMAT_NV21;
+	case V4L2_PIX_FMT_NV12_UBWC:
 	case V4L2_PIX_FMT_QC08C:
 		return HFI_COLOR_FORMAT_NV12_UBWC;
+	case V4L2_PIX_FMT_NV12_TP10_UBWC:
 	case V4L2_PIX_FMT_QC10C:
 		return HFI_COLOR_FORMAT_YUV420_TP10_UBWC;
 	case V4L2_PIX_FMT_P010:
@@ -1096,6 +1110,9 @@ u32 venus_helper_get_framesz(u32 v4l2_fmt, u32 width, u32 height)
 	case V4L2_PIX_FMT_MPEG1:
 	case V4L2_PIX_FMT_MPEG2:
 	case V4L2_PIX_FMT_MPEG4:
+	case V4L2_PIX_FMT_DIVX_311:
+	case V4L2_PIX_FMT_DIVX:
+	case V4L2_PIX_FMT_HEVC_HYBRID:
 	case V4L2_PIX_FMT_XVID:
 	case V4L2_PIX_FMT_VC1_ANNEX_G:
 	case V4L2_PIX_FMT_VC1_ANNEX_L:
@@ -1776,6 +1793,14 @@ int venus_helper_get_out_fmts(struct venus_inst *inst, u32 v4l2_fmt,
 	if (!caps)
 		return -EINVAL;
 
+	if (core->is_osborn && (v4l2_fmt == V4L2_PIX_FMT_NV12_UBWC ||
+				v4l2_fmt == V4L2_PIX_FMT_NV12_TP10_UBWC)) {
+		if (!find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT, fmt))
+			return -EINVAL;
+		*out_fmt = fmt;
+		return 0;
+	}
+
 	if (inst->bit_depth == VIDC_BITDEPTH_10 && inst->session_type == VIDC_SESSION_TYPE_DEC) {
 		found_ubwc = find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT,
 						HFI_COLOR_FORMAT_YUV420_TP10_UBWC);
@@ -1838,6 +1863,9 @@ bool venus_helper_check_format(struct venus_inst *inst, u32 v4l2_pixfmt)
 		return false;
 
 	found = find_fmt_from_caps(caps, HFI_BUFFER_OUTPUT, fmt);
+	if (v4l2_pixfmt == V4L2_PIX_FMT_NV12_UBWC ||
+	    v4l2_pixfmt == V4L2_PIX_FMT_NV12_TP10_UBWC)
+		return core->is_osborn && found;
 	if (found)
 		goto done;
 

@@ -106,6 +106,10 @@ static int osborn_event_ioctl(struct dmxdev_filter *f, unsigned int cmd, void *a
 	memset(event, 0, sizeof(*event));
 	if (ring->error == -EOVERFLOW) {
 		event->type = OSBORN_DMX_EVENT_BUFFER_OVERFLOW;
+		if (!dvb_dmxdev_auto_flush_buffer(f->dev)) {
+			ring->error = 0;
+			return 0;
+		}
 		dvb_ringbuffer_flush(ring);
 		osborn_events_reset(q);
 		f->todo = 0;

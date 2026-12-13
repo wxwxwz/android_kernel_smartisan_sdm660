@@ -213,6 +213,20 @@ struct dmx_ts_feed {
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	struct data_buffer buffer;
 	struct osborn_dmx_decoder_buffers *decoder_buffers;
+	int (*set_video_codec)(struct dmx_ts_feed *feed, u32 video_codec);
+	int (*set_idx_params)(struct dmx_ts_feed *feed,
+			      struct osborn_dmx_indexing_params *params);
+	int (*set_tsp_out_format)(struct dmx_ts_feed *feed, u32 format);
+	int (*set_secure_mode)(struct dmx_ts_feed *feed,
+			       struct osborn_dmx_secure_mode *mode);
+	int (*get_decoder_buff_status)(struct dmx_ts_feed *feed,
+				       struct osborn_dmx_buffer_status *status);
+	int (*reuse_decoder_buffer)(struct dmx_ts_feed *feed, int cookie);
+	int (*notify_data_read)(struct dmx_ts_feed *feed, u32 bytes_num);
+	int (*ts_insertion_init)(struct dmx_ts_feed *feed);
+	int (*ts_insertion_terminate)(struct dmx_ts_feed *feed);
+	int (*ts_insertion_insert_buffer)(struct dmx_ts_feed *feed, char *data, size_t size);
+	int (*flush_buffer)(struct dmx_ts_feed *feed, size_t length);
 	int (*data_ready_cb)(struct dmx_ts_feed *feed, dmx_ts_data_ready_cb callback);
 	int (*oob_command)(struct dmx_ts_feed *feed, struct osborn_dmx_oob_command *cmd);
 	int (*set_cipher_ops)(struct dmx_ts_feed *feed,

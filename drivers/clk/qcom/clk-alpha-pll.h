@@ -129,7 +129,10 @@ struct clk_alpha_pll_postdiv {
 struct alpha_pll_config {
 	u32 l;
 	u32 alpha;
-	u32 alpha_hi;
+	union {
+		u32 alpha_hi;
+		u32 alpha_u; /* SDM660 name for PLL_ALPHA_VAL_U */
+	};
 	u32 config_ctl_val;
 	u32 config_ctl_hi_val;
 	u32 config_ctl_hi1_val;

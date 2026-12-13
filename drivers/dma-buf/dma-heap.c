@@ -21,6 +21,10 @@
 #include <uapi/linux/dma-heap.h>
 #include <trace/hooks/dmabuf.h>
 
+#ifdef CONFIG_DMABUF_OSBORN_ION
+#include "osborn_ion.h"
+#endif
+
 #define DEVNAME "dma_heap"
 
 #define NUM_HEAP_MINORS 128
@@ -78,9 +82,8 @@ void dma_heap_buffer_free(struct dma_buf *dmabuf)
 }
 EXPORT_SYMBOL_GPL(dma_heap_buffer_free);
 
-struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
-				      u32 fd_flags,
-				      u64 heap_flags)
+static struct dma_buf *__dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
+					       u32 fd_flags, u64 heap_flags)
 {
 	struct dma_buf *dma_buf;
 	u64 stime = 0;
@@ -88,8 +91,6 @@ struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
 	if (fd_flags & ~DMA_HEAP_VALID_FD_FLAGS)
 		return ERR_PTR(-EINVAL);
 
-	if (heap_flags & ~DMA_HEAP_VALID_HEAP_FLAGS)
-		return ERR_PTR(-EINVAL);
 	/*
 	 * Allocations from all heaps have to begin
 	 * and end on page boundaries.
@@ -107,7 +108,26 @@ struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
 
 	return dma_buf;
 }
+
+struct dma_buf *dma_heap_buffer_alloc(struct dma_heap *heap, size_t len,
+				      u32 fd_flags,
+				      u64 heap_flags)
+{
+	if (heap_flags & ~DMA_HEAP_VALID_HEAP_FLAGS)
+		return ERR_PTR(-EINVAL);
+	return __dma_heap_buffer_alloc(heap, len, fd_flags, heap_flags);
+}
 EXPORT_SYMBOL_GPL(dma_heap_buffer_alloc);
+
+#ifdef CONFIG_DMABUF_OSBORN_ION
+/* Private flags must never reach another exporter or the DMA heap UAPI. */
+struct dma_buf *osborn_ion_buffer_alloc(struct dma_heap *heap, size_t len, u32 flags)
+{
+	if (!osborn_ion_heap_ops(heap->ops, flags))
+		return ERR_PTR(-ENODEV);
+	return __dma_heap_buffer_alloc(heap, len, O_RDWR | O_CLOEXEC, flags);
+}
+#endif
 
 int dma_heap_bufferfd_alloc(struct dma_heap *heap, size_t len,
 			    u32 fd_flags,

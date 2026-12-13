@@ -247,6 +247,8 @@ int ecryptfs_initialize_file(struct dentry *ecryptfs_dentry,
 	rc = ecryptfs_write_metadata(ecryptfs_dentry, ecryptfs_inode);
 	if (rc)
 		printk(KERN_ERR "Error writing headers; rc = [%d]\n", rc);
+	else if (d_really_is_negative(ecryptfs_dentry))
+		ecryptfs_notify_open(ecryptfs_inode, NULL);
 	ecryptfs_put_lower_file(ecryptfs_inode);
 out:
 	return rc;

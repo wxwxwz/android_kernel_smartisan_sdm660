@@ -8,6 +8,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/idr.h>
+#include <linux/ion.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -83,12 +84,14 @@ static struct dma_buf *osborn_alloc(struct osborn_client *client, size_t len,
 	else if (len / PAGE_SIZE > totalram_pages() / 2)
 		buf = ERR_PTR(-ENOMEM);
 	else
-		buf = dma_heap_buffer_alloc(heap, len, O_RDWR | O_CLOEXEC, 0);
+		buf = osborn_ion_buffer_alloc(heap, len, flags);
 	trace_ion_alloc_buffer_end(client->name, ION_SYSTEM_HEAP_NAME, len, mask, flags);
 	dma_heap_put(heap);
 
 	/* The original fallback event records each rejected heap, even the last. */
 	if (IS_ERR(buf)) {
+		pr_debug("ION alloc %#zx bytes align %#zx heap %s client %s failed: %ld\n",
+			 len, align, ION_SYSTEM_HEAP_NAME, client->name, PTR_ERR(buf));
 		trace_ion_alloc_buffer_fallback(client->name, ION_SYSTEM_HEAP_NAME,
 						len, mask, flags, PTR_ERR(buf));
 		trace_ion_alloc_buffer_fail(client->name, ION_SYSTEM_HEAP_NAME " ",
@@ -595,6 +598,301 @@ static void __init osborn_ion_debugfs_init(void)
 }
 #endif
 
+/*
+ * Kernel clients never share an IDR with a userspace file. The embedded entry
+ * is used for debugfs accounting. Each client owns one DMA-BUF reference per
+ * unique buffer, regardless of the number of outstanding kernel handles.
+ */
+struct ion_client {
+	struct osborn_client ctx;
+};
+
+struct ion_handle {
+	struct osborn_handle entry;
+	struct ion_client *client;
+	struct iosys_map map;
+	unsigned int map_count;
+	int id;
+};
+
+static bool osborn_ready;
+
+struct ion_client *msm_ion_client_create(const char *name)
+{
+	struct ion_client *client;
+
+	if (!name || !*name)
+		return ERR_PTR(-EINVAL);
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return ERR_PTR(-ENODEV);
+	/* Pair with the release after misc registration and debugfs setup. */
+	if (!smp_load_acquire(&osborn_ready))
+		return ERR_PTR(-EPROBE_DEFER);
+	client = kzalloc(sizeof(*client), GFP_KERNEL);
+	if (!client)
+		return ERR_PTR(-ENOMEM);
+	strscpy(client->ctx.name, name);
+	strreplace(client->ctx.name, '/', '_');
+	mutex_init(&client->ctx.lock);
+	idr_init(&client->ctx.handles);
+#ifdef CONFIG_DEBUG_FS
+	osborn_debug_add(&client->ctx);
+#endif
+	return client;
+}
+EXPORT_SYMBOL_GPL(msm_ion_client_create);
+
+static bool ion_handle_validate(struct ion_client *client, struct ion_handle *handle)
+{
+	lockdep_assert_held(&client->ctx.lock);
+	return !IS_ERR_OR_NULL(handle) && handle->client == client &&
+		idr_find(&client->ctx.handles, handle->id) == &handle->entry;
+}
+
+static struct ion_handle *ion_handle_get_check_overflow(struct ion_handle *handle)
+{
+	lockdep_assert_held(&handle->client->ctx.lock);
+	if (handle->entry.users == UINT_MAX)
+		return ERR_PTR(-EOVERFLOW);
+	handle->entry.users++;
+	return handle;
+}
+
+static struct ion_handle *ion_handle_get_by_id_nolock(struct ion_client *client, int id)
+{
+	struct osborn_handle *entry;
+
+	lockdep_assert_held(&client->ctx.lock);
+	entry = idr_find(&client->ctx.handles, id);
+	if (!entry)
+		return ERR_PTR(-EINVAL);
+	return ion_handle_get_check_overflow(container_of(entry, struct ion_handle, entry));
+}
+
+struct ion_handle *ion_handle_get_by_id(struct ion_client *client, int id)
+{
+	guard(mutex)(&client->ctx.lock);
+	return ion_handle_get_by_id_nolock(client, id);
+}
+EXPORT_SYMBOL_GPL(ion_handle_get_by_id);
+
+/* Consumes buf even when the import aliases an existing handle. */
+static struct ion_handle *ion_handle_add(struct ion_client *client, struct dma_buf *buf,
+					 bool imported)
+{
+	struct osborn_client *ctx = &client->ctx;
+	struct osborn_handle *entry;
+	struct ion_handle *handle;
+	int id;
+
+	if (IS_ERR(buf))
+		return ERR_CAST(buf);
+
+	guard(mutex)(&ctx->lock);
+	if (imported) {
+		idr_for_each_entry(&ctx->handles, entry, id) {
+			if (entry->buf != buf)
+				continue;
+			dma_buf_put(buf);
+			return ion_handle_get_by_id_nolock(client, id);
+		}
+	}
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle) {
+		dma_buf_put(buf);
+		return ERR_PTR(-ENOMEM);
+	}
+	handle->client = client;
+	handle->entry.buf = buf;
+	handle->entry.users = 1;
+	id = idr_alloc(&ctx->handles, &handle->entry, 1, 0, GFP_KERNEL);
+	if (id < 0) {
+		kfree(handle);
+		dma_buf_put(buf);
+		return ERR_PTR(id);
+	}
+	handle->id = id;
+#ifdef CONFIG_DEBUG_FS
+	osborn_ion_handle_change(buf, true);
+#endif
+	return handle;
+}
+
+struct ion_handle *ion_alloc(struct ion_client *client, size_t len, size_t align,
+			     unsigned int heap_id_mask, unsigned int flags)
+{
+	struct dma_buf *buf;
+
+	buf = osborn_alloc(&client->ctx, len, align, heap_id_mask, flags);
+	return ion_handle_add(client, buf, false);
+}
+EXPORT_SYMBOL_GPL(ion_alloc);
+
+struct ion_handle *ion_import_dma_buf(struct ion_client *client, int fd)
+{
+	return ion_handle_add(client, osborn_import(fd), true);
+}
+EXPORT_SYMBOL_GPL(ion_import_dma_buf);
+
+static void ion_handle_destroy(struct ion_handle *handle)
+{
+	lockdep_assert_held(&handle->client->ctx.lock);
+	idr_remove(&handle->client->ctx.handles, handle->id);
+	if (handle->map_count)
+		dma_buf_vunmap_unlocked(handle->entry.buf, &handle->map);
+#ifdef CONFIG_DEBUG_FS
+	osborn_ion_handle_change(handle->entry.buf, false);
+#endif
+	dma_buf_put(handle->entry.buf);
+	kfree(handle);
+}
+
+static int ion_handle_put_nolock(struct ion_handle *handle)
+{
+	lockdep_assert_held(&handle->client->ctx.lock);
+	if (--handle->entry.users)
+		return 0;
+	ion_handle_destroy(handle);
+	return 1;
+}
+
+int ion_handle_put(struct ion_handle *handle)
+{
+	struct ion_client *client = handle->client;
+
+	guard(mutex)(&client->ctx.lock);
+	return ion_handle_put_nolock(handle);
+}
+EXPORT_SYMBOL_GPL(ion_handle_put);
+
+void ion_free(struct ion_client *client, struct ion_handle *handle)
+{
+	guard(mutex)(&client->ctx.lock);
+	if (ion_handle_validate(client, handle))
+		ion_handle_put_nolock(handle);
+}
+EXPORT_SYMBOL_GPL(ion_free);
+
+void ion_client_destroy(struct ion_client *client)
+{
+	struct osborn_handle *entry;
+	int id = 0;
+
+#ifdef CONFIG_DEBUG_FS
+	osborn_debug_del(&client->ctx);
+#endif
+	scoped_guard(mutex, &client->ctx.lock) {
+		while ((entry = idr_get_next(&client->ctx.handles, &id)))
+			ion_handle_destroy(container_of(entry, struct ion_handle, entry));
+		idr_destroy(&client->ctx.handles);
+	}
+	kfree(client);
+}
+EXPORT_SYMBOL_GPL(ion_client_destroy);
+
+int ion_handle_get_flags(struct ion_client *client, struct ion_handle *handle,
+			 unsigned long *flags)
+{
+	guard(mutex)(&client->ctx.lock);
+	if (!flags || !ion_handle_validate(client, handle))
+		return -EINVAL;
+	*flags = osborn_ion_buffer_flags(handle->entry.buf);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ion_handle_get_flags);
+
+int ion_handle_get_size(struct ion_client *client, struct ion_handle *handle, size_t *size)
+{
+	guard(mutex)(&client->ctx.lock);
+	if (!size || !ion_handle_validate(client, handle))
+		return -EINVAL;
+	*size = handle->entry.buf->size;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ion_handle_get_size);
+
+/* The system heap always provides a normal RAM mapping. Keep one DMA-BUF
+ * vmap reference per handle, including nested kernel mappings.
+ */
+void *ion_map_kernel(struct ion_client *client, struct ion_handle *handle)
+{
+	int ret;
+
+	guard(mutex)(&client->ctx.lock);
+	if (!ion_handle_validate(client, handle))
+		return ERR_PTR(-EINVAL);
+	if (handle->map_count == UINT_MAX)
+		return ERR_PTR(-EOVERFLOW);
+	if (!handle->map_count) {
+		ret = dma_buf_vmap_unlocked(handle->entry.buf, &handle->map);
+		if (ret)
+			return ERR_PTR(ret);
+	}
+	handle->map_count++;
+	return handle->map.vaddr;
+}
+EXPORT_SYMBOL_GPL(ion_map_kernel);
+
+void ion_unmap_kernel(struct ion_client *client, struct ion_handle *handle)
+{
+	guard(mutex)(&client->ctx.lock);
+	if (!ion_handle_validate(client, handle) || !handle->map_count)
+		return;
+	if (!--handle->map_count)
+		dma_buf_vunmap_unlocked(handle->entry.buf, &handle->map);
+}
+EXPORT_SYMBOL_GPL(ion_unmap_kernel);
+
+struct dma_buf *ion_share_dma_buf(struct ion_client *client, struct ion_handle *handle)
+{
+	guard(mutex)(&client->ctx.lock);
+	if (!ion_handle_validate(client, handle))
+		return ERR_PTR(-EINVAL);
+	get_dma_buf(handle->entry.buf);
+	return handle->entry.buf;
+}
+EXPORT_SYMBOL_GPL(ion_share_dma_buf);
+
+int ion_share_dma_buf_fd(struct ion_client *client, struct ion_handle *handle)
+{
+	struct dma_buf *buf = ion_share_dma_buf(client, handle);
+	int fd;
+
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	fd = dma_buf_fd(buf, O_CLOEXEC);
+	if (fd < 0)
+		dma_buf_put(buf);
+	return fd;
+}
+EXPORT_SYMBOL_GPL(ion_share_dma_buf_fd);
+
+int msm_ion_do_cache_offset_op(struct ion_client *client, struct ion_handle *handle,
+			       void *vaddr, unsigned int offset, unsigned long len,
+			       unsigned int cmd)
+{
+	struct dma_buf *buf;
+	int ret;
+
+	/* The caller's virtual address is never used as a kernel mapping. */
+	if (len > UINT_MAX)
+		return -EINVAL;
+	buf = ion_share_dma_buf(client, handle);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	ret = osborn_ion_cache_range(buf, cmd, offset, len);
+	dma_buf_put(buf);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_ion_do_cache_offset_op);
+
+int msm_ion_do_cache_op(struct ion_client *client, struct ion_handle *handle,
+			void *vaddr, unsigned long len, unsigned int cmd)
+{
+	return msm_ion_do_cache_offset_op(client, handle, vaddr, 0, len, cmd);
+}
+EXPORT_SYMBOL_GPL(msm_ion_do_cache_op);
+
 static int __init osborn_ion_init(void)
 {
 	int ret;
@@ -606,6 +904,10 @@ static int __init osborn_ion_init(void)
 	if (!ret)
 		osborn_ion_debugfs_init();
 #endif
+	if (!ret) {
+		/* Publish the initialized client registry to kernel callers. */
+		smp_store_release(&osborn_ready, true);
+	}
 	return ret;
 }
 late_initcall(osborn_ion_init);

@@ -50,6 +50,34 @@ static void *dmx_alloc_output(unsigned long size)
 #include <linux/seq_file.h>
 #include <media/dvb_demux.h>
 #include <linux/workqueue.h>
+
+static int overflow_auto_flush = 1;
+module_param(overflow_auto_flush, int, 0644);
+MODULE_PARM_DESC(overflow_auto_flush, "Automatically flush MPQ buffer on overflow (default: on)");
+
+static bool dvb_dmxdev_auto_flush_buffer(struct dmxdev *dev)
+{
+	return !dev->osborn_source || (dev->auto_flush_supported && READ_ONCE(overflow_auto_flush));
+}
+
+static void dvb_dmxdev_notify_data_read(struct dmxdev_filter *filter, u32 bytes)
+{
+	struct dmxdev_feed *feed;
+
+	if (!filter || !filter->dev->osborn_source || !bytes)
+		return;
+	if (filter->type == DMXDEV_TYPE_SEC) {
+		struct dmx_section_feed *sec = filter->feed.sec;
+
+		if (sec && filter->filter.sec && sec->notify_data_read)
+			sec->notify_data_read(filter->filter.sec, bytes);
+	} else if (filter->type == DMXDEV_TYPE_PES) {
+		feed = list_first_entry_or_null(&filter->feed.ts, struct dmxdev_feed, next);
+		if (feed && feed->ts && feed->ts->notify_data_read)
+			feed->ts->notify_data_read(feed->ts, bytes);
+	}
+}
+
 #include "dmxdev-osborn-events.h"
 #include "dmxdev-osborn.h"
 
@@ -465,6 +493,12 @@ static ssize_t dvb_dvr_read(struct file *file, char __user *buf, size_t count,
 			return -ERESTARTSYS;
 		ret = dvb_dmxdev_buffer_read(&dmxdev->dvr_buffer,
 					     file->f_flags & O_NONBLOCK, buf, count, ppos);
+		if (ret == -EOVERFLOW && dmxdev->osborn_source &&
+		    dvb_dmxdev_auto_flush_buffer(dmxdev)) {
+			spin_lock_irq(&dmxdev->lock);
+			dvb_ringbuffer_flush(&dmxdev->dvr_buffer);
+			spin_unlock_irq(&dmxdev->lock);
+		}
 		mutex_unlock(&dmxdev->osborn_read);
 		return ret;
 	}
@@ -705,6 +739,24 @@ unlock:
 	return 0;
 }
 
+/* Feed registration and teardown are serialized by the device mutex. */
+static void dvb_dmxdev_stop_ts_feed(struct dmxdev_feed *feed)
+{
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (!list_empty(&feed->dvr_node)) {
+		struct dmxdev_filter *filter = feed->ts->priv;
+		struct dmxdev *dev = filter->dev;
+		struct dmxdev_feed *next;
+
+		list_del_init(&feed->dvr_node);
+		dev->dvr_feeds_count--;
+		next = list_first_entry_or_null(&dev->dvr_feeds, struct dmxdev_feed, dvr_node);
+		dev->dvr_feed = next ? next->ts->priv : NULL;
+	}
+#endif
+	feed->ts->stop_filtering(feed->ts);
+}
+
 /* stop feed but only mark the specified filter as stopped (state set) */
 static int dvb_dmxdev_feed_stop(struct dmxdev_filter *dmxdevfilter)
 {
@@ -719,7 +771,7 @@ static int dvb_dmxdev_feed_stop(struct dmxdev_filter *dmxdevfilter)
 		break;
 	case DMXDEV_TYPE_PES:
 		list_for_each_entry(feed, &dmxdevfilter->feed.ts, next)
-			feed->ts->stop_filtering(feed->ts);
+			dvb_dmxdev_stop_ts_feed(feed);
 		break;
 	default:
 		return -EINVAL;
@@ -906,6 +958,8 @@ static int dvb_dmxdev_start_feed(struct dmxdev *dmxdev,
 		if (dmxdev->osborn_source) {
 			tsfeed->buffer.ringbuff = otype == DMX_OUT_TS_TAP ?
 				&dmxdev->dvr_buffer : &filter->buffer;
+			tsfeed->buffer.priv_handle = otype == DMX_OUT_TS_TAP ?
+				dmxdev->osborn_dvr.buf : filter->osborn.buf;
 			tsfeed->decoder_buffers = &filter->decoder_buffers;
 			ret = tsfeed->data_ready_cb(tsfeed, dvb_dmxdev_ts_event_cb);
 			if (ret) {
@@ -919,8 +973,18 @@ static int dvb_dmxdev_start_feed(struct dmxdev *dmxdev,
 
 	ret = tsfeed->set(tsfeed, feed->pid, ts_type, ts_pes, timeout);
 #ifdef CONFIG_DVB_OSBORN_COMPAT
-	if (!ret && dmxdev->osborn_source)
-		ret = tsfeed->set_cipher_ops(tsfeed, &feed->osborn_cipher);
+	if (!ret && dmxdev->osborn_source) {
+		ret = tsfeed->set_tsp_out_format(tsfeed, filter->osborn_out_format);
+		if (!ret)
+			ret = tsfeed->set_secure_mode(tsfeed, &filter->sec_mode);
+		if (!ret)
+			ret = tsfeed->set_cipher_ops(tsfeed, &feed->osborn_cipher);
+		if (!ret && (ts_pes == DMX_PES_VIDEO0 || ts_pes == DMX_PES_VIDEO1 ||
+			     ts_pes == DMX_PES_VIDEO2 || ts_pes == DMX_PES_VIDEO3))
+			ret = tsfeed->set_video_codec(tsfeed, filter->video_codec);
+		if (!ret && (otype == DMX_OUT_TS_TAP || otype == DMX_OUT_TSDEMUX_TAP))
+			ret = tsfeed->set_idx_params(tsfeed, &feed->osborn_index);
+	}
 #endif
 	if (ret < 0) {
 		dmxdev->demux->release_ts_feed(dmxdev->demux, tsfeed);
@@ -933,6 +997,14 @@ static int dvb_dmxdev_start_feed(struct dmxdev *dmxdev,
 		return ret;
 	}
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (dmxdev->osborn_source && otype == DMX_OUT_TS_TAP) {
+		list_add_tail(&feed->dvr_node, &dmxdev->dvr_feeds);
+		if (!dmxdev->dvr_feeds_count)
+			dmxdev->dvr_feed = filter;
+		dmxdev->dvr_feeds_count++;
+	}
+#endif
 	return 0;
 }
 
@@ -948,11 +1020,44 @@ static void dvb_dmxdev_unwind_feeds(struct dmxdev_filter *filter,
 	list_for_each_entry(feed, &filter->feed.ts, next) {
 		if (feed == failed)
 			break;
-		feed->ts->stop_filtering(feed->ts);
+		dvb_dmxdev_stop_ts_feed(feed);
 		demux->release_ts_feed(demux, feed->ts);
 		feed->ts = NULL;
 	}
 }
+
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+static int osborn_mpq_get_caps(struct dmxdev *dev, struct osborn_dmx_caps *caps);
+
+static bool dvb_dmxdev_verify_buffer_size(size_t size, u32 max_size, u32 size_align)
+{
+	return size <= max_size && (!size_align || !(size % size_align));
+}
+
+static bool dvb_filter_verify_buffer_size(struct dmxdev_filter *filter)
+{
+	struct osborn_dmx_buffer_requirement *req;
+	struct osborn_dmx_caps caps;
+	size_t size = filter->buffer.size;
+
+	if (osborn_mpq_get_caps(filter->dev, &caps))
+		return true;
+	if (filter->type == DMXDEV_TYPE_SEC) {
+		req = &caps.section;
+	} else if (filter->params.pes.output == DMX_OUT_TAP) {
+		req = &caps.pes;
+	} else if (filter->params.pes.output == DMX_OUT_TS_TAP ||
+		   filter->params.pes.output == DMX_OUT_TSDEMUX_TAP) {
+		if (filter->params.pes.output == DMX_OUT_TS_TAP)
+			size = filter->dev->dvr_buffer.size;
+		req = filter->osborn_out_format == OSBORN_DMX_TSP_FORMAT_188 ?
+			&caps.recording_188_tsp : &caps.recording_192_tsp;
+	} else {
+		return true;
+	}
+	return dvb_dmxdev_verify_buffer_size(size, req->max_size, req->size_alignment);
+}
+#endif
 
 static int dvb_dmxdev_filter_start(struct dmxdev_filter *filter)
 {
@@ -967,10 +1072,21 @@ static int dvb_dmxdev_filter_start(struct dmxdev_filter *filter)
 	if (filter->state >= DMXDEV_STATE_GO)
 		dvb_dmxdev_filter_stop(filter);
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (!dvb_filter_verify_buffer_size(filter))
+		return -EINVAL;
+#endif
 	if (!filter->buffer.data) {
 #ifdef CONFIG_DVB_OSBORN_COMPAT
-		if (filter->osborn.external)
-			return -EINVAL;
+		if (filter->osborn.external) {
+			if (!dmxdev->osborn_source)
+				return -EINVAL;
+			/* TS_TAP uses the shared DVR ring, never this placeholder. */
+			if (filter->type != DMXDEV_TYPE_PES ||
+			    filter->params.pes.output != DMX_OUT_TS_TAP)
+				return -ENOMEM;
+			filter->osborn.external = false;
+		}
 #endif
 		mem = dmx_alloc_output(filter->buffer.size);
 		if (!mem)
@@ -1289,6 +1405,7 @@ static int dvb_dmxdev_add_pid(struct dmxdev *dmxdev,
 	/* kzalloc leaves cipher operations and indexing disabled for this PID. */
 	feed->osborn_cipher.pid = pid;
 	feed->osborn_index.pid = pid;
+	INIT_LIST_HEAD(&feed->dvr_node);
 #endif
 	if (filter->state >= DMXDEV_STATE_GO) {
 		if (!of_machine_is_compatible("smartisan,osborn")) {
@@ -1323,7 +1440,7 @@ static int dvb_dmxdev_remove_pid(struct dmxdev *dmxdev,
 		if (feed->pid != pid || (!osborn && !feed->ts))
 			continue;
 		if (feed->ts) {
-			feed->ts->stop_filtering(feed->ts);
+			dvb_dmxdev_stop_ts_feed(feed);
 			filter->dev->demux->release_ts_feed(filter->dev->demux,
 							    feed->ts);
 		}
@@ -1369,7 +1486,7 @@ static int dvb_dmxdev_filter_set(struct dmxdev *dmxdev,
 
 static int dvb_dmxdev_pes_filter_set(struct dmxdev *dmxdev,
 				     struct dmxdev_filter *dmxdevfilter,
-				     struct dmx_pes_filter_params *params)
+				     struct dmx_pes_filter_params *params, u32 video_codec)
 {
 	int ret;
 
@@ -1379,6 +1496,7 @@ static int dvb_dmxdev_pes_filter_set(struct dmxdev *dmxdev,
 	if ((unsigned int)params->pes_type > DMX_PES_OTHER)
 		return -EINVAL;
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+	dmxdevfilter->video_codec = video_codec;
 	if (dmxdev->osborn_source && params->output == DMX_OUT_DECODER)
 		return -EOPNOTSUPP;
 #endif
@@ -1460,6 +1578,9 @@ static ssize_t osborn_filter_read(struct dmxdev_filter *filter,
 		enum dmxdev_state state = smp_load_acquire(&filter->state);
 
 		if (READ_ONCE(ring->error)) {
+			/* Report a short read first, then the pending error. */
+			if (done)
+				break;
 			ret = xchg(&ring->error, 0);
 			break;
 		}
@@ -1539,7 +1660,13 @@ dvb_demux_read(struct file *file, char __user *buf, size_t count,
 					     buf, count, ppos);
 
 #ifdef CONFIG_DVB_OSBORN_COMPAT
-	if (dmxdevfilter->osborn_events && ret == -EOVERFLOW) {
+	if (ret > 0) {
+		dvb_dmxdev_notify_data_read(dmxdevfilter, ret);
+		if (dmxdevfilter->dev->playback_mode == OSBORN_DMX_PB_MODE_PULL)
+			wake_up_all(&dmxdevfilter->buffer.queue);
+	}
+	if (dmxdevfilter->osborn_events && ret == -EOVERFLOW &&
+	    dvb_dmxdev_auto_flush_buffer(dmxdevfilter->dev)) {
 		spin_lock_irq(&dmxdevfilter->dev->lock);
 		dvb_ringbuffer_flush(&dmxdevfilter->buffer);
 		osborn_events_reset(dmxdevfilter->osborn_events);
@@ -1625,7 +1752,7 @@ static int osborn_mpq_get_caps(struct dmxdev *dev, struct osborn_dmx_caps *caps)
 		return -EINVAL;
 	/* No secure path, decoder, pull-mode flow control or index queue. */
 	memset(caps, 0, sizeof(*caps));
-	caps->caps = OSBORN_DMX_CAP_TS_INSERTION;
+	caps->caps = OSBORN_DMX_CAP_TS_INSERTION | OSBORN_DMX_CAP_AUTO_BUFFER_FLUSH;
 	caps->num_demux_devices = OSBORN_MPQ_DEMUX_COUNT;
 	caps->num_memory_inputs = OSBORN_MPQ_DEMUX_COUNT;
 	caps->num_pid_filters = dev->filternum;
@@ -1748,16 +1875,17 @@ static int dvb_demux_do_ioctl(struct file *file,
 		} else if (cmd == OSBORN_DMX_SET_PES_FILTER) {
 			struct osborn_dmx_pes_filter_params *p = parg;
 
-			/* No MPQ decoder, codec indexing or recording event queue. */
+			/* Codec metadata does not imply decoder or indexing support. */
 			if ((unsigned int)p->pes.output > DMX_OUT_TSDEMUX_TAP ||
-			    (unsigned int)p->pes.input > DMX_IN_DVR)
+			    (unsigned int)p->pes.input > DMX_IN_DVR ||
+			    p->video_codec > OSBORN_DMX_VIDEO_CODEC_VC1)
 				ret = -EINVAL;
 			else if (p->pes.output == DMX_OUT_DECODER ||
-				 p->rec_chunk_size || p->video_codec)
+				 p->rec_chunk_size || (p->video_codec && !dmxdev->osborn_source))
 				ret = -EOPNOTSUPP;
 			else
 				ret = dvb_dmxdev_pes_filter_set(dmxdev, dmxdevfilter,
-								&p->pes);
+								&p->pes, p->video_codec);
 		} else if (cmd == OSBORN_DMX_GET_EVENT || cmd == OSBORN_DMX_SET_EVENTS_MASK ||
 			   cmd == OSBORN_DMX_GET_EVENTS_MASK) {
 			spin_lock_irq(&dmxdev->lock);
@@ -1804,7 +1932,7 @@ static int dvb_demux_do_ioctl(struct file *file,
 			mutex_unlock(&dmxdev->mutex);
 			return -ERESTARTSYS;
 		}
-		ret = dvb_dmxdev_pes_filter_set(dmxdev, dmxdevfilter, parg);
+		ret = dvb_dmxdev_pes_filter_set(dmxdev, dmxdevfilter, parg, 0);
 		mutex_unlock(&dmxdevfilter->mutex);
 		break;
 
@@ -1971,7 +2099,6 @@ static __poll_t dvb_demux_poll(struct file *file, poll_table *wait)
 		    !dvb_ringbuffer_empty(&dmxdevfilter->buffer))
 			mask |= EPOLLIN | EPOLLRDNORM;
 		if (dmxdevfilter->buffer.error == -EOVERFLOW ||
-		    (dmxdevfilter->type != DMXDEV_TYPE_SEC && mask) ||
 		    osborn_events_ready(dmxdevfilter->osborn_events))
 			mask |= EPOLLPRI;
 		spin_unlock_irq(&dmxdevfilter->dev->lock);
@@ -2453,6 +2580,9 @@ int dvb_dmxdev_init(struct dmxdev *dmxdev, struct dvb_adapter *dvb_adapter)
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	mutex_init(&dmxdev->osborn_read);
 	dmxdev->playback_mode = OSBORN_DMX_PB_MODE_PUSH;
+	INIT_LIST_HEAD(&dmxdev->dvr_feeds);
+	dmxdev->dvr_feeds_count = 0;
+	dmxdev->dvr_feed = NULL;
 	dmxdev->demux->dvr_input_protected = false;
 	spin_lock_init(&dmxdev->dvr_in_lock);
 	dvb_ringbuffer_init(&dmxdev->dvr_input_buffer, NULL, 8192);
@@ -2460,6 +2590,14 @@ int dvb_dmxdev_init(struct dmxdev *dmxdev, struct dvb_adapter *dvb_adapter)
 		dmxdev->osborn_source = 0;
 	dmxdev->osborn_writing = false;
 	dmxdev->osborn_dvr = (struct osborn_dmx_output){};
+	dmxdev->auto_flush_supported = false;
+	if (dmxdev->osborn_source) {
+		struct osborn_dmx_caps caps;
+
+		if (!osborn_mpq_get_caps(dmxdev, &caps))
+			dmxdev->auto_flush_supported =
+				!!(caps.caps & OSBORN_DMX_CAP_AUTO_BUFFER_FLUSH);
+	}
 #endif
 	spin_lock_init(&dmxdev->lock);
 	for (i = 0; i < dmxdev->filternum; i++) {
