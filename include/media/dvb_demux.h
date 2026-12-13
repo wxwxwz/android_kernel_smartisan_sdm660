@@ -23,6 +23,9 @@
 #include <linux/timer.h>
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+#include <linux/debugfs.h>
+#endif
 
 #include <media/demux.h>
 
@@ -154,6 +157,11 @@ struct dvb_demux_feed {
 
 	int cc;
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+	union {
+		dmx_ts_data_ready_cb ts;
+		dmx_section_data_ready_cb sec;
+	} data_ready_cb;
+	struct osborn_dmx_cipher_operations cipher_ops;
 	bool first_cc;
 	u8 scrambling_bits;
 	bool osborn_secured;
@@ -218,6 +226,12 @@ struct dvb_demux {
 	int (*stop_feed)(struct dvb_demux_feed *feed);
 	int (*write_to_decoder)(struct dvb_demux_feed *feed,
 				 const u8 *buf, size_t len);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	int (*set_cipher_op)(struct dvb_demux_feed *feed,
+			     struct osborn_dmx_cipher_operations *ops);
+	int (*oob_command)(struct dvb_demux_feed *feed, struct osborn_dmx_oob_command *cmd);
+	int (*decoder_fullness_abort)(struct dvb_demux_feed *feed);
+#endif
 	u32 (*check_crc32)(struct dvb_demux_feed *feed,
 			    const u8 *buf, size_t len);
 	void (*memcopy)(struct dvb_demux_feed *feed, u8 *dst,
@@ -244,7 +258,12 @@ struct dvb_demux {
 	u32 ts_packet_size;
 	u8 ts192[188 + DVB_OSBORN_TIMESTAMP_LEN];
 	size_t ts192_pos;
-	struct dentry *osborn_debug_dir;
+	bool sw_filter_abort;
+	u32 playback_mode;
+	struct {
+		dmx_ts_fullness ts;
+		dmx_section_fullness sec;
+	} buffer_ctrl;
 	atomic64_t osborn_crc_ns;
 	atomic64_t osborn_process_ns;
 #endif

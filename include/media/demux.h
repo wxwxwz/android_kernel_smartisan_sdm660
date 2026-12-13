@@ -56,6 +56,114 @@
 #define DMX_MAX_SECFEED_SIZE (DMX_MAX_SECTION_SIZE + 188)
 #endif
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+/* Success codes for the demux callback API. */
+enum dmx_success {
+	DMX_OK = 0, /* Received Ok */
+	DMX_OK_PES_END, /* Received OK, data reached end of PES packet */
+	DMX_OK_PCR, /* Received OK, data with new PCR/STC pair */
+	DMX_OK_EOS, /* Received OK, reached End-of-Stream (EOS) */
+	DMX_OK_MARKER, /* Received OK, reached a data Marker */
+	DMX_LENGTH_ERROR, /* Incorrect length */
+	DMX_OVERRUN_ERROR, /* Receiver ring buffer overrun */
+	DMX_CRC_ERROR, /* Incorrect CRC */
+	DMX_FRAME_ERROR, /* Frame alignment error */
+	DMX_FIFO_ERROR, /* Receiver FIFO overrun */
+	DMX_MISSED_ERROR, /* Receiver missed packet */
+	DMX_OK_DECODER_BUF, /* Received OK, new ES data in decoder buffer */
+	DMX_OK_IDX, /* Received OK, new index event */
+	DMX_OK_SCRAMBLING_STATUS, /* Received OK, new scrambling status */
+};
+
+/*
+ * struct dmx_data_ready: Parameters for event notification callback.
+ * Event notification notifies demux device that data is written
+ * and available in the device's output buffer or provides
+ * notification on errors and other events. In the latter case
+ * data_length is zero.
+ */
+struct dmx_data_ready {
+	enum dmx_success status;
+
+	/*
+	 * data_length may be 0 in case of DMX_OK_PES_END or DMX_OK_EOS
+	 * and in non-DMX_OK_XXX events. In DMX_OK_PES_END,
+	 * data_length is for data coming after the end of PES.
+	 */
+	int data_length;
+
+	union {
+		struct {
+			int start_gap;
+			int actual_length;
+			int disc_indicator_set;
+			int pes_length_mismatch;
+			u64 stc;
+			u32 tei_counter;
+			u32 cont_err_counter;
+			u32 ts_packets_num;
+		} pes_end;
+
+		struct {
+			u64 pcr;
+			u64 stc;
+			int disc_indicator_set;
+		} pcr;
+
+		struct {
+			int handle;
+			int cookie;
+			u32 offset;
+			u32 len;
+			int pts_exists;
+			u64 pts;
+			int dts_exists;
+			u64 dts;
+			u32 tei_counter;
+			u32 cont_err_counter;
+			u32 ts_packets_num;
+			u32 ts_dropped_bytes;
+			u64 stc;
+		} buf;
+
+		struct {
+			u64 id;
+		} marker;
+
+		struct osborn_dmx_index_event_info idx_event;
+		struct osborn_dmx_scrambling_status_event_info scrambling_bits;
+	};
+};
+
+/*
+ * struct data_buffer: Parameters of buffer allocated by
+ * demux device for input/output. Can be used to directly map the
+ * demux-device buffer to HW output if HW supports it.
+ */
+struct data_buffer {
+	/* dvb_ringbuffer managed by demux-device */
+	const struct dvb_ringbuffer *ringbuff;
+
+	/*
+	 * Private handle returned by kernel demux when
+	 * map_buffer is called in case external buffer
+	 * is used. NULL if buffer is allocated internally.
+	 */
+	void *priv_handle;
+};
+
+struct dmx_ts_feed;
+struct dmx_section_filter;
+struct dmx_section_feed;
+typedef int (*dmx_ts_data_ready_cb)(struct dmx_ts_feed *source,
+				    struct dmx_data_ready *data);
+typedef int (*dmx_section_data_ready_cb)(struct dmx_section_filter *source,
+					 struct dmx_data_ready *data);
+typedef int (*dmx_ts_fullness)(struct dmx_ts_feed *source, int required_space, int wait);
+typedef int (*dmx_section_fullness)(struct dmx_section_filter *source,
+				    int required_space, int wait);
+#endif
+
 /*
  * TS packet reception
  */
@@ -103,6 +211,12 @@ struct dmx_ts_feed {
 	int (*start_filtering)(struct dmx_ts_feed *feed);
 	int (*stop_filtering)(struct dmx_ts_feed *feed);
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+	struct data_buffer buffer;
+	struct osborn_dmx_decoder_buffers *decoder_buffers;
+	int (*data_ready_cb)(struct dmx_ts_feed *feed, dmx_ts_data_ready_cb callback);
+	int (*oob_command)(struct dmx_ts_feed *feed, struct osborn_dmx_oob_command *cmd);
+	int (*set_cipher_ops)(struct dmx_ts_feed *feed,
+			      struct osborn_dmx_cipher_operations *ops);
 	int (*get_scrambling_bits)(struct dmx_ts_feed *feed, u8 *value);
 	u32 osborn_out_format;
 	void (*osborn_status)(void *priv, u16 pid, u8 old, u8 new);
@@ -136,6 +250,9 @@ struct dmx_section_filter {
 	u8 filter_mask[DMX_MAX_FILTER_SIZE];
 	u8 filter_mode[DMX_MAX_FILTER_SIZE];
 	struct dmx_section_feed *parent;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	struct data_buffer buffer;
+#endif
 
 	void *priv;
 };
@@ -190,6 +307,14 @@ struct dmx_section_feed {
 	int (*start_filtering)(struct dmx_section_feed *feed);
 	int (*stop_filtering)(struct dmx_section_feed *feed);
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+	int (*data_ready_cb)(struct dmx_section_feed *feed, dmx_section_data_ready_cb callback);
+	int (*notify_data_read)(struct dmx_section_filter *filter, u32 bytes_num);
+	int (*set_secure_mode)(struct dmx_section_feed *feed,
+			       struct osborn_dmx_secure_mode *mode);
+	int (*set_cipher_ops)(struct dmx_section_feed *feed,
+			      struct osborn_dmx_cipher_operations *ops);
+	int (*oob_command)(struct dmx_section_feed *feed, struct osborn_dmx_oob_command *cmd);
+	int (*flush_buffer)(struct dmx_section_feed *feed, size_t length);
 	int (*get_scrambling_bits)(struct dmx_section_feed *feed, u8 *value);
 	void (*osborn_crc_error)(struct dmx_section_filter *filter);
 	void (*osborn_status)(void *priv, u16 pid, u8 old, u8 new);
@@ -606,6 +731,16 @@ struct dmx_demux {
 
 	int (*get_pes_pids)(struct dmx_demux *demux, u16 *pids);
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+	struct data_buffer dvr_input;
+	bool dvr_input_protected;
+	struct dentry *debugfs_demux_dir;
+	int (*write_kernel)(struct dmx_demux *demux, const u8 *buf, size_t count);
+	int (*write_cancel)(struct dmx_demux *demux);
+	int (*set_playback_mode)(struct dmx_demux *demux, u32 mode,
+				 dmx_ts_fullness ts, dmx_section_fullness sec);
+	int (*map_buffer)(struct dmx_demux *demux, struct osborn_dmx_buffer *buffer,
+			  void **priv_handle, void **mem);
+	int (*unmap_buffer)(struct dmx_demux *demux, void *priv_handle);
 	int (*set_tsp_format)(struct dmx_demux *demux, u32 format);
 	int (*get_tsp_size)(struct dmx_demux *demux);
 #endif

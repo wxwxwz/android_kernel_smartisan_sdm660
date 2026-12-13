@@ -7,11 +7,12 @@ struct osborn_event_queue {
 	struct osborn_dmx_events_mask mask;
 	/* GET_EVENT advances notified. Data slots stay until read/release. */
 	u16 head, count, notified;
-	bool timed_out, received;
-	u16 pending_crc, pending_status;
+	bool timed_out, received, eos_state;
+	u16 pending_crc, pending_status, pending_marker, pending_eos;
 	struct {
 		union {
 			u32 offset;
+			struct osborn_dmx_marker_event_info marker;
 			struct osborn_dmx_scrambling_status_event_info status;
 		};
 		u16 type, length;
@@ -26,6 +27,8 @@ static void osborn_events_reset(struct osborn_event_queue *q)
 	q->timed_out = false;
 	q->pending_crc = 0;
 	q->pending_status = 0;
+	q->pending_marker = 0;
+	q->pending_eos = 0;
 }
 
 static void osborn_events_consume(struct osborn_event_queue *q,
@@ -50,6 +53,10 @@ static void osborn_events_consume(struct osborn_event_queue *q,
 			q->pending_crc--;
 		else if (type == OSBORN_DMX_EVENT_SCRAMBLING_STATUS_CHANGE)
 			q->pending_status--;
+		else if (type == OSBORN_DMX_EVENT_MARKER)
+			q->pending_marker--;
+		else if (type == OSBORN_DMX_EVENT_EOS)
+			q->pending_eos--;
 	}
 }
 
@@ -58,7 +65,12 @@ static bool osborn_events_ready(struct osborn_event_queue *q)
 	unsigned int n = 0;
 
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_SECTION))
-		n = q->count - q->notified - q->pending_crc - q->pending_status;
+		n = q->count - q->notified - q->pending_crc - q->pending_status -
+		    q->pending_marker - q->pending_eos;
+	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_MARKER))
+		n += q->pending_marker;
+	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_EOS))
+		n += q->pending_eos;
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_SCRAMBLING_STATUS_CHANGE))
 		n += q->pending_status;
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_SECTION_CRC_ERROR))
@@ -105,6 +117,11 @@ static int osborn_event_ioctl(struct dmxdev_filter *f, unsigned int cmd, void *a
 			event->type = q->entries[idx].type;
 			if (event->type == OSBORN_DMX_EVENT_SECTION_CRC_ERROR) {
 				q->pending_crc--;
+			} else if (event->type == OSBORN_DMX_EVENT_EOS) {
+				q->pending_eos--;
+			} else if (event->type == OSBORN_DMX_EVENT_MARKER) {
+				q->pending_marker--;
+				event->params.marker = q->entries[idx].marker;
 			} else {
 				q->pending_status--;
 				event->params.scrambling_status = q->entries[idx].status;
@@ -138,7 +155,7 @@ static int osborn_section_write(struct dmxdev_filter *f, const u8 *a, size_t na,
 	size_t free = dvb_ringbuffer_free(ring);
 	unsigned int idx;
 
-	if ((!na && !nb) || ring->error ||
+	if ((!na && !nb) || q->eos_state || ring->error ||
 	    (notify && q->count == OSBORN_DMX_EVENT_QUEUE_SIZE - 1))
 		return 0;
 	q->received = true;
@@ -172,7 +189,7 @@ static void osborn_status_event(struct dmxdev_filter *f, u16 type, u16 pid,
 		return;
 	spin_lock(&f->dev->lock);
 	q = f->osborn_events;
-	if (!q || f->state != DMXDEV_STATE_GO || f->buffer.error ||
+	if (!q || q->eos_state || f->state != DMXDEV_STATE_GO || f->buffer.error ||
 	    (q->mask.disable_mask & type) ||
 	    q->count == OSBORN_DMX_EVENT_QUEUE_SIZE - 1) {
 		spin_unlock(&f->dev->lock);

@@ -39,6 +39,11 @@
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 #include <linux/iosys-map.h>
 
+struct dmxdev_sec_feed {
+	struct dmx_section_feed *feed;
+	struct osborn_dmx_cipher_operations cipher_ops;
+};
+
 struct osborn_dmx_output {
 	bool external;
 	struct dma_buf *buf;
@@ -144,6 +149,9 @@ struct dmxdev_filter {
 		/* list of TS and PES feeds (struct dmxdev_feed) */
 		struct list_head ts;
 		struct dmx_section_feed *sec;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+		struct dmxdev_sec_feed section;
+#endif
 	} feed;
 
 	union {
@@ -164,7 +172,8 @@ struct dmxdev_filter {
 	int todo;
 	u8 secheader[3];
 #ifdef CONFIG_DVB_OSBORN_COMPAT
-	struct osborn_dmx_cipher_operations osborn_sec_cipher;
+	struct osborn_dmx_secure_mode sec_mode;
+	struct osborn_dmx_decoder_buffers decoder_buffers;
 	struct osborn_event_queue *osborn_events;
 	struct list_head osborn_insertions;
 	struct osborn_dmx_output osborn;
@@ -219,6 +228,9 @@ struct dmxdev {
 	/* Nonzero only for the corresponding MPQ memory input (DVR0..3). */
 	u32 osborn_source;
 	bool osborn_writing;
+	u32 playback_mode;
+	spinlock_t dvr_in_lock;
+	struct dvb_ringbuffer dvr_input_buffer;
 #endif
 };
 

@@ -258,6 +258,7 @@ static void osborn_media_link(struct snd_soc_dai_link *link)
 		break;
 	case MSM_FRONTEND_DAI_MULTIMEDIA4:
 		link->stream_name = "Compress1";
+		link->async_ops = ASYNC_DPCM_SND_SOC_HW_PARAMS;
 		link->playback_only = 1;
 		break;
 	case MSM_FRONTEND_DAI_MULTIMEDIA7:
@@ -313,6 +314,7 @@ static int osborn_audio_probe(struct platform_device *pdev)
 		case LPI_MI2S_TX_3:
 			link->be_hw_params_fixup = osborn_be_params;
 			link->ops = &osborn_codec_ops;
+			link->async_ops = ASYNC_DPCM_SND_SOC_HW_PARAMS;
 			break;
 		default:
 			return -EINVAL;

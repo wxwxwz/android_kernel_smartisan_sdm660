@@ -247,6 +247,41 @@ static void qcom_create_ddr_stat_files(struct dentry *root, void __iomem *reg,
 				    &qcom_ddr_stats_fops);
 }
 
+/*
+ * Osborn firmware pointers are offsets from 0x200000. The shared RAM
+ * slice already mapped by the sleep-stats driver begins at 0x290000.
+ * Validate complete ranges before dereferencing a firmware pointer.
+ */
+#define OSBORN_RPM_START	0x290000
+#define OSBORN_RPM_OFFSET	0x90000
+#define OSBORN_RPM_HZ		19200000
+#define OSBORN_RPM_RAIL		0x0c
+#define OSBORN_RPM_ULOG		0x18
+#define OSBORN_RPM_HEAP		0x1c
+
+static void __iomem *osborn_rpm_data(void __iomem *reg, u32 addr, u32 bytes)
+{
+	if (!IS_ALIGNED(addr, 4) || addr < OSBORN_RPM_OFFSET + 0x20 ||
+	    bytes > SZ_64K || addr - OSBORN_RPM_OFFSET > SZ_64K - bytes)
+		return NULL;
+
+	return reg + (addr - OSBORN_RPM_OFFSET);
+}
+
+struct msm_rpm_stats_data_v2 {
+	struct sleep_stats stats;
+	struct appended_stats votes;
+};
+
+static_assert(sizeof(struct msm_rpm_stats_data_v2) == 48);
+static_assert(offsetof(struct msm_rpm_stats_data_v2, votes) == 32);
+
+static void __iomem *osborn_rpm_sleep_data(void __iomem *reg)
+{
+	return osborn_rpm_data(reg, readl(reg + RPM_DYNAMIC_ADDR),
+			       2 * sizeof(struct msm_rpm_stats_data_v2));
+}
+
 static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *reg,
 					     struct stats_data *d,
 					     const struct stats_config *config)
@@ -264,13 +299,15 @@ static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *
 	 * address in devicetree. The last 16bits indicates the stats_offset.
 	 */
 	if (config->dynamic_offset) {
-		stats_offset = readl(reg + RPM_DYNAMIC_ADDR);
-		stats_offset &= RPM_DYNAMIC_ADDR_MASK;
-		if (of_machine_is_compatible("smartisan,osborn") &&
-		    (!IS_ALIGNED(stats_offset, 4) || stats_offset < 0x20 ||
-		     stats_offset > SZ_64K - 2 * (sizeof(struct sleep_stats) +
-						  sizeof(struct appended_stats))))
-			return;
+		if (of_machine_is_compatible("smartisan,osborn")) {
+			void __iomem *base = osborn_rpm_sleep_data(reg);
+
+			if (!base)
+				return;
+			stats_offset = base - reg;
+		} else {
+			stats_offset = readl(reg + RPM_DYNAMIC_ADDR) & RPM_DYNAMIC_ADDR_MASK;
+		}
 	}
 
 	for (i = 0; i < config->num_records; i++) {
@@ -311,39 +348,15 @@ static void qcom_create_subsystem_stat_files(struct dentry *root,
 				    &qcom_subsystem_sleep_stats_fops);
 }
 
-/*
- * Osborn firmware pointers are offsets from 0x200000. The shared RAM
- * slice already mapped by the sleep-stats driver begins at 0x290000.
- * Validate complete ranges before dereferencing a firmware pointer.
- */
-#define OSBORN_RPM_START	0x290000
-#define OSBORN_RPM_OFFSET	0x90000
-#define OSBORN_RPM_HZ		19200000
-#define OSBORN_RPM_RAIL		0x0c
-#define OSBORN_RPM_ULOG		0x18
-#define OSBORN_RPM_HEAP		0x1c
-
-static void __iomem *osborn_rpm_data(void __iomem *reg, u32 addr, u32 bytes)
-{
-	if (!IS_ALIGNED(addr, 4) || addr < OSBORN_RPM_OFFSET + 0x20 ||
-	    bytes > SZ_64K || addr - OSBORN_RPM_OFFSET > SZ_64K - bytes)
-		return NULL;
-
-	return reg + (addr - OSBORN_RPM_OFFSET);
-}
-
 /* The original millisecond figures are truncated to whole seconds first. */
 static int osborn_rpm_format(void __iomem *reg, char *buf, size_t size, bool system)
 {
-	struct {
-		struct sleep_stats stats;
-		struct appended_stats votes;
-	} rows[2];
+	struct msm_rpm_stats_data_v2 rows[2];
 	const char *indent = system ? "\t" : "";
 	void __iomem *data;
 	int i, len = 0;
 
-	data = osborn_rpm_data(reg, readl(reg + RPM_DYNAMIC_ADDR), sizeof(rows));
+	data = osborn_rpm_sleep_data(reg);
 	if (!data)
 		return -ENODATA;
 
@@ -390,6 +403,18 @@ static int osborn_rpm_heap_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(osborn_rpm_heap);
 
+struct msm_rpm_rail_type {
+	u32 rail, num_corners, current_corner, last_entered;
+};
+
+struct msm_rpm_rail_corner {
+	u64 time;
+	u32 corner, reserved;
+};
+
+static_assert(sizeof(struct msm_rpm_rail_type) == 16);
+static_assert(sizeof(struct msm_rpm_rail_corner) == 16);
+
 static int osborn_rpm_rail_show(struct seq_file *s, void *unused)
 {
 	void __iomem *reg = (void __iomem *)s->private;
@@ -397,13 +422,8 @@ static int osborn_rpm_rail_show(struct seq_file *s, void *unused)
 		u32 num_rails, reserved;
 		u8 entries[SZ_256 - 8];
 	} snapshot;
-	struct {
-		u32 rail, num_corners, current_corner, last_entered;
-	} rail;
-	struct {
-		u64 time;
-		u32 corner, reserved;
-	} corner;
+	struct msm_rpm_rail_type rail;
+	struct msm_rpm_rail_corner corner;
 	u32 i, j, pos = 0;
 	void __iomem *data;
 	char name[5] = {};
@@ -498,8 +518,11 @@ static int osborn_rpm_log_refill(struct osborn_rpm_log *log)
 		u32 check_tail, check_head;
 
 		len = readl(log->ring + (log->cursor & mask)) >> 16;
-		if (len < 4 || ALIGN(len, 4) > tail - log->cursor)
+		if (len < 4)
 			break;
+		/* Stock ULog caps the final message at the published tail. */
+		if (len > tail - log->cursor)
+			len = tail - log->cursor;
 		log->text[pos++] = '-';
 		log->text[pos++] = ' ';
 		for (i = 0; i < len - 4; i++) {
@@ -513,7 +536,8 @@ static int osborn_rpm_log_refill(struct osborn_rpm_log *log)
 		/* The producer may have overwritten the message during the copy. */
 		check_tail = readl(log->header + 0x38);
 		check_head = readl(log->header + 0x3c);
-		if (check_tail - check_head > log->size ||
+		if (!IS_ALIGNED(check_tail | check_head, 4) ||
+		    check_tail - check_head > log->size ||
 		    check_tail - log->cursor > check_tail - check_head) {
 			pos = old;
 			break;
@@ -633,6 +657,9 @@ struct osborn_rpm_master {
 	u64 xo_enter, xo_exit, xo_total;
 };
 
+static_assert(sizeof(struct osborn_rpm_master) == 80);
+static_assert(offsetof(struct osborn_rpm_master, xo_enter) == 56);
+
 struct osborn_system_stats {
 	void __iomem *reg;
 	void __iomem *masters[5];
@@ -680,7 +707,9 @@ static void osborn_system_add(struct device *dev, void __iomem *reg)
 	struct resource res;
 	int i;
 
-	if (!np || !of_device_is_available(np))
+	if (!np || !of_device_is_available(np) ||
+	    of_property_count_strings(np, "qcom,master-names") != ARRAY_SIZE(data->names) ||
+	    of_count_phandle_with_args(np, "qcom,rpm-msg-ram", NULL) != ARRAY_SIZE(data->masters))
 		return;
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)

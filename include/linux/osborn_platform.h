@@ -23,5 +23,17 @@ bool sysrq_on(void);
 #if defined(CONFIG_PHY_QCOM_QMP_UFS) || defined(CONFIG_PHY_QCOM_QMP_UFS_MODULE)
 const char *ufs_qcom_phy_name(struct phy *phy);
 #endif
+#if IS_REACHABLE(CONFIG_PHY_QCOM_QMP_UFS)
+int ufs_qcom_phy_ctrl_rx_linecfg(struct phy *phy, bool ctrl);
+void ufs_qcom_phy_dbg_register_dump(struct phy *phy);
+#endif
+#endif
+
+#if !defined(CONFIG_OSBORN_CORE_COMPAT) || !IS_REACHABLE(CONFIG_PHY_QCOM_QMP_UFS)
+static inline int ufs_qcom_phy_ctrl_rx_linecfg(struct phy *phy, bool ctrl)
+{
+	return 0;
+}
+static inline void ufs_qcom_phy_dbg_register_dump(struct phy *phy) {}
 #endif
 #endif

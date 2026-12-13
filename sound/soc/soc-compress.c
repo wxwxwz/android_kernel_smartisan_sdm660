@@ -20,6 +20,7 @@
 #include <sound/initval.h>
 #include <sound/soc-dpcm.h>
 #include <sound/soc-link.h>
+#include "soc-osborn.h"
 
 static int snd_soc_compr_components_open(struct snd_compr_stream *cstream)
 {
@@ -363,6 +364,86 @@ err:
 	return ret;
 }
 
+static void dpcm_be_hw_params_prepare(struct osborn_be_work *job)
+{
+	struct snd_soc_pcm_runtime *fe = job->fe;
+	struct snd_soc_dpcm *dpcm;
+	int stream = job->stream;
+	int ret = 0;
+
+	snd_soc_dpcm_mutex_lock(fe);
+	for_each_dpcm_be(fe, stream, dpcm) {
+		struct snd_soc_pcm_runtime *be = dpcm->be;
+
+		if ((fe->dai_link->async_ops & ASYNC_DPCM_SND_SOC_HW_PARAMS) &&
+		    !!(be->dai_link->async_ops & ASYNC_DPCM_SND_SOC_HW_PARAMS) != job->async)
+			continue;
+		ret = dpcm_fe_dai_hw_params_be(fe, be, &fe->dpcm[stream].hw_params, stream);
+		if (ret < 0)
+			break;
+		ret = dpcm_fe_dai_prepare_be(fe, be, stream);
+		if (ret < 0) {
+			dpcm_be_dai_hw_free(fe, stream);
+			break;
+		}
+	}
+	snd_soc_dpcm_mutex_unlock(fe);
+	job->err_ops = ret;
+}
+
+static void dpcm_be_hw_params_prepare_async(struct work_struct *work)
+{
+	dpcm_be_hw_params_prepare(container_of(work, struct osborn_be_work, work));
+}
+
+static int osborn_compr_set_params_fe(struct snd_compr_stream *cstream,
+				      struct snd_compr_params *params)
+{
+	struct snd_soc_pcm_runtime *fe = cstream->private_data;
+	struct osborn_be_work job = {
+		.fe = fe,
+		.stream = cstream->direction,
+		.prepare = dpcm_be_hw_params_prepare,
+	};
+	int ret;
+
+	/*
+	 * Serialize BE state transitions under the DPCM mutex. One job walks
+	 * all marked BEs so a second route cannot overwrite a pending BE.
+	 * The card mutex keeps the graph stable until the work is joined.
+	 */
+	if (fe->dai_link->async_ops & ASYNC_DPCM_SND_SOC_HW_PARAMS) {
+		dpcm_be_hw_params_prepare(&job);
+		if (job.err_ops < 0)
+			return job.err_ops;
+		job.async = true;
+		INIT_WORK_ONSTACK(&job.work, dpcm_be_hw_params_prepare_async);
+		schedule_work(&job.work);
+	}
+	fe->osborn_be = &job;
+	ret = snd_soc_dai_compr_set_params(snd_soc_rtd_to_cpu(fe, 0), cstream, params);
+	if (!ret)
+		ret = snd_soc_component_compr_set_params(cstream, params);
+	if (!ret)
+		ret = snd_soc_link_compr_set_params(cstream);
+
+	/* Q6ASM normally joins before opening ADM. Also join on early errors. */
+	if (ret < 0 && !job.async && fe->osborn_be) {
+		/* The synchronous FE failed before any BE was configured. */
+		fe->osborn_be = NULL;
+		return ret;
+	}
+	osborn_wait_for_be(fe);
+	if (job.async)
+		destroy_work_on_stack(&job.work);
+	if (ret < 0 && !job.err_ops) {
+		snd_soc_dpcm_mutex_lock(fe);
+		dpcm_be_dai_hw_free(fe, job.stream);
+		snd_soc_dpcm_mutex_unlock(fe);
+	}
+	return ret < 0 ? ret : job.err_ops;
+}
+
 static int soc_compr_set_params_fe(struct snd_compr_stream *cstream,
 				   struct snd_compr_params *params)
 {
@@ -384,6 +465,13 @@ static int soc_compr_set_params_fe(struct snd_compr_stream *cstream,
 		sizeof(struct snd_pcm_hw_params));
 
 	fe->dpcm[stream].runtime_update = SND_SOC_DPCM_UPDATE_FE;
+
+	if (soc_card_is_osborn(fe->card)) {
+		ret = osborn_compr_set_params_fe(cstream, params);
+		if (ret < 0)
+			goto out;
+		goto start;
+	}
 
 	snd_soc_dpcm_mutex_lock(fe);
 	ret = dpcm_be_dai_hw_params(fe, stream);
@@ -408,6 +496,7 @@ static int soc_compr_set_params_fe(struct snd_compr_stream *cstream,
 	ret = snd_soc_link_compr_set_params(cstream);
 	if (ret < 0)
 		goto out;
+start:
 	snd_soc_dpcm_mutex_lock(fe);
 	dpcm_dapm_stream_event(fe, stream, SND_SOC_DAPM_STREAM_START);
 	snd_soc_dpcm_mutex_unlock(fe);

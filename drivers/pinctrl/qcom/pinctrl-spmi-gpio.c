@@ -134,6 +134,7 @@ enum pmic_gpio_func_index {
 	PMIC_GPIO_FUNC_INDEX_DTEST2,
 	PMIC_GPIO_FUNC_INDEX_DTEST3,
 	PMIC_GPIO_FUNC_INDEX_DTEST4,
+	PMIC_GPIO_FUNC_INDEX_ANALOG = 0x10,
 };
 
 /**
@@ -182,6 +183,7 @@ struct pmic_gpio_state {
 	struct gpio_chip chip;
 	u8 usid;
 	u8 pid_base;
+	bool osborn;
 };
 
 static const struct pinconf_generic_params pmic_gpio_bindings[] = {
@@ -221,6 +223,10 @@ static const char *const pmic_gpio_functions[] = {
 	[PMIC_GPIO_FUNC_INDEX_DTEST2]	= PMIC_GPIO_FUNC_DTEST2,
 	[PMIC_GPIO_FUNC_INDEX_DTEST3]	= PMIC_GPIO_FUNC_DTEST3,
 	[PMIC_GPIO_FUNC_INDEX_DTEST4]	= PMIC_GPIO_FUNC_DTEST4,
+	/* LV/MV source selectors 0xa through 0xf are reserved. */
+	"reserved-a", "reserved-b", "reserved-c",
+	"reserved-d", "reserved-e", "reserved-f",
+	[PMIC_GPIO_FUNC_INDEX_ANALOG]	= "analog",
 };
 
 static int pmic_gpio_read(struct pmic_gpio_state *state,
@@ -281,7 +287,10 @@ static const struct pinctrl_ops pmic_gpio_pinctrl_ops = {
 
 static int pmic_gpio_get_functions_count(struct pinctrl_dev *pctldev)
 {
-	return ARRAY_SIZE(pmic_gpio_functions);
+	struct pmic_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
+
+	return state->osborn ? ARRAY_SIZE(pmic_gpio_functions) :
+			       PMIC_GPIO_FUNC_INDEX_DTEST4 + 1;
 }
 
 static const char *pmic_gpio_get_function_name(struct pinctrl_dev *pctldev,
@@ -300,6 +309,27 @@ static int pmic_gpio_get_function_groups(struct pinctrl_dev *pctldev,
 	return 0;
 }
 
+static int pmic_gpio_write_lv_mv_mode(struct pmic_gpio_state *state,
+				     struct pmic_gpio_pad *pad, unsigned int mode)
+{
+	unsigned int val;
+	int ret;
+
+	ret = pmic_gpio_write(state, pad, PMIC_GPIO_REG_MODE_CTL, mode);
+	if (ret < 0)
+		return ret;
+
+	ret = pmic_gpio_write(state, pad, PMIC_GPIO_REG_LV_MV_ANA_PASS_THRU_SEL,
+			      pad->atest - 1);
+	/* The synthetic analog function has no digital source selector. */
+	if (ret < 0 || pad->function == PMIC_GPIO_FUNC_INDEX_ANALOG)
+		return ret;
+
+	val = pad->out_value << PMIC_GPIO_LV_MV_OUTPUT_INVERT_SHIFT;
+	val |= pad->function & PMIC_GPIO_LV_MV_OUTPUT_SOURCE_SEL_MASK;
+	return pmic_gpio_write(state, pad, PMIC_GPIO_REG_LV_MV_DIG_OUT_SOURCE_CTL, val);
+}
+
 static int pmic_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned function,
 				unsigned pin)
 {
@@ -308,12 +338,13 @@ static int pmic_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned function,
 	unsigned int val;
 	int ret;
 
-	if (function > PMIC_GPIO_FUNC_INDEX_DTEST4) {
+	pad = pctldev->desc->pins[pin].drv_data;
+	if (function > PMIC_GPIO_FUNC_INDEX_DTEST4 &&
+	    (!state->osborn || !pad->lv_mv_type || function != PMIC_GPIO_FUNC_INDEX_ANALOG)) {
 		pr_err("function: %d is not defined\n", function);
 		return -EINVAL;
 	}
 
-	pad = pctldev->desc->pins[pin].drv_data;
 	/*
 	 * Non-LV/MV subtypes only support 2 special functions,
 	 * offsetting the dtestx function values by 2
@@ -329,6 +360,14 @@ static int pmic_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned function,
 					PMIC_GPIO_FUNC_INDEX_FUNC3);
 	}
 
+	/* Preserve the generic qcom,analog-pass binding on other muxes. */
+	if (function == PMIC_GPIO_FUNC_INDEX_ANALOG) {
+		pad->analog_pass = true;
+		if (!pad->atest)
+			pad->atest = 1;
+	} else if (pad->function == PMIC_GPIO_FUNC_INDEX_ANALOG) {
+		pad->analog_pass = false;
+	}
 	pad->function = function;
 
 	if (pad->analog_pass)
@@ -341,23 +380,7 @@ static int pmic_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned function,
 		val = PMIC_GPIO_MODE_DIGITAL_INPUT;
 
 	if (pad->lv_mv_type) {
-		ret = pmic_gpio_write(state, pad,
-				PMIC_GPIO_REG_MODE_CTL, val);
-		if (ret < 0)
-			return ret;
-
-		val = pad->atest - 1;
-		ret = pmic_gpio_write(state, pad,
-				PMIC_GPIO_REG_LV_MV_ANA_PASS_THRU_SEL, val);
-		if (ret < 0)
-			return ret;
-
-		val = pad->out_value
-			<< PMIC_GPIO_LV_MV_OUTPUT_INVERT_SHIFT;
-		val |= pad->function
-			& PMIC_GPIO_LV_MV_OUTPUT_SOURCE_SEL_MASK;
-		ret = pmic_gpio_write(state, pad,
-			PMIC_GPIO_REG_LV_MV_DIG_OUT_SOURCE_CTL, val);
+		ret = pmic_gpio_write_lv_mv_mode(state, pad, val);
 		if (ret < 0)
 			return ret;
 	} else {
@@ -458,7 +481,7 @@ static int pmic_gpio_config_get(struct pinctrl_dev *pctldev,
 		}
 		break;
 	case PMIC_GPIO_CONF_ATEST:
-		arg = pad->atest;
+		arg = pad->atest - (pad->function == PMIC_GPIO_FUNC_INDEX_ANALOG);
 		break;
 	case PMIC_GPIO_CONF_ANALOG_PASS:
 		arg = pad->analog_pass;
@@ -555,6 +578,12 @@ static int pmic_gpio_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 			}
 			break;
 		case PMIC_GPIO_CONF_ATEST:
+			/* Legacy function "analog" uses zero-based ATEST selectors. */
+			if (pad->function == PMIC_GPIO_FUNC_INDEX_ANALOG) {
+				if (arg > 3)
+					return -EINVAL;
+				arg++;
+			}
 			if (!pad->lv_mv_type || arg > 4)
 				return -EINVAL;
 			pad->atest = arg;
@@ -617,23 +646,7 @@ static int pmic_gpio_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 		val = PMIC_GPIO_MODE_DIGITAL_INPUT;
 
 	if (pad->lv_mv_type) {
-		ret = pmic_gpio_write(state, pad,
-				PMIC_GPIO_REG_MODE_CTL, val);
-		if (ret < 0)
-			return ret;
-
-		val = pad->atest - 1;
-		ret = pmic_gpio_write(state, pad,
-				PMIC_GPIO_REG_LV_MV_ANA_PASS_THRU_SEL, val);
-		if (ret < 0)
-			return ret;
-
-		val = pad->out_value
-			<< PMIC_GPIO_LV_MV_OUTPUT_INVERT_SHIFT;
-		val |= pad->function
-			& PMIC_GPIO_LV_MV_OUTPUT_SOURCE_SEL_MASK;
-		ret = pmic_gpio_write(state, pad,
-			PMIC_GPIO_REG_LV_MV_DIG_OUT_SOURCE_CTL, val);
+		ret = pmic_gpio_write_lv_mv_mode(state, pad, val);
 		if (ret < 0)
 			return ret;
 	} else {
@@ -910,6 +923,8 @@ static int pmic_gpio_populate(struct pmic_gpio_state *state,
 		if (!pad->lv_mv_type)
 			return -ENODEV;
 		pad->analog_pass = true;
+		if (state->osborn)
+			pad->function = PMIC_GPIO_FUNC_INDEX_ANALOG;
 		break;
 	default:
 		dev_err(state->dev, "unknown GPIO direction\n");
@@ -1079,6 +1094,7 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, state);
 
 	state->dev = &pdev->dev;
+	state->osborn = of_machine_is_compatible("smartisan,osborn");
 	state->map = dev_get_regmap(dev->parent, NULL);
 	parent_spmi_dev = to_spmi_device(dev->parent);
 	state->usid = parent_spmi_dev->usid;

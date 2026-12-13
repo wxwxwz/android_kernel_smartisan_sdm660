@@ -564,6 +564,8 @@ static int osborn_pcm_compat_ioctl(struct snd_pcm_substream *subs,
 		return -ENOIOCTLCMD;
 	if (!subs->runtime)
 		return -ENXIO;
+	if (subs->ops->compat_ioctl)
+		return subs->ops->compat_ioctl(subs, cmd, arg);
 	if (subs->ops->ioctl && subs->ops->ioctl != snd_pcm_lib_ioctl)
 		return -ENOIOCTLCMD;
 	return snd_pcm_lib_ioctl(subs, cmd, (__force void *)arg);

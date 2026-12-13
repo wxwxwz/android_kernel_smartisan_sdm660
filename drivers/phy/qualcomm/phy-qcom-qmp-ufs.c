@@ -6,6 +6,7 @@
 #include <linux/osborn_platform.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
@@ -16,6 +17,7 @@
 #include <linux/of_address.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
@@ -1229,6 +1231,7 @@ struct qmp_ufs {
 	struct phy *phy;
 	u32 mode;
 	u32 submode;
+	bool sdm660_dump_mapped;
 };
 
 static inline void qphy_setbits(void __iomem *base, u32 offset, u32 val)
@@ -1484,9 +1487,12 @@ static const unsigned int ufsphy_sdm660_regs_layout[QPHY_LAYOUT_SIZE] = {
 };
 
 static const struct regulator_bulk_data sdm660_ufsphy_vreg_l[] = {
-	{ .supply = "vdda-phy", .init_load_uA = 51400 },
-	{ .supply = "vdda-pll", .init_load_uA = 14200 },
-	{ .supply = "vddp-ref-clk", .init_load_uA = 100 },
+	{ .supply = "vdda-phy", .init_load_uA = 51400,
+	  .min_uV = 800000, .max_uV = 925000 },
+	{ .supply = "vdda-pll", .init_load_uA = 14200,
+	  .min_uV = 1200000, .max_uV = 1800000 },
+	{ .supply = "vddp-ref-clk", .init_load_uA = 100,
+	  .min_uV = 1200000, .max_uV = 1200000 },
 };
 
 static const struct qmp_phy_cfg sdm660_ufsphy_cfg = {
@@ -1944,11 +1950,37 @@ static void qmp_ufs_init_all(struct qmp_ufs *qmp, const struct qmp_phy_cfg_tbls 
 	qmp_ufs_pcs_init(qmp, tbls);
 }
 
+/*
+ * The v3.1.1 table crosses subblocks: program PLL trims after the RX
+ * equalizer, then the PWM band before the SVS settings. Grouping all
+ * writes by MMIO base would change this order.
+ */
+static void ufs_qcom_phy_write_tbl(struct qmp_ufs *qmp)
+{
+	const struct qmp_phy_cfg_tbls *a = &qmp->cfg->tbls;
+
+	BUILD_BUG_ON(ARRAY_SIZE(sdm660_ufs_serdes_a) != 50);
+	BUILD_BUG_ON(ARRAY_SIZE(sdm660_ufs_rx_a) != 15);
+	BUILD_BUG_ON(ARRAY_SIZE(sdm660_ufs_pcs_a) != 6);
+
+	qmp_configure(qmp->dev, qmp->serdes, a->serdes, 46);
+	qmp_configure(qmp->dev, qmp->tx, a->tx, a->tx_num);
+	qmp_configure(qmp->dev, qmp->rx, a->rx, 11);
+	qmp_configure(qmp->dev, qmp->serdes, a->serdes + 46, 2);
+	qmp_configure(qmp->dev, qmp->pcs, a->pcs, 1);
+	qmp_configure(qmp->dev, qmp->rx, a->rx + 11, 4);
+	qmp_configure(qmp->dev, qmp->serdes, a->serdes + 48, 2);
+	qmp_configure(qmp->dev, qmp->pcs, a->pcs + 1, 5);
+}
+
 static void qmp_ufs_init_registers(struct qmp_ufs *qmp, const struct qmp_phy_cfg *cfg)
 {
 	int i;
 
-	qmp_ufs_init_all(qmp, &cfg->tbls);
+	if (cfg == &sdm660_ufsphy_cfg)
+		ufs_qcom_phy_write_tbl(qmp);
+	else
+		qmp_ufs_init_all(qmp, &cfg->tbls);
 
 	i = qmp_ufs_get_gear_overlay(qmp, cfg);
 	if (i >= 0) {
@@ -1959,6 +1991,38 @@ static void qmp_ufs_init_registers(struct qmp_ufs *qmp, const struct qmp_phy_cfg
 		qmp_ufs_init_all(qmp, &cfg->tbls_hs_b);
 }
 
+/* Drop this PHY's votes only. All three supplies can have other users. */
+static void sdm660_ufs_unvote_voltage(struct qmp_ufs *qmp, int count)
+{
+	while (count--) {
+		struct regulator_bulk_data *vreg = &qmp->vregs[count];
+		int ret;
+
+		ret = regulator_set_voltage(vreg->consumer, 0, INT_MAX);
+		if (ret)
+			dev_warn(qmp->dev, "failed to release %s voltage: %d\n",
+				 vreg->supply, ret);
+	}
+}
+
+static int sdm660_ufs_vote_voltage(struct qmp_ufs *qmp)
+{
+	int i, ret;
+
+	for (i = 0; i < qmp->cfg->num_vregs; i++) {
+		struct regulator_bulk_data *vreg = &qmp->vregs[i];
+
+		ret = regulator_set_voltage(vreg->consumer, vreg->min_uV, vreg->max_uV);
+		if (ret) {
+			sdm660_ufs_unvote_voltage(qmp, i);
+			dev_err(qmp->dev, "failed to set %s voltage: %d\n",
+				vreg->supply, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
 static int qmp_ufs_power_on(struct phy *phy)
 {
 	struct qmp_ufs *qmp = phy_get_drvdata(phy);
@@ -1966,10 +2030,15 @@ static int qmp_ufs_power_on(struct phy *phy)
 	void __iomem *pcs = qmp->pcs;
 	int ret;
 
+	if (cfg == &sdm660_ufsphy_cfg) {
+		ret = sdm660_ufs_vote_voltage(qmp);
+		if (ret)
+			return ret;
+	}
 	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
 	if (ret) {
 		dev_err(qmp->dev, "failed to enable regulators, err=%d\n", ret);
-		return ret;
+		goto err_unvote;
 	}
 
 	ret = clk_bulk_prepare_enable(qmp->num_clks, qmp->clks);
@@ -1981,6 +2050,9 @@ static int qmp_ufs_power_on(struct phy *phy)
 
 err_disable_regulators:
 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
+err_unvote:
+	if (cfg == &sdm660_ufsphy_cfg)
+		sdm660_ufs_unvote_voltage(qmp, cfg->num_vregs);
 	return ret;
 }
 
@@ -2044,7 +2116,9 @@ static int qmp_ufs_power_off(struct phy *phy)
 
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
 
-	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
+	if (!regulator_bulk_disable(cfg->num_vregs, qmp->vregs) &&
+	    cfg == &sdm660_ufsphy_cfg)
+		sdm660_ufs_unvote_voltage(qmp, cfg->num_vregs);
 
 	return 0;
 }
@@ -2116,6 +2190,59 @@ const char *ufs_qcom_phy_name(struct phy *phy)
 	return "ufs_phy_qmp_v3_660";
 }
 EXPORT_SYMBOL(ufs_qcom_phy_name);
+
+int ufs_qcom_phy_ctrl_rx_linecfg(struct phy *phy, bool ctrl)
+{
+	struct qmp_ufs *qmp;
+
+	if (!ufs_qcom_phy_name(phy))
+		return 0;
+
+	qmp = phy_get_drvdata(phy);
+	guard(mutex)(&phy->mutex);
+	if (!phy->power_count)
+		return -EIO;
+	if (ctrl)
+		qphy_clrbits(qmp->pcs, SDM660_UFS_LINECFG_DISABLE,
+			     SDM660_UFS_RX_LINECFG_DISABLE);
+	else
+		qphy_setbits(qmp->pcs, SDM660_UFS_LINECFG_DISABLE,
+			     SDM660_UFS_RX_LINECFG_DISABLE);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ufs_qcom_phy_ctrl_rx_linecfg);
+
+static void ufs_qcom_phy_dump_regs(void __iomem *base, unsigned int len,
+				   const char *prefix)
+{
+	u32 words[0x1fc / sizeof(u32)];
+	unsigned int i;
+
+	if (WARN_ON_ONCE(len > sizeof(words) || !IS_ALIGNED(len, sizeof(u32))))
+		return;
+	for (i = 0; i < len / sizeof(u32); i++)
+		words[i] = readl_relaxed(base + i * sizeof(u32));
+	print_hex_dump(KERN_ERR, prefix, DUMP_PREFIX_OFFSET, 16, 4, words, len, false);
+}
+
+void ufs_qcom_phy_dbg_register_dump(struct phy *phy)
+{
+	struct qmp_ufs *qmp;
+
+	/* A host dump may race power-off or originate from a PHY operation. */
+	if (!ufs_qcom_phy_name(phy) || !in_task() || irqs_disabled() ||
+	    !mutex_trylock(&phy->mutex))
+		return;
+	qmp = phy_get_drvdata(phy);
+	if (phy->power_count && qmp->sdm660_dump_mapped) {
+		ufs_qcom_phy_dump_regs(qmp->serdes, 0x1c0, "PHY QSERDES COM Registers ");
+		ufs_qcom_phy_dump_regs(qmp->pcs, 0x1b4, "PHY Registers ");
+		ufs_qcom_phy_dump_regs(qmp->rx, 0x1fc, "PHY RX0 Registers ");
+		ufs_qcom_phy_dump_regs(qmp->tx, 0x128, "PHY TX0 Registers ");
+	}
+	mutex_unlock(&phy->mutex);
+}
+EXPORT_SYMBOL_GPL(ufs_qcom_phy_dbg_register_dump);
 #endif
 
 
@@ -2241,6 +2368,13 @@ static int qmp_ufs_parse_dt(struct qmp_ufs *qmp)
 	if (!offs)
 		return -EINVAL;
 
+	if (cfg == &sdm660_ufsphy_cfg) {
+		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+
+		/* Only dump when the complete v3.1.1 PCS window is mapped. */
+		qmp->sdm660_dump_mapped = res && resource_size(res) >= offs->pcs + 0x1b4;
+	}
+
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
@@ -2314,6 +2448,10 @@ static int qmp_ufs_probe(struct platform_device *pdev)
 		goto err_node_put;
 	}
 
+	/* The UFS host owns power transitions even when provider RPM is off. */
+	if (qmp->cfg == &sdm660_ufsphy_cfg &&
+	    !pm_runtime_has_no_callbacks(&qmp->phy->dev))
+		pm_runtime_no_callbacks(&qmp->phy->dev);
 	phy_set_drvdata(qmp->phy, qmp);
 
 	of_node_put(np);

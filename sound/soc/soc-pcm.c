@@ -897,7 +897,8 @@ static int __soc_pcm_open(struct snd_soc_pcm_runtime *rtd,
 			goto err;
 	}
 
-	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST)
+	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST ||
+	    (rtd->dai_link->no_host_mode && soc_card_is_osborn(rtd->card)))
 		snd_soc_set_runtime_hwparams(substream, &no_host_hardware);
 
 	/* Dynamic PCM DAI links compat checks use dynamic capabilities */
@@ -1360,6 +1361,45 @@ static snd_pcm_uframes_t soc_pcm_pointer(struct snd_pcm_substream *substream)
 	runtime->delay = cpu_delay + codec_delay;
 
 	return offset;
+}
+
+/*
+ * Q6ASM reports a complete path delay. Use its nonblocking sample after
+ * reading the pointer and leave out the CPU and codec DAI contributions.
+ */
+static snd_pcm_uframes_t soc_pcm_delay_blk(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_component *component;
+	snd_pcm_uframes_t offset = snd_soc_pcm_component_pointer(substream);
+	int i;
+
+	for_each_rtd_components(rtd, i, component) {
+		const struct snd_soc_component_driver *drv = component->driver;
+
+		if (drv->delay_blk && drv->delay) {
+			substream->runtime->delay = drv->delay(component, substream);
+			break;
+		}
+	}
+	return offset;
+}
+
+static int soc_pcm_compat_ioctl(struct snd_pcm_substream *substream,
+				unsigned int cmd, void __user *arg)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_component *component;
+	int i;
+
+	/* Only opt-in components can accept a compat pointer. */
+	for_each_rtd_components(rtd, i, component) {
+		const struct snd_soc_component_driver *drv = component->driver;
+
+		if (drv->compat_ioctl && drv->ioctl)
+			return drv->ioctl(component, substream, cmd, (__force void *)arg);
+	}
+	return snd_pcm_lib_ioctl(substream, cmd, (__force void *)arg);
 }
 
 /* connect a FE and BE */
@@ -2140,6 +2180,62 @@ static int dpcm_fe_dai_hw_free(struct snd_pcm_substream *substream)
 	dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_NO);
 
 	snd_soc_dpcm_mutex_unlock(fe);
+	return 0;
+}
+
+/* A compressed FE can prepare selected BEs while the DSP opens its stream.
+ * Keep fixups local so one BE cannot overwrite another one's parameters.
+ */
+int dpcm_fe_dai_hw_params_be(struct snd_soc_pcm_runtime *fe,
+			     struct snd_soc_pcm_runtime *be,
+			     struct snd_pcm_hw_params *params, int stream)
+{
+	struct snd_soc_dpcm_runtime *state = &be->dpcm[stream];
+	struct snd_pcm_hw_params hw_params = *params;
+	int ret;
+
+	snd_soc_dpcm_mutex_assert_held(fe);
+	if (!snd_soc_dpcm_can_be_update(fe, be, stream) ||
+	    !snd_soc_dpcm_can_be_params(fe, be, stream))
+		return 0;
+	if (state->state != SND_SOC_DPCM_STATE_OPEN &&
+	    state->state != SND_SOC_DPCM_STATE_HW_PARAMS &&
+	    state->state != SND_SOC_DPCM_STATE_HW_FREE)
+		return 0;
+
+	ret = snd_soc_link_be_hw_params_fixup(be, &hw_params);
+	if (ret < 0)
+		goto unwind;
+	state->hw_params = hw_params;
+	ret = __soc_pcm_hw_params(snd_soc_dpcm_get_substream(be, stream), &hw_params);
+	if (ret < 0)
+		goto unwind;
+	state->state = SND_SOC_DPCM_STATE_HW_PARAMS;
+	return 0;
+
+unwind:
+	dpcm_be_dai_hw_free(fe, stream);
+	return ret;
+}
+
+int dpcm_fe_dai_prepare_be(struct snd_soc_pcm_runtime *fe,
+			   struct snd_soc_pcm_runtime *be, int stream)
+{
+	struct snd_soc_dpcm_runtime *state = &be->dpcm[stream];
+	int ret;
+
+	snd_soc_dpcm_mutex_assert_held(fe);
+	if (!snd_soc_dpcm_can_be_update(fe, be, stream) ||
+	    !snd_soc_dpcm_can_be_prepared(fe, be, stream))
+		return 0;
+	if (state->state != SND_SOC_DPCM_STATE_HW_PARAMS &&
+	    state->state != SND_SOC_DPCM_STATE_STOP)
+		return 0;
+
+	ret = __soc_pcm_prepare(be, snd_soc_dpcm_get_substream(be, stream));
+	if (ret < 0)
+		return ret;
+	state->state = SND_SOC_DPCM_STATE_PREPARE;
 	return 0;
 }
 
@@ -3014,14 +3110,23 @@ int soc_new_pcm(struct snd_soc_pcm_runtime *rtd)
 			pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream->private_data = rtd;
 		if (capture)
 			pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream->private_data = rtd;
+		if (rtd->dai_link->no_pcm && soc_card_is_osborn(rtd->card))
+			ret = snd_soc_pcm_component_new(rtd);
 		goto out;
 	}
 
 	if (rtd->dai_link->no_host_mode) {
-		/* The FE has no DMA engine. ALSA still needs an mmap buffer. */
 		if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST) {
-			ret = snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC,
-							     NULL, 0, no_host_hardware.buffer_bytes_max);
+			/* Leave the DMA mask and IOMMU setup to the platform device.
+			 * ALSA allocates at hw_params and frees on failure or hw_free.
+			 */
+			if (soc_card_is_osborn(rtd->card))
+				ret = snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV,
+						rtd->card->dev, 0,
+						no_host_hardware.buffer_bytes_max);
+			else
+				ret = snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC,
+						NULL, 0, no_host_hardware.buffer_bytes_max);
 			if (ret < 0)
 				return ret;
 		}
@@ -3053,6 +3158,8 @@ int soc_new_pcm(struct snd_soc_pcm_runtime *rtd)
 	for_each_rtd_components(rtd, i, component) {
 		const struct snd_soc_component_driver *drv = component->driver;
 
+		if (drv->delay_blk && drv->delay && soc_card_is_osborn(rtd->card))
+			rtd->ops.pointer = soc_pcm_delay_blk;
 		if (drv->ioctl)
 			rtd->ops.ioctl		= snd_soc_pcm_component_ioctl;
 		if (drv->sync_stop)
@@ -3066,6 +3173,9 @@ int soc_new_pcm(struct snd_soc_pcm_runtime *rtd)
 		if (drv->ack)
 			rtd->ops.ack            = snd_soc_pcm_component_ack;
 	}
+
+	if (IS_ENABLED(CONFIG_COMPAT) && soc_card_is_osborn(rtd->card))
+		rtd->ops.compat_ioctl = soc_pcm_compat_ioctl;
 
 	if (playback)
 		snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &rtd->ops);

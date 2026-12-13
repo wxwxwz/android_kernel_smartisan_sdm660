@@ -231,6 +231,11 @@ static int msm_devfreq_target(struct device *dev, unsigned long *freq,
 	struct dev_pm_opp *opp;
 	int ret = 0;
 
+	if (flags & DEVFREQ_FLAG_WAKEUP_MAXFREQ) {
+		df->wakeup_maxpwrlevel = true;
+		return 0;
+	}
+
 	/*
 	 * Note that devfreq_recommended_opp() can modify the freq
 	 * to something that actually is in the opp table:
@@ -270,6 +275,9 @@ static int msm_devfreq_target(struct device *dev, unsigned long *freq,
 
 	dev_pm_opp_put(opp);
 
+	/* The performance governor uses the current thermal and QoS ceiling. */
+	if (!ret && df->wakeup_maxpwrlevel && !READ_ONCE(df->suspended))
+		df->wakeup_maxpwrlevel = false;
 	return ret;
 }
 
@@ -590,8 +598,15 @@ void msm_devfreq_active(struct msm_gpu *gpu)
 	 * chance to run, in which case the df->idle_freq would have
 	 * still been zero.  In this case, no need to change freq.
 	 */
-	if (target_freq)
+	if (df->wakeup_maxpwrlevel) {
+#ifdef CONFIG_PM_DEVFREQ
+		/* Reapply the governor under current thermal and QoS limits. */
+		if (!atomic_read(&df->devfreq->suspend_count))
+			update_devfreq(df->devfreq);
+#endif
+	} else if (target_freq) {
 		msm_devfreq_target(&gpu->pdev->dev, &target_freq, 0);
+	}
 
 	mutex_unlock(&df->devfreq->lock);
 
