@@ -51,6 +51,18 @@ static unsigned int debug_quirks2;
 
 static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd);
 
+static void sdhci_osborn_dump_state(struct sdhci_host *host)
+{
+	SDHCI_DUMP("Clock: %u Hz, power: %#x, IRQ: %d, suspended: %d\n",
+		   host->clock, host->pwr, host->irq, host->runtime_suspended);
+#ifdef CONFIG_PM
+	SDHCI_DUMP("Runtime PM active: %d, usage: %d, enabled: %d\n",
+		   pm_runtime_active(mmc_dev(host->mmc)),
+		   atomic_read(&mmc_dev(host->mmc)->power.usage_count),
+		   pm_runtime_enabled(mmc_dev(host->mmc)));
+#endif
+}
+
 void sdhci_dumpregs(struct sdhci_host *host)
 {
 	sdhci_record(host, true, "dump: 04 06 0e 30 34 38",
@@ -123,16 +135,8 @@ void sdhci_dumpregs(struct sdhci_host *host)
 	if (host->ops->dump_vendor_regs)
 		host->ops->dump_vendor_regs(host);
 
-	if (host->flags & SDHCI_OSBORN_SDCC) {
-		SDHCI_DUMP("Clock: %u Hz, power: %#x, IRQ: %d, suspended: %d\n",
-			   host->clock, host->pwr, host->irq, host->runtime_suspended);
-#ifdef CONFIG_PM
-		SDHCI_DUMP("Runtime PM active: %d, usage: %d, enabled: %d\n",
-			   pm_runtime_active(mmc_dev(host->mmc)),
-			   atomic_read(&mmc_dev(host->mmc)->power.usage_count),
-			   pm_runtime_enabled(mmc_dev(host->mmc)));
-#endif
-	}
+	if (host->flags & SDHCI_OSBORN_SDCC)
+		sdhci_osborn_dump_state(host);
 
 	SDHCI_DUMP("============================================\n");
 }
@@ -1794,7 +1798,7 @@ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
 		sdhci_external_dma_pre_transfer(host, cmd);
 
 	if (cmd->data && (host->flags & SDHCI_OSBORN_SDCC))
-		host->osborn_data_start = ktime_get();
+		host->osborn_diag->data_start = ktime_get();
 	trace_mmc_cmd_rw_start(cmd->opcode, cmd->arg, cmd->flags);
 	sdhci_writew(host, SDHCI_MAKE_CMD(cmd->opcode, flags), SDHCI_COMMAND);
 	sdhci_record(host, false, "command: 08 0c 0e", cmd->arg,
@@ -2283,6 +2287,16 @@ void sdhci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	struct mmc_command *cmd;
 	unsigned long flags;
 	bool present;
+
+	/* Avoid register accesses while SDCC has no card clock or power. */
+	if ((host->flags & SDHCI_OSBORN_SDCC) && (!host->clock || !host->pwr)) {
+		sdhci_osborn_dump_state(host);
+		mrq->cmd->error = -EIO;
+		if (mrq->data)
+			mrq->data->error = -EIO;
+		mmc_request_done(mmc, mrq);
+		return;
+	}
 
 	/* Firstly check card presence */
 	present = mmc->ops->get_cd(mmc);
@@ -3549,7 +3563,9 @@ static void sdhci_data_irq(struct sdhci_host *host, u32 intmask)
 	 * If not, sdhci_transfer_pio will never be called, make the
 	 * SDHCI_INT_DATA_AVAIL always there, stuck in irq storm.
 	 */
-	if (intmask & SDHCI_INT_DATA_AVAIL && !host->data) {
+	/* MSM uses mmc_send_tuning(), never the SDHCI buffer-ready waiter. */
+	if ((intmask & SDHCI_INT_DATA_AVAIL) && !host->data &&
+	    !(host->flags & SDHCI_OSBORN_SDCC)) {
 		if (mmc_op_tuning(SDHCI_GET_CMD(sdhci_readw(host, SDHCI_COMMAND)))) {
 			host->tuning_done = 1;
 			wake_up(&host->buf_ready_int);
@@ -3638,19 +3654,23 @@ static void sdhci_data_irq(struct sdhci_host *host, u32 intmask)
 	}
 
 	if (host->data->error) {
-		s64 elapsed = 0;
-
 		if (host->flags & SDHCI_OSBORN_SDCC) {
-			unsigned int opcode = host->data->mrq->cmd->opcode;
+			struct sdhci_osborn_diag *diag = host->osborn_diag;
+			unsigned int opcode = SDHCI_GET_CMD(sdhci_readw(host, SDHCI_COMMAND));
+			s64 elapsed = ktime_ms_delta(ktime_get(), diag->data_start);
 
-			elapsed = ktime_ms_delta(ktime_get(), host->osborn_data_start);
-			if (sdhci_osborn_report_error(intmask, opcode))
-				pr_err_ratelimited("%s: CMD%u data error %#x: %d after %lld ms\n",
-						   mmc_hostname(host->mmc), opcode,
-						   intmask, host->data->error, elapsed);
+			if (sdhci_osborn_report_error(intmask, opcode) &&
+			    __ratelimit(&diag->dump_rs)) {
+				pr_err("%s: CMD%u data error %#x: %d after %lld ms\n",
+				       mmc_hostname(host->mmc), opcode, intmask,
+				       host->data->error, elapsed);
+				sdhci_record(host, false, "data error: mask errno ms",
+					     intmask, host->data->error, (u32)elapsed);
+				if (!diag->sdr104_wa ||
+				    host->mmc->ios.timing != MMC_TIMING_UHS_SDR104)
+					sdhci_dumpregs(host);
+			}
 		}
-		sdhci_record(host, false, "data error: mask errno ms",
-			     intmask, host->data->error, (u32)elapsed);
 		sdhci_finish_data(host);
 	} else {
 		if (intmask & (SDHCI_INT_DATA_AVAIL | SDHCI_INT_SPACE_AVAIL))

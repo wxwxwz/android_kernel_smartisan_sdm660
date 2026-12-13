@@ -105,6 +105,8 @@ struct clk_core {
 #endif
 	struct kref		ref;
 	bool			osborn_rate_errors;
+	bool			osborn_handoff_enable;
+	bool			osborn_handoff_prepare;
 };
 
 #define CREATE_TRACE_POINTS
@@ -1484,6 +1486,28 @@ static void clk_core_disable_unprepare(struct clk_core *core)
 	clk_core_unprepare_lock(core);
 }
 
+/*
+ * Only these six Osborn branches carried CLK_ENABLE_HAND_OFF. Take a
+ * temporary reference for firmware-enabled gates until the unused-clock
+ * sweep. Providers with sync_state already have their own handoff.
+ * All state transitions below are serialized by prepare_lock.
+ */
+static bool osborn_handoff_done;
+
+static bool osborn_clk_needs_handoff(struct clk_core *core)
+{
+	if (!core->osborn_rate_errors || !core->boot_enabled ||
+	    osborn_handoff_done || dev_has_sync_state(core->dev))
+		return false;
+
+	return !strcmp(core->name, "gcc_blsp1_ahb_clk") ||
+	       !strcmp(core->name, "gcc_blsp2_ahb_clk") ||
+	       !strcmp(core->name, "bimc_smmu_ahb_clk") ||
+	       !strcmp(core->name, "bimc_smmu_axi_clk") ||
+	       !strcmp(core->name, "mdss_ahb_clk") ||
+	       !strcmp(core->name, "mdss_mdp_clk");
+}
+
 static void __init clk_unprepare_unused_subtree(struct clk_core *core)
 {
 	struct clk_core *child;
@@ -1492,6 +1516,12 @@ static void __init clk_unprepare_unused_subtree(struct clk_core *core)
 
 	hlist_for_each_entry(child, &core->children, child_node)
 		clk_unprepare_unused_subtree(child);
+
+	if (core->osborn_handoff_prepare) {
+		core->osborn_handoff_prepare = false;
+		clk_core_unprepare(core);
+		return;
+	}
 
 	if (dev_has_sync_state(core->dev) &&
 	    !(core->flags & CLK_DONT_HOLD_STATE))
@@ -1522,6 +1552,12 @@ static void __init clk_disable_unused_subtree(struct clk_core *core)
 
 	hlist_for_each_entry(child, &core->children, child_node)
 		clk_disable_unused_subtree(child);
+
+	if (core->osborn_handoff_enable) {
+		core->osborn_handoff_enable = false;
+		clk_core_disable_lock(core);
+		return;
+	}
 
 	if (dev_has_sync_state(core->dev) &&
 	    !(core->flags & CLK_DONT_HOLD_STATE))
@@ -1586,6 +1622,7 @@ static int __init clk_disable_unused(void)
 	 * over clks.
 	 */
 	clk_prepare_lock();
+	osborn_handoff_done = true;
 
 	hlist_for_each_entry(core, &clk_root_list, child_node)
 		clk_disable_unused_subtree(core);
@@ -3535,6 +3572,12 @@ static struct syscore_ops osborn_clk_syscore_ops = {
 	.suspend = osborn_clk_suspend,
 };
 
+void clock_debug_print_enabled(void)
+{
+	osborn_clk_suspend();
+}
+EXPORT_SYMBOL_GPL(clock_debug_print_enabled);
+
 static void clk_summary_show_one(struct seq_file *s, struct clk_core *c,
 				 int level)
 {
@@ -4314,6 +4357,12 @@ static int __clk_core_init(struct clk_core *core)
 			clk_core_unprepare(core);
 			goto out;
 		}
+	} else if (osborn_clk_needs_handoff(core)) {
+		ret = clk_core_prepare_enable(core);
+		if (ret)
+			goto out;
+		core->osborn_handoff_enable = true;
+		core->osborn_handoff_prepare = true;
 	}
 
 	clk_core_hold_state(core);
@@ -4829,6 +4878,17 @@ void clk_unregister(struct clk *clk)
 		clk_prepare_unlock();
 		return;
 	}
+
+	/* A failed provider probe can unwind before the unused-clock sweep. */
+	if (clk->core->osborn_handoff_enable) {
+		clk->core->osborn_handoff_enable = false;
+		clk_core_disable_lock(clk->core);
+	}
+	if (clk->core->osborn_handoff_prepare) {
+		clk->core->osborn_handoff_prepare = false;
+		clk_core_unprepare(clk->core);
+	}
+
 	/*
 	 * Assign empty clock ops for consumers that might still hold
 	 * a reference to this clock.

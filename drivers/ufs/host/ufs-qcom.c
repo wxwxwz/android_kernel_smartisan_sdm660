@@ -15,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/reset-controller.h>
 #include <linux/time.h>
 #include <linux/unaligned.h>
@@ -782,6 +783,64 @@ static int ufs_qcom_device_reset_ctrl(struct ufs_hba *hba, bool asserted)
 	return gpiod_set_value_cansleep(host->device_reset, asserted);
 }
 
+/*
+ * A host-owned reference pad rail is optional. Stock Osborn DTs leave
+ * ownership with the PHY, so never infer this supply from the PHY node.
+ * The regulator core applies this consumer's load only while enabled.
+ */
+static int ufs_qcom_osborn_get_vddp(struct ufs_qcom_host *host)
+{
+	struct device *dev = host->hba->dev;
+	struct regulator *reg;
+	u32 load;
+	int ret;
+
+	if (!host->osborn || !device_property_present(dev, "qcom,vddp-ref-clk-supply"))
+		return 0;
+
+	ret = device_property_read_u32(dev, "qcom,vddp-ref-clk-max-microamp", &load);
+	if (ret)
+		return ret;
+	if (load > INT_MAX)
+		return -ERANGE;
+
+	reg = devm_regulator_get_optional(dev, "qcom,vddp-ref-clk");
+	if (IS_ERR(reg))
+		return PTR_ERR(reg);
+
+	ret = regulator_set_load(reg, load);
+	if (ret)
+		return ret;
+
+	host->osborn_vddp = reg;
+	return 0;
+}
+
+static int ufs_qcom_osborn_set_vddp(struct ufs_qcom_host *host, bool on)
+{
+	struct regulator *reg = host->osborn_vddp;
+	int ret;
+
+	if (!reg || host->osborn_vddp_on == on)
+		return 0;
+
+	if (on) {
+		ret = regulator_set_voltage(reg, 1200000, 1200000);
+		if (ret)
+			return ret;
+		ret = regulator_enable(reg);
+		if (ret)
+			regulator_set_voltage(reg, 0, INT_MAX);
+	} else {
+		ret = regulator_disable(reg);
+		if (!ret && regulator_set_voltage(reg, 0, INT_MAX))
+			dev_warn(host->hba->dev, "failed to release VDDP voltage vote\n");
+	}
+	if (!ret)
+		host->osborn_vddp_on = on;
+	return ret;
+}
+
 static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	enum ufs_notify_change_status status)
 {
@@ -814,18 +873,31 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 		usleep_range(10000, 11000);
 	}
 
-	return ufs_qcom_ice_suspend(host);
+	ret = ufs_qcom_ice_suspend(host);
+	if (ret || !ufs_qcom_is_link_off(hba))
+		return ret;
+
+	ret = ufs_qcom_osborn_set_vddp(host, false);
+	if (ret)
+		ufs_qcom_ice_resume(host);
+	return ret;
 }
 
 static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	bool restore_vddp = host->osborn_vddp && !host->osborn_vddp_on;
 	int err;
 	u32 reg_val;
 
-	err = ufs_qcom_enable_lane_clks(host);
+	/* Only restore a vote actually dropped by a link-off suspend. */
+	err = ufs_qcom_osborn_set_vddp(host, true);
 	if (err)
 		return err;
+
+	err = ufs_qcom_enable_lane_clks(host);
+	if (err)
+		goto undo_vddp;
 
 	if ((!ufs_qcom_is_link_active(hba)) &&
 	    host->hw_ver.major == 5 &&
@@ -844,7 +916,13 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ufshcd_readl(hba, UFS_MEM_ICE_CFG);
 	}
 
-	return ufs_qcom_ice_resume(host);
+	err = ufs_qcom_ice_resume(host);
+	if (err && restore_vddp)
+		ufs_qcom_disable_lane_clks(host);
+undo_vddp:
+	if (err && restore_vddp)
+		ufs_qcom_osborn_set_vddp(host, false);
+	return err;
 }
 
 static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
@@ -1707,6 +1785,12 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 			clki->keep_link_active = true;
 	}
 
+	err = ufs_qcom_osborn_get_vddp(host);
+	if (err) {
+		dev_err_probe(dev, err, "failed to acquire VDDP reference supply\n");
+		goto out_variant_clear;
+	}
+
 	err = ufs_qcom_init_lane_clks(host);
 	if (err)
 		goto out_variant_clear;
@@ -1724,6 +1808,12 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	err = ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
 	if (err && host->osborn)
 		goto out_variant_clear;
+
+	err = ufs_qcom_osborn_set_vddp(host, true);
+	if (err) {
+		phy_power_off(host->generic_phy);
+		goto out_variant_clear;
+	}
 
 	ufs_qcom_get_default_testbus_cfg(host);
 	err = ufs_qcom_testbus_config(host);
@@ -1748,6 +1838,8 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	ufs_qcom_disable_lane_clks(host);
+	if (ufs_qcom_osborn_set_vddp(host, false))
+		dev_warn(hba->dev, "failed to disable VDDP reference supply\n");
 	phy_power_off(host->generic_phy);
 	phy_exit(host->generic_phy);
 }

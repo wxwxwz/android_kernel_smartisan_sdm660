@@ -269,6 +269,7 @@ struct sdhci_msm_variant_info {
 };
 
 struct sdhci_msm_host {
+	struct sdhci_osborn_diag diag;
 #ifdef CONFIG_OSBORN_CPU_QOS
 	struct msm_io_qos *io_qos;
 #endif
@@ -2618,8 +2619,12 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 
 	sdhci_get_of_property(pdev);
 	sdhci_msm_get_of_property(pdev, host);
-	if (of_machine_is_compatible("smartisan,osborn"))
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		host->osborn_diag = &msm_host->diag;
+		ratelimit_state_init(&msm_host->diag.dump_rs, 10 * HZ, 2);
+		msm_host->diag.sdr104_wa = of_property_read_bool(node, "qcom,sdr104-wa");
 		host->flags |= SDHCI_OSBORN_SDCC;
+	}
 #ifdef CONFIG_MMC_RING_BUFFER
 	if (host->mmc->osborn_log && of_machine_is_compatible("smartisan,osborn"))
 		host->flags |= SDHCI_OSBORN_TRACE;

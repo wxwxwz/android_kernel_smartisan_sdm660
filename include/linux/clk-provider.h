@@ -1375,6 +1375,12 @@ void clk_unregister(struct clk *clk);
 void clk_hw_unregister(struct clk_hw *hw);
 void clk_sync_state(struct device *dev);
 
+#if defined(CONFIG_COMMON_CLK) && defined(CONFIG_DEBUG_FS)
+void clock_debug_print_enabled(void);
+#else
+static inline void clock_debug_print_enabled(void) { }
+#endif
+
 /* helper functions */
 const char *__clk_get_name(const struct clk *clk);
 const char *clk_hw_get_name(const struct clk_hw *hw);

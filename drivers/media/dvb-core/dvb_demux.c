@@ -38,6 +38,20 @@ module_param(dvb_demux_feed_err_pkts, int, 0644);
 MODULE_PARM_DESC(dvb_demux_feed_err_pkts,
 		 "when set to 0, drop packets with the TEI bit set (1 by default)");
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+static int dvb_demux_performancecheck;
+module_param(dvb_demux_performancecheck, int, 0644);
+MODULE_PARM_DESC(dvb_demux_performancecheck,
+		 "Collect Osborn software demux and CRC timings in debugfs");
+
+static u64 osborn_measure_start(struct dvb_demux *demux)
+{
+	if (demux->osborn && READ_ONCE(dvb_demux_performancecheck))
+		return ktime_get_ns();
+	return 0;
+}
+#endif
+
 #define dprintk(fmt, arg...) \
 	printk(KERN_DEBUG pr_fmt("%s: " fmt),  __func__, ##arg)
 
@@ -121,8 +135,13 @@ static inline int dvb_dmx_swfilter_payload(struct dvb_demux_feed *feed,
 		if (feed->first_cc)
 			ccok = 1;
 		feed->first_cc = false;
-		if (buf[1] & 0x40)
+		if (buf[1] & 0x40) {
 			feed->pusi_seen = true;
+			feed->peslen = 0;
+			feed->pes_tei_counter = 0;
+			feed->pes_cont_err_counter = 0;
+			feed->pes_ts_packets_num = 0;
+		}
 		if (!feed->pusi_seen) {
 			feed->cc = cc;
 			return 0;
@@ -136,6 +155,20 @@ static inline int dvb_dmx_swfilter_payload(struct dvb_demux_feed *feed,
 	}
 	feed->cc = cc;
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (feed->demux->osborn) {
+		int ret = feed->cb.ts(&buf[p], count, NULL, 0, &feed->feed.ts,
+				      &feed->buffer_flags);
+
+		if (!ret) {
+			feed->pes_cont_err_counter += !ccok;
+			feed->pes_tei_counter += !!(buf[1] & 0x80);
+			feed->pes_ts_packets_num++;
+			feed->peslen += count;
+		}
+		return ret;
+	}
+#endif
 	if (buf[1] & 0x40)	// PUSI ?
 		feed->peslen = 0xfffa;
 
@@ -181,9 +214,19 @@ static inline int dvb_dmx_swfilter_section_feed(struct dvb_demux_feed *feed)
 		return 0;
 
 	if (sec->check_crc) {
+		bool failed;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+		u64 start = osborn_measure_start(demux);
+#endif
+
 		section_syntax_indicator = ((sec->secbuf[1] & 0x80) != 0);
-		if (section_syntax_indicator &&
-		    demux->check_crc32(feed, sec->secbuf, sec->seclen)) {
+		failed = section_syntax_indicator &&
+			 demux->check_crc32(feed, sec->secbuf, sec->seclen);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+		if (start)
+			atomic64_add(ktime_get_ns() - start, &demux->osborn_crc_ns);
+#endif
+		if (failed) {
 			set_buf_flags(feed, DMX_BUFFER_FLAG_HAD_CRC32_DISCARD);
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 			if (demux->osborn && sec->osborn_crc_error)
@@ -599,6 +642,9 @@ void dvb_dmx_swfilter_packets(struct dvb_demux *demux, const u8 *buf,
 			      size_t count)
 {
 	unsigned long flags;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	u64 start = osborn_measure_start(demux);
+#endif
 
 	spin_lock_irqsave(&demux->lock, flags);
 
@@ -609,6 +655,10 @@ void dvb_dmx_swfilter_packets(struct dvb_demux *demux, const u8 *buf,
 	}
 
 	spin_unlock_irqrestore(&demux->lock, flags);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (start)
+		atomic64_add(ktime_get_ns() - start, &demux->osborn_process_ns);
+#endif
 }
 
 EXPORT_SYMBOL(dvb_dmx_swfilter_packets);
@@ -644,6 +694,9 @@ static inline void _dvb_dmx_swfilter(struct dvb_demux *demux, const u8 *buf,
 	int p = 0, i, j;
 	const u8 *q;
 	unsigned long flags;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	u64 start = osborn_measure_start(demux);
+#endif
 
 	spin_lock_irqsave(&demux->lock, flags);
 
@@ -692,6 +745,10 @@ static inline void _dvb_dmx_swfilter(struct dvb_demux *demux, const u8 *buf,
 
 bailout:
 	spin_unlock_irqrestore(&demux->lock, flags);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (start)
+		atomic64_add(ktime_get_ns() - start, &demux->osborn_process_ns);
+#endif
 }
 
 void dvb_dmx_swfilter(struct dvb_demux *demux, const u8 *buf, size_t count)
@@ -850,6 +907,15 @@ static int dmx_ts_feed_start_filtering(struct dmx_ts_feed *ts_feed)
 		return -ENODEV;
 	}
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (demux->osborn) {
+		feed->osborn_out_format = ts_feed->osborn_out_format;
+		if (feed->osborn_secured || feed->osborn_index_enabled) {
+			mutex_unlock(&demux->mutex);
+			return -EOPNOTSUPP;
+		}
+	}
+#endif
 	if ((ret = demux->start_feed(feed)) < 0) {
 		mutex_unlock(&demux->mutex);
 		return ret;
@@ -927,8 +993,19 @@ static int dvbdmx_allocate_ts_feed(struct dmx_demux *dmx,
 	(*ts_feed)->osborn_status = NULL;
 	(*ts_feed)->osborn_out_format = OSBORN_DMX_TSP_FORMAT_188;
 	feed->first_cc = true;
-	feed->pusi_seen = false;
+	/* The MPQ start_feed hook suppresses a partial first PES. */
+	feed->pusi_seen = demux->osborn;
 	feed->scrambling_bits = 0;
+	if (demux->osborn) {
+		feed->cc = 0;
+		feed->peslen = 0;
+		feed->pes_tei_counter = 0;
+		feed->pes_cont_err_counter = 0;
+		feed->pes_ts_packets_num = 0;
+		feed->osborn_secured = false;
+		feed->osborn_index_enabled = false;
+		feed->osborn_out_format = OSBORN_DMX_TSP_FORMAT_188;
+	}
 #endif
 
 	if (!(feed->filter = dvb_dmx_filter_alloc(demux))) {
@@ -1078,6 +1155,12 @@ static int dmx_section_feed_start_filtering(struct dmx_section_feed *feed)
 	dvbdmxfeed->feed.sec.seclen = 0;
 	dvbdmxfeed->pusi_seen = false;
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (dvbdmx->osborn && (dvbdmxfeed->osborn_secured ||
+				dvbdmxfeed->osborn_index_enabled ||
+				dvbdmxfeed->osborn_out_format != OSBORN_DMX_TSP_FORMAT_188)) {
+		mutex_unlock(&dvbdmx->mutex);
+		return -EOPNOTSUPP;
+	}
 	dvbdmxfeed->first_cc = true;
 	dvbdmxfeed->scrambling_bits = 0;
 #endif
@@ -1209,6 +1292,10 @@ static int dvbdmx_allocate_section_feed(struct dmx_demux *demux,
 	(*feed)->release_filter = dmx_section_feed_release_filter;
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	(*feed)->get_scrambling_bits = osborn_sec_scrambling;
+	dvbdmxfeed->osborn_secured = false;
+	dvbdmxfeed->osborn_index_enabled = false;
+	dvbdmxfeed->osborn_out_format = OSBORN_DMX_TSP_FORMAT_188;
+	dvbdmxfeed->scrambling_bits = 0;
 	(*feed)->osborn_crc_error = NULL;
 	(*feed)->osborn_status = NULL;
 #endif
@@ -1349,9 +1436,13 @@ static int dvbdmx_write(struct dmx_demux *demux, const char __user *buf, size_t 
 		return -ERESTARTSYS;
 	}
 #ifdef CONFIG_DVB_OSBORN_COMPAT
-	if (dvbdemux->osborn && dvbdemux->ts_packet_size == 192)
+	if (dvbdemux->osborn && dvbdemux->ts_packet_size == 192) {
+		u64 start = osborn_measure_start(dvbdemux);
+
 		osborn_dmx_swfilter_192(dvbdemux, p, count);
-	else if (dvbdemux->osborn && dvbdemux->ts_packet_size == 204)
+		if (start)
+			atomic64_add(ktime_get_ns() - start, &dvbdemux->osborn_process_ns);
+	} else if (dvbdemux->osborn && dvbdemux->ts_packet_size == 204)
 		dvb_dmx_swfilter_204(dvbdemux, p, count);
 	else
 #endif
@@ -1514,6 +1605,9 @@ int dvb_dmx_init(struct dvb_demux *dvbdemux)
 	dmx->get_pes_pids = dvbdmx_get_pes_pids;
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	dvbdemux->osborn = of_machine_is_compatible("smartisan,osborn");
+	dvbdemux->osborn_debug_dir = NULL;
+	atomic64_set(&dvbdemux->osborn_crc_ns, 0);
+	atomic64_set(&dvbdemux->osborn_process_ns, 0);
 	dvbdemux->tsp_format = OSBORN_DMX_TSP_FORMAT_188;
 	dvbdemux->ts_packet_size = 188;
 	dvbdemux->ts192_pos = 0;
