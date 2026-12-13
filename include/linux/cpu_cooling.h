@@ -18,7 +18,17 @@
 
 struct cpufreq_policy;
 
+/* LMH reports the current ceiling in kHz, not a thermal state index. */
+struct cpu_cooling_ops {
+	int (*ceil_limit)(int cpu, u32 khz);
+	int (*get_cur_state)(int cpu, unsigned long *khz);
+};
+
 #ifdef CONFIG_CPU_FREQ_THERMAL
+struct thermal_cooling_device *
+cpufreq_platform_cooling_register(const struct cpumask *clip_cpus,
+				  struct cpu_cooling_ops *ops);
+
 /**
  * cpufreq_cooling_register - function to create cpufreq cooling device.
  * @policy: cpufreq policy.
@@ -40,6 +50,13 @@ struct thermal_cooling_device *
 of_cpufreq_cooling_register(struct cpufreq_policy *policy);
 
 #else /* !CONFIG_CPU_FREQ_THERMAL */
+static inline struct thermal_cooling_device *
+cpufreq_platform_cooling_register(const struct cpumask *clip_cpus,
+				  struct cpu_cooling_ops *ops)
+{
+	return NULL;
+}
+
 static inline struct thermal_cooling_device *
 cpufreq_cooling_register(struct cpufreq_policy *policy)
 {

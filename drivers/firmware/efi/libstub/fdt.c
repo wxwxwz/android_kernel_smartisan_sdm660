@@ -31,6 +31,7 @@ static efi_status_t update_fdt(void *orig_fdt, unsigned long orig_fdt_size,
 			       void *fdt, int new_fdt_size, char *cmdline_ptr)
 {
 	int node, num_rsv;
+	bool osborn;
 	int status;
 	u32 fdt_val32;
 	u64 fdt_val64;
@@ -120,7 +121,10 @@ static efi_status_t update_fdt(void *orig_fdt, unsigned long orig_fdt_size,
 	if (status)
 		goto fdt_set_fail;
 
-	if (IS_ENABLED(CONFIG_RANDOMIZE_BASE) && !efi_nokaslr) {
+	/* The Osborn firmware treats an absent RNG differently from a failed one. */
+	osborn = IS_ENABLED(CONFIG_ARM64) && IS_ENABLED(CONFIG_ARCH_QCOM) &&
+		 !fdt_node_check_compatible(fdt, 0, "smartisan,osborn");
+	if (IS_ENABLED(CONFIG_RANDOMIZE_BASE) && (!efi_nokaslr || osborn)) {
 		efi_status_t efi_status;
 
 		efi_status = efi_get_random_bytes(sizeof(fdt_val64),
@@ -129,6 +133,8 @@ static efi_status_t update_fdt(void *orig_fdt, unsigned long orig_fdt_size,
 			status = fdt_setprop_var(fdt, node, "kaslr-seed", fdt_val64);
 			if (status)
 				goto fdt_set_fail;
+		} else if (osborn && efi_status != EFI_NOT_FOUND) {
+			return efi_status;
 		}
 	}
 

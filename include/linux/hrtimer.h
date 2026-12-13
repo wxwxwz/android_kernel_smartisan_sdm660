@@ -63,6 +63,7 @@ enum hrtimer_mode {
  *
  * 0x00		inactive
  * 0x01		enqueued into rbtree
+ * 0x03		enqueued and pinned for Osborn online CPU isolation
  *
  * The callback state is not part of the timer->state because clearing it would
  * mean touching the timer after the callback, this makes it impossible to free
@@ -82,6 +83,13 @@ enum hrtimer_mode {
  */
 #define HRTIMER_STATE_INACTIVE	0x00
 #define HRTIMER_STATE_ENQUEUED	0x01
+#define HRTIMER_PINNED_SHIFT	1
+#define HRTIMER_STATE_PINNED	(1U << HRTIMER_PINNED_SHIFT)
+
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_CPUSETS)
+/* Synchronous cpuset IPI on the receiving housekeeping CPU. */
+void hrtimer_quiesce_cpu(void *cpup);
+#endif
 
 /**
  * struct hrtimer_sleeper - simple sleeper structure

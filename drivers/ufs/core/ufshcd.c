@@ -862,9 +862,9 @@ EXPORT_SYMBOL_GPL(ufshcd_delay_us);
  *
  * Return: -ETIMEDOUT on error, zero on success.
  */
-static int ufshcd_wait_for_register(struct ufs_hba *hba, u32 reg, u32 mask,
-				    u32 val, unsigned long interval_us,
-				    unsigned long timeout_ms, bool can_sleep)
+int ufshcd_wait_for_register(struct ufs_hba *hba, u32 reg, u32 mask,
+			     u32 val, unsigned long interval_us,
+			     unsigned long timeout_ms, bool can_sleep)
 {
 	u32 v;
 
@@ -878,6 +878,7 @@ static int ufshcd_wait_for_register(struct ufs_hba *hba, u32 reg, u32 mask,
 	return read_poll_timeout(ufshcd_readl, v, (v & mask) == val,
 				 interval_us, timeout_ms * 1000, false, hba, reg);
 }
+EXPORT_SYMBOL_GPL(ufshcd_wait_for_register);
 
 /**
  * ufshcd_get_intr_mask - Get the interrupt bit mask
@@ -917,6 +918,8 @@ static inline u32 ufshcd_get_ufs_version(struct ufs_hba *hba)
 	 * to allow the use of comparisons with the ufshci_version
 	 * function, we convert it to the same scheme as ufs 2.0+.
 	 */
+	if (ufshci_ver == 0x00010100 && of_machine_is_compatible("smartisan,osborn"))
+		return ufshci_version(1, 1);
 	if (ufshci_ver & 0x00010000)
 		return ufshci_version(1, ufshci_ver & 0x00000100);
 
@@ -2975,6 +2978,8 @@ int ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	mutex_unlock(&hba->uic_cmd_mutex);
 
 	ufshcd_release(hba);
+	if (!ret)
+		ret = ufs_osborn_inject(hba, OSB_INJECT_UIC);
 	return ret;
 }
 
@@ -3727,6 +3732,9 @@ static inline void ufshcd_init_query(struct ufs_hba *hba,
 		struct ufs_query_req **request, struct ufs_query_res **response,
 		enum query_opcode opcode, u8 idn, u8 index, u8 selector)
 {
+	if (ufs_osborn_inject(hba, OSB_INJECT_QUERY))
+		idn = 0xff;
+
 	*request = &hba->dev_cmd.query.request;
 	*response = &hba->dev_cmd.query.response;
 	memset(*request, 0, sizeof(struct ufs_query_req));
@@ -4155,7 +4163,19 @@ int ufshcd_read_desc_param(struct ufs_hba *hba,
 		goto out;
 	}
 
-	/* Update descriptor length */
+	/*
+	 * Osborn fixed-size descriptors must agree with the response UPIU.
+	 * String queries may echo the requested length instead of the
+	 * actual descriptor length, so use the header for those.
+	 */
+	if (to_hba_priv(hba)->osborn && desc_id != QUERY_DESC_IDN_STRING &&
+	    buff_len != desc_buf[QUERY_DESC_LENGTH_OFFSET]) {
+		dev_err(hba->dev, "descriptor %#x length mismatch: UPIU %d, header %u\n",
+			desc_id, buff_len, desc_buf[QUERY_DESC_LENGTH_OFFSET]);
+		ret = -EINVAL;
+		goto out;
+	}
+
 	buff_len = desc_buf[QUERY_DESC_LENGTH_OFFSET];
 
 	if (param_offset >= buff_len) {
@@ -4629,12 +4649,6 @@ static inline void ufshcd_add_delay_before_dme_cmd(struct ufs_hba *hba)
 int ufshcd_dme_set_attr(struct ufs_hba *hba, u32 attr_sel,
 			u8 attr_set, u32 mib_val, u8 peer)
 {
-	struct uic_command uic_cmd = {
-		.command = peer ? UIC_CMD_DME_PEER_SET : UIC_CMD_DME_SET,
-		.argument1 = attr_sel,
-		.argument2 = UIC_ARG_ATTR_TYPE(attr_set),
-		.argument3 = mib_val,
-	};
 	static const char *const action[] = {
 		"dme-set",
 		"dme-peer-set"
@@ -4643,7 +4657,17 @@ int ufshcd_dme_set_attr(struct ufs_hba *hba, u32 attr_sel,
 	int ret;
 	int retries = UFS_UIC_COMMAND_RETRIES;
 
+	if (ufs_osborn_inject(hba, OSB_INJECT_DME_ATTR))
+		attr_sel = 0x1600;
+
 	do {
+		struct uic_command uic_cmd = {
+			.command = peer ? UIC_CMD_DME_PEER_SET : UIC_CMD_DME_SET,
+			.argument1 = attr_sel,
+			.argument2 = UIC_ARG_ATTR_TYPE(attr_set),
+			.argument3 = mib_val,
+		};
+
 		/* for peer attributes we retry upon failure */
 		ret = ufshcd_send_uic_cmd(hba, &uic_cmd);
 		if (ret)
@@ -4672,10 +4696,6 @@ EXPORT_SYMBOL_GPL(ufshcd_dme_set_attr);
 int ufshcd_dme_get_attr(struct ufs_hba *hba, u32 attr_sel,
 			u32 *mib_val, u8 peer)
 {
-	struct uic_command uic_cmd = {
-		.command = peer ? UIC_CMD_DME_PEER_GET : UIC_CMD_DME_GET,
-		.argument1 = attr_sel,
-	};
 	static const char *const action[] = {
 		"dme-get",
 		"dme-peer-get"
@@ -4710,9 +4730,19 @@ int ufshcd_dme_get_attr(struct ufs_hba *hba, u32 attr_sel,
 		}
 	}
 
+	if (ufs_osborn_inject(hba, OSB_INJECT_DME_ATTR))
+		attr_sel = 0x1600;
+
 	do {
+		struct uic_command uic_cmd = {
+			.command = peer ? UIC_CMD_DME_PEER_GET : UIC_CMD_DME_GET,
+			.argument1 = attr_sel,
+		};
+
 		/* for peer attributes we retry upon failure */
 		ret = ufshcd_send_uic_cmd(hba, &uic_cmd);
+		if (!ret && mib_val)
+			*mib_val = uic_cmd.argument3;
 		if (ret)
 			dev_dbg(hba->dev, "%s: attr-id 0x%x error code %d\n",
 				get, UIC_GET_ATTR_ID(attr_sel), ret);
@@ -4723,8 +4753,9 @@ int ufshcd_dme_get_attr(struct ufs_hba *hba, u32 attr_sel,
 			get, UIC_GET_ATTR_ID(attr_sel),
 			UFS_UIC_COMMAND_RETRIES - retries);
 
-	if (mib_val)
-		*mib_val = ret == 0 ? uic_cmd.argument3 : 0;
+	/* Osborn callers retain their previous value on a failed read. */
+	if (ret && mib_val && !to_hba_priv(hba)->osborn)
+		*mib_val = 0;
 
 	if (peer && (hba->quirks & UFSHCD_QUIRK_DME_PEER_ACCESS_AUTO_MODE)
 	    && pwr_mode_change)
@@ -5129,6 +5160,14 @@ static int ufshcd_get_max_pwr_mode(struct ufs_hba *hba)
 	}
 	pwr_info->hs_rate = PA_HS_MODE_B;
 
+	/* A failed retry must not reuse capabilities from an earlier probe. */
+	if (to_hba_priv(hba)->osborn) {
+		pwr_info->lane_rx = 0;
+		pwr_info->lane_tx = 0;
+		pwr_info->gear_rx = 0;
+		pwr_info->gear_tx = 0;
+	}
+
 	/* Get the connected lane count */
 	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES),
 			&pwr_info->lane_rx);
@@ -5224,6 +5263,10 @@ static int ufshcd_dme_change_power_mode(struct ufs_hba *hba,
 		dev_dbg(hba->dev, "%s: power already configured\n", __func__);
 		return 0;
 	}
+
+	ret = ufs_osborn_inject(hba, OSB_INJECT_PWR_CHANGE);
+	if (ret)
+		return ret;
 
 	/*
 	 * Configure attributes for power mode change with below.
@@ -5587,7 +5630,7 @@ EXPORT_SYMBOL_GPL(ufshcd_hba_enable);
 
 static int ufshcd_disable_tx_lcc(struct ufs_hba *hba, bool peer)
 {
-	int tx_lanes, i, err = 0;
+	int tx_lanes = 0, i, err = 0;
 
 	if (!peer)
 		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES),
@@ -7258,7 +7301,7 @@ static inline void ufshcd_recover_pm_error(struct ufs_hba *hba)
 static bool ufshcd_is_pwr_mode_restore_needed(struct ufs_hba *hba)
 {
 	struct ufs_pa_layer_attr *pwr_info = &hba->pwr_info;
-	u32 mode;
+	u32 mode = 0;
 
 	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_PWRMODE), &mode);
 
@@ -7487,6 +7530,7 @@ do_reset:
 	if (needs_reset) {
 		int err;
 
+		osborn_ufs_error(hba, OSB_EH);
 		if (hba->saved_err & INT_FATAL_ERRORS)
 			osborn_ufs_error(hba, OSB_FATAL);
 		if (hba->saved_err & UIC_ERROR)
@@ -9314,7 +9358,8 @@ static int ufshcd_quirk_tune_host_pa_tactivate(struct ufs_hba *hba)
 	peer_pa_tactivate_us = peer_pa_tactivate *
 			     gran_to_us_table[peer_granularity - 1];
 
-	if (pa_tactivate_us >= peer_pa_tactivate_us) {
+	if (pa_tactivate_us > peer_pa_tactivate_us ||
+	    (pa_tactivate_us == peer_pa_tactivate_us && !to_hba_priv(hba)->osborn)) {
 		u32 new_peer_pa_tactivate;
 
 		new_peer_pa_tactivate = pa_tactivate_us /
@@ -9353,9 +9398,48 @@ static void ufshcd_quirk_override_pa_h8time(struct ufs_hba *hba)
 		dev_err(hba->dev, "Failed updating PA_HIBERN8TIME: %d\n", ret);
 }
 
+/* HCI 1.0 and 1.1 have UniPro 1.41. From 1.6 the link tunes itself. */
+static void osborn_tune_legacy_pa(struct ufs_hba *hba)
+{
+	u32 rx_min, tx_h8, rx_h8;
+	u32 rx = UIC_ARG_MPHY_RX_GEN_SEL_INDEX(0);
+	u32 tx = UIC_ARG_MPHY_TX_GEN_SEL_INDEX(0);
+
+	if (hba->ufs_version != ufshci_version(1, 0) &&
+	    hba->ufs_version != ufshci_version(1, 1))
+		return;
+
+	if (!ufshcd_dme_peer_get(hba, UIC_ARG_MIB_SEL(RX_MIN_ACTIVATETIME_CAPABILITY, rx),
+				 &rx_min))
+		ufshcd_dme_set(hba, UIC_ARG_MIB(PA_TACTIVATE),
+			       rx_min * RX_MIN_ACTIVATETIME_UNIT_US / PA_TACTIVATE_TIME_UNIT_US);
+
+	if (ufshcd_dme_get(hba, UIC_ARG_MIB_SEL(TX_HIBERN8TIME_CAPABILITY, tx), &tx_h8) ||
+	    ufshcd_dme_peer_get(hba, UIC_ARG_MIB_SEL(RX_HIBERN8TIME_CAPABILITY, rx), &rx_h8))
+		return;
+
+	ufshcd_dme_set(hba, UIC_ARG_MIB(PA_HIBERN8TIME),
+		       max(tx_h8, rx_h8) * HIBERN8TIME_UNIT_US / PA_HIBERN8_TIME_UNIT_US);
+}
+
+/* Called with host_lock held, both after discovery and on PM sysfs writes. */
+void ufs_osborn_apply_pm_quirks(struct ufs_hba *hba)
+{
+	if (!to_hba_priv(hba)->osborn || !(hba->dev_quirks & UFS_DEVICE_QUIRK_NO_LINK_OFF))
+		return;
+
+	if (ufs_get_pm_lvl_to_link_pwr_state(hba->rpm_lvl) == UIC_LINK_OFF_STATE)
+		hba->rpm_lvl = UFS_PM_LVL_3;
+	if (ufs_get_pm_lvl_to_link_pwr_state(hba->spm_lvl) == UIC_LINK_OFF_STATE)
+		hba->spm_lvl = UFS_PM_LVL_3;
+}
+
 static void ufshcd_tune_unipro_params(struct ufs_hba *hba)
 {
-	ufshcd_vops_apply_dev_quirks(hba);
+	if (to_hba_priv(hba)->osborn)
+		osborn_tune_legacy_pa(hba);
+	else
+		ufshcd_vops_apply_dev_quirks(hba);
 
 	if (hba->dev_quirks & UFS_DEVICE_QUIRK_PA_TACTIVATE)
 		/* set 1ms timeout for PA_TACTIVATE */
@@ -9363,6 +9447,9 @@ static void ufshcd_tune_unipro_params(struct ufs_hba *hba)
 
 	if (hba->dev_quirks & UFS_DEVICE_QUIRK_HOST_PA_TACTIVATE)
 		ufshcd_quirk_tune_host_pa_tactivate(hba);
+
+	if (to_hba_priv(hba)->osborn)
+		ufshcd_vops_apply_dev_quirks(hba);
 
 	if (hba->dev_quirks & UFS_DEVICE_QUIRK_PA_HIBER8TIME)
 		ufshcd_quirk_override_pa_h8time(hba);
@@ -9683,6 +9770,12 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
 	int ret;
 
 	ufshcd_tune_unipro_params(hba);
+
+	if (to_hba_priv(hba)->osborn) {
+		dev_info(hba->dev, "UFSCHIP version 0x%x\n", hba->dev_info.wspecversion);
+		guard(spinlock_irqsave)(hba->host->host_lock);
+		ufs_osborn_apply_pm_quirks(hba);
+	}
 
 	ret = osborn_configure_vccq(hba);
 	if (ret)
@@ -11798,6 +11891,10 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	/* Initialize mutex for device management commands */
 	mutex_init(&hba->dev_cmd.lock);
+#ifdef CONFIG_DEBUG_FS
+	ufs_osborn_debugfs_init(hba);
+	ufs_osborn_fault_init(hba);
+#endif
 
 	/* Initialize mutex for exception event control */
 	mutex_init(&hba->ee_ctrl_mutex);

@@ -7,6 +7,9 @@
 #include <linux/hrtimer.h>
 #include <linux/pm_runtime.h>
 #include <ufs/ufshcd.h>
+#include "ufs-fault-injection.h"
+
+void ufs_osborn_apply_pm_quirks(struct ufs_hba *hba);
 
 /* Bit assignments of the Osborn dbg_print_en control. */
 #define OSB_DBG_CLOCKS		BIT(0)
@@ -19,6 +22,7 @@
 #define OSB_DBG_ALL		GENMASK(6, 0)
 
 #ifdef CONFIG_DEBUG_FS
+void ufs_osborn_debugfs_init(struct ufs_hba *hba);
 void osborn_ufs_stats_init(struct ufs_hba *hba);
 void osborn_ufs_stats_issue(struct ufs_hba *hba, unsigned int tag);
 void osborn_ufs_stats_complete(struct ufs_hba *hba, struct ufshcd_lrb *lrb);
@@ -30,7 +34,7 @@ static inline void osborn_ufs_stats_complete(struct ufs_hba *hba,
 #endif
 
 enum osborn_ufs_error {
-	OSB_H8_EXIT, OSB_VOPS_SUSPEND, OSB_CLEAR_PENDING, OSB_FATAL,
+	OSB_H8_EXIT, OSB_VOPS_SUSPEND, OSB_EH, OSB_CLEAR_PENDING, OSB_FATAL,
 	OSB_UIC, OSB_CRYPTO, OSB_H8_ENTER, OSB_RESUME, OSB_SUSPEND,
 	OSB_LINK_STARTUP, OSB_POWER_CHANGE, OSB_ABORT, OSB_ERR_COUNT
 };
@@ -39,6 +43,11 @@ struct ufs_hba_priv {
 	struct ufs_hba hba;
 	/* Per-controller Osborn policy; active delay protected by clk_gating.lock. */
 	bool osborn;
+#if defined(CONFIG_SCSI_UFS_FAULT_INJECTION) && defined(CONFIG_FAULT_INJECTION_DEBUG_FS)
+	struct fault_attr osborn_fault;
+	u32 osborn_fault_mask;
+	atomic_t osborn_fault_count[OSB_INJECT_MAX];
+#endif
 	bool latency_hist_enabled;
 	spinlock_t latency_hist_lock;
 	struct io_latency_state io_lat_s;

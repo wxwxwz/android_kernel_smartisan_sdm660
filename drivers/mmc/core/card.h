@@ -25,6 +25,9 @@
 #define MMC_STATE_SUSPENDED	(1<<5)		/* card is suspended */
 #define MMC_CARD_SDUC		(1<<6)		/* card is SDUC */
 
+/* Discard the fallback when the card object is replaced. */
+#define MMC_CARD_SDR104_BLOCKED	BIT(7)
+
 #define mmc_card_present(c)	((c)->state & MMC_STATE_PRESENT)
 #define mmc_card_readonly(c)	((c)->state & MMC_STATE_READONLY)
 #define mmc_card_blockaddr(c)	((c)->state & MMC_STATE_BLOCKADDR)

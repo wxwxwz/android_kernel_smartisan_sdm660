@@ -504,6 +504,29 @@ static int __mmc_start_req(struct mmc_host *host, struct mmc_request *mrq)
 	return err;
 }
 
+/* The caller owns the host and has released its request's retune hold. */
+int mmc_osborn_fallback_sdr104(struct mmc_card *card)
+{
+	struct mmc_host *host;
+
+	if (!mmc_is_osborn || !card || !mmc_card_sd(card) ||
+	    !mmc_card_present(card) || mmc_card_removed(card) ||
+	    mmc_card_suspended(card) || (card->state & MMC_CARD_SDR104_BLOCKED))
+		return -EOPNOTSUPP;
+
+	host = card->host;
+	if (host->ios.timing != MMC_TIMING_UHS_SDR104 || host->doing_retune ||
+	    host->ongoing_mrq || host->hold_retune ||
+	    !of_property_read_bool(mmc_dev(host)->of_node, "qcom,sdr104-wa"))
+		return -EOPNOTSUPP;
+
+	/* Mark before reset so a failure during reinitialization cannot nest. */
+	card->state |= MMC_CARD_SDR104_BLOCKED;
+	pr_warn("%s: disabling SDR104 until card replacement\n", mmc_hostname(host));
+	return mmc_hw_reset(card);
+}
+EXPORT_SYMBOL_GPL(mmc_osborn_fallback_sdr104);
+
 void mmc_wait_for_req_done(struct mmc_host *host, struct mmc_request *mrq)
 {
 	struct mmc_command *cmd;
@@ -530,6 +553,9 @@ void mmc_wait_for_req_done(struct mmc_host *host, struct mmc_request *mrq)
 	}
 
 	mmc_retune_release(host);
+	if (mmc_is_osborn && cmd->error && !cmd->retries &&
+	    cmd->opcode != MMC_SEND_STATUS && cmd->opcode != MMC_SEND_TUNING_BLOCK)
+		mmc_osborn_fallback_sdr104(host->card);
 }
 EXPORT_SYMBOL(mmc_wait_for_req_done);
 
@@ -1384,9 +1410,13 @@ int mmc_set_uhs_voltage(struct mmc_host *host, u32 ocr)
 	cmd.arg = 0;
 	cmd.flags = MMC_RSP_R1 | MMC_CMD_AC;
 
+	/* The host claim keeps the controller runtime-active through CMD11. */
 	err = mmc_wait_for_cmd(host, &cmd, 0);
-	if (err)
+	if (err) {
+		if (mmc_is_osborn)
+			return err;
 		goto power_cycle;
+	}
 
 	if (!mmc_host_is_spi(host) && (cmd.resp[0] & R1_ERROR))
 		return -EIO;
@@ -2331,6 +2361,10 @@ int _mmc_detect_card_removed(struct mmc_host *host)
 	}
 
 	if (ret) {
+		if (mmc_is_osborn && host->ops->get_cd && host->ops->get_cd(host) > 0 &&
+		    !mmc_osborn_fallback_sdr104(host->card))
+			return 0;
+
 		mmc_card_set_removed(host->card);
 		pr_debug("%s: card remove detected\n", mmc_hostname(host));
 	}

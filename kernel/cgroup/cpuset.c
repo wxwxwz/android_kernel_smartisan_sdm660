@@ -25,6 +25,7 @@
 
 #include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/hrtimer.h>
 #include <linux/kernel.h>
 #include <linux/mempolicy.h>
 #include <linux/mm.h>
@@ -1441,6 +1442,37 @@ static bool partition_xcpus_del(int old_prs, struct cpuset *parent,
 	return isolcpus_updated;
 }
 
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_HOTPLUG_CPU)
+static void osborn_quiesce_hrtimers(void)
+{
+	static cpumask_t quiesced;
+	int src, dst;
+
+	lockdep_assert_held(&cpuset_mutex);
+	lockdep_assert_cpus_held();
+	lockdep_assert_irqs_enabled();
+
+	/* Only drain a newly isolated CPU once, not on unrelated changes. */
+	cpumask_and(&quiesced, &quiesced, isolated_cpus);
+	for_each_cpu_and(dst, cpu_active_mask, housekeeping_cpumask(HK_TYPE_TIMER)) {
+		if (!cpu_is_isolated(dst))
+			break;
+	}
+	if (dst >= nr_cpu_ids)
+		return;
+
+	/*
+	 * Never wait for the IPI with callback_lock held. A failed dispatch
+	 * leaves the queue intact and eligible for the next update.
+	 */
+	for_each_cpu_andnot(src, isolated_cpus, &quiesced) {
+		if (cpu_active(src) && housekeeping_cpu(src, HK_TYPE_DOMAIN) &&
+		    !smp_call_function_single(dst, hrtimer_quiesce_cpu, &src, 1))
+			cpumask_set_cpu(src, &quiesced);
+	}
+}
+#endif
+
 static void update_unbound_workqueue_cpumask(bool isolcpus_updated)
 {
 	int ret;
@@ -1452,6 +1484,11 @@ static void update_unbound_workqueue_cpumask(bool isolcpus_updated)
 
 	ret = workqueue_unbound_exclude_cpumask(isolated_cpus);
 	WARN_ON_ONCE(ret < 0);
+
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_HOTPLUG_CPU)
+	if (osborn_cpuset)
+		osborn_quiesce_hrtimers();
+#endif
 }
 
 /**

@@ -122,6 +122,7 @@ static inline void mmc_record_sdio_pm(struct mmc_host *host, bool resume,
 #endif
 
 extern bool mmc_is_osborn;
+int mmc_osborn_fallback_sdr104(struct mmc_card *card);
 
 /* Debugfs information for hosts and cards */
 #ifdef CONFIG_DEBUG_FS

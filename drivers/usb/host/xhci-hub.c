@@ -1213,6 +1213,100 @@ static u32 xhci_get_port_status(struct usb_hcd *hcd,
 	return status;
 }
 
+/* EHSET SINGLE_STEP_SET_FEATURE uses two normal USB core submissions. */
+struct xhci_ehset {
+	struct usb_device *root;
+	struct usb_device *child;
+	int port;
+	enum xhci_ehset_stage stage;
+	struct completion done;
+	int status;
+};
+
+static int xhci_ehset_find_child(struct usb_device *udev, void *data)
+{
+	struct xhci_ehset *test = data;
+
+	if (udev->parent != test->root || udev->portnum != test->port)
+		return 0;
+
+	test->child = usb_get_dev(udev);
+	return 1;
+}
+
+static void xhci_ehset_complete(struct urb *urb)
+{
+	struct xhci_ehset *test = urb->context;
+
+	test->status = urb->status;
+	complete(&test->done);
+}
+
+/* Only our private completion function carries this context. */
+enum xhci_ehset_stage xhci_ehset_urb_stage(struct urb *urb)
+{
+	if (unlikely(urb->complete == xhci_ehset_complete))
+		return ((struct xhci_ehset *)urb->context)->stage;
+	return XHCI_EHSET_NONE;
+}
+
+static int xhci_ehset_submit(struct urb *urb, enum xhci_ehset_stage stage)
+{
+	struct xhci_ehset *test = urb->context;
+	int ret;
+
+	test->stage = stage;
+	reinit_completion(&test->done);
+	ret = usb_submit_urb(urb, GFP_KERNEL);
+	if (ret)
+		return ret;
+	if (!wait_for_completion_timeout(&test->done, msecs_to_jiffies(2000))) {
+		usb_kill_urb(urb);
+		return -ETIMEDOUT;
+	}
+	return test->status;
+}
+
+static int xhci_ehset_single_step(struct usb_hcd *hcd, int port)
+{
+	struct xhci_ehset test = { .root = hcd->self.root_hub, .port = port };
+	struct usb_ctrlrequest *dr;
+	struct urb *urb;
+	void *buf;
+	int ret = -ENOMEM;
+
+	/* Keep the original device referenced across the 15 s measurement gap. */
+	usb_for_each_dev(&test, xhci_ehset_find_child);
+	if (!test.child)
+		return -ENODEV;
+
+	init_completion(&test.done);
+	urb = usb_alloc_urb(0, GFP_KERNEL);
+	dr = kzalloc(sizeof(*dr), GFP_KERNEL);
+	buf = kmalloc(USB_DT_DEVICE_SIZE, GFP_KERNEL);
+	if (!urb || !dr || !buf)
+		goto out;
+
+	dr->bRequestType = USB_DIR_IN;
+	dr->bRequest = USB_REQ_GET_DESCRIPTOR;
+	dr->wValue = cpu_to_le16(USB_DT_DEVICE << 8);
+	dr->wLength = cpu_to_le16(USB_DT_DEVICE_SIZE);
+	usb_fill_control_urb(urb, test.child, usb_rcvctrlpipe(test.child, 0),
+			     (unsigned char *)dr, buf, USB_DT_DEVICE_SIZE,
+			     xhci_ehset_complete, &test);
+	ret = xhci_ehset_submit(urb, XHCI_EHSET_SETUP);
+	if (!ret) {
+		msleep(15000);
+		ret = xhci_ehset_submit(urb, XHCI_EHSET_DATA_STATUS);
+	}
+out:
+	usb_free_urb(urb);
+	kfree(buf);
+	kfree(dr);
+	usb_put_dev(test.child);
+	return ret;
+}
+
 int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 		u16 wIndex, char *buf, u16 wLength)
 {
@@ -1548,6 +1642,11 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 			/* 4.19.6 Port Test Modes (USB2 Test Mode) */
 			if (hcd->speed != HCD_USB2)
 				goto error;
+			if (test_mode == EHSET_TEST_SINGLE_STEP_SET_FEATURE &&
+			    of_machine_is_compatible("smartisan,osborn")) {
+				spin_unlock_irqrestore(&xhci->lock, flags);
+				return xhci_ehset_single_step(hcd, portnum1);
+			}
 			if (test_mode > USB_TEST_FORCE_ENABLE ||
 			    test_mode < USB_TEST_J)
 				goto error;

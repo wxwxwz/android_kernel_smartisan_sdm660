@@ -40,6 +40,7 @@
 #include <linux/sched/debug.h>
 #include <linux/sched/isolation.h>
 #include <linux/timer.h>
+#include <linux/of.h>
 #include <linux/freezer.h>
 #include <linux/compat.h>
 
@@ -62,6 +63,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(hrtimer_expire_exit);
 #define HRTIMER_ACTIVE_SOFT	(HRTIMER_ACTIVE_HARD << MASK_SHIFT)
 #define HRTIMER_ACTIVE_ALL	(HRTIMER_ACTIVE_SOFT | HRTIMER_ACTIVE_HARD)
 
+static bool osborn_pin_tracking __ro_after_init;
 static void retrigger_next_event(void *arg);
 static ktime_t __hrtimer_cb_get_time(clockid_t clock_id);
 
@@ -1075,13 +1077,18 @@ EXPORT_SYMBOL_GPL(hrtimer_forward);
 static bool enqueue_hrtimer(struct hrtimer *timer, struct hrtimer_clock_base *base,
 			    enum hrtimer_mode mode, bool was_armed)
 {
+	u8 state = HRTIMER_STATE_ENQUEUED;
+
+	if (osborn_pin_tracking && (mode & HRTIMER_MODE_PINNED))
+		state |= HRTIMER_STATE_PINNED;
+
 	debug_activate(timer, mode, was_armed);
 	WARN_ON_ONCE(!base->cpu_base->online);
 
 	base->cpu_base->active_bases |= 1 << base->index;
 
 	/* Pairs with the lockless read in hrtimer_is_queued() */
-	WRITE_ONCE(timer->state, HRTIMER_STATE_ENQUEUED);
+	WRITE_ONCE(timer->state, state);
 
 	return timerqueue_add(&base->active, &timer->node);
 }
@@ -1095,10 +1102,12 @@ static bool enqueue_hrtimer(struct hrtimer *timer, struct hrtimer_clock_base *ba
  * timer is the one which expires next. The caller can disable this by setting
  * reprogram to zero. This is useful, when the context does a reprogramming
  * anyway (e.g. timer interrupt)
+ *
+ * Return the original absolute restart mode, including Osborn pinning.
  */
-static void __remove_hrtimer(struct hrtimer *timer,
-			     struct hrtimer_clock_base *base,
-			     u8 newstate, int reprogram)
+static enum hrtimer_mode __remove_hrtimer(struct hrtimer *timer,
+					  struct hrtimer_clock_base *base,
+					  u8 newstate, int reprogram)
 {
 	struct hrtimer_cpu_base *cpu_base = base->cpu_base;
 	u8 state = timer->state;
@@ -1106,7 +1115,7 @@ static void __remove_hrtimer(struct hrtimer *timer,
 	/* Pairs with the lockless read in hrtimer_is_queued() */
 	WRITE_ONCE(timer->state, newstate);
 	if (!(state & HRTIMER_STATE_ENQUEUED))
-		return;
+		goto out;
 
 	if (!timerqueue_del(&base->active, &timer->node))
 		cpu_base->active_bases &= ~(1 << base->index);
@@ -1121,6 +1130,8 @@ static void __remove_hrtimer(struct hrtimer *timer,
 	 */
 	if (reprogram && timer == cpu_base->next_timer)
 		hrtimer_force_reprogram(cpu_base, 1);
+out:
+	return state & HRTIMER_STATE_PINNED ? HRTIMER_MODE_ABS_PINNED : HRTIMER_MODE_ABS;
 }
 
 /*
@@ -1158,7 +1169,8 @@ remove_hrtimer(struct hrtimer *timer, struct hrtimer_clock_base *base,
 		else
 			reprogram &= !keep_local;
 
-		__remove_hrtimer(timer, base, state, reprogram);
+		/* An explicit restart supplies its own pinning mode. */
+		__remove_hrtimer(timer, base, state & ~HRTIMER_STATE_PINNED, reprogram);
 		return 1;
 	}
 	return 0;
@@ -1746,6 +1758,7 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 			  unsigned long flags) __must_hold(&cpu_base->lock)
 {
 	enum hrtimer_restart (*fn)(struct hrtimer *);
+	enum hrtimer_mode restart_mode;
 	bool expires_in_hardirq;
 	int restart;
 
@@ -1763,7 +1776,12 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 	 */
 	raw_write_seqcount_barrier(&base->seq);
 
-	__remove_hrtimer(timer, base, HRTIMER_STATE_INACTIVE, 0);
+	/*
+	 * A callback can free the timer. Save the pin before dequeue and
+	 * restore it only for an implicit restart, never after NORESTART.
+	 * An inactive timer must still have state zero for hrtimer_active().
+	 */
+	restart_mode = __remove_hrtimer(timer, base, HRTIMER_STATE_INACTIVE, 0);
 	fn = ACCESS_PRIVATE(timer, function);
 
 	/*
@@ -1800,7 +1818,7 @@ static void __run_hrtimer(struct hrtimer_cpu_base *cpu_base,
 	 */
 	if (restart != HRTIMER_NORESTART &&
 	    !(timer->state & HRTIMER_STATE_ENQUEUED))
-		enqueue_hrtimer(timer, base, HRTIMER_MODE_ABS, false);
+		enqueue_hrtimer(timer, base, restart_mode, false);
 
 	/*
 	 * Separate the ->running assignment from the ->state assignment.
@@ -2273,13 +2291,24 @@ int hrtimers_cpu_starting(unsigned int cpu)
 #ifdef CONFIG_HOTPLUG_CPU
 
 static void migrate_hrtimer_list(struct hrtimer_clock_base *old_base,
-				struct hrtimer_clock_base *new_base)
+				struct hrtimer_clock_base *new_base, bool remove_pinned)
 {
-	struct hrtimer *timer;
-	struct timerqueue_node *node;
+	struct timerqueue_node *node, *next;
 
-	while ((node = timerqueue_getnext(&old_base->active))) {
-		timer = container_of(node, struct hrtimer, node);
+	for (node = timerqueue_getnext(&old_base->active); node; node = next) {
+		struct hrtimer *timer = container_of(node, struct hrtimer, node);
+		enum hrtimer_mode mode;
+
+		/*
+		 * Both bases are locked. Keep pinned nodes in place, including
+		 * their order amongst equal deadlines. A running callback may
+		 * have rearmed its own timer while the base lock was dropped.
+		 */
+		next = timerqueue_iterate_next(node);
+		if (!remove_pinned && ((timer->state & HRTIMER_STATE_PINNED) ||
+				       hrtimer_callback_running(timer)))
+			continue;
+
 		BUG_ON(hrtimer_callback_running(timer));
 		debug_hrtimer_deactivate(timer);
 
@@ -2288,7 +2317,7 @@ static void migrate_hrtimer_list(struct hrtimer_clock_base *old_base,
 		 * timer could be seen as !active and just vanish away
 		 * under us on another CPU
 		 */
-		__remove_hrtimer(timer, old_base, HRTIMER_STATE_ENQUEUED, 0);
+		mode = __remove_hrtimer(timer, old_base, timer->state, 0);
 		timer->base = new_base;
 		/*
 		 * Enqueue the timers on the new cpu. This does not
@@ -2298,9 +2327,41 @@ static void migrate_hrtimer_list(struct hrtimer_clock_base *old_base,
 		 * sort out already expired timers and reprogram the
 		 * event device.
 		 */
-		enqueue_hrtimer(timer, new_base, HRTIMER_MODE_ABS, true);
+		enqueue_hrtimer(timer, new_base, mode, true);
 	}
 }
+
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_CPUSETS)
+/*
+ * cpuset serializes the synchronous IPI and excludes CPU hotplug. Use
+ * the same source -> destination lock order as hrtimers_cpu_dying().
+ */
+void hrtimer_quiesce_cpu(void *cpup)
+{
+	int src = *(int *)cpup;
+	struct hrtimer_cpu_base *old_base = &per_cpu(hrtimer_bases, src);
+	struct hrtimer_cpu_base *new_base = this_cpu_ptr(&hrtimer_bases);
+	int i;
+
+	lockdep_assert_irqs_disabled();
+	if (!osborn_pin_tracking || old_base == new_base ||
+	    !cpu_active(src) || !cpu_is_isolated(src))
+		return;
+
+	raw_spin_lock(&old_base->lock);
+	raw_spin_lock_nested(&new_base->lock, SINGLE_DEPTH_NESTING);
+
+	for (i = 0; i < HRTIMER_MAX_CLOCK_BASES; i++)
+		migrate_hrtimer_list(&old_base->clock_base[i],
+				     &new_base->clock_base[i], false);
+
+	raw_spin_unlock(&new_base->lock);
+	raw_spin_unlock(&old_base->lock);
+
+	/* As for remote cancellation, the old event may fire once early. */
+	retrigger_next_event(NULL);
+}
+#endif
 
 int hrtimers_cpu_dying(unsigned int dying_cpu)
 {
@@ -2319,7 +2380,7 @@ int hrtimers_cpu_dying(unsigned int dying_cpu)
 
 	for (i = 0; i < HRTIMER_MAX_CLOCK_BASES; i++) {
 		migrate_hrtimer_list(&old_base->clock_base[i],
-				     &new_base->clock_base[i]);
+				     &new_base->clock_base[i], true);
 	}
 
 	/* Tell the other CPU to retrigger the next event */
@@ -2336,6 +2397,10 @@ int hrtimers_cpu_dying(unsigned int dying_cpu)
 
 void __init hrtimers_init(void)
 {
+	/* Track timers armed before cpuset initialization, including the tick. */
+	if (IS_ENABLED(CONFIG_OSBORN_CPU_QOS) && IS_ENABLED(CONFIG_CPUSETS) &&
+	    IS_ENABLED(CONFIG_HOTPLUG_CPU))
+		osborn_pin_tracking = of_machine_is_compatible("smartisan,osborn");
 	hrtimers_prepare_cpu(smp_processor_id());
 	hrtimers_cpu_starting(smp_processor_id());
 	open_softirq(HRTIMER_SOFTIRQ, hrtimer_run_softirq);

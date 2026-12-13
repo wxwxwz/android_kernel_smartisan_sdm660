@@ -332,6 +332,7 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 	if (of_machine_is_compatible("smartisan,osborn") &&
 	    pdev->dev.parent &&
 	    of_device_is_compatible(pdev->dev.parent->of_node, "snps,dwc3")) {
+		hcd->self.skip_resume = true;
 		hcd->skip_extended_resume_delay = 1;
 		hcd->skip_initial_usb2_lpm = 1;
 		pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
@@ -357,7 +358,7 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 		if (device_property_read_bool(tmpdev, "usb2-lpm-disable"))
 			xhci->quirks |= XHCI_HW_LPM_DISABLE;
 
-		if (device_property_read_bool(tmpdev, "usb3-lpm-capable"))
+		if (!hcd->self.skip_resume && device_property_read_bool(tmpdev, "usb3-lpm-capable"))
 			xhci->quirks |= XHCI_LPM_SUPPORT;
 
 		if (device_property_read_bool(tmpdev, "quirk-broken-port-ped"))
@@ -420,6 +421,8 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 			ret = -ENOMEM;
 			goto dealloc_usb2_hcd;
 		}
+
+		xhci->shared_hcd->self.skip_resume = hcd->self.skip_resume;
 
 		if (of_match) {
 			xhci->shared_hcd->usb_phy = devm_usb_get_phy_by_phandle(sysdev,

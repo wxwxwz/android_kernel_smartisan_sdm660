@@ -2335,6 +2335,11 @@ static void process_ctrl_td(struct xhci_hcd *xhci, struct xhci_virt_ep *ep,
 
 	switch (trb_comp_code) {
 	case COMP_SUCCESS:
+		if (trb_type == TRB_SETUP &&
+		    xhci_ehset_urb_stage(td->urb) == XHCI_EHSET_SETUP) {
+			td->status = 0;
+			break;
+		}
 		if (trb_type != TRB_STATUS) {
 			xhci_warn(xhci, "WARN: Success on ctrl %s TRB without IOC set?\n",
 				  (trb_type == TRB_DATA) ? "data" : "setup");
@@ -3817,6 +3822,7 @@ int xhci_queue_bulk_tx(struct xhci_hcd *xhci, gfp_t mem_flags,
 int xhci_queue_ctrl_tx(struct xhci_hcd *xhci, gfp_t mem_flags,
 		struct urb *urb, int slot_id, unsigned int ep_index)
 {
+	enum xhci_ehset_stage stage = xhci_ehset_urb_stage(urb);
 	struct xhci_ring *ep_ring;
 	int num_trbs;
 	int ret;
@@ -3861,6 +3867,10 @@ int xhci_queue_ctrl_tx(struct xhci_hcd *xhci, gfp_t mem_flags,
 	 */
 	if (urb->transfer_buffer_length > 0)
 		num_trbs++;
+	if (stage == XHCI_EHSET_SETUP)
+		num_trbs = 1;
+	else if (stage == XHCI_EHSET_DATA_STATUS)
+		num_trbs = 2;
 	ret = prepare_transfer(xhci, xhci->devs[slot_id],
 			ep_index, urb->stream_id,
 			num_trbs, urb, 0, mem_flags);
@@ -3881,6 +3891,8 @@ int xhci_queue_ctrl_tx(struct xhci_hcd *xhci, gfp_t mem_flags,
 	/* Queue setup TRB - see section 6.4.1.2.1 */
 	/* FIXME better way to translate setup_packet into two u32 fields? */
 	setup = (struct usb_ctrlrequest *) urb->setup_packet;
+	if (stage == XHCI_EHSET_DATA_STATUS)
+		goto queue_data;
 	field = 0;
 	field |= TRB_IDT | TRB_TYPE(TRB_SETUP);
 	if (start_cycle == 0)
@@ -3896,13 +3908,22 @@ int xhci_queue_ctrl_tx(struct xhci_hcd *xhci, gfp_t mem_flags,
 		}
 	}
 
-	queue_trb(xhci, ep_ring, true,
+	if (stage == XHCI_EHSET_SETUP) {
+		td->end_trb = ep_ring->enqueue;
+		td->end_seg = ep_ring->enq_seg;
+		field |= TRB_IOC;
+	}
+	queue_trb(xhci, ep_ring, stage != XHCI_EHSET_SETUP,
 		  setup->bRequestType | setup->bRequest << 8 | le16_to_cpu(setup->wValue) << 16,
 		  le16_to_cpu(setup->wIndex) | le16_to_cpu(setup->wLength) << 16,
 		  TRB_LEN(8) | TRB_INTR_TARGET(0),
 		  /* Immediate data in pointer */
 		  field);
 
+	if (stage == XHCI_EHSET_SETUP)
+		goto giveback;
+
+queue_data:
 	/* If there's data, queue data TRBs */
 	/* Only set interrupt on short packet for IN endpoints */
 	if (usb_urb_dir_in(urb))
@@ -3932,11 +3953,15 @@ int xhci_queue_ctrl_tx(struct xhci_hcd *xhci, gfp_t mem_flags,
 				TRB_INTR_TARGET(0);
 		if (setup->bRequestType & USB_DIR_IN)
 			field |= TRB_DIR_IN;
+		/* In the second EHSET submission DATA is the first TRB. */
+		field |= ep_ring->cycle_state;
+		if (stage == XHCI_EHSET_DATA_STATUS)
+			field ^= TRB_CYCLE;
 		queue_trb(xhci, ep_ring, true,
 				lower_32_bits(addr),
 				upper_32_bits(addr),
 				length_field,
-				field | ep_ring->cycle_state);
+				field);
 	}
 
 	/* Save the DMA address of the last TRB in the TD */
@@ -3956,6 +3981,7 @@ int xhci_queue_ctrl_tx(struct xhci_hcd *xhci, gfp_t mem_flags,
 			/* Event on completion */
 			field | TRB_IOC | TRB_TYPE(TRB_STATUS) | ep_ring->cycle_state);
 
+giveback:
 	giveback_first_trb(xhci, slot_id, ep_index, 0,
 			start_cycle, start_trb);
 	return 0;

@@ -175,6 +175,7 @@ struct etr_buf_operations;
  * @size	: Size of the buffer.
  * @hwaddr	: Address to be programmed in the TMC:DBA{LO,HI}
  * @offset	: Offset of the trace data in the buffer for consumption.
+ * @osborn_pad	: Zero-fill the unread tail of a valid Osborn sysfs snapshot.
  * @len		: Available trace data @buf (may round up to the beginning).
  * @ops		: ETR buffer operations for the mode.
  * @private	: Backend specific information for the buf
@@ -183,6 +184,7 @@ struct etr_buf {
 	refcount_t			refcount;
 	enum etr_mode			mode;
 	bool				full;
+	bool				osborn_pad;
 	ssize_t				size;
 	dma_addr_t			hwaddr;
 	unsigned long			offset;
@@ -222,6 +224,8 @@ struct tmc_resrv_buf {
  *		this component. For example this would be the pid of the Perf
  *		process.
  * @osborn: Use the factory TMC sysfs and read semantics.
+ * @osborn_read_lock: Serializes first open and last release.
+ * @osborn_readers: Number of files sharing a frozen sysfs snapshot.
  * @osborn_captured: A sysfs sink has successfully started at least once.
  * @stop_on_flush: Stop on flush trigger user configuration.
  * @buf:	Snapshot of the trace data for ETF/ETB.
@@ -259,6 +263,8 @@ struct tmc_drvdata {
 	bool			stop_on_flush;
 	bool			osborn;
 	bool			osborn_captured;
+	struct mutex		osborn_read_lock;
+	unsigned int		osborn_readers;
 	union {
 		char		*buf;		/* TMC ETB */
 		struct etr_buf	*etr_buf;	/* TMC ETR */

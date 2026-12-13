@@ -387,8 +387,8 @@ static ssize_t mmc_pack_store(struct device *dev, struct device_attribute *attr,
 		WRITE_ONCE(md->no_pack_for_random, !!value);
 	else
 		WRITE_ONCE(md->pack_threshold,
-			   min_t(unsigned int, md->queue.card->osborn->max_packed_writes,
-				 value));
+			   min_t(unsigned int, value, md->queue.card->osborn ?
+				 md->queue.card->osborn->max_packed_writes : 0));
 	mmc_blk_put(md);
 	return count;
 }
@@ -413,7 +413,7 @@ static umode_t mmc_disk_attrs_is_visible(struct kobject *kobj,
 
 	if ((a == &dev_attr_no_pack_for_random.attr ||
 	     a == &dev_attr_num_wr_reqs_to_start_packing.attr) &&
-	    (!md->queue.card->osborn || md->area_type != MMC_BLK_DATA_AREA_MAIN))
+	    !md->queue.osborn)
 		mode = 0;
 
 	if (a == &dev_attr_ro_lock_until_next_power_on.attr &&
@@ -2059,6 +2059,16 @@ static inline bool mmc_blk_cmd_started(struct mmc_blk_request *brq)
 	       !(brq->cmd.resp[0] & CMD_ERRORS);
 }
 
+/* Only the first CMD13 can report the status of the failed command. */
+static bool mmc_osborn_retry_cmd(int error, bool valid, u32 status)
+{
+	if (error == -EILSEQ)
+		return true;
+
+	return error == -ETIMEDOUT &&
+	       (!valid || (status & (R1_COM_CRC_ERROR | R1_ILLEGAL_COMMAND)));
+}
+
 /*
  * Requests are completed by mmc_blk_mq_complete_rq() which sets simple
  * policy:
@@ -2082,7 +2092,9 @@ static void mmc_blk_mq_rw_recovery(struct mmc_queue *mq, struct request *req)
 	struct mmc_blk_request *brq = &mqrq->brq;
 	struct mmc_blk_data *md = mq->blkdata;
 	struct mmc_card *card = mq->card;
-	u32 status;
+	int cmd_err = brq->sbc.error ?: brq->cmd.error;
+	bool abort_cmd = false;
+	u32 status = 0;
 	u32 blocks;
 	int err;
 
@@ -2091,11 +2103,13 @@ static void mmc_blk_mq_rw_recovery(struct mmc_queue *mq, struct request *req)
 	 * bytes transferred to zero in that case.
 	 */
 	err = __mmc_send_status(card, &status, 0);
-	if (card->osborn && (brq->cmd.error || brq->sbc.error))
-		pr_err_ratelimited("%s: command error %d, status err=%d resp=%#x retries=%d\n",
-				   req->q->disk->disk_name,
-				   brq->sbc.error ?: brq->cmd.error,
-				   err, err ? 0 : status, mqrq->retries);
+	if (mq->osborn && cmd_err) {
+		abort_cmd = !mmc_osborn_retry_cmd(cmd_err, !err, status);
+		pr_err_ratelimited("%s: command error %d, status err=%d resp=%#x retries=%d %s\n",
+				   req->q->disk->disk_name, cmd_err, err,
+				   err ? 0 : status, mqrq->retries,
+				   abort_cmd ? "reset" : "retry");
+	}
 	if (err || mmc_blk_status_error(req, status))
 		brq->data.bytes_xfered = 0;
 
@@ -2132,6 +2146,30 @@ static void mmc_blk_mq_rw_recovery(struct mmc_queue *mq, struct request *req)
 			brq->data.bytes_xfered = blocks << 9;
 	}
 
+	/* Keep all five retries for affected SD cards before switching modes. */
+	if (mq->osborn && !err && !brq->data.bytes_xfered && mmc_card_sd(card) &&
+	    card->host->ios.timing == MMC_TIMING_UHS_SDR104 &&
+	    !(card->state & MMC_CARD_SDR104_BLOCKED) &&
+	    (brq->sbc.error || cmd_err == -EILSEQ || cmd_err == -EIO ||
+	     cmd_err == -ETIMEDOUT || brq->data.error == -EILSEQ ||
+	     brq->data.error == -EIO || brq->data.error == -ETIMEDOUT) &&
+	    of_property_read_bool(mmc_dev(card->host)->of_node, "qcom,sdr104-wa")) {
+		if (mqrq->retries == MMC_MAX_RETRIES &&
+		    !mmc_osborn_fallback_sdr104(card)) {
+			mmc_blk_reset_success(md, type);
+			mqrq->retries = 0;
+		}
+		return;
+	}
+
+	/* Never replay a command with an ambiguous response without a reset. */
+	if (abort_cmd) {
+		brq->data.bytes_xfered = 0;
+		if (mmc_blk_reset(md, card->host, type))
+			mqrq->retries = MMC_NO_RETRIES;
+		return;
+	}
+
 	/* Reset if the card is in a bad state */
 	if (!mmc_host_is_spi(mq->card->host) &&
 	    err && mmc_blk_reset(md, card->host, type)) {
@@ -2149,8 +2187,11 @@ static void mmc_blk_mq_rw_recovery(struct mmc_queue *mq, struct request *req)
 
 	/* Reset before last retry */
 	if (mqrq->retries + 1 == MMC_MAX_RETRIES &&
-	    mmc_blk_reset(md, card->host, type))
+	    mmc_blk_reset(md, card->host, type)) {
+		if (mq->osborn && brq->data.error && !cmd_err)
+			mqrq->retries = MMC_NO_RETRIES;
 		return;
+	}
 
 	/* Command errors fail fast, so use all MMC_MAX_RETRIES */
 	if (brq->sbc.error || brq->cmd.error)

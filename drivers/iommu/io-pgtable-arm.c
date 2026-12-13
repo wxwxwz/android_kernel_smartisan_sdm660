@@ -101,6 +101,7 @@
 					   ARM_LPAE_PTE_AP_RDONLY_BIT)
 #define ARM_LPAE_PTE_AP_WR_CLEAN_MASK	(ARM_LPAE_PTE_AP_RDONLY | \
 					 ARM_LPAE_PTE_DBM)
+#define ARM_LPAE_PTE_ATTRINDX_MASK	0x7ULL
 #define ARM_LPAE_PTE_ATTRINDX_SHIFT	2
 #define ARM_LPAE_PTE_nG			(((arm_lpae_iopte)1) << 11)
 
@@ -752,6 +753,50 @@ static phys_addr_t arm_lpae_iova_to_phys(struct io_pgtable_ops *ops,
 	iova &= (ARM_LPAE_BLOCK_SIZE(d.lvl, data) - 1);
 	return iopte_to_paddr(d.pte, data) | iova;
 }
+
+#if defined(CONFIG_ARM_SMMU) && !defined(__KVM_NVHE_HYPERVISOR__)
+/* Like iova_to_phys, the caller must keep the mapping and domain stable. */
+bool arm_lpae_is_iova_coherent(struct io_pgtable_ops *ops, unsigned long iova)
+{
+	struct arm_lpae_io_pgtable *data;
+	struct io_pgtable *iop;
+	arm_lpae_iopte *table;
+	int lvl;
+
+	if (!ops || ops->iova_to_phys != arm_lpae_iova_to_phys)
+		return false;
+	data = io_pgtable_ops_to_data(ops);
+	iop = &data->iop;
+	table = data->pgd;
+	for (lvl = data->start_level; lvl < ARM_LPAE_MAX_LEVELS; lvl++) {
+		arm_lpae_iopte pte = READ_ONCE(table[ARM_LPAE_LVL_IDX(iova, lvl, data)]);
+
+		if (iopte_table(pte, lvl)) {
+			table = iopte_deref(pte, data);
+			continue;
+		}
+		if (!iopte_leaf(pte, lvl, iop->fmt))
+			return false;
+		switch (iop->fmt) {
+		case ARM_32_LPAE_S1:
+		case ARM_64_LPAE_S1:
+			/* Both inner and outer shareable encodings set bit 9. */
+			return (pte & ARM_LPAE_PTE_SH_OS) &&
+			       ((pte >> ARM_LPAE_PTE_ATTRINDX_SHIFT) &
+				ARM_LPAE_PTE_ATTRINDX_MASK) == ARM_LPAE_MAIR_ATTR_IDX_CACHE;
+		case ARM_32_LPAE_S2:
+		case ARM_64_LPAE_S2:
+			/* Test the whole field: device and NC overlap the WB bits. */
+			return (pte & GENMASK_ULL(5, 2)) ==
+				((iop->cfg.quirks & IO_PGTABLE_QUIRK_ARM_S2FWB) ?
+				 ARM_LPAE_PTE_MEMATTR_FWB_WB : ARM_LPAE_PTE_MEMATTR_OIWB);
+		default:
+			return false;
+		}
+	}
+	return false;
+}
+#endif
 
 static int visit_pgtable_walk(struct io_pgtable_walk_data *walk_data, int lvl,
 			      arm_lpae_iopte *ptep, size_t size)

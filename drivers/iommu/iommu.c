@@ -31,6 +31,8 @@
 #include <linux/module.h>
 #include <linux/cc_platform.h>
 #include <linux/cdx/cdx_bus.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 #include <trace/events/iommu.h>
 #include <linux/sched/mm.h>
 #include <linux/msi.h>
@@ -38,6 +40,7 @@
 
 #include "dma-iommu.h"
 #include "iommu-priv.h"
+#include "iommu-debug.h"
 #include "osborn-iommu-trace.h"
 
 static bool osborn_iommu __ro_after_init;
@@ -75,6 +78,127 @@ struct iommu_group {
 	unsigned int owner_cnt;
 	void *owner;
 };
+
+#ifdef CONFIG_DEBUG_FS
+struct dentry *iommu_debugfs_top;
+
+/*
+ * Deferred attaches can run from a DMA mapping path. Take no group references:
+ * default domains are released by the last device leaving their group. Readers
+ * only see immutable snapshots, never pointers to a live domain or device.
+ */
+struct osborn_iommu_attachment {
+	struct list_head list;
+	struct rcu_head rcu;
+	struct iommu_domain *domain;
+	struct device *dev;
+	unsigned int type;
+	int group_id;
+	bool paging;
+	char name[];
+};
+
+static LIST_HEAD(osborn_attachments);
+static DEFINE_SPINLOCK(osborn_attachments_lock);
+
+static void osborn_iommu_forget(struct iommu_domain *domain, struct device *dev)
+{
+	struct osborn_iommu_attachment *a, *next;
+
+	lockdep_assert_held(&osborn_attachments_lock);
+	list_for_each_entry_safe(a, next, &osborn_attachments, list) {
+		if (domain ? a->domain != domain : a->dev != dev)
+			continue;
+		list_del_rcu(&a->list);
+		kfree_rcu(a, rcu);
+	}
+}
+
+static void osborn_iommu_device_remove(struct device *dev)
+{
+	unsigned long flags;
+
+	if (!iommu_debugfs_top)
+		return;
+	spin_lock_irqsave(&osborn_attachments_lock, flags);
+	osborn_iommu_forget(NULL, dev);
+	spin_unlock_irqrestore(&osborn_attachments_lock, flags);
+}
+
+void iommu_debug_domain_remove(struct iommu_domain *domain)
+{
+	unsigned long flags;
+
+	if (!iommu_debugfs_top)
+		return;
+	spin_lock_irqsave(&osborn_attachments_lock, flags);
+	osborn_iommu_forget(domain, NULL);
+	spin_unlock_irqrestore(&osborn_attachments_lock, flags);
+}
+
+void iommu_debug_attach_device(struct iommu_domain *domain, struct device *dev)
+{
+	struct osborn_iommu_attachment *a;
+	unsigned long flags;
+	size_t len;
+
+	if (!iommu_debugfs_top || !dev->iommu_group)
+		return;
+	len = strlen(dev_name(dev)) + 1;
+	a = kzalloc(struct_size(a, name, len), GFP_ATOMIC);
+	if (a) {
+		a->domain = domain;
+		a->dev = dev;
+		a->type = domain->type;
+		a->group_id = dev->iommu_group->id;
+		a->paging = iommu_debug_domain_paging(domain);
+		strscpy(a->name, dev_name(dev), len);
+	}
+
+	spin_lock_irqsave(&osborn_attachments_lock, flags);
+	osborn_iommu_forget(NULL, dev);
+	if (a)
+		list_add_tail_rcu(&a->list, &osborn_attachments);
+	spin_unlock_irqrestore(&osborn_attachments_lock, flags);
+}
+
+static int osborn_iommu_attachments_show(struct seq_file *s, void *unused)
+{
+	struct osborn_iommu_attachment *a;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(a, &osborn_attachments, list)
+		seq_printf(s, "group=%d device=%s type=%#x paging=%u\n",
+			   a->group_id, a->name, a->type, a->paging);
+	rcu_read_unlock();
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_iommu_attachments);
+
+static int __init osborn_iommu_debug_init(void)
+{
+	struct dentry *dir;
+
+	if (!osborn_iommu)
+		return 0;
+#ifdef CONFIG_IOMMU_DEBUGFS
+	dir = iommu_debugfs_dir;
+#else
+	dir = debugfs_create_dir("iommu", NULL);
+#endif
+	if (IS_ERR_OR_NULL(dir)) {
+		pr_err("Couldn't create iommu debugfs directory\n");
+		return -ENODEV;
+	}
+	iommu_debugfs_top = dir;
+	debugfs_create_file("attachments", 0400, dir, NULL,
+			    &osborn_iommu_attachments_fops);
+	return 0;
+}
+#else
+static inline void osborn_iommu_device_remove(struct device *dev) {}
+static inline int osborn_iommu_debug_init(void) { return 0; }
+#endif
 
 struct group_device {
 	struct list_head list;
@@ -698,6 +822,7 @@ static void __iommu_group_free_device(struct iommu_group *group,
 	sysfs_remove_link(group->devices_kobj, grp_dev->name);
 	sysfs_remove_link(&dev->kobj, "iommu_group");
 
+	osborn_iommu_device_remove(dev);
 	trace_remove_device_from_group(group->id, dev);
 
 	/*
@@ -2088,6 +2213,7 @@ EXPORT_SYMBOL_GPL(iommu_paging_domain_alloc_flags);
 
 void iommu_domain_free(struct iommu_domain *domain)
 {
+	iommu_debug_domain_remove(domain);
 	switch (domain->cookie_type) {
 	case IOMMU_COOKIE_DMA_IOVA:
 		iommu_put_dma_cookie(domain);
@@ -2135,6 +2261,7 @@ static int __iommu_attach_device(struct iommu_domain *domain,
 		return ret;
 	dev->iommu->attach_deferred = 0;
 	trace_attach_device_to_domain(dev);
+	iommu_debug_attach_device(domain, dev);
 	return 0;
 }
 
@@ -2890,7 +3017,7 @@ static int __init iommu_init(void)
 
 	iommu_debugfs_setup();
 
-	return 0;
+	return osborn_iommu_debug_init();
 }
 core_initcall(iommu_init);
 

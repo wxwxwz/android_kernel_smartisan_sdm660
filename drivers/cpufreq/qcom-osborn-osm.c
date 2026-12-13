@@ -2,6 +2,7 @@
 /* Smartisan OS105 SDM660 Operating State Manager firmware handoff. */
 #include <linux/bitfield.h>
 #include <linux/cpufreq.h>
+#include <linux/cpu_cooling.h>
 #include <linux/compat.h>
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
@@ -44,6 +45,7 @@ struct osm_domain {
 	unsigned int cap_khz;
 	struct freq_qos_request thermal_cap;
 	struct osborn_boost boost;
+	struct thermal_cooling_device *lmh_cdev;
 };
 
 struct osborn_osm {
@@ -458,6 +460,76 @@ static struct cpufreq_driver osm_driver = {
 	.get = osm_get,
 };
 
+/* The factory DCVS request registers are in the existing OSM mapping. */
+#define OSM_LMH_REQUEST		0x1b04
+#define OSM_LMH_GENERAL		0x47454e00
+#define OSM_LMH_DOMAIN_MAX	0x444d4158
+#define OSM_LMH_NODE_DCVS	0x44435653
+#define OSM_LMH_CLUSTER0	0x6370302d
+#define OSM_LMH_CLUSTER1	0x6370312d
+
+static int osm_lmh_domain(struct osborn_osm *osm, int cpu)
+{
+	int i;
+
+	if (!osm || cpu < 0 || cpu >= nr_cpu_ids)
+		return -ENODEV;
+	for (i = 0; i < OSM_DOMAINS; i++)
+		if (cpumask_test_cpu(cpu, &osm->domains[i].cpus))
+			return i;
+	return -ENODEV;
+}
+
+static int osm_lmh_set_limit(int cpu, u32 khz)
+{
+	struct osborn_osm *osm = cpufreq_get_driver_data();
+	int id = osm_lmh_domain(osm, cpu);
+
+	if (id < 0)
+		return id;
+	return qcom_scm_lmh_dcvsh(OSM_LMH_GENERAL, OSM_LMH_DOMAIN_MAX, khz,
+				  OSM_LMH_NODE_DCVS, id ? OSM_LMH_CLUSTER1 : OSM_LMH_CLUSTER0, 0);
+}
+
+static int osm_lmh_get_limit(int cpu, unsigned long *khz)
+{
+	struct osborn_osm *osm = cpufreq_get_driver_data();
+	int id = osm_lmh_domain(osm, cpu);
+	u32 req;
+
+	if (id < 0)
+		return id;
+	req = readl_relaxed(osm->domains[id].base + OSM_LMH_REQUEST);
+	*khz = FIELD_GET(GENMASK(9, 0), req) * 19200;
+	return 0;
+}
+
+static void osm_lmh_register(struct device *dev, struct osborn_osm *osm)
+{
+	struct cpu_cooling_ops ops = {
+		.ceil_limit = osm_lmh_set_limit,
+		.get_cur_state = osm_lmh_get_limit,
+	};
+	int i;
+
+	if (!IS_ENABLED(CONFIG_CPU_FREQ_THERMAL) || !qcom_scm_is_available() ||
+	    !qcom_scm_lmh_dcvsh_available())
+		return;
+
+	/* Keep ordinary CPUFreq cooling and thermal QoS independent of LMH. */
+	for (i = 0; i < OSM_DOMAINS; i++) {
+		struct osm_domain *domain = &osm->domains[i];
+		struct thermal_cooling_device *cdev;
+
+		cdev = cpufreq_platform_cooling_register(&domain->cpus, &ops);
+		if (IS_ERR(cdev)) {
+			dev_warn(dev, "LMH domain %d unavailable: %ld\n", i, PTR_ERR(cdev));
+			continue;
+		}
+		domain->lmh_cdev = cdev;
+	}
+}
+
 static int osm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -541,6 +613,7 @@ static int osm_probe(struct platform_device *pdev)
 		return osm->cold_touched ? 0 : ret;
 	}
 	osm->registered = true;
+	osm_lmh_register(dev, osm);
 	ret = misc_register(&osm_query_misc);
 	if (ret) {
 		dev_warn(dev, "thermal query unavailable: %d\n", ret);
@@ -557,6 +630,10 @@ static int osm_probe(struct platform_device *pdev)
 static void osm_remove(struct platform_device *pdev)
 {
 	struct osborn_osm *osm = platform_get_drvdata(pdev);
+	int i;
+
+	for (i = 0; i < OSM_DOMAINS; i++)
+		cpufreq_cooling_unregister(osm->domains[i].lmh_cdev);
 
 	if (osm->query_registered) {
 		misc_deregister(&osm_query_misc);
