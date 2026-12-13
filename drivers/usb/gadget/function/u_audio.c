@@ -741,18 +741,20 @@ int u_audio_start_playback(struct g_audio *audio_dev)
 	req_len = p_pktsize;
 	uac->p_residue_mil = 0;
 
-	prm->ep_enabled = true;
 	ret = usb_ep_enable(ep);
 	if (ret < 0) {
 		dev_err(dev, "usb_ep_enable failed for in_ep (%d)\n", ret);
 		return ret;
 	}
 
+	prm->ep_enabled = true;
 	for (i = 0; i < params->req_number; i++) {
 		if (!prm->reqs[i]) {
 			req = usb_ep_alloc_request(ep, GFP_ATOMIC);
-			if (req == NULL)
-				return -ENOMEM;
+			if (!req) {
+				ret = -ENOMEM;
+				goto disable;
+			}
 
 			prm->reqs[i] = req;
 
@@ -763,13 +765,21 @@ int u_audio_start_playback(struct g_audio *audio_dev)
 			req->buf = prm->rbuf + i * ep->maxpacket;
 		}
 
-		if (usb_ep_queue(ep, prm->reqs[i], GFP_ATOMIC))
-			dev_err(dev, "%s:%d Error!\n", __func__, __LINE__);
+		ret = usb_ep_queue(ep, prm->reqs[i], GFP_ATOMIC);
+		if (ret) {
+			usb_ep_free_request(ep, prm->reqs[i]);
+			prm->reqs[i] = NULL;
+			goto disable;
+		}
 	}
 
 	set_active(&uac->p_prm, true);
 
 	return 0;
+
+disable:
+	free_ep(prm, ep);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(u_audio_start_playback);
 
@@ -1316,7 +1326,7 @@ int g_audio_setup(struct g_audio *g_audio, const char *pcm_name,
 			goto snd_fail;
 	}
 
-	if (p_chmask) {
+	if (p_chmask && !g_audio->fixed_playback_pitch) {
 		kctl = snd_ctl_new1(&u_audio_controls[UAC_P_PITCH_CTRL],
 				    &uac->p_prm);
 		if (!kctl) {
@@ -1436,9 +1446,10 @@ int g_audio_setup(struct g_audio *g_audio, const char *pcm_name,
 				       NULL, 0, BUFF_SIZE_MAX);
 
 	err = snd_card_register(card);
-
-	if (!err)
+	if (!err) {
+		g_audio->card_number = card->number;
 		return 0;
+	}
 
 snd_fail:
 	snd_card_free(card);

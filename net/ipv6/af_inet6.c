@@ -65,6 +65,7 @@
 #include <net/ioam6.h>
 #include <net/rawv6.h>
 #include <net/rps.h>
+#include "../osborn_inet.h"
 
 #include <linux/uaccess.h>
 #include <linux/mroute6.h>
@@ -134,6 +135,8 @@ static int inet6_create(struct net *net, struct socket *sock, int protocol,
 
 	if (protocol < 0 || protocol >= IPPROTO_MAX)
 		return -EINVAL;
+	if (!osborn_inet_allowed())
+		return -EACCES;
 
 	/* Look for the requested type/protocol pair. */
 lookup_protocol:
@@ -182,7 +185,7 @@ lookup_protocol:
 
 	err = -EPERM;
 	if (sock->type == SOCK_RAW && !kern &&
-	    !ns_capable(net->user_ns, CAP_NET_RAW))
+	    (!ns_capable(net->user_ns, CAP_NET_RAW) || !osborn_raw_allowed()))
 		goto out_rcu_unlock;
 
 	sock->ops = answer->ops;

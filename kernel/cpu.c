@@ -38,10 +38,16 @@
 #include <linux/random.h>
 #include <linux/cc_platform.h>
 #include <linux/parser.h>
+#include <linux/of.h>
 
 #include <trace/events/power.h>
 #define CREATE_TRACE_POINTS
 #include <trace/events/cpuhp.h>
+#ifdef CONFIG_SMP
+#include <trace/events/osborn_cpuhp.h>
+#undef TRACE_INCLUDE_FILE
+#undef TRACE_SYSTEM_VAR
+#endif
 
 #include "smpboot.h"
 
@@ -258,6 +264,8 @@ static bool cpuhp_is_atomic_state(enum cpuhp_state state)
 }
 
 #ifdef CONFIG_SMP
+static bool osborn_cpuhp __ro_after_init;
+
 static bool cpuhp_is_ap_state(enum cpuhp_state state)
 {
 	/*
@@ -1453,6 +1461,8 @@ static int __ref _cpu_down(unsigned int cpu, int tasks_frozen,
 out:
 	cpus_write_unlock();
 	arch_smt_update();
+	if (osborn_cpuhp && target == CPUHP_OFFLINE)
+		trace_sched_cpu_hotplug(cpu, ret, 0);
 	return ret;
 }
 
@@ -1628,6 +1638,7 @@ static int _cpu_up(unsigned int cpu, int tasks_frozen, enum cpuhp_state target)
 {
 	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
 	struct task_struct *idle;
+	bool report = osborn_cpuhp && target == CPUHP_ONLINE;
 	int ret = 0;
 
 	cpus_write_lock();
@@ -1641,8 +1652,10 @@ static int _cpu_up(unsigned int cpu, int tasks_frozen, enum cpuhp_state target)
 	 * The caller of cpu_up() might have raced with another
 	 * caller. Nothing to do.
 	 */
-	if (st->state >= target)
+	if (st->state >= target) {
+		report = false;
 		goto out;
+	}
 
 	if (st->state == CPUHP_OFFLINE) {
 		/* Let it fail before we try to bring the cpu up */
@@ -1686,6 +1699,12 @@ static int _cpu_up(unsigned int cpu, int tasks_frozen, enum cpuhp_state target)
 out:
 	cpus_write_unlock();
 	arch_smt_update();
+	if (report) {
+		trace_sched_cpu_hotplug(cpu, ret, 1);
+		if (ret)
+			pr_warn_ratelimited("%s: attempt to bring up CPU %u failed: %d\n",
+					    __func__, cpu, ret);
+	}
 	return ret;
 }
 
@@ -1878,10 +1897,39 @@ static bool __init cpuhp_bringup_cpus_parallel(unsigned int ncpus)
 static inline bool cpuhp_bringup_cpus_parallel(unsigned int ncpus) { return false; }
 #endif /* CONFIG_HOTPLUG_PARALLEL */
 
+/* The U3Pro command line restricts initial bringup only, never hotplug. */
+static cpumask_t osborn_boot_mask __initdata;
+static bool osborn_have_boot_mask __initdata;
+
+static int __init osborn_boot_cpus(char *str)
+{
+	osborn_have_boot_mask = false;
+	if (!str || !*str || cpulist_parse(str, &osborn_boot_mask)) {
+		pr_warn("SMP: Incorrect boot_cpus cpumask\n");
+		return -EINVAL;
+	}
+	osborn_have_boot_mask = true;
+	return 0;
+}
+early_param("boot_cpus", osborn_boot_cpus);
+
 void __init bringup_nonboot_cpus(unsigned int max_cpus)
 {
+	unsigned int cpu;
+
+	osborn_cpuhp = of_machine_is_compatible("smartisan,osborn");
 	if (!max_cpus)
 		return;
+
+	if (osborn_cpuhp && osborn_have_boot_mask) {
+		for_each_present_cpu(cpu) {
+			if (num_online_cpus() >= max_cpus)
+				break;
+			if (!cpu_online(cpu) && cpumask_test_cpu(cpu, &osborn_boot_mask))
+				cpuhp_bringup_mask(cpumask_of(cpu), 1, CPUHP_ONLINE);
+		}
+		return;
+	}
 
 	/* Try parallel bringup optimization if enabled */
 	if (cpuhp_bringup_cpus_parallel(max_cpus))
@@ -1980,6 +2028,14 @@ void thaw_secondary_cpus(void)
 		trace_suspend_resume(TPS("CPU_ON"), cpu, false);
 		if (!error) {
 			pr_info("CPU%d is up\n", cpu);
+			if (osborn_cpuhp) {
+				struct device *dev = get_cpu_device(cpu);
+
+				if (dev)
+					kobject_uevent(&dev->kobj, KOBJ_ONLINE);
+				else
+					pr_err("CPU%d device unavailable after thaw\n", cpu);
+			}
 			continue;
 		}
 		pr_warn("Error taking CPU%d up: %d\n", cpu, error);

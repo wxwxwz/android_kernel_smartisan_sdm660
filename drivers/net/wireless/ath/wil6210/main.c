@@ -270,6 +270,7 @@ __acquires(&sta->tid_rx_lock) __releases(&sta->tid_rx_lock)
 			break;
 		}
 		sta->status = wil_sta_unused;
+		sta->fst_link_loss = false;
 		sta->mid = U8_MAX;
 	}
 	/* reorder buffers */
@@ -745,6 +746,9 @@ int wil_priv_init(struct wil6210_priv *wil)
 	wil->reply_mid = U8_MAX;
 	wil->max_vifs = 1;
 	wil->max_assoc_sta = max_assoc_sta;
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	wil_ftm_init(wil);
+#endif
 
 	/* edma configuration can be updated via debugfs before allocation */
 	wil->num_rx_status_rings = WIL_DEFAULT_NUM_RX_STATUS_RINGS;
@@ -831,6 +835,9 @@ void wil_priv_deinit(struct wil6210_priv *wil)
 	destroy_workqueue(wil->wq_service);
 	destroy_workqueue(wil->wmi_wq);
 	kfree(wil->brd_info);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	wil_ftm_deinit(wil);
+#endif
 }
 
 static void wil_shutdown_bl(struct wil6210_priv *wil)
@@ -1771,6 +1778,9 @@ int wil_reset(struct wil6210_priv *wil, bool load_fw)
 			return rc;
 		}
 
+		if (wil->tt_data_set)
+			wil_set_tt_cfg(wil, &wil->tt_data);
+
 		wil_collect_fw_info(wil);
 
 		if (wil->ps_profile != WMI_PS_PROFILE_TYPE_DEFAULT)
@@ -1894,6 +1904,9 @@ int __wil_down(struct wil6210_priv *wil)
 	set_bit(wil_status_resetting, wil->status);
 
 	wil6210_bus_request(wil, 0);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	wil_ftm_stop_operations(wil);
+#endif
 
 	wil_disable_irq(wil);
 	if (test_and_clear_bit(wil_status_napi_en, wil->status)) {

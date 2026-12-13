@@ -548,6 +548,27 @@ enum {
 #endif /* CONFIG_X86_X32_ABI */
 };
 
+/* The stock ASoC compat dispatcher used the generic PCM handler when
+ * there was no component-specific 32-bit callback.  Never pass pointer-bearing
+ * legacy U commands through a component's native ioctl handler.
+ */
+static int osborn_pcm_compat_ioctl(struct snd_pcm_substream *subs,
+				  unsigned int cmd, void __user *arg)
+{
+	struct device *dev = subs->pcm->card->dev;
+
+	if (!IS_ENABLED(CONFIG_SND_SOC_OSBORN) || !dev ||
+	    !of_device_is_compatible(dev->of_node, "smartisan,osborn-sndcard"))
+		return -ENOIOCTLCMD;
+	if (_IOC_TYPE(cmd) != 'C' && _IOC_TYPE(cmd) != 'U')
+		return -ENOIOCTLCMD;
+	if (!subs->runtime)
+		return -ENXIO;
+	if (subs->ops->ioctl && subs->ops->ioctl != snd_pcm_lib_ioctl)
+		return -ENOIOCTLCMD;
+	return snd_pcm_lib_ioctl(subs, cmd, (__force void *)arg);
+}
+
 static long snd_pcm_ioctl_compat(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct snd_pcm_file *pcm_file;
@@ -630,5 +651,5 @@ static long snd_pcm_ioctl_compat(struct file *file, unsigned int cmd, unsigned l
 #endif /* CONFIG_X86_X32_ABI */
 	}
 
-	return -ENOIOCTLCMD;
+	return osborn_pcm_compat_ioctl(substream, cmd, argp);
 }

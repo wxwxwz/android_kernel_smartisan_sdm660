@@ -586,11 +586,18 @@ static void cqhci_prep_dcmd_desc(struct mmc_host *mmc,
 static void cqhci_post_req(struct mmc_host *host, struct mmc_request *mrq)
 {
 	struct mmc_data *data = mrq->data;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	struct cqhci_host *cq_host = host->cqe_private;
+#endif
 
 	if (data) {
 		dma_unmap_sg(mmc_dev(host), data->sg, data->sg_len,
 			     (data->flags & MMC_DATA_READ) ?
 			     DMA_FROM_DEVICE : DMA_TO_DEVICE);
+#ifdef CONFIG_OSBORN_CPU_QOS
+		if (cq_host->ops->qos)
+			cq_host->ops->qos(host, mrq, false);
+#endif
 	}
 }
 
@@ -654,6 +661,11 @@ static int cqhci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	cq_host->slot[tag].flags = 0;
 
 	cq_host->qcnt += 1;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	/* No vote for DCMD, failed descriptors or a rejected submission. */
+	if (mrq->data && cq_host->ops->qos)
+		cq_host->ops->qos(mmc, mrq, true);
+#endif
 	/* Make sure descriptors are ready before ringing the doorbell */
 	wmb();
 	cqhci_writel(cq_host, 1 << tag, CQHCI_TDBR);

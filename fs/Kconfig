@@ -9,6 +9,13 @@ menu "File systems"
 config DCACHE_WORD_ACCESS
        bool
 
+config OSBORN_FREEZABLE_EPOLL
+	bool "Allow suspend to freeze sleeping epoll waiters on Osborn"
+	depends on EPOLL && FREEZER && ARCH_QCOM && OF
+	help
+	  Mark the interruptible epoll sleep as freezable on Smartisan
+	  Osborn. Keep the absolute timeout and ordinary signal wakeups.
+
 config VALIDATE_FS_PARSER
 	bool "Validate filesystem parameter description"
 	help

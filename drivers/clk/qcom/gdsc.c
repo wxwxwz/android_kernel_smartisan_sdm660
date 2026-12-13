@@ -10,6 +10,7 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/of.h>
 #include <linux/pm_domain.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -100,9 +101,77 @@ static int gdsc_hwctrl(struct gdsc *sc, bool en)
 	return regmap_update_bits(sc->regmap, sc->gdscr, HW_CONTROL_MASK, val);
 }
 
+/* U3 Pro regulator nodes use a 100 us default, with longer DSP, BIMC
+ * and GPU CX windows. Match only those domains, not the extra PCIe GDSC.
+ */
+static u16 osborn_gdsc_timeout(struct device_node *np, unsigned int reg, bool *skip_off)
+{
+	*skip_off = false;
+	if (of_device_is_compatible(np, "qcom,gcc-sdm660") ||
+	    of_device_is_compatible(np, "qcom,gcc-sdm630")) {
+		switch (reg) {
+		case 0xf004:	/* USB30 */
+		case 0x75004:	/* UFS */
+			return 100;
+		case 0x7d034:
+		case 0x7d04c:
+		case 0x7e04c:
+			*skip_off = true;
+			return 500;
+		}
+	}
+	if (of_device_is_compatible(np, "qcom,mmcc-sdm660") ||
+	    of_device_is_compatible(np, "qcom,mmcc-sdm630")) {
+		switch (reg) {
+		case 0xe020:	/* BIMC SMMU */
+			*skip_off = true;
+			return 500;
+		case 0x1024:
+		case 0x1040:
+		case 0x2304:
+		case 0x34a0:
+		case 0x3664:
+		case 0x3674:
+		case 0x36d4:
+			return 100;
+		}
+	}
+	if (of_device_is_compatible(np, "qcom,gpucc-sdm660") ||
+	    of_device_is_compatible(np, "qcom,gpucc-sdm630")) {
+		if (reg == 0x1004) {
+			*skip_off = true;
+			return 2000;
+		}
+		if (reg == 0x1094)
+			return 100;
+	}
+	return 0;
+}
+
+static int osborn_gdsc_poll(struct gdsc *sc, enum gdsc_status status)
+{
+	/* Hardware-mastered domains get a second ON window. */
+	int tries = status == GDSC_ON && sc->gds_hw_ctrl ? 2 : 1;
+	unsigned int i;
+	int ret;
+
+	while (tries--) {
+		for (i = 0; i < sc->osborn_poll_us; i++) {
+			ret = gdsc_check_status(sc, status);
+			if (ret)
+				return ret < 0 ? ret : 0;
+			udelay(1);
+		}
+	}
+	return -ETIMEDOUT;
+}
+
 static int gdsc_poll_status(struct gdsc *sc, enum gdsc_status status)
 {
 	ktime_t start;
+
+	if (sc->osborn_poll_us)
+		return osborn_gdsc_poll(sc, status);
 
 	start = ktime_get();
 	do {
@@ -136,31 +205,101 @@ static int gdsc_update_collapse_bit(struct gdsc *sc, bool val)
 	return 0;
 }
 
+static int gdsc_late_supply_attach(struct generic_pm_domain *domain,
+				   struct device *consumer)
+{
+	struct gdsc *sc = domain_to_gdsc(domain);
+	struct regulator *reg;
+	int ret, on;
+
+	mutex_lock(&sc->late_supply_lock);
+	if (sc->rsupply) {
+		ret = 0;
+		goto out;
+	}
+	reg = devm_regulator_get(sc->late_supply_dev, sc->supply);
+	if (IS_ERR(reg)) {
+		ret = PTR_ERR(reg);
+		goto out;
+	}
+
+	/* SDM630/660 factory GX GDSC needs at least corner 1, but
+	 * allow the GPU clock consumer to raise the aggregate to 7.
+	 * These legacy regulator units are corner numbers.
+	 */
+	ret = regulator_set_voltage(reg, 1, 7);
+	if (ret)
+		goto put;
+	on = gdsc_check_status(sc, GDSC_ON);
+	if (on < 0) {
+		ret = on;
+		goto put;
+	}
+	if (on) {
+		/* Do not release an inherited ON domain without first
+		 * establishing the regulator framework's own vote.
+		 */
+		ret = regulator_enable(reg);
+		if (ret)
+			goto put;
+		sc->late_supply_on = true;
+	}
+	sc->rsupply = reg;
+	ret = 0;
+	goto out;
+put:
+	devm_regulator_put(reg);
+out:
+	mutex_unlock(&sc->late_supply_lock);
+	return ret;
+}
+
 static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 		bool wait)
 {
 	int ret;
 
-	if (status == GDSC_ON && sc->rsupply) {
+	if (sc->late_supply) {
+		mutex_lock(&sc->late_supply_lock);
+		if (status == GDSC_ON && !sc->rsupply) {
+			ret = -EPROBE_DEFER;
+			goto out;
+		}
+	}
+
+	if (status == GDSC_ON && sc->rsupply &&
+	    (!sc->late_supply || !sc->late_supply_on)) {
 		ret = regulator_enable(sc->rsupply);
 		if (ret < 0)
-			return ret;
+			goto out;
+		if (sc->late_supply)
+			sc->late_supply_on = true;
 	}
 
 	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF);
+	if (ret && (sc->late_supply || sc->osborn_poll_us))
+		goto out;
+
+	/* Allow eight XO cycles after issuing the collapse request. */
+	if (sc->osborn_poll_us) {
+		mb();
+		udelay(1);
+	}
 
 	/* If disabling votable gdscs, don't poll on status */
-	if ((sc->flags & VOTABLE) && status == GDSC_OFF && !wait) {
+	if (status == GDSC_OFF && !wait &&
+	    (sc->osborn_poll_us ? sc->osborn_skip_off : (sc->flags & VOTABLE))) {
 		/*
 		 * Add a short delay here to ensure that an enable
 		 * right after it was disabled does not put it in an
 		 * unknown state
 		 */
-		udelay(TIMEOUT_US);
-		return 0;
+		udelay(sc->osborn_poll_us ? 100 : TIMEOUT_US);
+		ret = 0;
+		goto out;
 	}
 
-	if (sc->gds_hw_ctrl) {
+	if (sc->gds_hw_ctrl && !sc->osborn_poll_us) {
 		/*
 		 * The gds hw controller asserts/de-asserts the status bit soon
 		 * after it receives a power on/off request from a master.
@@ -177,12 +316,16 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 	ret = gdsc_poll_status(sc, status);
 	WARN(ret, "%s status stuck at 'o%s'", sc->pd.name, status ? "ff" : "n");
 
-	if (!ret && status == GDSC_OFF && sc->rsupply) {
+	if (!ret && status == GDSC_OFF && sc->rsupply &&
+	    (!sc->late_supply || sc->late_supply_on)) {
 		ret = regulator_disable(sc->rsupply);
-		if (ret < 0)
-			return ret;
+		if (!ret && sc->late_supply)
+			sc->late_supply_on = false;
 	}
 
+out:
+	if (sc->late_supply)
+		mutex_unlock(&sc->late_supply_lock);
 	return ret;
 }
 
@@ -587,6 +730,14 @@ int gdsc_register(struct gdsc_desc *desc,
 	for (i = 0; i < num; i++) {
 		if (!scs[i] || !scs[i]->supply)
 			continue;
+		if (scs[i]->late_supply) {
+			scs[i]->late_supply_dev = dev;
+			mutex_init(&scs[i]->late_supply_lock);
+			scs[i]->rsupply = NULL;
+			scs[i]->late_supply_on = false;
+			scs[i]->pd.attach_dev = gdsc_late_supply_attach;
+			continue;
+		}
 
 		scs[i]->rsupply = devm_regulator_get_optional(dev, scs[i]->supply);
 		if (IS_ERR(scs[i]->rsupply)) {
@@ -602,6 +753,9 @@ int gdsc_register(struct gdsc_desc *desc,
 	for (i = 0; i < num; i++) {
 		if (!scs[i])
 			continue;
+		scs[i]->osborn_poll_us = of_machine_is_compatible("smartisan,osborn") ?
+			osborn_gdsc_timeout(dev->of_node, scs[i]->gdscr,
+					    &scs[i]->osborn_skip_off) : 0;
 		scs[i]->regmap = regmap;
 		scs[i]->rcdev = rcdev;
 		ret = gdsc_init(scs[i]);

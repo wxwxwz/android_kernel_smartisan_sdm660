@@ -102,6 +102,7 @@
 #include <net/icmp.h>
 #include <net/inet_hashtables.h>
 #include <net/ip.h>
+#include "osborn_compat.h"
 #include <net/ip_tunnels.h>
 #include <net/route.h>
 #include <net/checksum.h>
@@ -287,6 +288,8 @@ int udp_lib_get_port(struct sock *sk, unsigned short snum,
 		} while (++first != last);
 		goto fail;
 	} else {
+		if (osborn_bind_blocked(net, snum))
+			goto fail;
 		hslot = udp_hashslot(udptable, net, snum);
 		spin_lock_bh(&hslot->lock);
 		if (inet_use_hash2_on_bind(sk) && hslot->count > 10) {
@@ -3422,6 +3425,19 @@ void udp_seq_stop(struct seq_file *seq, void *v)
 EXPORT_IPV6_MOD(udp_seq_stop);
 
 /* ------------------------------------------------------------------------ */
+static u8 udp4_proc_state(struct sock *sp)
+{
+	u8 state = READ_ONCE(sp->sk_state);
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	if (READ_ONCE(udp_sk(sp)->encap_rcv))
+		state |= 0xf0;
+	else if (inet_test_bit(TRANSPARENT, sp))
+		state |= 0x80;
+#endif
+	return state;
+}
+
 static void udp4_format_sock(struct sock *sp, struct seq_file *f,
 		int bucket)
 {
@@ -3433,7 +3449,7 @@ static void udp4_format_sock(struct sock *sp, struct seq_file *f,
 
 	seq_printf(f, "%5d: %08X:%04X %08X:%04X"
 		" %02X %08X:%08X %02X:%08lX %08X %5u %8d %lu %d %pK %u",
-		bucket, src, srcp, dest, destp, sp->sk_state,
+		bucket, src, srcp, dest, destp, udp4_proc_state(sp),
 		sk_wmem_alloc_get(sp),
 		udp_rqueue_get(sp),
 		0, 0L, 0,

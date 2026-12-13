@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Opt-in lab path for a verified internal-sense SMB1351 board. */
+#include "sdm6xx-smartisan-osborn-charge.dtsi"
+
+&pm660_charger {
+	smartisan,parallel-supply = <&osborn_smb1351>;
+	/* Values from the resolved 630 and 660 stock qpnp-smb2 child nodes. */
+	interrupts = <0x0 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+		     <0x0 0x12 0x2 IRQ_TYPE_EDGE_BOTH>,
+		     <0x0 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
+		     <0x0 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
+		     <0x0 0x10 0x1 IRQ_TYPE_EDGE_RISING>,
+		     <0x0 0x12 0x0 IRQ_TYPE_EDGE_RISING>,
+		     <0x0 0x13 0x5 IRQ_TYPE_EDGE_RISING>,
+		     <0x0 0x10 0x0 IRQ_TYPE_EDGE_RISING>,
+		     <0x0 0x13 0x0 IRQ_TYPE_EDGE_BOTH>,
+		     <0x0 0x13 0x2 IRQ_TYPE_EDGE_BOTH>,
+		     <0x0 0x13 0x3 IRQ_TYPE_EDGE_BOTH>,
+		     <0x0 0x16 0x3 IRQ_TYPE_EDGE_BOTH>,
+		     <0x0 0x16 0x2 IRQ_TYPE_EDGE_BOTH>,
+		     <0x0 0x16 0x7 IRQ_TYPE_EDGE_BOTH>;
+	interrupt-names = "usb-plugin", "bat-ov", "wdog-bark", "usbin-icl-change",
+			  "chg-state-change", "bat-temp", "usbin-src-change",
+			  "chg-error", "usbin-collapse", "usbin-uv", "usbin-ov",
+			  "aicl-done", "aicl-fail", "switcher-power-ok";
+};
+
+&osborn_smb1351 {
+	/delete-property/ smartisan,monitor-only;
+	smartisan,parallel-controlled;
+};

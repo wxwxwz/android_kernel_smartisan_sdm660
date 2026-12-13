@@ -207,6 +207,8 @@ int dwc3_host_init(struct dwc3 *dwc)
 		goto err;
 	}
 
+	dwc3_osborn_qos_start(dwc, irq, true);
+
 	if (dwc->sys_wakeup) {
 		/* Restore wakeup setting if switched from device */
 		device_wakeup_enable(dwc->sysdev);
@@ -217,16 +219,21 @@ int dwc3_host_init(struct dwc3 *dwc)
 
 	return 0;
 err:
+	dwc->xhci = NULL;
 	platform_device_put(xhci);
 	return ret;
 }
 
 void dwc3_host_exit(struct dwc3 *dwc)
 {
+	if (!dwc->xhci)
+		return;
+
 	if (dwc->sys_wakeup)
 		device_init_wakeup(&dwc->xhci->dev, false);
 
 	dwc3_enable_susphy(dwc, true);
+	dwc3_osborn_qos_stop(dwc);
 	platform_device_unregister(dwc->xhci);
 	dwc->xhci = NULL;
 }

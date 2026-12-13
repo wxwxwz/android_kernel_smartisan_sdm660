@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/smartisan,osborn-smb2.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Smartisan Osborn PM660 charger policy
+
+maintainers:
+  - Linux ARM MSM <linux-arm-msm@vger.kernel.org>
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: smartisan,osborn-smb2
+  reg:
+    maxItems: 1
+  interrupts:
+    minItems: 1
+    maxItems: 13
+  interrupt-names:
+    minItems: 4
+    items:
+      - const: usb-plugin
+      - const: bat-ov
+      - const: wdog-bark
+      - const: usbin-icl-change
+      - const: chg-state-change
+      - const: bat-temp
+      - const: usbin-src-change
+      - const: chg-error
+      - const: usbin-collapse
+      - const: usbin-uv
+      - const: usbin-ov
+      - const: aicl-done
+      - const: aicl-fail
+  io-channels:
+    minItems: 2
+    maxItems: 3
+  io-channel-names:
+    minItems: 2
+    items:
+      - const: usbin_i
+      - const: usbin_v
+      - const: quiet_therm
+  backlight:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Panel backlight supplying the screen state for thermal policy.
+  smartisan,stock-charge-policy:
+    type: boolean
+    description: Opt in to the experimental factory battery and thermal policy.
+  smartisan,parallel-supply:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: One explicitly selected internal-sense SMB1351 auxiliary charger for laboratory testing.
+
+  smartisan,skin-trips:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Optional seven board temperature trips in millicelsius.
+    minItems: 7
+    maxItems: 7
+  smartisan,skin-clear:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Optional hysteresis clear thresholds in millicelsius.
+    minItems: 7
+    maxItems: 7
+  qcom,fcc-max-ua:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Factory maximum fast charge current in microamperes.
+  qcom,usb-icl-ua:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Factory maximum input current in microamperes.
+  qcom,fv-max-uv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Factory maximum float voltage in microvolts.
+  qcom,float-option:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Factory FLOAT source enumeration policy (2 is SDP).
+    const: 2
+  qcom,thermal-mitigation:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Eight screen-off fast charge current limits in milliamperes.
+    minItems: 8
+    maxItems: 8
+
+patternProperties:
+  "^qcom,thermal-mitigation-usb-[5-9]v$":
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Eleven screen-on input current limits at the applicable voltage.
+    minItems: 11
+    maxItems: 11
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-names
+  - io-channels
+  - io-channel-names
+
+additionalProperties: false

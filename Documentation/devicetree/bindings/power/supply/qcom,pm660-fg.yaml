@@ -1,0 +1,180 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/qcom,pm660-fg.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm PM660 Gen3 fuel gauge
+
+maintainers:
+  - Linux ARM MSM <linux-arm-msm@vger.kernel.org>
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: qcom,pm660-fg
+
+  reg:
+    minItems: 2
+    items:
+      - description: State of charge peripheral
+      - description: Battery information peripheral
+      - description: SRAM interface peripheral
+
+  interrupts:
+    minItems: 1
+    maxItems: 6
+
+  interrupt-names:
+    minItems: 1
+    maxItems: 6
+    items:
+      enum: [bsoc-delta, msoc-delta, batt-temp-delta, batt-missing, soc-update,
+             soc-ready]
+    contains:
+      const: msoc-delta
+
+  io-channels:
+    maxItems: 1
+
+  io-channel-names:
+    const: batt_id
+
+  monitored-battery: true
+  power-supplies: true
+
+  qcom,battery-thermal-coefficients:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description: Three thermistor coefficients in C1, C2, C3 register order.
+    minItems: 3
+    maxItems: 3
+
+  qcom,fg-cutoff-voltage:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Empty-battery cutoff voltage in millivolts.
+
+  qcom,fg-chg-term-current:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Gen3 v2 battery charge termination current in milliamperes.
+
+  qcom,fg-sys-term-current:
+    $ref: /schemas/types.yaml#/definitions/int32
+    description: Signed Gen3 v2 system termination current in milliamperes.
+
+  qcom,fg-esr-timer-awake:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Awake ESR measurement initial and maximum retry cycles.
+    minItems: 2
+    maxItems: 2
+
+  qcom,fg-esr-timer-asleep:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Factory sleep ESR measurement cycles.
+    minItems: 2
+    maxItems: 2
+
+  qcom,fg-esr-timer-charging:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Charging ESR measurement initial and maximum retry cycles.
+    minItems: 2
+    maxItems: 2
+
+  qcom,fg-cc-cv-threshold-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Smartisan CC/CV transition voltage written to FG SRAM in millivolts.
+
+  qcom,fg-force-load-profile:
+    type: boolean
+    description: Replace an existing profile when its identification bytes differ.
+
+  qcom,hold-soc-while-full:
+    type: boolean
+    description:
+      Latch a full state of charge once charging terminates at 99% or more
+      and keep reporting 100% until the battery SOC drops to the recharge
+      threshold.
+
+  qcom,fg-auto-recharge-soc:
+    type: boolean
+    description:
+      Let the fuel gauge trigger recharge by state of charge instead of
+      battery voltage. The threshold follows the SOC at charge termination
+      while input power is present.
+
+  qcom,fg-recharge-soc-thr:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Recharge state-of-charge threshold in percent.
+    minimum: 0
+    maximum: 100
+
+  qcom,fg-recharge-voltage:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Recharge battery voltage threshold in millivolts. Used when
+      qcom,fg-auto-recharge-soc is not set.
+    exclusiveMinimum: 2000
+
+  qcom,fg-jeita-thresholds:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Cold, cool, warm and hot battery thresholds in degrees Celsius.
+    minItems: 4
+    maxItems: 4
+
+  qcom,battery-data:
+    $ref: "#/$defs/profile-container"
+
+$defs:
+  profile-container:
+    type: object
+    description: Pack identification and manufacturer Gen3 fuel gauge profiles.
+    properties:
+      qcom,batt-id-range-pct:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Maximum relative pack resistance difference in percent.
+    additionalProperties:
+      type: object
+      properties:
+        qcom,fg-profile-data:
+          $ref: /schemas/types.yaml#/definitions/uint8-array
+          description: Manufacturer profile image to load into fuel gauge SRAM.
+          minItems: 224
+          maxItems: 224
+        qcom,batt-id-kohm:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Nominal pack identification resistance in kiloohms.
+        qcom,battery-type:
+          $ref: /schemas/types.yaml#/definitions/string
+          description: Manufacturer identification string.
+        qcom,max-voltage-uv:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Profile maximum battery voltage in microvolts.
+        qcom,fastchg-current-ma:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Profile fast-charge current in milliamperes.
+        qcom,nom-batt-capacity-mah:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Nominal pack capacity in milliampere-hours.
+        qcom,battery-beta:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Battery thermistor beta coefficient.
+        qcom,checksum:
+          $ref: /schemas/types.yaml#/definitions/uint32
+          description: Manufacturer profile checksum.
+        qcom,gui-version:
+          $ref: /schemas/types.yaml#/definitions/string
+          description: Version of the tool that generated the profile.
+      required:
+        - qcom,fg-profile-data
+        - qcom,batt-id-kohm
+        - qcom,battery-type
+      additionalProperties: true
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-names
+
+additionalProperties: false

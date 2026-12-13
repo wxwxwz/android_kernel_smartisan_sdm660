@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 Image
 Image.gz
+Image-dtb
+Image.gz-dtb
 vmlinuz*
 image.fit

@@ -11,6 +11,7 @@ struct rtc_device;
 enum alarmtimer_type {
 	ALARM_REALTIME,
 	ALARM_BOOTTIME,
+	ALARM_POWEROFF_REALTIME,
 
 	/* Supported types end here */
 	ALARM_NUMTYPE,
@@ -57,8 +58,19 @@ ktime_t alarm_expires_remaining(const struct alarm *alarm);
 #ifdef CONFIG_RTC_CLASS
 /* Provide way to access the rtc device being used by alarmtimers */
 struct rtc_device *alarmtimer_get_rtcdev(void);
+bool alarmtimer_poweroff_supported(void);
+bool alarmtimer_poweroff_should_persist(struct rtc_device *rtc);
+void set_power_on_alarm(void);
+void alarmtimer_poweroff_init(struct rtc_device *rtc);
 #else
 static inline struct rtc_device *alarmtimer_get_rtcdev(void) { return NULL; }
+static inline bool alarmtimer_poweroff_supported(void) { return false; }
+static inline bool alarmtimer_poweroff_should_persist(struct rtc_device *rtc)
+{
+	return false;
+}
+static inline void set_power_on_alarm(void) { }
+static inline void alarmtimer_poweroff_init(struct rtc_device *rtc) { }
 #endif
 
 #endif

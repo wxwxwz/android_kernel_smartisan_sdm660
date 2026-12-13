@@ -149,6 +149,8 @@ struct edac_device_ctl_info {
 	/* Per instance controls for this edac_device */
 	int log_ue;		/* boolean for logging UEs */
 	int log_ce;		/* boolean for logging CEs */
+	int panic_on_ce;	/* opt in to fatal corrected-error handling */
+	bool defer_work;	/* allow idle CPUs to defer this poll */
 	int panic_on_ue;	/* boolean for panic'ing on an UE */
 	unsigned poll_msec;	/* number of milliseconds to poll interval */
 	unsigned long delay;	/* number of jiffies for poll_msec */

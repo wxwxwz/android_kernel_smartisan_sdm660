@@ -41,16 +41,8 @@
  * from the timeline and signal any fence that has a seqno smaller or equal
  * to it.
  *
- * struct sw_sync_create_fence_data
- * @value:	the seqno to initialise the fence with
- * @name:	the name of the new sync point
- * @fence:	return the fd of the new sync_file with the created fence
  */
-struct sw_sync_create_fence_data {
-	__u32	value;
-	char	name[32];
-	__s32	fence; /* fd of new fence */
-};
+#include <linux/sw_sync.h>
 
 /**
  * struct sw_sync_get_deadline - get the deadline hint of a sw_sync fence
@@ -68,12 +60,6 @@ struct sw_sync_get_deadline {
 	__s32	fence_fd;
 };
 
-#define SW_SYNC_IOC_MAGIC	'W'
-
-#define SW_SYNC_IOC_CREATE_FENCE	_IOWR(SW_SYNC_IOC_MAGIC, 0,\
-		struct sw_sync_create_fence_data)
-
-#define SW_SYNC_IOC_INC			_IOW(SW_SYNC_IOC_MAGIC, 1, __u32)
 #define SW_SYNC_GET_DEADLINE		_IOWR(SW_SYNC_IOC_MAGIC, 2, \
 		struct sw_sync_get_deadline)
 
@@ -322,9 +308,8 @@ static int sw_sync_debugfs_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static int sw_sync_debugfs_release(struct inode *inode, struct file *file)
+static void sw_sync_destroy(struct sync_timeline *obj)
 {
-	struct sync_timeline *obj = file->private_data;
 	struct sync_pt *pt, *next;
 
 	spin_lock_irq(&obj->lock);
@@ -337,6 +322,11 @@ static int sw_sync_debugfs_release(struct inode *inode, struct file *file)
 	spin_unlock_irq(&obj->lock);
 
 	sync_timeline_put(obj);
+}
+
+static int sw_sync_debugfs_release(struct inode *inode, struct file *file)
+{
+	sw_sync_destroy(file->private_data);
 	return 0;
 }
 
@@ -386,20 +376,52 @@ err:
 	return err;
 }
 
+static void sw_sync_advance(struct sync_timeline *obj, u32 value)
+{
+	while (value > INT_MAX) {
+		sync_timeline_signal(obj, INT_MAX);
+		value -= INT_MAX;
+	}
+
+	sync_timeline_signal(obj, value);
+}
+
+#ifdef CONFIG_OSBORN_LEGACY_SYNC
+struct sync_timeline *sw_sync_timeline_create(const char *name)
+{
+	return sync_timeline_create(name ?: "sw_sync");
+}
+EXPORT_SYMBOL_GPL(sw_sync_timeline_create);
+
+void sw_sync_timeline_inc(struct sync_timeline *obj, u32 inc)
+{
+	sw_sync_advance(obj, inc);
+}
+EXPORT_SYMBOL_GPL(sw_sync_timeline_inc);
+
+void sw_sync_timeline_destroy(struct sync_timeline *obj)
+{
+	if (obj)
+		sw_sync_destroy(obj);
+}
+EXPORT_SYMBOL_GPL(sw_sync_timeline_destroy);
+
+struct dma_fence *sw_sync_pt_create(struct sync_timeline *obj, u32 value)
+{
+	struct sync_pt *pt = sync_pt_create(obj, value);
+
+	return pt ? &pt->base : NULL;
+}
+EXPORT_SYMBOL_GPL(sw_sync_pt_create);
+#endif
+
 static long sw_sync_ioctl_inc(struct sync_timeline *obj, unsigned long arg)
 {
 	u32 value;
 
 	if (copy_from_user(&value, (void __user *)arg, sizeof(value)))
 		return -EFAULT;
-
-	while (value > INT_MAX)  {
-		sync_timeline_signal(obj, INT_MAX);
-		value -= INT_MAX;
-	}
-
-	sync_timeline_signal(obj, value);
-
+	sw_sync_advance(obj, value);
 	return 0;
 }
 

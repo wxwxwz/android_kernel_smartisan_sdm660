@@ -8,6 +8,7 @@
  *	    Sebastian Andrzej Siewior <bigeasy@linutronix.de>
  */
 
+#include <linux/bitfield.h>
 #include <linux/kernel.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
@@ -18,6 +19,7 @@
 #include <linux/io.h>
 #include <linux/list.h>
 #include <linux/dma-mapping.h>
+#include <linux/of.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
@@ -208,6 +210,8 @@ static void dwc3_gadget_del_and_unmap_request(struct dwc3_ep *dep,
 
 	req->trb = NULL;
 	trace_dwc3_gadget_giveback(req);
+	dwc3_osborn_event(dwc, dep->number, "DONE", req->request.status,
+			   req->request.actual);
 
 	if (dep->number > 1)
 		pm_runtime_put(dwc->dev);
@@ -314,7 +318,7 @@ int dwc3_send_gadget_ep_cmd(struct dwc3_ep *dep, unsigned int cmd,
 {
 	const struct usb_endpoint_descriptor *desc = dep->endpoint.desc;
 	struct dwc3		*dwc = dep->dwc;
-	u32			timeout = 5000;
+	u32			timeout = dwc->is_osborn ? 3000 : 5000;
 	u32			saved_config = 0;
 	u32			reg;
 
@@ -425,9 +429,23 @@ int dwc3_send_gadget_ep_cmd(struct dwc3_ep *dep, unsigned int cmd,
 
 			break;
 		}
+		if (dwc->is_osborn && timeout > 1) {
+			if (DWC3_DEPCMD_CMD(cmd) == DWC3_DEPCMD_SETTRANSFRESOURCE)
+				udelay(20);
+			else
+				udelay(1);
+		}
 	} while (--timeout);
 
 	if (timeout == 0) {
+		if (dwc->is_osborn)
+			dev_err_ratelimited(dwc->dev, "%s command timeout for %s\n",
+					    dwc3_gadget_ep_cmd_string(DWC3_DEPCMD_CMD(cmd)),
+					    dep->name);
+		if (dwc->is_osborn && dwc->int_stats &&
+		    DWC3_DEPCMD_CMD(cmd) != DWC3_DEPCMD_ENDTRANSFER)
+			dwc->int_stats->counts.ep_cmd_timeout_cnt++;
+		dwc3_osborn_event(dwc, dep->number, "CMD TIMEOUT", -ETIMEDOUT, cmd);
 		ret = -ETIMEDOUT;
 		cmd_status = -ETIMEDOUT;
 	}
@@ -929,8 +947,12 @@ static int __dwc3_gadget_ep_enable(struct dwc3_ep *dep, unsigned int action)
 	}
 
 	ret = dwc3_gadget_set_ep_config(dep, action);
-	if (ret)
+	if (ret) {
+		if (dwc->is_osborn)
+			dev_err_ratelimited(dwc->dev, "set_ep_config() failed for %s: %d\n",
+					    dep->name, ret);
 		return ret;
+	}
 
 	ret = dwc3_gadget_set_xfer_resource(dep);
 	if (ret)
@@ -1131,7 +1153,8 @@ static int dwc3_gadget_ep_enable(struct usb_ep *ep,
 	int				ret;
 
 	if (!ep || !desc || desc->bDescriptorType != USB_DT_ENDPOINT) {
-		pr_debug("dwc3: invalid parameters\n");
+		pr_debug("dwc3: invalid parameters ep=%p desc=%p DT=%u\n",
+			 ep, desc, desc ? desc->bDescriptorType : 0);
 		return -EINVAL;
 	}
 
@@ -1150,6 +1173,7 @@ static int dwc3_gadget_ep_enable(struct usb_ep *ep,
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	ret = __dwc3_gadget_ep_enable(dep, DWC3_DEPCFG_ACTION_INIT);
+	dwc3_osborn_event(dwc, dep->number, "ENABLE", ret, 0);
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	return ret;
@@ -1170,6 +1194,12 @@ static int dwc3_gadget_ep_disable(struct usb_ep *ep)
 	dep = to_dwc3_ep(ep);
 	dwc = dep->dwc;
 
+	if (dwc->is_osborn && !(dep->flags & DWC3_EP_ENABLED)) {
+		dev_dbg(dwc->dev, "%s is already disabled\n", dep->name);
+		dwc3_osborn_event(dwc, dep->number, "ALRDY DISABLED", dep->flags, 0);
+		return 0;
+	}
+
 	if (dev_WARN_ONCE(dwc->dev, !(dep->flags & DWC3_EP_ENABLED),
 					"%s is already disabled\n",
 					dep->name))
@@ -1177,6 +1207,7 @@ static int dwc3_gadget_ep_disable(struct usb_ep *ep)
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	ret = __dwc3_gadget_ep_disable(dep);
+	dwc3_osborn_event(dwc, dep->number, "DISABLE", ret, 0);
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	return ret;
@@ -1571,6 +1602,10 @@ static int dwc3_prepare_trbs_sg(struct dwc3_ep *dep,
 			break;
 	}
 
+	if (req->num_trbs != num_trbs && dep->dwc->is_osborn)
+		dwc3_osborn_queue(dep->dwc, dep->number, "QUEUE",
+				   dwc3_calc_trbs_left(dep), !req->request.no_interrupt,
+				   req->request.length);
 	return req->num_trbs - num_trbs;
 }
 
@@ -1644,6 +1679,10 @@ static int dwc3_prepare_trbs(struct dwc3_ep *dep)
 				return ret;
 		} else {
 			ret = dwc3_prepare_trbs_linear(dep, req);
+			if (ret > 0)
+				dwc3_osborn_queue(dwc, dep->number, "QUEUE", 0,
+						   !req->request.no_interrupt,
+						   req->request.length);
 		}
 
 		if (!ret || !dwc3_calc_trbs_left(dep))
@@ -1692,6 +1731,7 @@ static int __dwc3_gadget_kick_transfer(struct dwc3_ep *dep)
 
 	req = next_request(&dep->started_list);
 	if (!req) {
+		dwc3_osborn_event(dep->dwc, dep->number, "NO REQ", 0, 0);
 		dep->flags |= DWC3_EP_PENDING_REQUEST;
 		return 0;
 	}
@@ -1980,6 +2020,7 @@ static int __dwc3_gadget_start_isoc(struct dwc3_ep *dep)
 static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 {
 	struct dwc3		*dwc = dep->dwc;
+	int ret;
 
 	if (!dep->endpoint.desc || !dwc->pullups_connected || !dwc->connected) {
 		dev_dbg(dwc->dev, "%s: can't queue to disabled endpoint\n",
@@ -1990,6 +2031,12 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 	if (WARN(req->dep != dep, "request %p belongs to '%s'\n",
 				&req->request, req->dep->name))
 		return -EINVAL;
+
+	/* Match the factory return code before taking a second PM reference. */
+	if (dwc->is_osborn && req->request.status == -EINPROGRESS) {
+		dev_err_ratelimited(dwc->dev, "%s request already in queue\n", dep->name);
+		return -EBUSY;
+	}
 
 	if (WARN(req->status < DWC3_REQUEST_STATUS_COMPLETED,
 				"%s: request %p already in flight\n",
@@ -2031,14 +2078,20 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 	 */
 	if (usb_endpoint_xfer_isoc(dep->endpoint.desc)) {
 		if (!(dep->flags & DWC3_EP_TRANSFER_STARTED)) {
-			if ((dep->flags & DWC3_EP_PENDING_REQUEST))
-				return __dwc3_gadget_start_isoc(dep);
+			if ((dep->flags & DWC3_EP_PENDING_REQUEST)) {
+				ret = __dwc3_gadget_start_isoc(dep);
+				if (ret < 0)
+					dwc3_osborn_event(dwc, dep->number, "ISOC QUEUE", ret, 0);
+				return ret;
+			}
 
 			return 0;
 		}
 	}
 
-	__dwc3_gadget_kick_transfer(dep);
+	ret = __dwc3_gadget_kick_transfer(dep);
+	if (ret && ret != -EBUSY)
+		dwc3_osborn_event(dwc, dep->number, "XfIP QUEUE", ret, 0);
 
 	return 0;
 }
@@ -2134,6 +2187,11 @@ static int dwc3_gadget_ep_dequeue(struct usb_ep *ep,
 	unsigned long			flags;
 	int				ret = 0;
 
+	if (dwc->is_osborn && pm_runtime_suspended(dwc->dev)) {
+		dev_err_ratelimited(dwc->dev, "Unable to dequeue while in LPM\n");
+		return -EAGAIN;
+	}
+
 	trace_dwc3_ep_dequeue(req);
 
 	spin_lock_irqsave(&dwc->lock, flags);
@@ -2181,10 +2239,15 @@ static int dwc3_gadget_ep_dequeue(struct usb_ep *ep,
 		}
 	}
 
-	dev_err(dwc->dev, "request %p was not queued to %s\n",
-		request, ep->name);
+	if (dwc->is_osborn)
+		dev_err_ratelimited(dwc->dev, "request was not queued to %s\n", ep->name);
+	else
+		dev_err(dwc->dev, "request %p was not queued to %s\n",
+			request, ep->name);
 	ret = -EINVAL;
 out:
+	if (!ret)
+		dwc3_osborn_event(dwc, dep->number, "DEQUEUE", 0, 0);
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	return ret;
@@ -2197,6 +2260,10 @@ int __dwc3_gadget_ep_set_halt(struct dwc3_ep *dep, int value, int protocol)
 	struct dwc3_request			*req;
 	struct dwc3_request			*tmp;
 	int					ret;
+
+	/* The function may be disabled while a halt request is pending. */
+	if (!dep->endpoint.desc)
+		return -EINVAL;
 
 	if (usb_endpoint_xfer_isoc(dep->endpoint.desc)) {
 		dev_err(dwc->dev, "%s is of Isochronous type\n", dep->name);
@@ -2287,6 +2354,7 @@ static int dwc3_gadget_ep_set_halt(struct usb_ep *ep, int value)
 	int				ret;
 
 	spin_lock_irqsave(&dwc->lock, flags);
+	dwc3_osborn_event(dwc, dep->number, "HALT", value, 0);
 	ret = __dwc3_gadget_ep_set_halt(dep, value, false);
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
@@ -2301,6 +2369,8 @@ static int dwc3_gadget_ep_set_wedge(struct usb_ep *ep)
 	int				ret;
 
 	spin_lock_irqsave(&dwc->lock, flags);
+	dev_dbg(dwc->dev, "ep%u WEDGE\n", dep->number);
+	dwc3_osborn_event(dwc, dep->number, "WEDGE", 0, 0);
 	dep->flags |= DWC3_EP_WEDGE;
 
 	if (dep->number == 0 || dep->number == 1)
@@ -2453,12 +2523,13 @@ static int dwc3_gadget_func_wakeup(struct usb_gadget *g, int intf_id)
 	int			ret;
 	int			link_state;
 
+	spin_lock_irqsave(&dwc->lock, flags);
 	if (!dwc->wakeup_configured) {
+		spin_unlock_irqrestore(&dwc->lock, flags);
 		dev_err(dwc->dev, "remote wakeup not configured\n");
 		return -EINVAL;
 	}
 
-	spin_lock_irqsave(&dwc->lock, flags);
 	/*
 	 * If the link is in U3, signal for remote wakeup and wait for the
 	 * link to transition to U0 before sending device notification.
@@ -2489,6 +2560,9 @@ static int dwc3_gadget_set_remote_wakeup(struct usb_gadget *g, int set)
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->wakeup_configured = !!set;
+	if (!set && IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		dwc->wakeup_pending_funcs = 0;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	return 0;
@@ -2621,6 +2695,8 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 	u32			timeout = 2000;
 	u32			saved_config = 0;
 
+	dwc3_osborn_event(dwc, 0xff, is_on ? "Pullup_enable" : "Pullup_disable", is_on, 0);
+
 	if (pm_runtime_suspended(dwc->dev))
 		return 0;
 
@@ -2663,11 +2739,19 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 		reg |= DWC3_DCTL_RUN_STOP;
 
 		__dwc3_gadget_set_speed(dwc);
-		dwc->pullups_connected = true;
 	} else {
 		reg &= ~DWC3_DCTL_RUN_STOP;
+	}
 
-		dwc->pullups_connected = false;
+	/* Serialize the packed flag with the Osborn event filter. */
+	if (dwc->is_osborn) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&dwc->lock, flags);
+		dwc->pullups_connected = !!is_on;
+		spin_unlock_irqrestore(&dwc->lock, flags);
+	} else {
+		dwc->pullups_connected = !!is_on;
 	}
 
 	dwc3_pre_run_stop(dwc, is_on);
@@ -2685,8 +2769,12 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 		dwc3_writel(dwc, DWC3_GUSB2PHYCFG(0), reg);
 	}
 
-	if (!timeout)
+	if (!timeout) {
+		if (dwc->is_osborn)
+			dev_err(dwc->dev, "failed to %s controller\n", is_on ? "start" : "stop");
+		dwc3_osborn_event(dwc, 0xff, is_on ? "STARTTOUT" : "STOPTOUT", reg, 0);
 		return -ETIMEDOUT;
+	}
 
 	return 0;
 }
@@ -2779,12 +2867,18 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 	 * device-initiated disconnect requires a core soft reset
 	 * (DCTL.CSftRst) before enabling the run/stop bit.
 	 */
-	ret = dwc3_core_soft_reset(dwc);
+	ret = dwc3_core_soft_reset_for_pullup(dwc);
 	if (ret)
 		return ret;
 
-	dwc3_event_buffers_setup(dwc);
-	__dwc3_gadget_start(dwc);
+	ret = dwc3_event_buffers_setup(dwc);
+	if (ret && dwc->is_osborn)
+		return ret;
+
+	ret = __dwc3_gadget_start(dwc);
+	if (ret && dwc->is_osborn)
+		return ret;
+
 	return dwc3_gadget_run_stop(dwc, true);
 }
 
@@ -2796,6 +2890,8 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	is_on = !!is_on;
 
 	dwc->softconnect = is_on;
+	if (!is_on)
+		dwc3_osborn_qos_link(dwc, false);
 
 	/*
 	 * Avoid issuing a runtime resume if the device is already in the
@@ -2963,6 +3059,14 @@ static int __dwc3_gadget_start(struct dwc3 *dwc)
 		dwc3_writel(dwc, DWC3_DCFG1, reg);
 	}
 
+	/* U3ProKernel limits outstanding AXI requests at gadget startup. */
+	if (dwc->is_osborn && !DWC3_VER_IS_PRIOR(DWC3, 270A)) {
+		reg = dwc3_readl(dwc, DWC3_GSBUSCFG1);
+		reg &= ~DWC3_GSBUSCFG1_PIPETRANSLIMIT_MASK;
+		reg |= DWC3_GSBUSCFG1_PIPETRANSLIMIT(0xe);
+		dwc3_writel(dwc, DWC3_GSBUSCFG1, reg);
+	}
+
 	/* Start with SuperSpeed Default */
 	dwc3_gadget_ep0_desc.wMaxPacketSize = cpu_to_le16(512);
 
@@ -3024,6 +3128,7 @@ static int dwc3_gadget_start(struct usb_gadget *g,
 		return ret;
 	}
 
+	dwc3_osborn_qos_start(dwc, irq, false);
 	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->gadget_driver	= driver;
 	spin_unlock_irqrestore(&dwc->lock, flags);
@@ -3054,6 +3159,7 @@ static int dwc3_gadget_stop(struct usb_gadget *g)
 	dwc->max_cfg_eps = 0;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
+	dwc3_osborn_qos_stop(dwc);
 	free_irq(dwc->irq_gadget, dwc->ev_buf);
 
 	return 0;
@@ -3482,6 +3588,7 @@ static void dwc3_gadget_free_endpoints(struct dwc3 *dwc)
 		dep = dwc->eps[epnum];
 		if (!dep)
 			continue;
+		dwc3_debugfs_remove_endpoint_dir(dep);
 		/*
 		 * Physical endpoints 0 and 1 are special; they form the
 		 * bi-directional USB endpoint 0.
@@ -3496,7 +3603,7 @@ static void dwc3_gadget_free_endpoints(struct dwc3 *dwc)
 			list_del(&dep->endpoint.ep_list);
 		}
 
-		dwc3_debugfs_remove_endpoint_dir(dep);
+		dwc->eps[epnum] = NULL;
 		kfree(dep);
 	}
 }
@@ -3764,8 +3871,10 @@ static void dwc3_gadget_endpoint_transfer_in_progress(struct dwc3_ep *dep,
 	if (event->status & DEPEVT_STATUS_BUSERR)
 		status = -ECONNRESET;
 
-	if (event->status & DEPEVT_STATUS_MISSED_ISOC)
+	if (event->status & DEPEVT_STATUS_MISSED_ISOC) {
 		status = -EXDEV;
+		dwc3_osborn_event(dep->dwc, dep->number, "MISSED ISOC", status, 0);
+	}
 
 	dwc3_gadget_endpoint_trbs_complete(dep, event, status);
 }
@@ -3787,6 +3896,8 @@ static void dwc3_gadget_endpoint_transfer_complete(struct dwc3_ep *dep,
 static void dwc3_gadget_endpoint_transfer_not_ready(struct dwc3_ep *dep,
 		const struct dwc3_event_depevt *event)
 {
+	int ret;
+
 	/*
 	 * During a device-initiated disconnect, a late xferNotReady event can
 	 * be generated after the End Transfer command resets the event filter,
@@ -3795,6 +3906,30 @@ static void dwc3_gadget_endpoint_transfer_not_ready(struct dwc3_ep *dep,
 	 */
 	if (!dep->dwc->connected)
 		return;
+
+	/* Osborn can report a late non-isoc XferNotReady. Never kick an
+	 * active transfer, or bypass the normal queue's deferred start.
+	 */
+	if (dep->dwc->is_osborn) {
+		if (!dep->endpoint.desc)
+			return;
+
+		if (!usb_endpoint_xfer_isoc(dep->endpoint.desc)) {
+			if ((event->status & DEPEVT_STATUS_TRANSFER_ACTIVE) ||
+			    (dep->flags & (DWC3_EP_TRANSFER_STARTED |
+					   DWC3_EP_END_TRANSFER_PENDING |
+					   DWC3_EP_WAIT_TRANSFER_COMPLETE |
+					   DWC3_EP_WEDGE | DWC3_EP_STALL |
+					   DWC3_EP_DELAY_STOP | DWC3_EP_DELAY_START)) ||
+			    list_empty(&dep->pending_list))
+				return;
+
+			ret = __dwc3_gadget_kick_transfer(dep);
+			if (ret < 0 && ret != -EBUSY)
+				dwc3_osborn_event(dep->dwc, dep->number, "XfNR QUEUE", ret, 0);
+			return;
+		}
+	}
 
 	dwc3_gadget_endpoint_frame_from_event(dep, event);
 
@@ -3809,7 +3944,9 @@ static void dwc3_gadget_endpoint_transfer_not_ready(struct dwc3_ep *dep,
 	if (dep->flags & DWC3_EP_END_TRANSFER_PENDING)
 		return;
 
-	(void) __dwc3_gadget_start_isoc(dep);
+	ret = __dwc3_gadget_start_isoc(dep);
+	if (ret < 0 && ret != -EAGAIN)
+		dwc3_osborn_event(dep->dwc, dep->number, "XfNR QUEUE", ret, 0);
 }
 
 static void dwc3_gadget_endpoint_command_complete(struct dwc3_ep *dep,
@@ -3905,6 +4042,18 @@ static void dwc3_endpoint_interrupt(struct dwc3 *dwc,
 			return;
 	}
 
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && dwc->int_stats) {
+		u64 *counts = dwc->int_stats->counts.ep[epnum];
+
+		counts[event->endpoint_event]++;
+		if (epnum <= 1 && event->endpoint_event == DWC3_DEPEVT_XFERNOTREADY) {
+			if (event->status == DEPEVT_STATUS_CONTROL_DATA)
+				counts[16]++;
+			else if (event->status == DEPEVT_STATUS_CONTROL_STATUS)
+				counts[17]++;
+		}
+	}
+
 	if (epnum == 0 || epnum == 1) {
 		dwc3_ep0_interrupt(dwc, event);
 		return;
@@ -3980,6 +4129,7 @@ static void dwc3_suspend_gadget(struct dwc3 *dwc)
 {
 	if (dwc->async_callbacks && dwc->gadget_driver->suspend) {
 		spin_unlock(&dwc->lock);
+		dwc3_osborn_event(dwc, 0xff, "SUSPEND", 0, 0);
 		dwc->gadget_driver->suspend(dwc->gadget);
 		spin_lock(&dwc->lock);
 	}
@@ -3989,6 +4139,7 @@ static void dwc3_resume_gadget(struct dwc3 *dwc)
 {
 	if (dwc->async_callbacks && dwc->gadget_driver->resume) {
 		spin_unlock(&dwc->lock);
+		dwc3_osborn_event(dwc, 0xff, "RESUME", 0, 0);
 		dwc->gadget_driver->resume(dwc->gadget);
 		spin_lock(&dwc->lock);
 	}
@@ -4094,12 +4245,16 @@ static void dwc3_clear_stall_all_ep(struct dwc3 *dwc)
 		if (ret)
 			dev_err_ratelimited(dwc->dev,
 				"failed to clear STALL on %s\n", dep->name);
+		if (ret)
+			dwc3_osborn_event(dwc, dep->number, "ECLRSTALL", ret, 0);
 	}
 }
 
 static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 {
 	int			reg;
+
+	dwc3_osborn_event(dwc, 0xff, "DISCONNECT", 0, 0);
 
 	dwc->suspended = false;
 
@@ -4111,10 +4266,15 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	dwc3_gadget_dctl_write_safe(dwc, reg);
 
 	dwc->connected = false;
+	dwc3_osborn_qos_link(dwc, false);
 
 	dwc3_disconnect_gadget(dwc);
 
 	dwc->gadget->speed = USB_SPEED_UNKNOWN;
+	if (dwc->is_osborn) {
+		dwc->link_state = DWC3_LINK_STATE_SS_DIS;
+		dwc->wakeup_pending_funcs = 0;
+	}
 	dwc->setup_packet_pending = false;
 	dwc->gadget->wakeup_armed = false;
 	dwc3_gadget_enable_linksts_evts(dwc, false);
@@ -4193,6 +4353,8 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	 */
 	dwc3_stop_active_transfers(dwc);
 	dwc->connected = true;
+	if (dwc->softconnect)
+		dwc3_osborn_qos_link(dwc, true);
 
 	reg = dwc3_readl(dwc, DWC3_DCTL);
 	reg &= ~DWC3_DCTL_TSTCTRL_MASK;
@@ -4206,6 +4368,12 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	reg = dwc3_readl(dwc, DWC3_DCFG);
 	reg &= ~(DWC3_DCFG_DEVADDR_MASK);
 	dwc3_writel(dwc, DWC3_DCFG, reg);
+
+	if (dwc->is_osborn) {
+		dwc->gadget->speed = USB_SPEED_UNKNOWN;
+		dwc->link_state = DWC3_LINK_STATE_U0;
+		dwc->wakeup_pending_funcs = 0;
+	}
 }
 
 static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
@@ -4365,6 +4533,7 @@ static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 
 	if (dwc->async_callbacks && dwc->gadget_driver->resume) {
 		spin_unlock(&dwc->lock);
+		dwc3_osborn_event(dwc, 0xff, "RESUME", 0, 0);
 		dwc->gadget_driver->resume(dwc->gadget);
 		spin_lock(&dwc->lock);
 	}
@@ -4476,6 +4645,7 @@ static void dwc3_gadget_linksts_change_interrupt(struct dwc3 *dwc,
 		break;
 	}
 
+	dwc3_osborn_event(dwc, 0xff, "LINK STATE", dwc->link_state, next);
 	dwc->link_state = next;
 
 	/* Proceed with func wakeup if any interfaces that has requested */
@@ -4497,6 +4667,9 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 	enum dwc3_link_state next = evtinfo & DWC3_LINK_STATE_MASK;
 
 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
+		/* A spurious U3 can precede reset and connection on Osborn. */
+		if (dwc->is_osborn && dwc->gadget->state != USB_STATE_CONFIGURED)
+			return;
 		dwc->suspended = true;
 		dwc3_suspend_gadget(dwc);
 	}
@@ -4507,17 +4680,23 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 static void dwc3_gadget_interrupt(struct dwc3 *dwc,
 		const struct dwc3_event_devt *event)
 {
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && dwc->int_stats)
+		dwc->int_stats->counts.dev[event->type]++;
+
 	switch (event->type) {
 	case DWC3_DEVICE_EVENT_DISCONNECT:
 		dwc3_gadget_disconnect_interrupt(dwc);
 		break;
 	case DWC3_DEVICE_EVENT_RESET:
+		dwc3_osborn_event(dwc, 0xff, "RESET", 0, event->event_info);
 		dwc3_gadget_reset_interrupt(dwc);
 		break;
 	case DWC3_DEVICE_EVENT_CONNECT_DONE:
+		dwc3_osborn_event(dwc, 0xff, "CONNECT_DONE", 0, event->event_info);
 		dwc3_gadget_conndone_interrupt(dwc);
 		break;
 	case DWC3_DEVICE_EVENT_WAKEUP:
+		dwc3_osborn_event(dwc, 0xff, "WAKEUP", 0, event->event_info);
 		dwc3_gadget_wakeup_interrupt(dwc, event->event_info);
 		break;
 	case DWC3_DEVICE_EVENT_HIBER_REQ:
@@ -4527,14 +4706,56 @@ static void dwc3_gadget_interrupt(struct dwc3 *dwc,
 		dwc3_gadget_linksts_change_interrupt(dwc, event->event_info);
 		break;
 	case DWC3_DEVICE_EVENT_SUSPEND:
+		if (dwc->is_osborn && !DWC3_VER_IS_PRIOR(DWC3, 230A))
+			dwc3_osborn_event(dwc, 0xff, "GAD SUS", 0, event->event_info);
+		/* Ignore stale suspend events during disconnect and enumeration.
+		 * Keep processing completions while RUN_STOP is being cleared.
+		 */
+		if (dwc->is_osborn && (!dwc->pullups_connected || !dwc->connected ||
+				       dwc->gadget->speed == USB_SPEED_UNKNOWN))
+			break;
 		/* It changed to be suspend event for version 2.30a and above */
 		if (!DWC3_VER_IS_PRIOR(DWC3, 230A))
 			dwc3_gadget_suspend_interrupt(dwc, event->event_info);
 		break;
 	case DWC3_DEVICE_EVENT_SOF:
+		break;
 	case DWC3_DEVICE_EVENT_ERRATIC_ERROR:
+		dwc3_osborn_event(dwc, 0xff, "ERRATIC_ERROR", 0, event->event_info);
+		if (dwc->is_osborn && IS_ENABLED(CONFIG_DEBUG_FS) &&
+		    dwc->int_stats && dwc->int_stats->osborn) {
+			u32 ltssm = dwc3_readl(dwc, DWC3_GDBGLTSSM);
+
+			dwc3_osborn_event(dwc, 0xff, "REGDUMP", 0, 0);
+			if (dwc->num_usb3_ports)
+				dwc3_osborn_reg(dwc, "GUSB3PIPCTL",
+						  dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0)));
+			dwc3_osborn_reg(dwc, "GUSB2PHYCONFIG",
+					  dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0)));
+			dwc3_osborn_reg(dwc, "DALPENA", dwc3_readl(dwc, DWC3_DALEPENA));
+			dwc3_osborn_reg(dwc, "GCTL", dwc3_readl(dwc, DWC3_GCTL));
+			dwc3_osborn_reg(dwc, "GUCTL", dwc3_readl(dwc, DWC3_GUCTL));
+			dwc3_osborn_reg(dwc, "GDBGLTSSM", ltssm);
+			dwc3_osborn_event(dwc, 0xff, "LTSSM",
+					  FIELD_GET(DWC3_GDBGLTSSM_LINKSTATE_MASK, ltssm), ltssm);
+			dwc3_osborn_reg(dwc, "DCTL", dwc3_readl(dwc, DWC3_DCTL));
+			dwc3_osborn_reg(dwc, "DSTS", dwc3_readl(dwc, DWC3_DSTS));
+			dwc3_osborn_reg(dwc, "DCFG", dwc3_readl(dwc, DWC3_DCFG));
+			dwc3_osborn_reg(dwc, "DEVTEN", dwc3_readl(dwc, DWC3_DEVTEN));
+			dwc3_osborn_reg(dwc, "DGCMD", dwc3_readl(dwc, DWC3_DGCMD));
+			if (DWC3_GHWPARAMS0_MODE(dwc->hwparams.hwparams0) ==
+			    DWC3_GHWPARAMS0_MODE_DRD) {
+				dwc3_osborn_reg(dwc, "OCFG", dwc3_readl(dwc, DWC3_OCFG));
+				dwc3_osborn_reg(dwc, "OCTL", dwc3_readl(dwc, DWC3_OCTL));
+				dwc3_osborn_reg(dwc, "OEVT", dwc3_readl(dwc, DWC3_OEVT));
+				dwc3_osborn_reg(dwc, "OSTS", dwc3_readl(dwc, DWC3_OSTS));
+			}
+		}
+		break;
 	case DWC3_DEVICE_EVENT_CMD_CMPL:
+		break;
 	case DWC3_DEVICE_EVENT_OVERFLOW:
+		dwc3_osborn_event(dwc, 0xff, "OVERFL", 0, event->event_info);
 		break;
 	default:
 		dev_WARN(dwc->dev, "UNKNOWN IRQ %d\n", event->type);
@@ -4546,12 +4767,30 @@ static void dwc3_process_event_entry(struct dwc3 *dwc,
 {
 	trace_dwc3_event(event->raw, dwc);
 
-	if (!event->type.is_devspec)
+	if (!event->type.is_devspec) {
 		dwc3_endpoint_interrupt(dwc, &event->depevt);
-	else if (event->type.type == DWC3_EVENT_TYPE_DEV)
+	} else if (event->type.type == DWC3_EVENT_TYPE_DEV) {
+		/*
+		 * A cached RESET can set connected again after soft disconnect.
+		 * Ignore stale link changes while RUN_STOP is down, but keep
+		 * processing disconnect, errors, and all endpoint completions
+		 * needed by the 6.18 stop sequence.
+		 */
+		if (dwc->is_osborn && !dwc->pullups_connected) {
+			switch (event->devt.type) {
+			case DWC3_DEVICE_EVENT_RESET:
+			case DWC3_DEVICE_EVENT_CONNECT_DONE:
+			case DWC3_DEVICE_EVENT_LINK_STATUS_CHANGE:
+			case DWC3_DEVICE_EVENT_WAKEUP:
+			case DWC3_DEVICE_EVENT_SUSPEND:
+				dwc3_osborn_reg(dwc, "SKIP_EVT_PULLUP", event->raw);
+				return;
+			}
+		}
 		dwc3_gadget_interrupt(dwc, &event->devt);
-	else
+	} else {
 		dev_err(dwc->dev, "UNKNOWN IRQ type %d\n", event->raw);
+	}
 }
 
 static irqreturn_t dwc3_process_event_buf(struct dwc3_event_buffer *evt)
@@ -4614,9 +4853,27 @@ static irqreturn_t dwc3_thread_interrupt(int irq, void *_evt)
 	unsigned long flags;
 	irqreturn_t ret = IRQ_NONE;
 
+	struct dwc3_int_stats *stats = dwc->int_stats;
+	struct dwc3_irq_batch batch;
+	u64 start = 0;
+
 	local_bh_disable();
 	spin_lock_irqsave(&dwc->lock, flags);
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && stats) {
+		/* Copy before processing unmasks the next interrupt. */
+		batch = stats->pending;
+		batch.handled = evt->count / sizeof(u32);
+		start = ktime_get_ns();
+	}
 	ret = dwc3_process_event_buf(evt);
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && stats && ret == IRQ_HANDLED &&
+	    batch.start_ns > stats->cleared_ns) {
+		struct dwc3_irq_log *log = &stats->log;
+
+		batch.thread_ns = ktime_get_ns() - start;
+		log->batch[log->next] = batch;
+		log->next = (log->next + 1) % DWC3_IRQ_HISTORY;
+	}
 	spin_unlock_irqrestore(&dwc->lock, flags);
 	local_bh_enable();
 
@@ -4656,6 +4913,7 @@ static irqreturn_t dwc3_check_event_buf(struct dwc3_event_buffer *evt)
 		return IRQ_NONE;
 
 	if (count > evt->length) {
+		dwc3_osborn_event(dwc, 0xff, "HUGE_EVCNT", count, evt->length);
 		dev_err_ratelimited(dwc->dev, "invalid count(%u) > evt->length(%u)\n",
 			count, evt->length);
 		return IRQ_NONE;
@@ -4683,7 +4941,23 @@ static irqreturn_t dwc3_interrupt(int irq, void *_evt)
 {
 	struct dwc3_event_buffer	*evt = _evt;
 
-	return dwc3_check_event_buf(evt);
+	struct dwc3_int_stats *stats = evt->dwc->int_stats;
+	u64 start;
+	irqreturn_t ret;
+
+	dwc3_osborn_qos_irq(evt->dwc);
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) || !stats)
+		return dwc3_check_event_buf(evt);
+
+	start = ktime_get_ns();
+	ret = dwc3_check_event_buf(evt);
+	/* Only a newly cached batch wakes the thread. Pending IRQs skip it. */
+	if (ret == IRQ_WAKE_THREAD) {
+		stats->pending.start_ns = start;
+		stats->pending.hard_ns = ktime_get_ns() - start;
+		stats->pending.queued = evt->count / sizeof(u32);
+	}
+	return ret;
 }
 
 static int dwc3_gadget_get_irq(struct dwc3 *dwc)

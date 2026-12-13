@@ -83,6 +83,10 @@
 #define PMIC_MPP_REG_AIN_ROUTE_SHIFT		0
 #define PMIC_MPP_REG_AIN_ROUTE_MASK		0x7
 
+#define PMIC_MPP_REG_CURRENT_SINK_MASK		0x7
+#define MPP_CURRENT_SINK_MA_STEP_SIZE		5
+#define PMIC_MPP_REG_DTEST_BUFFER_MASK		0xf
+
 #define PMIC_MPP_MODE_DIGITAL_INPUT		0
 #define PMIC_MPP_MODE_DIGITAL_OUTPUT		1
 #define PMIC_MPP_MODE_DIGITAL_BIDIR		2
@@ -102,6 +106,7 @@
 #define PMIC_MPP_CONF_ANALOG_LEVEL		(PIN_CONFIG_END + 2)
 #define PMIC_MPP_CONF_DTEST_SELECTOR		(PIN_CONFIG_END + 3)
 #define PMIC_MPP_CONF_PAIRED			(PIN_CONFIG_END + 4)
+#define PMIC_MPP_CONF_DTEST_BUFFER		(PIN_CONFIG_END + 5)
 
 /**
  * struct pmic_mpp_pad - keep current MPP settings
@@ -120,6 +125,7 @@
  * @function: See pmic_mpp_functions[].
  * @drive_strength: Amount of current in sink mode
  * @dtest: DTEST route selector
+ * @dtest_buffer: Bitmask of DTEST input buffers
  */
 struct pmic_mpp_pad {
 	u16		base;
@@ -137,6 +143,7 @@ struct pmic_mpp_pad {
 	unsigned int	function;
 	unsigned int	drive_strength;
 	unsigned int	dtest;
+	unsigned int	dtest_buffer;
 };
 
 struct pmic_mpp_state {
@@ -151,6 +158,7 @@ static const struct pinconf_generic_params pmic_mpp_bindings[] = {
 	{"qcom,analog-level",	PMIC_MPP_CONF_ANALOG_LEVEL,	0},
 	{"qcom,dtest",		PMIC_MPP_CONF_DTEST_SELECTOR,	0},
 	{"qcom,paired",		PMIC_MPP_CONF_PAIRED,		0},
+	{"qcom,dtest-buffer",	PMIC_MPP_CONF_DTEST_BUFFER,	0},
 };
 
 #ifdef CONFIG_DEBUG_FS
@@ -159,6 +167,7 @@ static const struct pin_config_item pmic_conf_items[] = {
 	PCONFDUMP(PMIC_MPP_CONF_ANALOG_LEVEL, "analog level", NULL, true),
 	PCONFDUMP(PMIC_MPP_CONF_DTEST_SELECTOR, "dtest", NULL, true),
 	PCONFDUMP(PMIC_MPP_CONF_PAIRED, "paired", NULL, false),
+	PCONFDUMP(PMIC_MPP_CONF_DTEST_BUFFER, "dtest buffer", NULL, true),
 };
 #endif
 
@@ -390,6 +399,9 @@ static int pmic_mpp_config_get(struct pinctrl_dev *pctldev,
 	case PMIC_MPP_CONF_ANALOG_LEVEL:
 		arg = pad->aout_level;
 		break;
+	case PMIC_MPP_CONF_DTEST_BUFFER:
+		arg = pad->dtest_buffer;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -452,9 +464,13 @@ static int pmic_mpp_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 			pad->out_value = arg;
 			break;
 		case PMIC_MPP_CONF_DTEST_SELECTOR:
+			if (arg > 4)
+				return -EINVAL;
 			pad->dtest = arg;
 			break;
 		case PIN_CONFIG_DRIVE_STRENGTH:
+			if (arg > 40)
+				return -EINVAL;
 			pad->drive_strength = arg;
 			break;
 		case PMIC_MPP_CONF_AMUX_ROUTE:
@@ -468,6 +484,11 @@ static int pmic_mpp_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 		case PMIC_MPP_CONF_PAIRED:
 			pad->paired = !!arg;
 			break;
+		case PMIC_MPP_CONF_DTEST_BUFFER:
+			if (arg > PMIC_MPP_REG_DTEST_BUFFER_MASK)
+				return -EINVAL;
+			pad->dtest_buffer = arg;
+			break;
 		default:
 			return -EINVAL;
 		}
@@ -477,6 +498,12 @@ static int pmic_mpp_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 
 	ret = pmic_mpp_write(state, pad, PMIC_MPP_REG_DIG_VIN_CTL, val);
 	if (ret < 0)
+		return ret;
+
+	/* Preserve reserved bits in DIG_IN_CTL. */
+	ret = regmap_update_bits(state->map, pad->base + PMIC_MPP_REG_DIG_IN_CTL,
+				 PMIC_MPP_REG_DTEST_BUFFER_MASK, pad->dtest_buffer);
+	if (ret)
 		return ret;
 
 	if (pad->has_pullup) {
@@ -498,11 +525,15 @@ static int pmic_mpp_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 	if (ret < 0)
 		return ret;
 
-	ret = pmic_mpp_write_mode_ctl(state, pad);
-	if (ret < 0)
+	/* Program the actual current before enabling the sink mode. */
+	val = DIV_ROUND_UP(max(pad->drive_strength, 5U),
+			   MPP_CURRENT_SINK_MA_STEP_SIZE) - 1;
+	ret = regmap_update_bits(state->map, pad->base + PMIC_MPP_REG_SINK_CTL,
+				 PMIC_MPP_REG_CURRENT_SINK_MASK, val);
+	if (ret)
 		return ret;
 
-	ret = pmic_mpp_write(state, pad, PMIC_MPP_REG_SINK_CTL, pad->drive_strength);
+	ret = pmic_mpp_write_mode_ctl(state, pad);
 	if (ret < 0)
 		return ret;
 
@@ -550,6 +581,8 @@ static void pmic_mpp_config_dbg_show(struct pinctrl_dev *pctldev,
 			seq_printf(s, " dtest%d", pad->dtest);
 		if (pad->paired)
 			seq_puts(s, " paired");
+		if (pad->dtest_buffer)
+			seq_printf(s, " dtest buffer %u", pad->dtest_buffer);
 	}
 }
 
@@ -736,7 +769,7 @@ static int pmic_mpp_populate(struct pmic_mpp_state *state,
 	sel &= PMIC_MPP_REG_MODE_FUNCTION_MASK;
 
 	if (sel >= PMIC_MPP_SELECTOR_DTEST_FIRST)
-		pad->dtest = sel + 1;
+		pad->dtest = sel - PMIC_MPP_SELECTOR_DTEST_FIRST + 1;
 	else if (sel == PMIC_MPP_SELECTOR_PAIRED)
 		pad->paired = true;
 
@@ -746,6 +779,11 @@ static int pmic_mpp_populate(struct pmic_mpp_state *state,
 
 	pad->power_source = val >> PMIC_MPP_REG_VIN_SHIFT;
 	pad->power_source &= PMIC_MPP_REG_VIN_MASK;
+
+	val = pmic_mpp_read(state, pad, PMIC_MPP_REG_DIG_IN_CTL);
+	if (val < 0)
+		return val;
+	pad->dtest_buffer = val & PMIC_MPP_REG_DTEST_BUFFER_MASK;
 
 	if (subtype != PMIC_MPP_SUBTYPE_ULT_4CH_NO_ANA_OUT &&
 	    subtype != PMIC_MPP_SUBTYPE_ULT_4CH_NO_SINK) {
@@ -769,7 +807,8 @@ static int pmic_mpp_populate(struct pmic_mpp_state *state,
 	if (val < 0)
 		return val;
 
-	pad->drive_strength = val;
+	pad->drive_strength = ((val & PMIC_MPP_REG_CURRENT_SINK_MASK) + 1) *
+			      MPP_CURRENT_SINK_MA_STEP_SIZE;
 
 	val = pmic_mpp_read(state, pad, PMIC_MPP_REG_AOUT_CTL);
 	if (val < 0)
@@ -870,8 +909,13 @@ static int pmic_mpp_probe(struct platform_device *pdev)
 	}
 
 	npins = (uintptr_t) device_get_match_data(&pdev->dev);
-
-	BUG_ON(npins > ARRAY_SIZE(pmic_mpp_groups));
+	/* Standalone legacy compatible encodes pin count in its IRQ list. */
+	if (!npins)
+		npins = platform_irq_count(pdev);
+	if (npins < 0)
+		return npins;
+	if (!npins || npins > ARRAY_SIZE(pmic_mpp_groups))
+		return -EINVAL;
 
 	state = devm_kzalloc(dev, sizeof(*state), GFP_KERNEL);
 	if (!state)
@@ -991,6 +1035,7 @@ static const struct of_device_id pmic_mpp_of_match[] = {
 	{ .compatible = "qcom,pm8994-mpp", .data = (void *) 8 },
 	{ .compatible = "qcom,pma8084-mpp", .data = (void *) 8 },
 	{ .compatible = "qcom,pmi8994-mpp", .data = (void *) 4 },
+	{ .compatible = "qcom,spmi-mpp" },
 	{ },
 };
 

@@ -21,6 +21,7 @@ struct clk_lookup {
 	const char		*con_id;
 	struct clk		*clk;
 	struct clk_hw		*clk_hw;
+	int			of_idx;
 };
 
 #define CLKDEV_INIT(d, n, c)	\

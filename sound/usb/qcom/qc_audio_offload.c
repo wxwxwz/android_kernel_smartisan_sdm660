@@ -13,6 +13,7 @@
 #include <linux/moduleparam.h>
 #include <linux/soc/qcom/qmi.h>
 #include <linux/usb.h>
+#include <linux/of.h>
 #include <linux/usb/audio.h>
 #include <linux/usb/audio-v2.h>
 #include <linux/usb/audio-v3.h>
@@ -131,6 +132,9 @@ struct uaudio_dev {
 
 	/* xhci sideband */
 	struct xhci_sideband *sb;
+	unsigned long dcba_iova;
+	dma_addr_t dcba_dma;
+	bool dcba_fault;
 
 	/* SoC USB device */
 	struct snd_soc_usb_device *sdev;
@@ -217,6 +221,9 @@ static struct snd_usb_substream *find_substream(unsigned int card_num,
 	struct snd_usb_audio *chip;
 	struct snd_usb_stream *as;
 
+	lockdep_assert_held(&qdev_mutex);
+	if (card_num >= SNDRV_CARDS)
+		goto done;
 	chip = uadev[card_num].chip;
 	if (!chip || atomic_read(&chip->shutdown))
 		goto done;
@@ -230,6 +237,12 @@ static struct snd_usb_substream *find_substream(unsigned int card_num,
 	list_for_each_entry(as, &chip->pcm_list, list) {
 		if (as->pcm_index == pcm_idx) {
 			subs = &as->substream[direction];
+			/* PCM free clears as->pcm before releasing the stream.  An idle
+			 * interface can also be -1 until the first hw_params.
+			 */
+			if (of_machine_is_compatible("smartisan,osborn") &&
+			    (!as->pcm || subs->stream != as || !subs->num_formats))
+				subs = NULL;
 			goto done;
 		}
 	}
@@ -246,13 +259,13 @@ static int info_idx_from_ifnum(int card_num, int intf_num, bool enable)
 	 * default index 0 is used when info is allocated upon
 	 * first enable audio stream req for a pcm device
 	 */
-	if (enable && !uadev[card_num].info)
-		return 0;
+	if (!uadev[card_num].info)
+		return enable ? 0 : -EINVAL;
 
 	for (i = 0; i < uadev[card_num].num_intf; i++) {
 		if (enable && !uadev[card_num].info[i].in_use)
 			return i;
-		else if (!enable &&
+		else if (!enable && uadev[card_num].info[i].in_use &&
 			 uadev[card_num].info[i].intf_num == intf_num)
 			return i;
 	}
@@ -353,13 +366,13 @@ static int uaudio_send_disconnect_ind(struct snd_usb_audio *chip)
 	dev = &uadev[chip->card->number];
 
 	if (atomic_read(&dev->in_use)) {
-		mutex_unlock(&chip->mutex);
-		mutex_unlock(&qdev_mutex);
-		dev_dbg(uaudio_qdev->data->dev, "sending qmi indication suspend\n");
+		/* Copy the slot while release is still serialized. */
 		disconnect_ind.dev_event = USB_QMI_DEV_DISCONNECT_V01;
 		disconnect_ind.slot_id = dev->udev->slot_id;
 		disconnect_ind.controller_num = dev->usb_core_id;
-		disconnect_ind.controller_num_valid = 1;
+		disconnect_ind.controller_num_valid = !uaudio_qdev->data->legacy_dcba;
+		mutex_unlock(&chip->mutex);
+		mutex_unlock(&qdev_mutex);
 		ret = qmi_send_indication(svc->uaudio_svc_hdl, &svc->client_sq,
 					  QMI_UAUDIO_STREAM_IND_V01,
 					  QMI_UAUDIO_STREAM_IND_MSG_V01_MAX_MSG_LEN,
@@ -679,8 +692,9 @@ static void uaudio_dev_intf_cleanup(struct usb_device *udev, struct intf_info *i
 	info->data_xfer_ring_va = 0;
 	info->data_xfer_ring_size = 0;
 
-	uaudio_iommu_unmap(MEM_XFER_RING, info->sync_xfer_ring_va,
-			   info->sync_xfer_ring_size, info->sync_xfer_ring_size);
+	if (info->sync_xfer_ring_va)
+		uaudio_iommu_unmap(MEM_XFER_RING, info->sync_xfer_ring_va,
+				   info->sync_xfer_ring_size, info->sync_xfer_ring_size);
 	info->sync_xfer_ring_va = 0;
 	info->sync_xfer_ring_size = 0;
 
@@ -718,6 +732,80 @@ static void uaudio_event_ring_cleanup_free(struct uaudio_dev *dev)
 	}
 }
 
+/*
+ * Legacy QMI has a DCBA field (the original 4.4 implementation filled it).
+ * The modern allocator already reserves one page per card before the
+ * transfer-ring range. The legacy backend is explicit, board-specific and
+ * read-only: the DSP does not own the DCBA.
+ */
+static bool uaudio_legacy_host_matches(struct q6usb_offload *data, struct usb_device *udev)
+{
+	struct device *host = udev->bus->sysdev;
+	struct device_node *node;
+	bool matches;
+
+	if (!data->legacy_dcba)
+		return true;
+	node = host && host->of_node ? of_parse_phandle(host->of_node, "usb-soc-be", 0) : NULL;
+	matches = node && node == data->dev->of_node;
+	of_node_put(node);
+	return matches;
+}
+
+static void uaudio_legacy_dcba_unmap(struct uaudio_dev *dev)
+{
+	size_t size;
+
+	if (!dev->dcba_iova)
+		return;
+	size = iommu_unmap(uaudio_qdev->data->domain, dev->dcba_iova, PAGE_SIZE);
+	if (size != PAGE_SIZE) {
+		dev->dcba_fault = true;
+		dev_err(uaudio_qdev->data->dev, "legacy DCBA unmap incomplete: %zu\n", size);
+	}
+	dev->dcba_iova = 0;
+	dev->dcba_dma = 0;
+}
+
+static int uaudio_legacy_dcba_map(struct uaudio_dev *dev, unsigned int card,
+				  struct mem_info_v01 *mem, bool *new_mapping, bool dma_coherent)
+{
+	struct sg_table *sgt;
+	unsigned long iova;
+	int ret, prot = IOMMU_READ;
+
+	*new_mapping = false;
+	if (!uaudio_qdev->data->legacy_dcba)
+		return 0;
+	if (card >= SNDRV_CARDS || dev->dcba_fault || !uaudio_qdev->data->domain)
+		return -EINVAL;
+	if (!dev->dcba_iova) {
+		iova = IOVA_BASE + PAGE_SIZE * (card + 1);
+		if (iova + PAGE_SIZE > IOVA_XFER_RING_BASE)
+			return -ERANGE;
+		sgt = xhci_sideband_get_dcba_buffer(dev->sb);
+		if (!sgt)
+			return -ENODEV;
+		if (dma_coherent)
+			prot |= IOMMU_CACHE;
+		ret = iommu_map(uaudio_qdev->data->domain, iova,
+				sg_phys(sgt->sgl), PAGE_SIZE, prot, GFP_KERNEL);
+		if (!ret) {
+			dev->dcba_iova = iova;
+			dev->dcba_dma = sg_dma_address(sgt->sgl);
+			*new_mapping = true;
+		}
+		sg_free_table(sgt);
+		kfree(sgt);
+		if (ret)
+			return ret;
+	}
+	mem->iova = PREPEND_SID_TO_IOVA(dev->dcba_iova, uaudio_qdev->data->sid);
+	mem->dma = dev->dcba_dma;
+	mem->size = PAGE_SIZE;
+	return 0;
+}
+
 static void uaudio_dev_cleanup(struct uaudio_dev *dev)
 {
 	int if_idx;
@@ -740,6 +828,7 @@ static void uaudio_dev_cleanup(struct uaudio_dev *dev)
 	/* free interface info */
 	kfree(dev->info);
 	dev->info = NULL;
+	uaudio_legacy_dcba_unmap(dev);
 	uaudio_event_ring_cleanup_free(dev);
 	dev->udev = NULL;
 }
@@ -778,6 +867,8 @@ static void qmi_stop_session(void)
 			continue;
 
 		chip = uadev[idx].chip;
+		if (!chip)
+			continue;
 		for (if_idx = 0; if_idx < uadev[idx].num_intf; if_idx++) {
 			if (!uadev[idx].info || !uadev[idx].info[if_idx].in_use)
 				continue;
@@ -793,22 +884,29 @@ static void qmi_stop_session(void)
 					info->direction);
 				continue;
 			}
-			/* Release XHCI endpoints */
-			if (info->data_ep_pipe)
+			/* A stream without feedback has no sync pipe. */
+			if (info->data_ep_pipe) {
 				ep = usb_pipe_endpoint(uadev[pcm_card_num].udev,
 						       info->data_ep_pipe);
-			xhci_sideband_remove_endpoint(uadev[pcm_card_num].sb, ep);
+				if (ep)
+					xhci_sideband_remove_endpoint(uadev[pcm_card_num].sb, ep);
+			}
 
-			if (info->sync_ep_pipe)
+			if (info->sync_ep_pipe) {
 				ep = usb_pipe_endpoint(uadev[pcm_card_num].udev,
 						       info->sync_ep_pipe);
-			xhci_sideband_remove_endpoint(uadev[pcm_card_num].sb, ep);
+				if (ep)
+					xhci_sideband_remove_endpoint(uadev[pcm_card_num].sb, ep);
+			}
 
 			disable_audio_stream(subs);
+			guard(mutex)(&chip->mutex);
+			subs->opened = 0;
 		}
 		atomic_set(&uadev[idx].in_use, 0);
 		guard(mutex)(&chip->mutex);
 		uaudio_dev_cleanup(&uadev[idx]);
+		wake_up(&uadev[idx].disconnect_wq);
 	}
 }
 
@@ -834,6 +932,8 @@ static int uaudio_sideband_notifier(struct usb_interface *intf,
 		return 0;
 
 	chip = usb_get_intfdata(intf);
+	if (!chip)
+		return 0;
 
 	guard(mutex)(&qdev_mutex);
 	guard(mutex)(&chip->mutex);
@@ -928,7 +1028,10 @@ static void uaudio_dev_release(struct kref *kref)
 {
 	struct uaudio_dev *dev = container_of(kref, struct uaudio_dev, kref);
 
-	uaudio_event_ring_cleanup_free(dev);
+	/* The next enable allocates a fresh interface table. Release this
+	 * table and its legacy mapping together with the last event ring.
+	 */
+	uaudio_dev_cleanup(dev);
 	atomic_set(&dev->in_use, 0);
 	wake_up(&dev->disconnect_wq);
 }
@@ -976,13 +1079,18 @@ static int enable_audio_stream(struct snd_usb_substream *subs,
 	i->max = cur_rate;
 
 	pm_runtime_barrier(&chip->intf[0]->dev);
-	snd_usb_autoresume(chip);
+	ret = snd_usb_autoresume(chip);
+	if (ret < 0)
+		return ret;
 
 	ret = snd_usb_hw_params(subs, &params);
 	if (ret < 0)
 		goto put_suspend;
 
-	if (!atomic_read(&chip->shutdown)) {
+	if (atomic_read(&chip->shutdown)) {
+		ret = -ENODEV;
+		goto detach_ep;
+	} else {
 		CLASS(snd_usb_lock, pm)(chip);
 		if (pm.err < 0) {
 			ret = pm.err;
@@ -1375,6 +1483,7 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
 	int pcm_dev_num;
 	int card_num;
 	void *xfer_buf_cpu;
+	bool dcba_new = false;
 	int ret;
 
 	pcm_dev_num = (req_msg->usb_token & QMI_STREAM_REQ_DEV_NUM_MASK) >> 8;
@@ -1399,6 +1508,8 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
 	}
 
 	uaudio_qdev->data = data;
+	if (!uaudio_legacy_host_matches(data, subs->dev))
+		return -ENODEV;
 
 	resp->std_as_opr_intf_desc_valid = 1;
 	ret = uaudio_endpoint_setup(subs, subs->data_endpoint, card_num,
@@ -1424,7 +1535,7 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
 	ret = usb_get_controller_id(subs->dev);
 	if (ret >= 0) {
 		resp->controller_num = ret;
-		resp->controller_num_valid = 1;
+		resp->controller_num_valid = !data->legacy_dcba;
 	}
 
 	/* event ring */
@@ -1436,19 +1547,26 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
 	uaudio_qdev->er_mapped = true;
 	resp->interrupter_num = xhci_sideband_interrupter_id(uadev[card_num].sb);
 
+	ret = uaudio_legacy_dcba_map(&uadev[card_num], card_num,
+				    &resp->xhci_mem_info.dcba, &dcba_new,
+				    dev_is_dma_coherent(subs->dev->bus->sysdev));
+	if (ret)
+		goto unmap_er;
+
 	resp->speed_info = get_speed_info(subs->dev->speed);
 	if (resp->speed_info == USB_QMI_DEVICE_SPEED_INVALID_V01) {
 		ret = -ENODEV;
-		goto free_sec_ring;
+		goto unmap_er;
 	}
 
-	resp->speed_info_valid = 1;
+	/* The Osborn v01 ADSP ends both messages at interrupter_num. */
+	resp->speed_info_valid = !data->legacy_dcba;
 
 	ret = uaudio_transfer_buffer_setup(subs, &xfer_buf_cpu, req_msg->xfer_buff_size,
 					   &resp->xhci_mem_info.xfer_buff);
 	if (ret < 0) {
 		ret = -ENOMEM;
-		goto free_sec_ring;
+		goto unmap_er;
 	}
 
 	resp->xhci_mem_info_valid = 1;
@@ -1462,7 +1580,13 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
 					       sizeof(struct intf_info),
 					       GFP_KERNEL);
 		if (!uadev[card_num].info) {
+			uadev[card_num].num_intf = 0;
 			ret = -ENOMEM;
+			uaudio_iommu_unmap(MEM_XFER_BUF, IOVA_MASK(resp->xhci_mem_info.xfer_buff.iova),
+					   resp->xhci_mem_info.xfer_buff.size,
+					   resp->xhci_mem_info.xfer_buff.size);
+			usb_free_coherent(subs->dev, resp->xhci_mem_info.xfer_buff.size, xfer_buf_cpu,
+					  resp->xhci_mem_info.xfer_buff.dma);
 			goto unmap_er;
 		}
 		uadev[card_num].udev = subs->dev;
@@ -1506,8 +1630,9 @@ static int prepare_qmi_response(struct snd_usb_substream *subs,
 	return 0;
 
 unmap_er:
+	if (dcba_new)
+		uaudio_legacy_dcba_unmap(&uadev[card_num]);
 	uaudio_iommu_unmap(MEM_EVENT_RING, IOVA_BASE, PAGE_SIZE, PAGE_SIZE);
-free_sec_ring:
 	xhci_sideband_remove_interrupter(uadev[card_num].sb);
 	usb_offload_put(subs->dev);
 drop_sync_ep:
@@ -1603,16 +1728,17 @@ static void handle_uaudio_stream_req(struct qmi_handle *handle,
 		goto response;
 	}
 
-	scoped_guard(mutex, &chip->mutex) {
-		if (req_msg->enable) {
-			if (info_idx < 0 || chip->system_suspend || subs->opened) {
-				ret = -EBUSY;
-				goto response;
-			}
-			subs->opened = 1;
-		}
+	/* Validate before claiming the stream.  A failed interval must not
+	 * leave the PCM permanently busy, or release somebody else's stream.
+	 */
+	if (!req_msg->enable &&
+	    (info_idx < 0 || !uadev[pcm_card_num].info ||
+	     !uadev[pcm_card_num].info[info_idx].in_use ||
+	     uadev[pcm_card_num].info[info_idx].pcm_dev_num != pcm_dev_num ||
+	     uadev[pcm_card_num].info[info_idx].direction != direction)) {
+		ret = -EINVAL;
+		goto response;
 	}
-
 	if (req_msg->service_interval_valid) {
 		ret = get_data_interval_from_si(subs,
 						req_msg->service_interval);
@@ -1620,19 +1746,30 @@ static void handle_uaudio_stream_req(struct qmi_handle *handle,
 			goto response;
 
 		datainterval = ret;
+		ret = 0;
 	}
 
 	uadev[pcm_card_num].ctrl_intf = chip->ctrl_intf;
 
 	if (req_msg->enable) {
+		scoped_guard(mutex, &chip->mutex) {
+			if (info_idx < 0 || chip->system_suspend || subs->opened) {
+				ret = -EBUSY;
+				goto response;
+			}
+			subs->opened = 1;
+		}
 		ret = enable_audio_stream(subs,
 					  map_pcm_format(req_msg->audio_format),
 					  req_msg->number_of_ch, req_msg->bit_rate,
 					  datainterval);
 
-		if (!ret)
+		if (!ret) {
 			ret = prepare_qmi_response(subs, req_msg, &resp,
 						   info_idx);
+			if (ret < 0)
+				disable_audio_stream(subs);
+		}
 		if (ret < 0) {
 			guard(mutex)(&chip->mutex);
 			subs->opened = 0;
@@ -1696,12 +1833,15 @@ response:
 				qmi_uaudio_stream_resp_msg_v01_ei, &resp);
 }
 
-static struct qmi_msg_handler uaudio_stream_req_handlers = {
-	.type = QMI_REQUEST,
-	.msg_id = QMI_UAUDIO_STREAM_REQ_V01,
-	.ei = qmi_uaudio_stream_req_msg_v01_ei,
-	.decoded_size = QMI_UAUDIO_STREAM_REQ_MSG_V01_MAX_MSG_LEN,
-	.fn = handle_uaudio_stream_req,
+static const struct qmi_msg_handler uaudio_stream_req_handlers[] = {
+	{
+		.type = QMI_REQUEST,
+		.msg_id = QMI_UAUDIO_STREAM_REQ_V01,
+		.ei = qmi_uaudio_stream_req_msg_v01_ei,
+		.decoded_size = sizeof(struct qmi_uaudio_stream_req_msg_v01),
+		.fn = handle_uaudio_stream_req,
+	},
+	{}
 };
 
 /**
@@ -1773,13 +1913,15 @@ static void qc_usb_audio_offload_probe(struct snd_usb_audio *chip)
 	struct usb_host_interface *alts;
 	struct snd_soc_usb_device *sdev;
 	struct xhci_sideband *sb;
+	struct q6usb_offload *data;
 
 	/*
 	 * If there is no priv_data, or no playback paths, the connected
 	 * device doesn't support offloading.  Avoid populating entries for
 	 * this device.
 	 */
-	if (!snd_soc_usb_find_priv_data(uaudio_qdev->auxdev->dev.parent) ||
+	data = snd_soc_usb_find_priv_data(uaudio_qdev->auxdev->dev.parent);
+	if (!data || !uaudio_legacy_host_matches(data, chip->dev) ||
 	    !usb_qmi_get_pcm_num(chip, 0))
 		return;
 
@@ -1951,17 +2093,28 @@ static int qc_usb_audio_probe(struct auxiliary_device *auxdev,
 		goto free_svc;
 	}
 
+	/* The offload service and stream table have a single owner. Publish
+	 * their state before QMI starts processing the first request.
+	 */
+	if (cmpxchg(&uaudio_svc, NULL, svc)) {
+		ret = -EBUSY;
+		goto free_handle;
+	}
+	ret = qc_usb_audio_offload_init_qmi_dev();
+	if (ret)
+		goto clear_service;
+	uaudio_qdev->auxdev = auxdev;
+
 	ret = qmi_handle_init(svc->uaudio_svc_hdl,
 			      QMI_UAUDIO_STREAM_REQ_MSG_V01_MAX_MSG_LEN,
 			      &uaudio_svc_ops_options,
-			      &uaudio_stream_req_handlers);
+			      uaudio_stream_req_handlers);
+	if (ret)
+		goto cleanup_dev;
 	ret = qmi_add_server(svc->uaudio_svc_hdl, UAUDIO_STREAM_SERVICE_ID_V01,
 			     UAUDIO_STREAM_SERVICE_VERS_V01, 0);
-
-	uaudio_svc = svc;
-
-	qc_usb_audio_offload_init_qmi_dev();
-	uaudio_qdev->auxdev = auxdev;
+	if (ret)
+		goto release_qmi;
 
 	ret = snd_usb_register_platform_ops(&offload_ops);
 	if (ret < 0)
@@ -1972,8 +2125,13 @@ static int qc_usb_audio_probe(struct auxiliary_device *auxdev,
 	return 0;
 
 release_qmi:
-	qc_usb_audio_cleanup_qmi_dev();
 	qmi_handle_release(svc->uaudio_svc_hdl);
+cleanup_dev:
+	qc_usb_audio_cleanup_qmi_dev();
+clear_service:
+	WRITE_ONCE(uaudio_svc, NULL);
+free_handle:
+	kfree(svc->uaudio_svc_hdl);
 free_svc:
 	kfree(svc);
 
@@ -1995,11 +2153,12 @@ static void qc_usb_audio_remove(struct auxiliary_device *auxdev)
 	for (idx = 0; idx < SNDRV_CARDS; idx++)
 		qc_usb_audio_offload_disconnect(uadev[idx].chip);
 
-	qc_usb_audio_cleanup_qmi_dev();
-
+	/* Drain QMI callbacks while the lookup table is still valid. */
 	qmi_handle_release(svc->uaudio_svc_hdl);
+	qc_usb_audio_cleanup_qmi_dev();
+	WRITE_ONCE(uaudio_svc, NULL);
+	kfree(svc->uaudio_svc_hdl);
 	kfree(svc);
-	uaudio_svc = NULL;
 }
 
 static const struct auxiliary_device_id qc_usb_audio_table[] = {

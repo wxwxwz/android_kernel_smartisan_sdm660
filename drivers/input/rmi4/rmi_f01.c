@@ -138,6 +138,7 @@ static int rmi_f01_read_properties(struct rmi_device *rmi_dev,
 				   u16 query_base_addr,
 				   struct f01_basic_properties *props)
 {
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
 	u8 queries[RMI_F01_BASIC_QUERY_LEN];
 	int ret;
 	int query_offset = query_base_addr;
@@ -179,6 +180,9 @@ static int rmi_f01_read_properties(struct rmi_device *rmi_dev,
 	memcpy(props->product_id, &queries[11],
 		RMI_PRODUCT_ID_LENGTH);
 	props->product_id[RMI_PRODUCT_ID_LENGTH] = '\0';
+
+	/* The legacy DSX ABI preserves bit 7 of both bytes. */
+	memcpy(data->f01_product_info, &queries[2], sizeof(data->f01_product_info));
 
 	props->productinfo =
 			((queries[2] & RMI_F01_QRY2_PRODINFO_MASK) << 7) |
@@ -567,6 +571,7 @@ static int rmi_f01_probe(struct rmi_function *fn)
 	}
 
 	dev_set_drvdata(&fn->dev, f01);
+	driver_data->f01_product_info_valid = true;
 
 	error = sysfs_create_group(&fn->rmi_dev->dev.kobj, &rmi_f01_attr_group);
 	if (error)
@@ -577,6 +582,9 @@ static int rmi_f01_probe(struct rmi_function *fn)
 
 static void rmi_f01_remove(struct rmi_function *fn)
 {
+	struct rmi_driver_data *data = dev_get_drvdata(&fn->rmi_dev->dev);
+
+	data->f01_product_info_valid = false;
 	/* Note that the bus device is used, not the F01 device */
 	sysfs_remove_group(&fn->rmi_dev->dev.kobj, &rmi_f01_attr_group);
 }

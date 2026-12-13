@@ -7,6 +7,8 @@ ccflags-y			:= -I$(srctree)/drivers/usb/gadget/
 ccflags-y			+= -I$(srctree)/drivers/usb/gadget/udc/
 
 # USB Functions
+obj-$(CONFIG_USB_F_DIAG) += f_diag.o
+obj-$(CONFIG_USB_F_CDEV) += f_cdev.o
 usb_f_acm-y			:= f_acm.o
 obj-$(CONFIG_USB_F_ACM)		+= usb_f_acm.o
 usb_f_ss_lb-y			:= f_loopback.o f_sourcesink.o
@@ -46,6 +48,8 @@ ifneq ($(CONFIG_TRACING),)
     usb_f_uvc-y			+= uvc_trace.o
 endif
 obj-$(CONFIG_USB_F_UVC)		+= usb_f_uvc.o
+usb_f_audio_source-y		:= f_audio_source.o
+obj-$(CONFIG_USB_F_AUDIO_SRC)	+= usb_f_audio_source.o
 usb_f_midi-y			:= f_midi.o
 obj-$(CONFIG_USB_F_MIDI)	+= usb_f_midi.o
 usb_f_midi2-y			:= f_midi2.o
@@ -58,3 +62,7 @@ usb_f_tcm-y			:= f_tcm.o
 obj-$(CONFIG_USB_F_TCM)		+= usb_f_tcm.o
 usb_f_acc-y			:= android_f_accessory.o
 obj-$(CONFIG_ANDROID_USB_F_ACC)	+= usb_f_acc.o
+usb_f_mtp-y			:= f_mtp.o
+obj-$(CONFIG_USB_F_MTP)		+= usb_f_mtp.o
+usb_f_ptp-y			:= f_ptp.o
+obj-$(CONFIG_USB_F_PTP)		+= usb_f_ptp.o

@@ -15,6 +15,10 @@
 #include <linux/types.h>
 #include <linux/irqreturn.h>
 #include "wmi.h"
+#ifdef CONFIG_IP_OSBORN_COMPAT
+#include <net/netlink.h>
+#include "ftm.h"
+#endif
 #include "wil_platform.h"
 #include "fw.h"
 
@@ -740,6 +744,7 @@ struct wil_sta_info {
 	u8 addr[ETH_ALEN];
 	u8 mid;
 	enum wil_sta_status status;
+	bool fst_link_loss;
 	struct wil_net_stats stats;
 	/**
 	 * 20 latency bins. 1st bin counts packets with latency
@@ -919,6 +924,9 @@ struct wil_brd_info {
 };
 
 struct wil6210_priv {
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	struct wil_ftm_priv ftm;
+#endif
 	struct pci_dev *pdev;
 	u32 bar_size;
 	struct wiphy *wiphy;
@@ -995,6 +1003,9 @@ struct wil6210_priv {
 	int tx_sring_idx;
 	u8 ring2cid_tid[WIL6210_MAX_TX_RINGS][2]; /* [0] - CID, [1] - TID */
 	struct wil_sta_info sta[WIL6210_MAX_CID];
+	struct wmi_tt_data tt_data;
+	bool tt_data_set;
+	bool osborn_sysfs;
 	u32 ring_idle_trsh; /* HW fetches up to 16 descriptors at once  */
 	u32 dma_addr_size; /* indicates dma addr size */
 	struct wil_rx_buff_mgmt rx_buff_mgmt;
@@ -1228,6 +1239,9 @@ int __wil_up(struct wil6210_priv *wil);
 int wil_down(struct wil6210_priv *wil);
 int __wil_down(struct wil6210_priv *wil);
 void wil_refresh_fw_capabilities(struct wil6210_priv *wil);
+void wil6210_sysfs_init(struct wil6210_priv *wil);
+void wil6210_sysfs_remove(struct wil6210_priv *wil);
+int wil_set_tt_cfg(struct wil6210_priv *wil, struct wmi_tt_data *tt_data);
 void wil_mbox_ring_le2cpus(struct wil6210_mbox_ring *r);
 int wil_find_cid(struct wil6210_priv *wil, u8 mid, const u8 *mac);
 int wil_find_cid_by_idx(struct wil6210_priv *wil, u8 mid, int idx);
@@ -1240,6 +1254,12 @@ void __iomem *wmi_addr(struct wil6210_priv *wil, u32 ptr);
 int wmi_read_hdr(struct wil6210_priv *wil, __le32 ptr,
 		 struct wil6210_mbox_hdr *hdr);
 int wmi_send(struct wil6210_priv *wil, u16 cmdid, u8 mid, void *buf, u16 len);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+void wil_ftm_init(struct wil6210_priv *wil);
+void wil_ftm_deinit(struct wil6210_priv *wil);
+void wil_ftm_stop_operations(struct wil6210_priv *wil);
+void wil_ftm_event(struct wil6210_vif *vif, int id, void *data, int len);
+#endif
 void wmi_recv_cmd(struct wil6210_priv *wil);
 int wmi_call(struct wil6210_priv *wil, u16 cmdid, u8 mid, void *buf, u16 len,
 	     u16 reply_id, void *reply, u16 reply_size, int to_msec);

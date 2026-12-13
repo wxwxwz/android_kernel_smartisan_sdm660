@@ -104,6 +104,10 @@ enum {
 	SNDRV_HWDEP_IFACE_LAST = SNDRV_HWDEP_IFACE_FW_FIREFACE
 };
 
+/* Old Osborn hwdep values overlap LINE6 and FW_MOTU. Do not renumber ACK. */
+#define OSBORN44_SNDRV_HWDEP_IFACE_AUDIO_BE (SNDRV_HWDEP_IFACE_FW_TASCAM + 1)
+#define OSBORN44_SNDRV_HWDEP_IFACE_AUDIO_CODEC (SNDRV_HWDEP_IFACE_FW_TASCAM + 2)
+
 struct snd_hwdep_info {
 	unsigned int device;		/* WR: device number */
 	int card;			/* R: card number */

@@ -9,6 +9,8 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/debugfs.h>
+#include <linux/of.h>
+#include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include <linux/device.h>
 #include <linux/list.h>
@@ -334,6 +336,84 @@ static ssize_t regmap_map_write_file(struct file *file,
 #define regmap_map_write_file NULL
 #endif
 
+/* Count physical register slots, including unreadable ones. */
+static bool osborn_reg_index(struct regmap *map, loff_t pos, unsigned int *reg)
+{
+	u32 first = READ_ONCE(map->osborn_address);
+	u32 count = READ_ONCE(map->osborn_count);
+
+	if (pos < 0 || pos >= count || first > map->max_register ||
+	    !map->reg_stride || first % map->reg_stride)
+		return false;
+	if (pos > (map->max_register - first) / map->reg_stride)
+		return false;
+
+	*reg = first + pos * map->reg_stride;
+	return true;
+}
+
+static void *osborn_reg_start(struct seq_file *s, loff_t *pos)
+{
+	unsigned int reg;
+
+	return osborn_reg_index(s->private, *pos, &reg) ? pos : NULL;
+}
+
+static void *osborn_reg_next(struct seq_file *s, void *v, loff_t *pos)
+{
+	++*pos;
+	return osborn_reg_start(s, pos);
+}
+
+static void osborn_reg_stop(struct seq_file *s, void *v)
+{
+}
+
+static int osborn_reg_show(struct seq_file *s, void *v)
+{
+	struct regmap *map = s->private;
+	unsigned int reg, val;
+	int width = 2 * map->format.val_bytes;
+
+	if (!osborn_reg_index(map, *(loff_t *)v, &reg) ||
+	    !regmap_printable(map, reg))
+		return SEQ_SKIP;
+
+	seq_printf(s, "%0*x: ", (int)regmap_calc_reg_len(map->max_register), reg);
+	if (regmap_read(map, reg, &val)) {
+		while (width-- > 0)
+			seq_putc(s, 'X');
+		seq_putc(s, '\n');
+	} else {
+		seq_printf(s, "%0*x\n", width, val);
+	}
+	return 0;
+}
+
+static const struct seq_operations osborn_reg_sops = {
+	.start = osborn_reg_start,
+	.next = osborn_reg_next,
+	.stop = osborn_reg_stop,
+	.show = osborn_reg_show,
+};
+
+static int osborn_reg_open(struct inode *inode, struct file *file)
+{
+	int ret = seq_open(file, &osborn_reg_sops);
+
+	if (!ret)
+		((struct seq_file *)file->private_data)->private = inode->i_private;
+	return ret;
+}
+
+static const struct file_operations osborn_reg_fops = {
+	.owner = THIS_MODULE,
+	.open = osborn_reg_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = seq_release,
+};
+
 static const struct file_operations regmap_map_fops = {
 	.open = simple_open,
 	.read = regmap_map_read_file,
@@ -612,6 +692,15 @@ void regmap_debugfs_init(struct regmap *map)
 
 		debugfs_create_file("registers", registers_mode, map->debugfs,
 				    map, &regmap_map_fops);
+		if (of_machine_is_compatible("smartisan,osborn")) {
+			map->osborn_count = 1;
+			debugfs_create_x32("address", 0600, map->debugfs,
+					   &map->osborn_address);
+			debugfs_create_u32("count", 0600, map->debugfs,
+					   &map->osborn_count);
+			debugfs_create_file("data", 0400, map->debugfs, map,
+					    &osborn_reg_fops);
+		}
 		debugfs_create_file("access", 0400, map->debugfs,
 				    map, &regmap_access_fops);
 	}

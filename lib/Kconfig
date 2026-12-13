@@ -8,6 +8,20 @@ config BINARY_PRINTF
 
 menu "Library routines"
 
+config QMI_ENCDEC
+	bool "Osborn QMI payload encoder and decoder"
+	depends on ARCH_QCOM && QCOM_QMI_HELPERS=y
+	help
+	  Provide the original payload-only API using the current QMI helpers.
+	  This does not register a transport or create a modem service.
+
+config OSBORN_CORE_COMPAT
+	bool "Smartisan Osborn common kernel helpers"
+	depends on ARCH_QCOM && ARM64 && OF
+	help
+	  Build indexed radix tree lookup and the ARM64 fast hash adapters
+	  for Osborn drivers. Align user string reads on Osborn machines.
+
 config RAID6_PQ
 	tristate
 

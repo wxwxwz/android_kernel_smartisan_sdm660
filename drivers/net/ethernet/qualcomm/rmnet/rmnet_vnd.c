@@ -7,7 +7,10 @@
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
 #include <linux/if_arp.h>
+#include <linux/uaccess.h>
+#include <uapi/linux/msm_rmnet.h>
 #include <net/pkt_sched.h>
+#include <net/osborn_pkt_sched.h>
 #include "rmnet_config.h"
 #include "rmnet_handlers.h"
 #include "rmnet_private.h"
@@ -158,7 +161,29 @@ static void rmnet_get_stats64(struct net_device *dev,
 	s->tx_dropped = total_stats.tx_drops;
 }
 
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+static int rmnet_osborn_flow_ioctl(struct net_device *dev, struct ifreq *ifr,
+				   void __user *data, int cmd)
+{
+	struct rmnet_ioctl_data_s req;
+	int ret;
+
+	if (cmd != RMNET_IOCTL_FLOW_ENABLE && cmd != RMNET_IOCTL_FLOW_DISABLE)
+		return -EOPNOTSUPP;
+	if (!ns_capable(dev_net(dev)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&req, data, sizeof(req)))
+		return -EFAULT;
+	ret = tc_qdisc_flow_control(dev, req.u.tcm_handle,
+				    cmd == RMNET_IOCTL_FLOW_ENABLE);
+	return ret < 0 ? ret : 0;
+}
+#endif
+
 static const struct net_device_ops rmnet_vnd_ops = {
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_ENABLED(CONFIG_NET_SCHED)
+	.ndo_siocdevprivate = rmnet_osborn_flow_ioctl,
+#endif
 	.ndo_start_xmit = rmnet_vnd_start_xmit,
 	.ndo_change_mtu = rmnet_vnd_change_mtu,
 	.ndo_get_iflink = rmnet_vnd_get_iflink,

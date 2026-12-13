@@ -190,7 +190,15 @@ void dm_kobject_release(struct kobject *kobj);
 /*
  * Targets for linear and striped mappings
  */
-int linear_map(struct dm_target *ti, struct bio *bio);
+int dm_linear_ctr(struct dm_target *ti, unsigned int argc, char **argv);
+void dm_linear_dtr(struct dm_target *ti);
+int dm_linear_map(struct dm_target *ti, struct bio *bio);
+void dm_linear_status(struct dm_target *ti, status_type_t type,
+		      unsigned int status_flags, char *result, unsigned int maxlen);
+int dm_linear_prepare_ioctl(struct dm_target *ti, struct block_device **bdev,
+			    unsigned int cmd, unsigned long arg, bool *forward);
+int dm_linear_iterate_devices(struct dm_target *ti,
+			      iterate_devices_callout_fn fn, void *data);
 int dm_linear_init(void);
 void dm_linear_exit(void);
 

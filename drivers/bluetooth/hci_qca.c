@@ -199,6 +199,8 @@ enum qca_speed_type {
 struct qca_vreg {
 	const char *name;
 	unsigned int load_uA;
+	int min_uV;
+	int max_uV;
 };
 
 struct qca_device_data {
@@ -216,6 +218,7 @@ struct qca_power {
 	struct regulator_bulk_data *vreg_bulk;
 	int num_vregs;
 	bool vregs_on;
+	bool ordered_vregs;
 	struct pwrseq_desc *pwrseq;
 };
 
@@ -1780,6 +1783,8 @@ static int qca_regulator_init(struct hci_uart *hu)
 		ret = serdev_device_open(hu->serdev);
 		if (ret) {
 			bt_dev_err(hu->hdev, "failed to open port");
+			if (qcadev->bt_power->ordered_vregs)
+				qca_regulator_disable(qcadev);
 			return ret;
 		}
 	}
@@ -2128,6 +2133,18 @@ static const struct qca_device_data qca_soc_data_wcn3990 __maybe_unused = {
 	.num_vregs = 4,
 };
 
+/* Osborn uses three LDOs in low-power mode, then asserts the BOB PIN1 vote. */
+static const struct qca_device_data qca_soc_data_osborn __maybe_unused = {
+	.soc_type = QCA_WCN3990,
+	.vregs = (struct qca_vreg []) {
+		{ "vddxo", 1, 1800000, 1900000 },
+		{ "vddrf", 1, 1304000, 1370000 },
+		{ "vddch0", 1, 3312000, 3400000 },
+		{ "vddchippwd", 0 },
+	},
+	.num_vregs = 4,
+};
+
 static const struct qca_device_data qca_soc_data_wcn3991 __maybe_unused = {
 	.soc_type = QCA_WCN3991,
 	.vregs = (struct qca_vreg []) {
@@ -2291,6 +2308,52 @@ static int qca_power_off(struct hci_dev *hdev)
 	return 0;
 }
 
+/* BOB PIN1 is a switch. Only the three LDOs need voltage votes. */
+static int qca_osborn_vote(struct qca_power *power, int i, bool on)
+{
+	const struct qca_vreg *v = &qca_soc_data_osborn.vregs[i];
+	struct regulator *reg = power->vreg_bulk[i].consumer;
+
+	if (!v->max_uV)
+		return 0;
+	return regulator_set_voltage(reg, on ? v->min_uV : 0, v->max_uV);
+}
+
+static int qca_disable_vregs(struct qca_power *power, int count)
+{
+	int ret = regulator_bulk_disable(count, power->vreg_bulk);
+
+	if (!ret && power->ordered_vregs)
+		while (count > 0)
+			if (qca_osborn_vote(power, --count, false))
+				dev_warn(power->dev, "failed to release Bluetooth LDO %d\n",
+					 count);
+	return ret;
+}
+
+static int qca_enable_vregs(struct qca_power *power)
+{
+	int i, ret;
+
+	if (!power->ordered_vregs)
+		return regulator_bulk_enable(power->num_vregs, power->vreg_bulk);
+
+	for (i = 0; i < power->num_vregs; i++) {
+		ret = qca_osborn_vote(power, i, true);
+		if (ret) {
+			qca_disable_vregs(power, i);
+			return ret;
+		}
+		ret = regulator_enable(power->vreg_bulk[i].consumer);
+		if (ret) {
+			qca_osborn_vote(power, i, false);
+			qca_disable_vregs(power, i);
+			return ret;
+		}
+	}
+	return 0;
+}
+
 static int qca_regulator_enable(struct qca_serdev *qcadev)
 {
 	struct qca_power *power = qcadev->bt_power;
@@ -2305,15 +2368,15 @@ static int qca_regulator_enable(struct qca_serdev *qcadev)
 
 	BT_DBG("enabling %d regulators)", power->num_vregs);
 
-	ret = regulator_bulk_enable(power->num_vregs, power->vreg_bulk);
+	ret = qca_enable_vregs(power);
 	if (ret)
 		return ret;
 
-	power->vregs_on = true;
-
 	ret = clk_prepare_enable(qcadev->susclk);
 	if (ret)
-		qca_regulator_disable(qcadev);
+		qca_disable_vregs(power, power->num_vregs);
+	else
+		power->vregs_on = true;
 
 	return ret;
 }
@@ -2331,10 +2394,19 @@ static void qca_regulator_disable(struct qca_serdev *qcadev)
 	if (!power->vregs_on)
 		return;
 
-	regulator_bulk_disable(power->num_vregs, power->vreg_bulk);
+	if (power->ordered_vregs)
+		clk_disable_unprepare(qcadev->susclk);
+
+	if (qca_disable_vregs(power, power->num_vregs)) {
+		dev_err(power->dev, "failed to disable Bluetooth supplies\n");
+		if (power->ordered_vregs && clk_prepare_enable(qcadev->susclk))
+			dev_err(power->dev, "failed to restore Bluetooth clock\n");
+		return;
+	}
 	power->vregs_on = false;
 
-	clk_disable_unprepare(qcadev->susclk);
+	if (!power->ordered_vregs)
+		clk_disable_unprepare(qcadev->susclk);
 }
 
 static int qca_init_regulators(struct qca_power *qca,
@@ -2449,6 +2521,7 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	case QCA_WCN3991:
 	case QCA_WCN3998:
 		qcadev->bt_power->dev = &serdev->dev;
+		qcadev->bt_power->ordered_vregs = data == &qca_soc_data_osborn;
 		err = qca_init_regulators(qcadev->bt_power, data->vregs,
 					  data->num_vregs);
 		if (err) {
@@ -2754,6 +2827,7 @@ static const struct of_device_id qca_bluetooth_of_match[] = {
 	{ .compatible = "qcom,qca9377-bt" },
 	{ .compatible = "qcom,wcn3950-bt", .data = &qca_soc_data_wcn3950},
 	{ .compatible = "qcom,wcn3988-bt", .data = &qca_soc_data_wcn3988},
+	{ .compatible = "smartisan,osborn-wcn3990-bt", .data = &qca_soc_data_osborn },
 	{ .compatible = "qcom,wcn3990-bt", .data = &qca_soc_data_wcn3990},
 	{ .compatible = "qcom,wcn3991-bt", .data = &qca_soc_data_wcn3991},
 	{ .compatible = "qcom,wcn3998-bt", .data = &qca_soc_data_wcn3998},

@@ -533,11 +533,20 @@ struct task_group {
 	ANDROID_VENDOR_DATA_ARRAY(1, 4);
 #endif
 
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_FAIR_GROUP_SCHED) && defined(CONFIG_SMP)
+	ANDROID_KABI_USE(1, bool upmigrate_discouraged);
+#else
 	ANDROID_KABI_RESERVE(1);
+#endif
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
 };
+
+#if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_FAIR_GROUP_SCHED) && defined(CONFIG_SMP)
+#define OSBORN_GROUP_UPMIGRATE
+void osborn_refresh_group_misfit(struct task_group *tg);
+#endif
 
 #ifdef CONFIG_GROUP_SCHED_WEIGHT
 #define ROOT_TASK_GROUP_LOAD	NICE_0_LOAD

@@ -3,7 +3,9 @@
 #ifndef __Q6AFE_H__
 #define __Q6AFE_H__
 
-#define AFE_PORT_MAX		137
+#include <dt-bindings/sound/qcom,q6afe.h>
+
+#define AFE_PORT_MAX		(LPI_MI2S_TX_6 + 1)
 
 #define MSM_AFE_PORT_TYPE_RX 0
 #define MSM_AFE_PORT_TYPE_TX 1
@@ -246,6 +248,7 @@ struct q6afe_port_config {
 struct q6afe_port;
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
+int q6afe_osborn_dtmf(struct q6afe_port *port, const long *values);
 int q6afe_port_start(struct q6afe_port *port);
 int q6afe_port_stop(struct q6afe_port *port);
 void q6afe_port_put(struct q6afe_port *port);

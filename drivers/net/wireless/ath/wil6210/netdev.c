@@ -4,10 +4,17 @@
  * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/compat.h>
 #include <linux/etherdevice.h>
+#include <linux/uaccess.h>
+#include <linux/moduleparam.h>
 #include <linux/rtnetlink.h>
 #include "wil6210.h"
 #include "txrx.h"
+
+static bool alt_ifname;
+module_param(alt_ifname, bool, 0444);
+MODULE_PARM_DESC(alt_ifname, "Use wigig%d instead of wlan%d for the primary device");
 
 bool wil_has_other_active_ifaces(struct wil6210_priv *wil,
 				 struct net_device *ndev, bool up, bool ok)
@@ -70,6 +77,11 @@ static int wil_stop(struct net_device *ndev)
 
 	wil_dbg_misc(wil, "stop\n");
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	/* MID 0 can stop while another interface keeps the radio running. */
+	if (ndev == wil->main_ndev)
+		wil_ftm_stop_operations(wil);
+#endif
 	if (!wil_has_other_active_ifaces(wil, ndev, true, false)) {
 		wil_dbg_misc(wil, "stop, last iface\n");
 		rc = wil_down(wil);
@@ -80,7 +92,58 @@ static int wil_stop(struct net_device *ndev)
 	return rc;
 }
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+/* Android hostapd uses this private command even for non-P2P WPS.
+ * Like the factory driver, acknowledge it without programming any IEs.
+ * Beacon/probe response data still comes through cfg80211.
+ */
+static int wil_osborn_private(struct net_device *ndev, struct ifreq *ifr,
+			      void __user *data, int cmd)
+{
+	static const char wps[] = "SET_AP_WPS_P2P_IE";
+	struct {
+		char __user *buf;
+		int used_len;
+		int total_len;
+	} req;
+	char *command;
+	int ret;
+
+	if (cmd != SIOCDEVPRIVATE + 1)
+		return -ENOIOCTLCMD;
+#ifdef CONFIG_COMPAT
+	if (in_compat_syscall()) {
+		struct {
+			compat_uptr_t buf;
+			compat_int_t used_len;
+			compat_int_t total_len;
+		} req32;
+
+		if (copy_from_user(&req32, data, sizeof(req32)))
+			return -EFAULT;
+		req.buf = compat_ptr(req32.buf);
+		req.total_len = req32.total_len;
+	} else
+#endif
+	if (copy_from_user(&req, data, sizeof(req))) {
+		return -EFAULT;
+	}
+
+	if (req.total_len <= 0 || req.total_len >= 8192)
+		return -EINVAL;
+	command = memdup_user_nul(req.buf, req.total_len);
+	if (IS_ERR(command))
+		return PTR_ERR(command);
+	ret = strncasecmp(command, wps, sizeof(wps) - 1) ? -ENOIOCTLCMD : 0;
+	kfree(command);
+	return ret;
+}
+#endif
+
 static const struct net_device_ops wil_netdev_ops = {
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	.ndo_siocdevprivate	= wil_osborn_private,
+#endif
 	.ndo_open		= wil_open,
 	.ndo_stop		= wil_stop,
 	.ndo_start_xmit		= wil_start_xmit,
@@ -366,8 +429,8 @@ void *wil_if_alloc(struct device *dev)
 
 	wil_dbg_misc(wil, "if_alloc\n");
 
-	vif = wil_vif_alloc(wil, "wlan%d", NET_NAME_UNKNOWN,
-			    NL80211_IFTYPE_STATION);
+	vif = wil_vif_alloc(wil, alt_ifname ? "wigig%d" : "wlan%d",
+			    NET_NAME_UNKNOWN, NL80211_IFTYPE_STATION);
 	if (IS_ERR(vif)) {
 		dev_err(dev, "wil_vif_alloc failed\n");
 		rc = -ENOMEM;

@@ -16,6 +16,7 @@ struct qcom_coincell {
 	u32		base_addr;
 };
 
+#define QCOM_COINCELL_REG_TYPE		0x04
 #define QCOM_COINCELL_REG_RSET		0x44
 #define QCOM_COINCELL_REG_VSET		0x45
 #define QCOM_COINCELL_REG_ENABLE	0x46
@@ -81,6 +82,71 @@ static int qcom_coincell_chgr_config(struct qcom_coincell *chgr, int rset,
 			    QCOM_COINCELL_ENABLE);
 }
 
+/* The QPNP binding allows each setting to be omitted independently. */
+static int osborn_coincell_set(struct qcom_coincell *chgr, const char *prop,
+			      u32 offset, const int *map, size_t count)
+{
+	u32 value;
+	size_t i;
+
+	if (of_property_read_u32(chgr->dev->of_node, prop, &value))
+		return 0;
+
+	for (i = 0; i < count; i++)
+		if (map[i] == value)
+			return regmap_write(chgr->regmap, chgr->base_addr + offset, i);
+
+	return dev_err_probe(chgr->dev, -EINVAL, "invalid %s: %u\n", prop, value);
+}
+
+static int osborn_coincell_config(struct qcom_coincell *chgr)
+{
+	u8 type[2], regs[3];
+	u32 enable;
+	int ret;
+
+	ret = regmap_bulk_read(chgr->regmap, chgr->base_addr + QCOM_COINCELL_REG_TYPE,
+			       type, sizeof(type));
+	if (ret)
+		return ret;
+	if (type[0] != 0x02 || type[1] != 0x20)
+		return dev_err_probe(chgr->dev, -ENODEV,
+				     "invalid type %#x or subtype %#x\n", type[0], type[1]);
+
+	/* Neither stock Osborn DT sets these. Preserve the boot values in that case. */
+	ret = osborn_coincell_set(chgr, "qcom,rset-ohms", QCOM_COINCELL_REG_RSET,
+				  qcom_rset_map, ARRAY_SIZE(qcom_rset_map));
+	if (ret)
+		return ret;
+	ret = osborn_coincell_set(chgr, "qcom,vset-millivolts", QCOM_COINCELL_REG_VSET,
+				  qcom_vset_map, ARRAY_SIZE(qcom_vset_map));
+	if (ret)
+		return ret;
+	if (!of_property_read_u32(chgr->dev->of_node, "qcom,charge-enable", &enable)) {
+		ret = regmap_write(chgr->regmap, chgr->base_addr + QCOM_COINCELL_REG_ENABLE,
+				   enable ? QCOM_COINCELL_ENABLE : 0);
+		if (ret)
+			return ret;
+	}
+
+	/* Readback diagnostics do not change the probe result. */
+	ret = regmap_bulk_read(chgr->regmap, chgr->base_addr + QCOM_COINCELL_REG_RSET,
+			       regs, sizeof(regs));
+	if (ret) {
+		dev_err(chgr->dev, "cannot read back charger settings: %d\n", ret);
+		return 0;
+	}
+	if (regs[0] >= ARRAY_SIZE(qcom_rset_map) || regs[1] >= ARRAY_SIZE(qcom_vset_map)) {
+		dev_err(chgr->dev, "invalid RSET %#x or VSET %#x\n", regs[0], regs[1]);
+		return 0;
+	}
+
+	dev_info(chgr->dev, "enabled=%c, voltage=%d mV, resistance=%d ohm\n",
+		 regs[2] & QCOM_COINCELL_ENABLE ? 'Y' : 'N',
+		 qcom_vset_map[regs[1]], qcom_rset_map[regs[0]]);
+	return 0;
+}
+
 static int qcom_coincell_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
@@ -101,6 +167,13 @@ static int qcom_coincell_probe(struct platform_device *pdev)
 	rc = of_property_read_u32(node, "reg", &chgr.base_addr);
 	if (rc)
 		return rc;
+
+	if (of_device_is_compatible(node, "qcom,qpnp-coincell")) {
+		if (!of_machine_is_compatible("smartisan,osborn"))
+			return -ENODEV;
+
+		return osborn_coincell_config(&chgr);
+	}
 
 	enable = !of_property_read_bool(node, "qcom,charger-disable");
 
@@ -125,6 +198,7 @@ static int qcom_coincell_probe(struct platform_device *pdev)
 
 static const struct of_device_id qcom_coincell_match_table[] = {
 	{ .compatible = "qcom,pm8941-coincell", },
+	{ .compatible = "qcom,qpnp-coincell", },
 	{}
 };
 

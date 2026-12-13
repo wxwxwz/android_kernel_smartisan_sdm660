@@ -20,6 +20,7 @@
 #include <linux/compiler.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/mm.h>
 
 #include "internal.h"
@@ -624,7 +625,23 @@ static int ramoops_parse_dt_u32(struct platform_device *pdev,
 	u32 val32 = 0;
 	int ret;
 
-	ret = of_property_read_u32(pdev->dev.of_node, propname, &val32);
+	/* The factory binding used u64 for the four persistent-zone sizes. */
+	if ((!strcmp(propname, "record-size") ||
+	     !strcmp(propname, "console-size") ||
+	     !strcmp(propname, "ftrace-size") ||
+	     !strcmp(propname, "pmsg-size")) &&
+	    of_property_count_u32_elems(pdev->dev.of_node, propname) == 2) {
+		u64 legacy;
+
+		ret = of_property_read_u64(pdev->dev.of_node, propname, &legacy);
+		if (ret)
+			return ret;
+		if (legacy > INT_MAX)
+			return -EOVERFLOW;
+		val32 = legacy;
+	} else {
+		ret = of_property_read_u32(pdev->dev.of_node, propname, &val32);
+	}
 	if (ret == -EINVAL) {
 		/* field is missing, use default value. */
 		val32 = default_value;
@@ -649,6 +666,7 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 {
 	struct device_node *of_node = pdev->dev.of_node;
 	struct device_node *parent_node;
+	struct resource legacy_res;
 	struct resource *res;
 	u32 value;
 	int ret;
@@ -657,9 +675,23 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res) {
-		dev_err(&pdev->dev,
-			"failed to locate DT /reserved-memory resource\n");
-		return -EINVAL;
+		struct device_node *mem_region;
+
+		/* Factory ramoops references a pre-reserved memory region. */
+		mem_region = of_parse_phandle(of_node, "memory-region", 0);
+		if (!mem_region)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "missing ramoops memory resource\n");
+		/* Never map a live, unreserved RAM range. */
+		if (!of_reserved_mem_lookup(mem_region)) {
+			of_node_put(mem_region);
+			return -EINVAL;
+		}
+		ret = of_address_to_resource(mem_region, 0, &legacy_res);
+		of_node_put(mem_region);
+		if (ret)
+			return ret;
+		res = &legacy_res;
 	}
 
 	pdata->mem_size = resource_size(res);

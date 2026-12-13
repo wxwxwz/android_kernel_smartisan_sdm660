@@ -217,6 +217,8 @@ event_session_error(struct venus_core *core, struct venus_inst *inst,
 			pkt->shdr.session_id);
 
 		inst->error = pkt->event_data1;
+		if (core->is_osborn)
+			complete(&inst->done);
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
 		break;
 	}
@@ -831,7 +833,13 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 		return hdr->pkt_type;
 	}
 
-	if (handler->is_sys_pkt) {
+	/* A fatal event has no session. SYS_INIT already holds core->lock,
+	 * so a session lookup here would stall its own completion.
+	 */
+	if (handler->is_sys_pkt ||
+	    (core->is_osborn && hdr->pkt_type == HFI_MSG_EVENT_NOTIFY &&
+	     hdr->size >= sizeof(struct hfi_msg_event_notify_pkt) &&
+	     ((struct hfi_msg_event_notify_pkt *)hdr)->event_id == HFI_EVENT_SYS_ERROR)) {
 		inst = NULL;
 	} else {
 		struct hfi_session_pkt *pkt;

@@ -21,6 +21,9 @@
 #include <linux/list.h>
 #include <linux/llist.h>
 #include <linux/mm.h>
+#include <linux/of.h>
+#include <linux/math64.h>
+#include <linux/sched/signal.h>
 #include <linux/proc_fs.h>
 #include <linux/profile.h>
 #include <linux/sched/cputime.h>
@@ -208,6 +211,41 @@ static struct uid_entry *find_or_register_uid(uid_t uid)
 	return uid_entry;
 }
 
+static bool osborn_uid_stats __ro_after_init;
+
+/*
+ * The stock reader also exposes UIDs that have never had a thread exit.
+ * Register those UIDs before iterating the table. Hold only one bucket lock
+ * at a time, matching the task exit and removal paths.
+ */
+static int osborn_register_live_uids(void)
+{
+	struct user_namespace *ns = current_user_ns();
+	struct task_struct *p, *t;
+
+	rcu_read_lock();
+	for_each_process_thread(p, t) {
+		uid_t uid = from_kuid_munged(ns, task_uid(t));
+		bool present;
+
+		lock_uid(uid);
+		present = !!find_or_register_uid(uid);
+		unlock_uid(uid);
+		if (!present) {
+			rcu_read_unlock();
+			return -ENOMEM;
+		}
+	}
+	rcu_read_unlock();
+	return 0;
+}
+
+/* 4.4 converted the cumulative CPU time to ticks at HZ=100 before printing. */
+static u64 osborn_uid_time_us(u64 ns)
+{
+	return div_u64(ns, NSEC_PER_SEC / 100) * (USEC_PER_SEC / 100);
+}
+
 static void calc_uid_cputime(struct uid_entry *uid_entry,
 			u64 *total_utime, u64 *total_stime, u64 *android_oem_data)
 {
@@ -220,10 +258,13 @@ static void calc_uid_cputime(struct uid_entry *uid_entry,
 	for_each_process(p) {
 		uid = from_kuid_munged(user_ns, task_uid(p));
 
-		if (uid != uid_entry->uid)
+		if (!osborn_uid_stats && uid != uid_entry->uid)
 			continue;
 
 		for_each_thread(p, t) {
+			if (osborn_uid_stats &&
+			    from_kuid_munged(user_ns, task_uid(t)) != uid_entry->uid)
+				continue;
 			/* avoid double accounting of dying threads */
 			if (!(t->flags & PF_EXITING)) {
 				UPDATE_ANDROID_OEM_DATA(android_oem_data, NULL, t, 3);
@@ -241,6 +282,9 @@ static int uid_cputime_show(struct seq_file *m, void *v)
 	struct uid_entry *uid_entry = NULL;
 	u32 bkt;
 
+	if (osborn_uid_stats && osborn_register_live_uids())
+		return -ENOMEM;
+
 	for_each_bkt(bkt) {
 		lock_uid_by_bkt(bkt);
 		for_each_uid_entry(uid_entry, bkt) {
@@ -250,8 +294,13 @@ static int uid_cputime_show(struct seq_file *m, void *v)
 
 			calc_uid_cputime(uid_entry, &total_utime,
 				&total_stime, &android_oem_data);
-			seq_printf(m, "%d: %llu %llu\n", uid_entry->uid,
-				ktime_to_us(total_utime), ktime_to_us(total_stime));
+			if (osborn_uid_stats)
+				seq_printf(m, "%d: %llu %llu\n", uid_entry->uid,
+					   osborn_uid_time_us(total_utime),
+					   osborn_uid_time_us(total_stime));
+			else
+				seq_printf(m, "%d: %llu %llu\n", uid_entry->uid,
+					   ktime_to_us(total_utime), ktime_to_us(total_stime));
 			trace_android_vh_append_total_power(m, uid_entry->uid,
 				total_utime, total_stime, android_oem_data);
 		}
@@ -576,6 +625,7 @@ static struct notifier_block process_notifier_block = {
 
 static int __init proc_uid_sys_stats_init(void)
 {
+	osborn_uid_stats = of_machine_is_compatible("smartisan,osborn");
 	init_hash_table_and_lock();
 
 	cpu_parent = proc_mkdir("uid_cputime", NULL);

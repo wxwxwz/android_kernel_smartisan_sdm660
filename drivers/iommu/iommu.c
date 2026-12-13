@@ -21,6 +21,7 @@
 #include <linux/iommufd.h>
 #include <linux/idr.h>
 #include <linux/err.h>
+#include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/pci-ats.h>
 #include <linux/bitops.h>
@@ -37,6 +38,14 @@
 
 #include "dma-iommu.h"
 #include "iommu-priv.h"
+#include "osborn-iommu-trace.h"
+
+static bool osborn_iommu __ro_after_init;
+
+#define osborn_trace(event, ...) do {                           \
+	if (trace_##event##_enabled() && osborn_iommu)           \
+		trace_##event(__VA_ARGS__);                     \
+} while (0)
 
 static struct kset *iommu_group_kset;
 static DEFINE_IDA(iommu_group_ida);
@@ -2442,6 +2451,9 @@ static size_t iommu_pgsize(struct iommu_domain *domain, unsigned long iova,
 		pgsizes &= GENMASK(__ffs(addr_merge), 0);
 
 	/* Make sure we have at least one suitable page size */
+	if (unlikely(!pgsizes && osborn_iommu))
+		pr_err("invalid pgsize/addr/size! 0x%lx 0x%lx 0x%zx\n",
+		       domain->pgsize_bitmap, addr_merge, size);
 	BUG_ON(!pgsizes);
 
 	/* Pick the biggest page size remaining */
@@ -2489,20 +2501,23 @@ int iommu_map_nosync(struct iommu_domain *domain, unsigned long iova,
 	unsigned int min_pagesz;
 	size_t orig_size = size;
 	phys_addr_t orig_paddr = paddr;
-	int ret = 0;
+	int ret = -EINVAL;
 
 	might_sleep_if(gfpflags_allow_blocking(gfp));
+	osborn_trace(map_start, iova, paddr, size);
 
 	if (unlikely(!(domain->type & __IOMMU_DOMAIN_PAGING)))
-		return -EINVAL;
+		goto out;
 
-	if (WARN_ON(!ops->map_pages || domain->pgsize_bitmap == 0UL))
-		return -ENODEV;
+	if (WARN_ON(!ops->map_pages || domain->pgsize_bitmap == 0UL)) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	/* Discourage passing strange GFP flags */
 	if (WARN_ON_ONCE(gfp & (__GFP_COMP | __GFP_DMA | __GFP_DMA32 |
 				__GFP_HIGHMEM)))
-		return -EINVAL;
+		goto out;
 
 	/* find out the minimum page size supported */
 	min_pagesz = 1 << __ffs(domain->pgsize_bitmap);
@@ -2515,11 +2530,12 @@ int iommu_map_nosync(struct iommu_domain *domain, unsigned long iova,
 	if (!IS_ALIGNED(iova | paddr | size, min_pagesz)) {
 		pr_err("unaligned: iova 0x%lx pa %pa size 0x%zx min_pagesz 0x%x\n",
 		       iova, &paddr, size, min_pagesz);
-		return -EINVAL;
+		goto out;
 	}
 
 	pr_debug("map: iova 0x%lx pa %pa size 0x%zx\n", iova, &paddr, size);
 
+	ret = 0;
 	while (size) {
 		size_t pgsize, count, mapped = 0;
 
@@ -2548,6 +2564,10 @@ int iommu_map_nosync(struct iommu_domain *domain, unsigned long iova,
 	else
 		trace_map(orig_iova, orig_paddr, orig_size);
 
+out:
+	/* The stock event reports the next address and the remaining length. */
+	osborn_trace(map_end, orig_iova + (orig_size - size),
+		     orig_paddr + (orig_size - size), size);
 	return ret;
 }
 
@@ -2586,11 +2606,13 @@ static size_t __iommu_unmap(struct iommu_domain *domain,
 	unsigned long orig_iova = iova;
 	unsigned int min_pagesz;
 
+	osborn_trace(unmap_start, iova, 0, size);
+
 	if (unlikely(!(domain->type & __IOMMU_DOMAIN_PAGING)))
-		return 0;
+		goto out;
 
 	if (WARN_ON(!ops->unmap_pages || domain->pgsize_bitmap == 0UL))
-		return 0;
+		goto out;
 
 	/* find out the minimum page size supported */
 	min_pagesz = 1 << __ffs(domain->pgsize_bitmap);
@@ -2603,7 +2625,7 @@ static size_t __iommu_unmap(struct iommu_domain *domain,
 	if (!IS_ALIGNED(iova | size, min_pagesz)) {
 		pr_err("unaligned: iova 0x%lx size 0x%zx min_pagesz 0x%x\n",
 		       iova, size, min_pagesz);
-		return 0;
+		goto out;
 	}
 
 	pr_debug("unmap this: iova 0x%lx size 0x%zx\n", iova, size);
@@ -2628,6 +2650,8 @@ static size_t __iommu_unmap(struct iommu_domain *domain,
 	}
 
 	trace_unmap(orig_iova, size, unmapped);
+out:
+	osborn_trace(unmap_end, orig_iova, 0, size);
 	return unmapped;
 }
 
@@ -2744,6 +2768,7 @@ ssize_t iommu_map_sg(struct iommu_domain *domain, unsigned long iova,
 			   ops->consume_deferred_map_sg;
 	struct iommu_map_cookie_sg *cookie_sg;
 
+	osborn_trace(map_sg_start, iova, nents);
 	if (deferred_sg) {
 		cookie_sg = ops->alloc_cookie_sg(iova, prot, nents, gfp);
 		if (cookie_sg)
@@ -2802,12 +2827,14 @@ next:
 	if (ret)
 		goto out_err;
 
+	osborn_trace(map_sg_end, iova, nents);
 	return mapped;
 
 out_err:
 	/* undo mappings already done */
 	iommu_unmap(domain, iova, mapped);
 
+	osborn_trace(map_sg_end, iova, nents);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(iommu_map_sg);
@@ -2856,6 +2883,7 @@ EXPORT_SYMBOL_GPL(report_iommu_fault);
 
 static int __init iommu_init(void)
 {
+	osborn_iommu = of_machine_is_compatible("smartisan,osborn");
 	iommu_group_kset = kset_create_and_add("iommu_groups",
 					       NULL, kernel_kobj);
 	BUG_ON(!iommu_group_kset);

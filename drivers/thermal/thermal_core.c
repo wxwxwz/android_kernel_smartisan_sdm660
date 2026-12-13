@@ -610,6 +610,209 @@ static void thermal_zone_handle_trips(struct thermal_zone_device *tz,
 	}
 }
 
+/* The Osborn thresholds are one-shot. They may narrow the standard
+ * trip window, never widen it or replace critical temperature handling.
+ */
+static void osborn_sensor_window(struct thermal_zone_device *tz,
+				 enum thermal_trip_type direction, int temp,
+				 int *low, int *high)
+{
+	struct sensor_threshold *t;
+	bool pending = false;
+
+	guard(spinlock_irqsave)(&tz->osborn_sensor_lock);
+	list_for_each_entry(t, &tz->osborn_thresholds, list) {
+		if (!t->active || (!low && t->trip != direction))
+			continue;
+
+		if (t->trip == THERMAL_TRIP_CONFIGURABLE_HI) {
+			if (temp < t->temp) {
+				if (high)
+					*high = min(*high, (int)t->temp);
+				continue;
+			}
+		} else if (temp > t->temp) {
+			if (low)
+				*low = max(*low, (int)t->temp);
+			continue;
+		}
+		t->active = 0;
+		t->sample = temp;
+		t->pending = true;
+		pending = true;
+	}
+	if (pending)
+		schedule_work(&tz->osborn_notify);
+}
+
+static void osborn_notify_work(struct work_struct *work)
+{
+	struct thermal_zone_device *tz = container_of(work, struct thermal_zone_device,
+						     osborn_notify);
+	struct sensor_threshold *t;
+	bool notify_sysfs = false;
+
+	for (;;) {
+		struct sensor_threshold *ready = NULL;
+		int sample = 0;
+
+		guard(rcu)();
+		scoped_guard(spinlock_irqsave, &tz->osborn_sensor_lock) {
+			list_for_each_entry(t, &tz->osborn_thresholds, list) {
+				if (!t->pending)
+					continue;
+				ready = t;
+				sample = t->sample;
+				t->pending = false;
+				break;
+			}
+		}
+		if (!ready)
+			break;
+		if (ready->notify)
+			ready->notify(ready->trip, sample, ready->data);
+		else
+			notify_sysfs = true;
+	}
+	if (notify_sysfs)
+		sysfs_notify(&tz->device.kobj, NULL, "type");
+	thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
+}
+
+int thermal_sensor_trip(struct thermal_zone_device *tz,
+			enum thermal_trip_type trip, long temp)
+{
+	if (!tz || !tz->osborn_sensor)
+		return -ENODEV;
+	if (trip != THERMAL_TRIP_CONFIGURABLE_HI && trip != THERMAL_TRIP_CONFIGURABLE_LOW)
+		return 0;
+	if (temp > INT_MAX || temp < INT_MIN)
+		return -ERANGE;
+
+	osborn_sensor_window(tz, trip, temp, NULL, NULL);
+	return 0;
+}
+EXPORT_SYMBOL(thermal_sensor_trip);
+
+int sensor_get_id(char *name)
+{
+	struct thermal_zone_device *tz;
+
+	if (!name)
+		return -ENODEV;
+
+	guard(mutex)(&thermal_list_lock);
+	list_for_each_entry_reverse(tz, &thermal_tz_list, node)
+		if (tz->osborn_sensor && !strcmp(name, tz->type))
+			return tz->id;
+
+	return -ENODEV;
+}
+EXPORT_SYMBOL(sensor_get_id);
+
+int sensor_get_temp(u32 sensor_id, int *temp)
+{
+	CLASS(thermal_zone_get_by_id, tz)(sensor_id);
+
+	if (!tz || !tz->osborn_sensor)
+		return -ENODEV;
+	if (!temp)
+		return -EINVAL;
+
+	return thermal_zone_get_temp(tz, temp);
+}
+EXPORT_SYMBOL(sensor_get_temp);
+
+int sensor_set_trip(u32 sensor_id, struct sensor_threshold *threshold)
+{
+	struct thermal_zone_device *tz, *target = NULL;
+	struct sensor_threshold *t;
+
+	if (!threshold || !threshold->notify)
+		return -EFAULT;
+	if (threshold->trip != THERMAL_TRIP_CONFIGURABLE_HI &&
+	    threshold->trip != THERMAL_TRIP_CONFIGURABLE_LOW)
+		return -EINVAL;
+	if (threshold->temp > INT_MAX || threshold->temp <= THERMAL_TEMP_INVALID)
+		return -ERANGE;
+
+	/* A caller-owned list node must not be inserted into two zones. */
+	guard(mutex)(&thermal_list_lock);
+	list_for_each_entry(tz, &thermal_tz_list, node) {
+		if (!tz->osborn_sensor)
+			continue;
+		if (tz->id == sensor_id)
+			target = tz;
+		guard(spinlock_irqsave)(&tz->osborn_sensor_lock);
+		list_for_each_entry(t, &tz->osborn_thresholds, list) {
+			if (t != threshold)
+				continue;
+			if (tz->id != sensor_id || t->pending)
+				return -EBUSY;
+			t->active = 0;
+			return 0;
+		}
+	}
+	if (!target)
+		return -ENODEV;
+
+	guard(spinlock_irqsave)(&target->osborn_sensor_lock);
+	threshold->active = 0;
+	threshold->pending = false;
+	list_add(&threshold->list, &target->osborn_thresholds);
+	return 0;
+}
+EXPORT_SYMBOL(sensor_set_trip);
+
+static int osborn_sensor_change(u32 id, struct sensor_threshold *threshold,
+				bool enable, bool remove)
+{
+	CLASS(thermal_zone_get_by_id, tz)(id);
+	struct sensor_threshold *t;
+	int ret = -ENODEV;
+
+	if (!tz || !tz->osborn_sensor || !threshold)
+		return -ENODEV;
+
+	scoped_guard(spinlock_irqsave, &tz->osborn_sensor_lock) {
+		list_for_each_entry(t, &tz->osborn_thresholds, list) {
+			if (t != threshold)
+				continue;
+			if (enable && t->pending)
+				return -EBUSY;
+			if (enable && !tz->ops.set_trips && !tz->polling_delay_jiffies)
+				return -EOPNOTSUPP;
+			t->active = enable;
+			if (remove) {
+				t->pending = false;
+				list_del_init(&t->list);
+			}
+			ret = 0;
+			break;
+		}
+	}
+	if (!ret)
+		thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
+
+	return ret;
+}
+
+int sensor_activate_trip(u32 sensor_id, struct sensor_threshold *threshold, bool enable)
+{
+	return osborn_sensor_change(sensor_id, threshold, enable, false);
+}
+EXPORT_SYMBOL(sensor_activate_trip);
+
+int sensor_cancel_trip(u32 sensor_id, struct sensor_threshold *threshold)
+{
+	int ret = osborn_sensor_change(sensor_id, threshold, false, true);
+
+	/* Also cover a concurrent zone removal which detached the entry. */
+	synchronize_rcu();
+	return ret;
+}
+EXPORT_SYMBOL(sensor_cancel_trip);
+
 void __thermal_zone_device_update(struct thermal_zone_device *tz,
 				  enum thermal_notify_event event)
 {
@@ -648,6 +851,8 @@ void __thermal_zone_device_update(struct thermal_zone_device *tz,
 	thermal_zone_handle_trips(tz, governor, &low, &high);
 
 	thermal_thresholds_handle(tz, &low, &high);
+	if (tz->osborn_sensor)
+		osborn_sensor_window(tz, THERMAL_TRIP_ACTIVE, temp, &low, &high);
 
 	thermal_zone_set_trips(tz, low, high);
 
@@ -1560,6 +1765,10 @@ thermal_zone_device_register_with_trips(const char *type,
 		}
 	}
 
+	tz->osborn_sensor = of_machine_is_compatible("smartisan,osborn");
+	INIT_LIST_HEAD(&tz->osborn_thresholds);
+	spin_lock_init(&tz->osborn_sensor_lock);
+	INIT_WORK(&tz->osborn_notify, osborn_notify_work);
 	INIT_LIST_HEAD(&tz->node);
 	INIT_LIST_HEAD(&tz->trips_high);
 	INIT_LIST_HEAD(&tz->trips_reached);
@@ -1706,6 +1915,15 @@ static bool thermal_zone_exit(struct thermal_zone_device *tz)
 	guard(thermal_zone)(tz);
 
 	tz->state |= TZ_STATE_FLAG_EXIT;
+	scoped_guard(spinlock_irqsave, &tz->osborn_sensor_lock) {
+		struct sensor_threshold *t, *next;
+
+		list_for_each_entry_safe(t, next, &tz->osborn_thresholds, list) {
+			t->active = 0;
+			t->pending = false;
+			list_del_init(&t->list);
+		}
+	}
 	list_del_init(&tz->node);
 
 	/* Unbind all cdevs associated with this thermal zone. */
@@ -1728,6 +1946,8 @@ void thermal_zone_device_unregister(struct thermal_zone_device *tz)
 
 	if (!thermal_zone_exit(tz))
 		return;
+
+	cancel_work_sync(&tz->osborn_notify);
 
 	cancel_delayed_work_sync(&tz->poll_queue);
 

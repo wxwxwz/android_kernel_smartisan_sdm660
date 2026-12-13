@@ -614,7 +614,7 @@ new_packet:
 			goto no_aggr;
 
 		dev_kfree_skb_any(skb);
-		port->skbagg_head->protocol = htons(ETH_P_MAP);
+		port->skbagg_head->protocol = rmnet_map_protocol;
 		port->agg_count = 1;
 		ktime_get_real_ts64(&port->agg_time);
 		skb_frag_list_init(port->skbagg_head);
@@ -668,7 +668,7 @@ schedule:
 
 no_aggr:
 	spin_unlock_bh(&port->agg_lock);
-	skb->protocol = htons(ETH_P_MAP);
+	skb->protocol = rmnet_map_protocol;
 	dev_queue_xmit(skb);
 
 	return len;

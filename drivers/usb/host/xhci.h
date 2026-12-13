@@ -14,6 +14,8 @@
 
 #include <linux/usb.h>
 #include <linux/timer.h>
+#include <linux/of.h>
+#include <linux/sizes.h>
 #include <linux/kernel.h>
 #include <linux/usb/hcd.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
@@ -26,6 +28,16 @@
 
 #include "xhci-port.h"
 #include "xhci-caps.h"
+
+/*
+ * The original Osborn audio service maps one 4 KiB page for the selected
+ * slot's output context. Do not give the DSP the controller-wide DCBAA.
+ */
+static inline bool xhci_osborn_dcba_page(void)
+{
+	return IS_ENABLED(CONFIG_USB_XHCI_SIDEBAND) && PAGE_SIZE == SZ_4K &&
+	       of_machine_is_compatible("smartisan,osborn");
+}
 
 /* max buffer size for trace and debug messages */
 #define XHCI_MSG_MAX		500

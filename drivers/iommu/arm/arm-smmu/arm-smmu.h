@@ -313,6 +313,9 @@ struct arm_smmu_device {
 	enum arm_smmu_implementation	model;
 	const struct arm_smmu_impl	*impl;
 
+	bool				osborn_v2;
+	bool				osborn_programmed;
+	struct osborn_smmu_master	*osborn_masters;
 	u32				num_context_banks;
 	u32				num_s2_context_banks;
 	DECLARE_BITMAP(context_map, ARM_SMMU_MAX_CBS);

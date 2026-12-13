@@ -20,6 +20,7 @@
 #include <linux/err.h>
 #include <linux/list.h>
 #include <linux/mm.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -224,9 +225,13 @@ cleanup:
 	pr_err("CMA area %s could not be activated\n", cma->name);
 }
 
+static bool osborn_cma_retry __ro_after_init;
+
 static int __init cma_init_reserved_areas(void)
 {
 	int i;
+
+	osborn_cma_retry = of_machine_is_compatible("smartisan,osborn");
 
 	for (i = 0; i < cma_area_count; i++)
 		cma_activate_area(&cma_areas[i]);
@@ -814,7 +819,12 @@ static int cma_range_alloc(struct cma *cma, struct cma_memrange *cmr,
 	int ret = -EBUSY;
 	struct page *page = NULL;
 	int num_attempts = 0;
-	int max_retries = 5;
+	/* The factory driver retries twice even when the bitmap is full.
+	 * Keep GCMA, atomic requests and multi-range selection unchanged.
+	 */
+	bool retry_full = osborn_cma_retry && cma->nranges == 1 &&
+			  !cma->gcma && gfpflags_allow_blocking(gfp);
+	int max_retries = retry_full ? 2 : 5;
 
 	mask = cma_bitmap_aligned_mask(cma, align);
 	offset = cma_bitmap_aligned_offset(cma, cmr, align);
@@ -832,7 +842,7 @@ retry:
 		 * If the request is larger than the available number
 		 * of pages, stop right away.
 		 */
-		if (count > cma->available_count) {
+		if (count > cma->available_count && !retry_full) {
 			spin_unlock_irq(&cma->lock);
 			break;
 		}
@@ -860,7 +870,8 @@ retry:
 				 * for 100ms and retry the allocation.
 				 */
 				start = 0;
-				ret = -ENOMEM;
+				if (!retry_full)
+					ret = -ENOMEM;
 				schedule_timeout_killable(msecs_to_jiffies(100));
 				num_attempts++;
 				goto retry;

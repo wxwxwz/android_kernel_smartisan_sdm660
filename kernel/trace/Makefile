@@ -111,3 +111,7 @@ obj-$(CONFIG_TRACEPOINT_BENCHMARK) += trace_benchmark.o
 obj-$(CONFIG_RV) += rv/
 
 libftrace-y := ftrace.o
+
+ifeq ($(CONFIG_TRACING),y)
+obj-$(CONFIG_OSBORN_CORE_COMPAT) += ipc_logging.o ipc_logging_debug.o
+endif

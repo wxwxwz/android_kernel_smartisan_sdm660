@@ -11,6 +11,7 @@
  *	Max Cohan: Fixed invalid FSINFO offset when info_sector is 0
  */
 
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/pagemap.h>
 #include <linux/mpage.h>
@@ -872,8 +873,13 @@ retry:
 	fat_get_blknr_offset(sbi, i_pos, &blocknr, &offset);
 	bh = sb_bread(sb, blocknr);
 	if (!bh) {
-		fat_msg(sb, KERN_ERR, "unable to read inode block "
-		       "for updating (i_pos %lld)", i_pos);
+		if (of_machine_is_compatible("smartisan,osborn"))
+			fat_msg_ratelimit(sb, KERN_ERR,
+					  "unable to read inode block for updating (i_pos %lld)",
+					  i_pos);
+		else
+			fat_msg(sb, KERN_ERR, "unable to read inode block "
+				"for updating (i_pos %lld)", i_pos);
 		return -EIO;
 	}
 	spin_lock(&sbi->inode_hash_lock);

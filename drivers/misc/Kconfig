@@ -688,3 +688,25 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 endmenu
+
+config OSBORN_HWINFO
+	bool "Smartisan osborn hardware information"
+	depends on OF && GPIOLIB && QCOM_SMEM && INPUT_FPC1020_OSBORN
+
+config OSBORN_SSC
+	tristate "Smartisan osborn SSC timestamp interface"
+	depends on ARM_ARCH_TIMER && OF
+
+config OSBORN_RF_CABLE
+	tristate "Smartisan osborn RF cable detection"
+	depends on OF && GPIOLIB
+
+config OSBORN_SEEMP
+	bool "Smartisan osborn SEEMP user event log"
+	depends on OSBORN_HWINFO && MMU
+	default y
+	help
+	  Provide the stock /dev/seemplog record and filter ABI on Osborn.
+	  The read-only observer mapping requires CAP_SYSLOG. The ring is
+	  allocated on first open. While a privileged reader is open,
+	  record sendto lengths and descriptors, never payloads or addresses.

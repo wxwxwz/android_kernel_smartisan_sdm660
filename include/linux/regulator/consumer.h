@@ -133,6 +133,9 @@ struct regulator;
  * @init_load_uA: After getting the regulator, regulator_set_load() will be
  *                called with this load.  Initialised by the user before
  *                using the bulk regulator APIs.
+ * @min_uV:       Minimum requested voltage in microvolts (0 with max_uV=0
+ *                leaves the vote unchanged).
+ * @max_uV:       Maximum requested voltage, or 0 to use min_uV.
  *
  * The regulator APIs provide a series of regulator_bulk_() API calls as
  * a convenience to consumers which require multiple supplies.  This
@@ -142,6 +145,9 @@ struct regulator_bulk_data {
 	const char *supply;
 	struct regulator *consumer;
 	int init_load_uA;
+	/* Optional voltage votes for regulator_bulk_set_voltage(). */
+	int min_uV;
+	int max_uV;
 
 	/* private: Internal use */
 	int ret;
@@ -209,6 +215,8 @@ int __must_check devm_regulator_bulk_get_const(
 	struct device *dev, int num_consumers,
 	const struct regulator_bulk_data *in_consumers,
 	struct regulator_bulk_data **out_consumers);
+int __must_check regulator_bulk_set_voltage(int num_consumers,
+					    struct regulator_bulk_data *consumers);
 int __must_check regulator_bulk_enable(int num_consumers,
 				       struct regulator_bulk_data *consumers);
 int devm_regulator_bulk_get_enable(struct device *dev, int num_consumers,
@@ -222,6 +230,7 @@ void regulator_bulk_free(int num_consumers,
 
 int regulator_count_voltages(struct regulator *regulator);
 int regulator_list_voltage(struct regulator *regulator, unsigned selector);
+int regulator_list_corner_voltage(struct regulator *regulator, int corner);
 int regulator_is_supported_voltage(struct regulator *regulator,
 				   int min_uV, int max_uV);
 unsigned int regulator_get_linear_step(struct regulator *regulator);
@@ -457,6 +466,12 @@ static inline int devm_regulator_bulk_get_const(
 	return 0;
 }
 
+static inline int regulator_bulk_set_voltage(int num_consumers,
+					    struct regulator_bulk_data *consumers)
+{
+	return 0;
+}
+
 static inline int regulator_bulk_enable(int num_consumers,
 					struct regulator_bulk_data *consumers)
 {
@@ -655,6 +670,11 @@ static inline void regulator_set_drvdata(struct regulator *regulator,
 static inline int regulator_count_voltages(struct regulator *regulator)
 {
 	return 0;
+}
+
+static inline int regulator_list_corner_voltage(struct regulator *regulator, int corner)
+{
+	return -EOPNOTSUPP;
 }
 
 static inline int regulator_list_voltage(struct regulator *regulator, unsigned selector)

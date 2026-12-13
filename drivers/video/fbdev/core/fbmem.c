@@ -382,6 +382,8 @@ static void fb_ledtrig_backlight_notify_blank(struct fb_info *info)
 
 int fb_blank(struct fb_info *info, int blank)
 {
+	struct fb_event event = { .info = info };
+	bool notify = (info->flags & FBINFO_OSBORN_LCD) && !info->node;
 	int old_blank = info->blank;
 	int ret;
 
@@ -391,11 +393,18 @@ int fb_blank(struct fb_info *info, int blank)
 	if (blank > FB_BLANK_POWERDOWN)
 		blank = FB_BLANK_POWERDOWN;
 
+	/* The primary LCD signals before power-down, after power-up. */
+	if (notify && old_blank == FB_BLANK_UNBLANK && blank != FB_BLANK_UNBLANK)
+		fb_notifier_call_chain(LCD_EVENT_OFF, &event);
+
 	info->blank = blank;
 
 	ret = info->fbops->fb_blank(blank, info);
 	if (ret)
 		goto err;
+
+	if (notify && old_blank != FB_BLANK_UNBLANK && blank == FB_BLANK_UNBLANK)
+		fb_notifier_call_chain(LCD_EVENT_ON, &event);
 
 	fb_bl_notify_blank(info, old_blank);
 	fb_lcd_notify_blank(info);

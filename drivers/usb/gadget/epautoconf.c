@@ -115,6 +115,47 @@ found_ep:
 EXPORT_SYMBOL_GPL(usb_ep_autoconfig_ss);
 
 /**
+ * usb_ep_autoconfig_by_name() - claim a specific numbered gadget endpoint
+ * @gadget: controller providing the endpoint
+ * @desc: descriptor with direction and transfer type
+ * @name: exact controller endpoint name, e.g. ep1in-gsi
+ *
+ * Return: the claimed endpoint or NULL without modifying the descriptor.
+ */
+struct usb_ep *usb_ep_autoconfig_by_name(struct usb_gadget *gadget,
+					 struct usb_endpoint_descriptor *desc,
+					 const char *name)
+{
+	struct usb_ep *ep;
+	unsigned int num = 0;
+	const char *p;
+
+	if (!name || strncmp(name, "ep", 2))
+		return NULL;
+	for (p = name + 2; isdigit(*p); p++) {
+		num = num * 10 + (*p - '0');
+		if (num > USB_ENDPOINT_NUMBER_MASK)
+			return NULL;
+	}
+	if (!num)
+		return NULL;
+
+	list_for_each_entry(ep, &gadget->ep_list, ep_list) {
+		if (strcmp(ep->name, name) || ep->driver_data ||
+		    !usb_gadget_ep_match_desc(gadget, ep, desc, NULL))
+			continue;
+		desc->bEndpointAddress = (desc->bEndpointAddress & USB_DIR_IN) | num;
+		ep->address = desc->bEndpointAddress;
+		ep->desc = NULL;
+		ep->comp_desc = NULL;
+		ep->claimed = true;
+		return ep;
+	}
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(usb_ep_autoconfig_by_name);
+
+/**
  * usb_ep_autoconfig() - choose an endpoint matching the
  * descriptor
  * @gadget: The device to which the endpoint must belong.

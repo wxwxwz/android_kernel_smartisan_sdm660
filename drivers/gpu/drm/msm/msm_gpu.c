@@ -16,11 +16,315 @@
 #include <generated/utsrelease.h>
 #include <linux/string_helpers.h>
 #include <linux/devcoredump.h>
+#include <linux/of.h>
+#include <linux/property.h>
 #include <linux/sched/task.h>
 
 /*
  * Power Management:
  */
+
+/* KGSL limits CPU idle latency for the GPU IRQ, not for all CPUs. */
+static void osborn_gpu_l2_expire(struct timer_list *timer)
+{
+	struct msm_gpu_osborn_qos *q = timer_container_of(q, timer, l2_timer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&q->l2_lock, flags);
+	/* A new submit can rearm the timer while its old callback runs. */
+	if (!timer_pending(timer))
+		osborn_qos_update(&q->l2, PM_QOS_DEFAULT_VALUE);
+	spin_unlock_irqrestore(&q->l2_lock, flags);
+}
+
+void msm_gpu_osborn_submit_qos(struct msm_gpu *gpu)
+{
+	struct msm_gpu_osborn_qos *q = &gpu->osborn_qos;
+	unsigned long flags;
+	unsigned int cpu;
+
+	if (!q->l2_mask)
+		return;
+
+	spin_lock_irqsave(&q->l2_lock, flags);
+	cpu = smp_processor_id();
+	if (cpu < 32 && (q->l2_mask & BIT(cpu))) {
+		osborn_qos_update(&q->l2, q->l2_us);
+		mod_timer(&q->l2_timer, jiffies + msecs_to_jiffies(80));
+	}
+	spin_unlock_irqrestore(&q->l2_lock, flags);
+}
+
+static void osborn_gpu_qos_init(struct msm_gpu *gpu)
+{
+	struct msm_gpu_osborn_qos *q = &gpu->osborn_qos;
+	struct device *dev = &gpu->pdev->dev;
+	cpumask_t mask;
+	unsigned int cpu;
+	u32 bits;
+
+	if (!IS_ENABLED(CONFIG_OSBORN_CPU_QOS) || !gpu->osborn_boot_rate ||
+	    !of_machine_is_compatible("smartisan,osborn"))
+		return;
+
+	if (device_property_read_u32(dev, "qcom,pm-qos-wakeup-latency", &q->wakeup_us))
+		q->wakeup_us = 101;
+	if (device_property_read_u32(dev, "qcom,pm-qos-active-latency", &q->active_us))
+		q->active_us = 501;
+	if (q->wakeup_us > S32_MAX || q->active_us > S32_MAX)
+		return;
+
+	osborn_qos_add_irq(&q->irq, gpu->irq, PM_QOS_DEFAULT_VALUE);
+	q->enabled = true;
+
+	/* Neither factory Osborn DT sets this optional mask. Do not invent it. */
+	if (device_property_read_u32(dev, "qcom,l2pc-cpu-mask", &bits) || !bits)
+		return;
+	if (device_property_read_u32(dev, "qcom,l2pc-cpu-mask-latency", &q->l2_us))
+		q->l2_us = 501;
+	if (q->l2_us > S32_MAX)
+		return;
+
+	cpumask_clear(&mask);
+	for_each_possible_cpu(cpu)
+		if (cpu < 32 && (bits & BIT(cpu)))
+			cpumask_set_cpu(cpu, &mask);
+	if (cpumask_empty(&mask))
+		return;
+
+	spin_lock_init(&q->l2_lock);
+	timer_setup(&q->l2_timer, osborn_gpu_l2_expire, 0);
+	osborn_qos_add_mask(&q->l2, &mask, PM_QOS_DEFAULT_VALUE);
+	q->l2_mask = bits;
+}
+
+static void osborn_gpu_qos_idle(struct msm_gpu *gpu)
+{
+	struct msm_gpu_osborn_qos *q = &gpu->osborn_qos;
+	unsigned long flags;
+
+	if (q->enabled)
+		osborn_qos_update(&q->irq, PM_QOS_DEFAULT_VALUE);
+	if (!q->l2_mask)
+		return;
+
+	spin_lock_irqsave(&q->l2_lock, flags);
+	timer_delete(&q->l2_timer);
+	osborn_qos_update(&q->l2, PM_QOS_DEFAULT_VALUE);
+	spin_unlock_irqrestore(&q->l2_lock, flags);
+}
+
+static void osborn_gpu_qos_cleanup(struct msm_gpu *gpu)
+{
+	struct msm_gpu_osborn_qos *q = &gpu->osborn_qos;
+
+	if (q->l2_mask) {
+		timer_shutdown_sync(&q->l2_timer);
+		osborn_qos_remove(&q->l2);
+		q->l2_mask = 0;
+	}
+	if (q->enabled) {
+		osborn_qos_remove(&q->irq);
+		q->enabled = false;
+	}
+}
+
+/* The factory CPR provider uses one-based corner integers, not physical
+ * microvolts. Keep those votes separate from the ACK OPP MX domain and ICC
+ * votes. Only the explicitly opted-in DT uses this path.
+ */
+static int osborn_opp_corner(struct dev_pm_opp *opp, u32 *corner, bool *initial)
+{
+	struct device_node *np = dev_pm_opp_get_of_node(opp);
+	int ret;
+
+	if (!np)
+		return -EINVAL;
+	ret = of_property_read_u32(np, "smartisan,cpr-corner", corner);
+	if (!ret && (!*corner || *corner > 7))
+		ret = -EINVAL;
+	if (initial)
+		*initial = of_property_read_bool(np, "smartisan,initial-opp");
+	of_node_put(np);
+	return ret;
+}
+
+static int osborn_gfx_init(struct msm_gpu *gpu)
+{
+	struct device *dev = &gpu->pdev->dev;
+	unsigned long rate = 0;
+	u32 last_corner = 0;
+	int count, i, ret;
+
+	if (!device_property_present(dev, "vdd-gfx-supply"))
+		return 0;
+	if (!device_property_present(dev, "smartisan,speed-bin-values"))
+		return -EINVAL;
+	gpu->osborn_gfx = devm_regulator_get(dev, "vdd-gfx");
+	if (IS_ERR(gpu->osborn_gfx)) {
+		ret = PTR_ERR(gpu->osborn_gfx);
+		gpu->osborn_gfx = NULL;
+		return dev_err_probe(dev, ret, "factory CPR4 regulator required\n");
+	}
+	mutex_init(&gpu->osborn_gfx_lock);
+	count = dev_pm_opp_get_opp_count(dev);
+	if (count <= 0)
+		return count ?: -ENODEV;
+
+	/* Validate every advertised OPP against a calibrated provider before
+	 * registering devfreq. Unknown speed bins never select faster OPPs.
+	 */
+	for (i = 0; i < count; i++) {
+		struct dev_pm_opp *opp = dev_pm_opp_find_freq_ceil(dev, &rate);
+		u32 corner;
+		bool initial;
+
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
+		ret = osborn_opp_corner(opp, &corner, &initial);
+		dev_pm_opp_put(opp);
+		if (ret || corner < last_corner)
+			return -EINVAL;
+		ret = regulator_list_corner_voltage(gpu->osborn_gfx, corner);
+		if (ret <= 0)
+			return ret ?: -EINVAL;
+		if (initial) {
+			if (gpu->osborn_boot_rate)
+				return -EINVAL;
+			gpu->osborn_boot_rate = rate;
+		}
+		last_corner = corner;
+		rate++;
+	}
+	return gpu->osborn_boot_rate ? 0 : -EINVAL;
+}
+
+/* All clock changes on this candidate must traverse the CPR ordering:
+ * raise the corner first; reduce it only after the clock is lower.
+ * Keep the higher vote after an error. Do not try to infer a partially
+ * completed hardware transition from software state.
+ */
+int msm_gpu_apply_opp(struct msm_gpu *gpu, struct dev_pm_opp *opp)
+{
+	struct device *dev = &gpu->pdev->dev;
+	u32 corner;
+	int ret;
+
+	if (!gpu->osborn_gfx)
+		return dev_pm_opp_set_rate(dev, dev_pm_opp_get_freq(opp));
+
+	ret = osborn_opp_corner(opp, &corner, NULL);
+	if (ret)
+		return ret;
+	mutex_lock(&gpu->osborn_gfx_lock);
+	if (!gpu->osborn_gfx_enabled || gpu->osborn_gfx_fault) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+	if (corner > gpu->osborn_gfx_corner) {
+		ret = regulator_set_voltage(gpu->osborn_gfx, corner, corner);
+		if (ret)
+			goto fault;
+		gpu->osborn_gfx_corner = corner;
+	}
+
+	/* ACK programs MX, interconnect, and the GPU clock. */
+	ret = dev_pm_opp_set_opp(dev, opp);
+	if (ret)
+		goto fault;
+	if (corner < gpu->osborn_gfx_corner) {
+		ret = regulator_set_voltage(gpu->osborn_gfx, corner, corner);
+		if (ret)
+			goto fault;
+		gpu->osborn_gfx_corner = corner;
+	}
+	goto out;
+fault:
+	gpu->osborn_gfx_fault = true;
+	dev_err(dev, "GPU CPR/OPP transition failed (%d), retaining safe vote\n",
+		ret);
+out:
+	mutex_unlock(&gpu->osborn_gfx_lock);
+	return ret;
+}
+
+static int osborn_gfx_start(struct msm_gpu *gpu)
+{
+	struct device *dev = &gpu->pdev->dev;
+	struct dev_pm_opp *opp;
+	u32 corner;
+	int ret;
+
+	opp = dev_pm_opp_find_freq_exact(dev, gpu->osborn_boot_rate, true);
+	if (IS_ERR(opp))
+		return PTR_ERR(opp);
+	ret = osborn_opp_corner(opp, &corner, NULL);
+	if (ret)
+		goto put;
+	mutex_lock(&gpu->osborn_gfx_lock);
+	if (gpu->osborn_gfx_fault || gpu->osborn_gfx_enabled) {
+		ret = -EIO;
+		goto unlock;
+	}
+	ret = regulator_set_voltage(gpu->osborn_gfx, corner, corner);
+	if (ret)
+		goto fault;
+	ret = regulator_enable(gpu->osborn_gfx);
+	if (ret)
+		goto fault;
+	gpu->osborn_gfx_corner = corner;
+	gpu->osborn_gfx_enabled = true;
+	ret = dev_pm_opp_set_opp(dev, opp);
+	if (ret)
+		goto fault;
+	goto unlock;
+fault:
+	/* Clock gates are still off; preserve votes if the transition was
+	 * partial and refuse further starts until reset.
+	 */
+	gpu->osborn_gfx_fault = true;
+	dev_err(dev, "GPU CPR startup failed (%d)\n", ret);
+unlock:
+	mutex_unlock(&gpu->osborn_gfx_lock);
+put:
+	dev_pm_opp_put(opp);
+	return ret;
+}
+
+static void osborn_gfx_stop(struct msm_gpu *gpu)
+{
+	struct device *dev = &gpu->pdev->dev;
+	int ret;
+
+	/* Called only after the GPU clock gates have been disabled. */
+	mutex_lock(&gpu->osborn_gfx_lock);
+	if (gpu->osborn_gfx_enabled) {
+		/* The SMMU's GX parent may stay on after DRM runtime suspend.
+		 * Release this consumer's exact corner constraint only now,
+		 * with its clocks gated; keep the GDSC's flexible minimum.
+		 */
+		ret = regulator_set_voltage(gpu->osborn_gfx, 1, 7);
+		if (ret) {
+			gpu->osborn_gfx_fault = true;
+			dev_err(dev, "GPU CPR corner release failed (%d)\n", ret);
+			goto out;
+		}
+		ret = regulator_disable(gpu->osborn_gfx);
+		if (ret) {
+			gpu->osborn_gfx_fault = true;
+			dev_err(dev, "GPU CPR disable failed (%d); keeping MX vote\n", ret);
+			goto out;
+		}
+		gpu->osborn_gfx_enabled = false;
+	}
+	ret = dev_pm_opp_set_rate(dev, 0);
+	if (ret) {
+		gpu->osborn_gfx_fault = true;
+		dev_err(dev, "GPU MX/ICC release failed (%d)\n", ret);
+	}
+out:
+	mutex_unlock(&gpu->osborn_gfx_lock);
+}
 
 static int enable_pwrrail(struct msm_gpu *gpu)
 {
@@ -57,19 +361,57 @@ static int disable_pwrrail(struct msm_gpu *gpu)
 
 static int enable_clk(struct msm_gpu *gpu)
 {
-	if (gpu->core_clk && gpu->fast_rate)
+	int ret;
+
+	if (gpu->osborn_gfx) {
+		ret = osborn_gfx_start(gpu);
+		if (ret)
+			return ret;
+	} else if (gpu->osborn_boot_rate) {
+		struct device *dev = &gpu->pdev->dev;
+		struct dev_pm_opp *opp;
+
+		opp = dev_pm_opp_find_freq_exact(dev, gpu->osborn_boot_rate, true);
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
+		ret = dev_pm_opp_set_opp(dev, opp);
+		dev_pm_opp_put(opp);
+		if (ret)
+			return ret;
+	} else if (gpu->core_clk && gpu->fast_rate) {
 		dev_pm_opp_set_rate(&gpu->pdev->dev, gpu->fast_rate);
+	}
 
 	/* Set the RBBM timer rate to 19.2Mhz */
-	if (gpu->rbbmtimer_clk)
-		clk_set_rate(gpu->rbbmtimer_clk, 19200000);
+	if (gpu->rbbmtimer_clk) {
+		ret = clk_set_rate(gpu->rbbmtimer_clk, 19200000);
+		if (ret && gpu->osborn_boot_rate)
+			goto release;
+	}
 
-	return clk_bulk_prepare_enable(gpu->nr_clocks, gpu->grp_clks);
+	ret = clk_bulk_prepare_enable(gpu->nr_clocks, gpu->grp_clks);
+	if (!ret || !gpu->osborn_boot_rate)
+		return ret;
+
+release:
+	if (gpu->osborn_gfx)
+		osborn_gfx_stop(gpu);
+	else
+		dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
+	return ret;
 }
 
 static int disable_clk(struct msm_gpu *gpu)
 {
 	clk_bulk_disable_unprepare(gpu->nr_clocks, gpu->grp_clks);
+	msm_devfreq_ipeak_gated(gpu);
+
+	if (gpu->osborn_gfx) {
+		osborn_gfx_stop(gpu);
+		if (gpu->rbbmtimer_clk)
+			clk_set_rate(gpu->rbbmtimer_clk, 0);
+		return 0;
+	}
 
 	/*
 	 * Set the clock to a deliberately low rate. On older targets the clock
@@ -98,28 +440,46 @@ static int disable_axi(struct msm_gpu *gpu)
 
 int msm_gpu_pm_resume(struct msm_gpu *gpu)
 {
+	struct msm_gpu_osborn_qos *q = &gpu->osborn_qos;
+	u32 active_us = READ_ONCE(q->active_us);
 	int ret;
 
 	DBG("%s", gpu->name);
 	trace_msm_gpu_resume(0);
 
+	if (q->enabled)
+		osborn_qos_update(&q->irq, q->wakeup_us);
 	ret = enable_pwrrail(gpu);
 	if (ret)
-		return ret;
+		goto idle;
 
 	ret = enable_clk(gpu);
-	if (ret)
-		return ret;
+	if (ret) {
+		if (gpu->osborn_boot_rate)
+			disable_pwrrail(gpu);
+		goto idle;
+	}
 
 	ret = enable_axi(gpu);
-	if (ret)
-		return ret;
+	if (ret) {
+		if (gpu->osborn_boot_rate) {
+			disable_clk(gpu);
+			disable_pwrrail(gpu);
+		}
+		goto idle;
+	}
 
 	msm_devfreq_resume(gpu);
 
 	gpu->needs_hw_init = true;
+	if (q->enabled && q->wakeup_us != active_us)
+		osborn_qos_update(&q->irq, active_us);
 
 	return 0;
+
+idle:
+	osborn_gpu_qos_idle(gpu);
+	return ret;
 }
 
 int msm_gpu_pm_suspend(struct msm_gpu *gpu)
@@ -143,6 +503,7 @@ int msm_gpu_pm_suspend(struct msm_gpu *gpu)
 	if (ret)
 		return ret;
 
+	osborn_gpu_qos_idle(gpu);
 	gpu->suspend_count++;
 
 	return 0;
@@ -1060,6 +1421,9 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	if (IS_ERR(gpu->gpu_cx))
 		gpu->gpu_cx = NULL;
 
+	ret = osborn_gfx_init(gpu);
+	if (ret)
+		goto fail;
 	platform_set_drvdata(pdev, &gpu->adreno_smmu);
 
 	msm_devfreq_init(gpu);
@@ -1107,6 +1471,7 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	gpu->nr_rings = nr_rings;
 
 	refcount_set(&gpu->sysprof_active, 1);
+	osborn_gpu_qos_init(gpu);
 
 	return 0;
 
@@ -1146,6 +1511,7 @@ void msm_gpu_cleanup(struct msm_gpu *gpu)
 	}
 
 	msm_devfreq_cleanup(gpu);
+	osborn_gpu_qos_cleanup(gpu);
 
 	platform_set_drvdata(gpu->pdev, NULL);
 }

@@ -28,6 +28,14 @@
 
 #ifdef CONFIG_BLK_DEV_IO_TRACE
 
+#if defined(CONFIG_OSBORN_CORE_COMPAT) && defined(CONFIG_BUFFER_HEAD)
+#include <linux/buffer_head.h>
+#include <linux/pid_namespace.h>
+#include <linux/of.h>
+#include <trace/events/filemap.h>
+#include <trace/events/writeback.h>
+#endif
+
 static unsigned int blktrace_seq __read_mostly = 1;
 
 static struct trace_array *blk_tr;
@@ -120,7 +128,7 @@ static void trace_note_tsk(struct task_struct *tsk)
 	unsigned long flags;
 	struct blk_trace *bt;
 
-	tsk->btrace_seq = blktrace_seq;
+	WRITE_ONCE(tsk->btrace_seq, blktrace_seq);
 	raw_spin_lock_irqsave(&running_trace_lock, flags);
 	list_for_each_entry(bt, &running_trace_list, running_list) {
 		trace_note(bt, tsk->pid, BLK_TN_PROCESS, tsk->comm,
@@ -209,14 +217,155 @@ static const u32 ddir_act[2] = { BLK_TC_ACT(BLK_TC_READ),
 	  (ilog2(BLK_TC_ ## __name) + BLK_TC_SHIFT - __REQ_ ## __name))
 
 /*
+ * Old Osborn attributed buffered writes to the task that dirtied the first
+ * page. Keep a bounded cache only during blktrace, without retaining a bare
+ * task pointer in a page. A collision or exited task falls back to current.
+ */
+#if defined(CONFIG_OSBORN_CORE_COMPAT) && defined(CONFIG_BUFFER_HEAD)
+#define OSBORN_DIRTY_BITS 12
+struct osborn_dirty_slot {
+	raw_spinlock_t lock;
+	struct folio *folio;
+	struct address_space *mapping;
+	pgoff_t index;
+	u64 start;
+	pid_t pid;
+};
+
+static struct osborn_dirty_slot __rcu *dirty_slots;
+
+static struct osborn_dirty_slot *osborn_dirty_lookup(struct folio *folio)
+{
+	struct osborn_dirty_slot *slots = rcu_dereference(dirty_slots);
+
+	return slots ? &slots[hash_ptr(folio, OSBORN_DIRTY_BITS)] : NULL;
+}
+
+static void osborn_dirty_save(void *unused, struct folio *folio,
+			      struct address_space *mapping)
+{
+	struct osborn_dirty_slot *slot;
+	unsigned long flags;
+
+	if (!mapping || !mapping->a_ops || mapping->a_ops->dirty_folio != block_dirty_folio)
+		return;
+	rcu_read_lock();
+	slot = osborn_dirty_lookup(folio);
+	if (slot) {
+		raw_spin_lock_irqsave(&slot->lock, flags);
+		slot->folio = folio;
+		slot->mapping = mapping;
+		slot->index = folio->index;
+		slot->pid = current->pid;
+		slot->start = current->start_boottime;
+		raw_spin_unlock_irqrestore(&slot->lock, flags);
+	}
+	rcu_read_unlock();
+}
+
+static void osborn_dirty_forget(void *unused, struct folio *folio)
+{
+	struct osborn_dirty_slot *slot;
+	unsigned long flags;
+
+	rcu_read_lock();
+	slot = osborn_dirty_lookup(folio);
+	if (slot) {
+		raw_spin_lock_irqsave(&slot->lock, flags);
+		if (slot->folio == folio)
+			slot->folio = NULL;
+		raw_spin_unlock_irqrestore(&slot->lock, flags);
+	}
+	rcu_read_unlock();
+}
+
+/* All callers retain rcu_read_lock() through __blk_add_trace(). */
+static struct task_struct *osborn_bio_task(struct bio *bio)
+{
+	struct osborn_dirty_slot *slot;
+	struct task_struct *task;
+	struct folio *folio;
+	unsigned long flags;
+	u64 start = 0;
+	pid_t pid = 0;
+
+	if (!rcu_access_pointer(dirty_slots) || !bio || !bio_has_data(bio) ||
+	    !bio->bi_io_vec || !bio->bi_io_vec->bv_page)
+		return current;
+
+	folio = page_folio(bio->bi_io_vec->bv_page);
+	slot = osborn_dirty_lookup(folio);
+	if (!slot)
+		return current;
+
+	raw_spin_lock_irqsave(&slot->lock, flags);
+	if (slot->folio == folio && slot->mapping == READ_ONCE(folio->mapping) &&
+	    slot->index == READ_ONCE(folio->index)) {
+		pid = slot->pid;
+		start = slot->start;
+	}
+	raw_spin_unlock_irqrestore(&slot->lock, flags);
+	if (!pid)
+		return current;
+
+	task = find_task_by_pid_ns(pid, &init_pid_ns);
+	return task && task->start_boottime == start ? task : current;
+}
+
+/* Serialized by blk_probe_mutex, independent of the number of traced queues. */
+static void osborn_dirty_start(void)
+{
+	struct osborn_dirty_slot *slots;
+	unsigned int i;
+
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return;
+	slots = kvcalloc(BIT(OSBORN_DIRTY_BITS), sizeof(*slots), GFP_KERNEL);
+	if (!slots)
+		return;
+	for (i = 0; i < BIT(OSBORN_DIRTY_BITS); i++)
+		raw_spin_lock_init(&slots[i].lock);
+	if (register_trace_mm_filemap_delete_from_page_cache(osborn_dirty_forget, NULL))
+		goto free;
+	if (register_trace_writeback_dirty_folio(osborn_dirty_save, NULL)) {
+		unregister_trace_mm_filemap_delete_from_page_cache(osborn_dirty_forget, NULL);
+		tracepoint_synchronize_unregister();
+		goto free;
+	}
+	rcu_assign_pointer(dirty_slots, slots);
+	return;
+free:
+	kvfree(slots);
+}
+
+static void osborn_dirty_stop(void)
+{
+	struct osborn_dirty_slot *slots;
+
+	slots = rcu_replace_pointer(dirty_slots, NULL, lockdep_is_held(&blk_probe_mutex));
+	if (!slots)
+		return;
+	unregister_trace_writeback_dirty_folio(osborn_dirty_save, NULL);
+	unregister_trace_mm_filemap_delete_from_page_cache(osborn_dirty_forget, NULL);
+	tracepoint_synchronize_unregister();
+	synchronize_rcu();
+	kvfree(slots);
+}
+#else
+static inline struct task_struct *osborn_bio_task(struct bio *bio) { return current; }
+static inline void osborn_dirty_start(void) { }
+static inline void osborn_dirty_stop(void) { }
+#endif
+
+/*
  * The worker for the various blk_add_trace*() types. Fills out a
  * blk_io_trace structure and places it in a per-cpu subbuffer.
  */
 static void __blk_add_trace(struct blk_trace *bt, sector_t sector, int bytes,
 			    const blk_opf_t opf, u32 what, int error,
-			    int pdu_len, void *pdu_data, u64 cgid)
+			    int pdu_len, void *pdu_data, u64 cgid,
+			    struct task_struct *tsk)
 {
-	struct task_struct *tsk = current;
 	struct ring_buffer_event *event = NULL;
 	struct trace_buffer *buffer = NULL;
 	struct blk_io_trace *t;
@@ -264,7 +413,7 @@ static void __blk_add_trace(struct blk_trace *bt, sector_t sector, int bytes,
 		goto record_it;
 	}
 
-	if (unlikely(tsk->btrace_seq != blktrace_seq))
+	if (unlikely(READ_ONCE(tsk->btrace_seq) != blktrace_seq))
 		trace_note_tsk(tsk);
 
 	/*
@@ -796,6 +945,7 @@ blk_trace_request_get_cgid(struct request *rq)
 static void blk_add_trace_rq(struct request *rq, blk_status_t error,
 			     unsigned int nr_bytes, u32 what, u64 cgid)
 {
+	struct task_struct *tsk;
 	struct blk_trace *bt;
 
 	rcu_read_lock();
@@ -805,13 +955,15 @@ static void blk_add_trace_rq(struct request *rq, blk_status_t error,
 		return;
 	}
 
+	tsk = what == BLK_TA_ISSUE || what == BLK_TA_COMPLETE ?
+		current : osborn_bio_task(rq->bio);
 	if (blk_rq_is_passthrough(rq))
 		what |= BLK_TC_ACT(BLK_TC_PC);
 	else
 		what |= BLK_TC_ACT(BLK_TC_FS);
 
 	__blk_add_trace(bt, blk_rq_trace_sector(rq), nr_bytes, rq->cmd_flags,
-			what, blk_status_to_errno(error), 0, NULL, cgid);
+			what, blk_status_to_errno(error), 0, NULL, cgid, tsk);
 	rcu_read_unlock();
 }
 
@@ -871,7 +1023,7 @@ static void blk_add_trace_bio(struct request_queue *q, struct bio *bio,
 
 	__blk_add_trace(bt, bio->bi_iter.bi_sector, bio->bi_iter.bi_size,
 			bio->bi_opf, what, error, 0, NULL,
-			blk_trace_bio_get_cgid(q, bio));
+			blk_trace_bio_get_cgid(q, bio), osborn_bio_task(bio));
 	rcu_read_unlock();
 }
 
@@ -911,7 +1063,7 @@ static void blk_add_trace_plug(void *ignore, struct request_queue *q)
 	rcu_read_lock();
 	bt = rcu_dereference(q->blk_trace);
 	if (bt)
-		__blk_add_trace(bt, 0, 0, 0, BLK_TA_PLUG, 0, 0, NULL, 0);
+		__blk_add_trace(bt, 0, 0, 0, BLK_TA_PLUG, 0, 0, NULL, 0, current);
 	rcu_read_unlock();
 }
 
@@ -931,7 +1083,7 @@ static void blk_add_trace_unplug(void *ignore, struct request_queue *q,
 		else
 			what = BLK_TA_UNPLUG_TIMER;
 
-		__blk_add_trace(bt, 0, 0, 0, what, 0, sizeof(rpdu), &rpdu, 0);
+		__blk_add_trace(bt, 0, 0, 0, what, 0, sizeof(rpdu), &rpdu, 0, current);
 	}
 	rcu_read_unlock();
 }
@@ -950,7 +1102,7 @@ static void blk_add_trace_split(void *ignore, struct bio *bio, unsigned int pdu)
 				bio->bi_iter.bi_size, bio->bi_opf, BLK_TA_SPLIT,
 				blk_status_to_errno(bio->bi_status),
 				sizeof(rpdu), &rpdu,
-				blk_trace_bio_get_cgid(q, bio));
+				blk_trace_bio_get_cgid(q, bio), osborn_bio_task(bio));
 	}
 	rcu_read_unlock();
 }
@@ -985,7 +1137,7 @@ static void blk_add_trace_bio_remap(void *ignore, struct bio *bio, dev_t dev,
 	__blk_add_trace(bt, bio->bi_iter.bi_sector, bio->bi_iter.bi_size,
 			bio->bi_opf, BLK_TA_REMAP,
 			blk_status_to_errno(bio->bi_status),
-			sizeof(r), &r, blk_trace_bio_get_cgid(q, bio));
+			sizeof(r), &r, blk_trace_bio_get_cgid(q, bio), osborn_bio_task(bio));
 	rcu_read_unlock();
 }
 
@@ -1020,7 +1172,7 @@ static void blk_add_trace_rq_remap(void *ignore, struct request *rq, dev_t dev,
 
 	__blk_add_trace(bt, blk_rq_pos(rq), blk_rq_bytes(rq),
 			rq->cmd_flags, BLK_TA_REMAP, 0,
-			sizeof(r), &r, blk_trace_request_get_cgid(rq));
+			sizeof(r), &r, blk_trace_request_get_cgid(rq), osborn_bio_task(rq->bio));
 	rcu_read_unlock();
 }
 
@@ -1047,7 +1199,7 @@ void blk_add_driver_data(struct request *rq, void *data, size_t len)
 
 	__blk_add_trace(bt, blk_rq_trace_sector(rq), blk_rq_bytes(rq), 0,
 				BLK_TA_DRV_DATA, 0, len, data,
-				blk_trace_request_get_cgid(rq));
+				blk_trace_request_get_cgid(rq), osborn_bio_task(rq->bio));
 	rcu_read_unlock();
 }
 EXPORT_SYMBOL_GPL(blk_add_driver_data);
@@ -1056,6 +1208,7 @@ static void blk_register_tracepoints(void)
 {
 	int ret;
 
+	osborn_dirty_start();
 	ret = register_trace_block_rq_insert(blk_add_trace_rq_insert, NULL);
 	WARN_ON(ret);
 	ret = register_trace_block_rq_issue(blk_add_trace_rq_issue, NULL);
@@ -1105,6 +1258,7 @@ static void blk_unregister_tracepoints(void)
 	unregister_trace_block_rq_merge(blk_add_trace_rq_merge, NULL);
 	unregister_trace_block_rq_issue(blk_add_trace_rq_issue, NULL);
 	unregister_trace_block_rq_insert(blk_add_trace_rq_insert, NULL);
+	osborn_dirty_stop();
 
 	tracepoint_synchronize_unregister();
 }

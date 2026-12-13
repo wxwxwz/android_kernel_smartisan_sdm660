@@ -9,3 +9,23 @@ config ASHMEM
 
 	  It is, in theory, a good memory allocator for low-memory devices,
 	  because it can discard shared memory units when under memory pressure.
+
+config ANDROID_LOW_MEMORY_KILLER
+	bool "Android low memory killer"
+	depends on MMU
+	help
+	  Select a process by oom_score_adj and resident memory when free
+	  pages and file cache both fall below configured thresholds.
+
+config ANDROID_LOW_MEMORY_KILLER_AUTODETECT_OOM_ADJ_VALUES
+	bool "Detect legacy oom_adj arrays"
+	depends on ANDROID_LOW_MEMORY_KILLER
+	default y
+
+config ANDROID_OSBORN_ASHMEM
+	bool "Osborn legacy ashmem device"
+	depends on ARCH_QCOM && ARM64 && SHMEM && MMU && !ASHMEM
+	help
+	  Provide /dev/ashmem and the U3ProKernel pin/unpin ABI for Osborn
+	  kernels without the Rust ashmem driver. This option does not
+	  redirect memfd operations or change the default on other boards.

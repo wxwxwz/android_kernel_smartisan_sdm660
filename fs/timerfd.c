@@ -54,7 +54,8 @@ static DEFINE_SPINLOCK(cancel_lock);
 static inline bool isalarm(struct timerfd_ctx *ctx)
 {
 	return ctx->clockid == CLOCK_REALTIME_ALARM ||
-		ctx->clockid == CLOCK_BOOTTIME_ALARM;
+		ctx->clockid == CLOCK_BOOTTIME_ALARM ||
+		ctx->clockid == CLOCK_POWEROFF_ALARM;
 }
 
 /*
@@ -62,6 +63,13 @@ static inline bool isalarm(struct timerfd_ctx *ctx)
  * flag, but we do not re-arm the timer (in case it's necessary,
  * tintv != 0) until the timer is accessed.
  */
+static enum alarmtimer_type timerfd_alarm_type(int clockid)
+{
+	if (clockid == CLOCK_POWEROFF_ALARM)
+		return ALARM_POWEROFF_REALTIME;
+	return clockid == CLOCK_REALTIME_ALARM ? ALARM_REALTIME : ALARM_BOOTTIME;
+}
+
 static void timerfd_triggered(struct timerfd_ctx *ctx)
 {
 	unsigned long flags;
@@ -160,7 +168,8 @@ static void timerfd_setup_cancel(struct timerfd_ctx *ctx, int flags)
 {
 	spin_lock(&ctx->cancel_lock);
 	if ((ctx->clockid == CLOCK_REALTIME ||
-	     ctx->clockid == CLOCK_REALTIME_ALARM) &&
+	     ctx->clockid == CLOCK_REALTIME_ALARM ||
+	     ctx->clockid == CLOCK_POWEROFF_ALARM) &&
 	    (flags & TFD_TIMER_ABSTIME) && (flags & TFD_TIMER_CANCEL_ON_SET)) {
 		if (!ctx->might_cancel) {
 			ctx->might_cancel = true;
@@ -203,8 +212,7 @@ static int timerfd_setup(struct timerfd_ctx *ctx, int flags,
 
 	if (isalarm(ctx)) {
 		alarm_init(&ctx->t.alarm,
-			   ctx->clockid == CLOCK_REALTIME_ALARM ?
-			   ALARM_REALTIME : ALARM_BOOTTIME,
+			   timerfd_alarm_type(ctx->clockid),
 			   timerfd_alarmproc);
 	} else {
 		hrtimer_setup(&ctx->t.tmr, timerfd_tmrproc, clockid, htmode);
@@ -409,11 +417,16 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 	     clockid != CLOCK_REALTIME &&
 	     clockid != CLOCK_REALTIME_ALARM &&
 	     clockid != CLOCK_BOOTTIME &&
-	     clockid != CLOCK_BOOTTIME_ALARM))
+	     clockid != CLOCK_BOOTTIME_ALARM &&
+	     clockid != CLOCK_POWEROFF_ALARM))
 		return -EINVAL;
 
+	if (clockid == CLOCK_POWEROFF_ALARM && !alarmtimer_poweroff_supported())
+		return -EOPNOTSUPP;
+
 	if ((clockid == CLOCK_REALTIME_ALARM ||
-	     clockid == CLOCK_BOOTTIME_ALARM) &&
+	     clockid == CLOCK_BOOTTIME_ALARM ||
+	     clockid == CLOCK_POWEROFF_ALARM) &&
 	    !capable(CAP_WAKE_ALARM))
 		return -EPERM;
 
@@ -427,8 +440,7 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
 
 	if (isalarm(ctx))
 		alarm_init(&ctx->t.alarm,
-			   ctx->clockid == CLOCK_REALTIME_ALARM ?
-			   ALARM_REALTIME : ALARM_BOOTTIME,
+			   timerfd_alarm_type(ctx->clockid),
 			   timerfd_alarmproc);
 	else
 		hrtimer_setup(&ctx->t.tmr, timerfd_tmrproc, clockid, HRTIMER_MODE_ABS);
@@ -525,6 +537,8 @@ static int do_timerfd_settime(int ufd, int flags,
 	ret = timerfd_setup(ctx, flags, new);
 
 	spin_unlock_irq(&ctx->wqh.lock);
+	if (ctx->clockid == CLOCK_POWEROFF_ALARM && !ret)
+		set_power_on_alarm();
 	return ret;
 }
 

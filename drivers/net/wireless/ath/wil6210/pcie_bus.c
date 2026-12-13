@@ -439,6 +439,7 @@ static int wil_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		wil_err(wil, "register_pm_notifier failed: %d\n", rc);
 
 	wil6210_debugfs_init(wil);
+	wil6210_sysfs_init(wil);
 
 	wil_pm_runtime_allow(wil);
 
@@ -469,6 +470,7 @@ static void wil_pcie_remove(struct pci_dev *pdev)
 
 	unregister_pm_notifier(&wil->pm_notify);
 
+	wil6210_sysfs_remove(wil);
 	wil_pm_runtime_forbid(wil);
 
 	wil6210_debugfs_remove(wil);

@@ -179,10 +179,24 @@ static u32 load_per_type(struct venus_core *core, u32 session_type)
 	return mbs_per_sec;
 }
 
+/* OS105 venus-ddr-gov UBWC profiles, in kB/s. The legacy governor
+ * selects these by the raw V4L2 port format, not an internal DPB.
+ */
+static const struct bw_tbl osborn_ubwc_bw[] = {
+	{ 979200, 1892000, 0, 2446336, 0 },
+	{ 864000, 1554000, 0, 2108416, 0 },
+	{ 489600,  895000, 0, 1207296, 0 },
+	{ 432000,  781000, 0, 1058816, 0 },
+	{ 244800,  460000, 0,  616448, 0 },
+	{ 216000,  301000, 0,  534528, 0 },
+	{ 108000,  202000, 0,  271360, 0 },
+};
+
 static void mbs_to_bw(struct venus_inst *inst, u32 mbs, u32 *avg, u32 *peak)
 {
 	const struct venus_resources *res = inst->core->res;
 	const struct bw_tbl *bw_tbl;
+	bool ten_bit = inst->dpb_fmt & HFI_COLOR_FORMAT_10_BIT_BASE;
 	unsigned int num_rows, i;
 
 	*avg = 0;
@@ -201,6 +215,17 @@ static void mbs_to_bw(struct venus_inst *inst, u32 mbs, u32 *avg, u32 *peak)
 		return;
 	}
 
+	if (inst->core->is_osborn) {
+		const struct venus_format *raw = inst->session_type == VIDC_SESSION_TYPE_ENC ?
+						 inst->fmt_out : inst->fmt_cap;
+
+		ten_bit = raw && raw->pixfmt == V4L2_PIX_FMT_QC10C;
+		if (ten_bit || (raw && raw->pixfmt == V4L2_PIX_FMT_QC08C)) {
+			bw_tbl = osborn_ubwc_bw;
+			num_rows = ARRAY_SIZE(osborn_ubwc_bw);
+		}
+	}
+
 	if (!bw_tbl || num_rows == 0)
 		return;
 
@@ -208,7 +233,7 @@ static void mbs_to_bw(struct venus_inst *inst, u32 mbs, u32 *avg, u32 *peak)
 		if (i != 0 && mbs > bw_tbl[i].mbs_per_sec)
 			break;
 
-		if (inst->dpb_fmt & HFI_COLOR_FORMAT_10_BIT_BASE) {
+		if (ten_bit) {
 			*avg = bw_tbl[i].avg_10bit;
 			*peak = bw_tbl[i].peak_10bit;
 		} else {
@@ -237,7 +262,9 @@ static int load_scale_bw(struct venus_core *core)
 	 * so that device can power down without any warnings.
 	 */
 
-	if (!total_avg && !total_peak)
+	if (core->is_osborn)
+		total_avg = clamp_t(u32, total_avg, kBps_to_icc(1000), kBps_to_icc(2365000));
+	else if (!total_avg && !total_peak)
 		total_avg = kbps_to_icc(1000);
 
 	dev_dbg(core->dev, VDBGL "total: avg_bw: %u, peak_bw: %u\n",

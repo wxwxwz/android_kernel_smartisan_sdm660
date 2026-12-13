@@ -3,6 +3,15 @@ menu "Kernel hacking"
 
 menu "printk and dmesg options"
 
+config OSBORN_DIAGNOSTICS
+	bool "Smartisan Osborn kernel diagnostics"
+	depends on ARM64 && ARCH_QCOM && OF && PRINTK
+	help
+	  Capture writer PID and command for timestamped log records and
+	  provide the factory exception tracepoints. On Osborn, match
+	  hung tasks by the f2fs_gc prefix and default to panic on a hang.
+	  The regular hung_task sysctls remain available.
+
 config PRINTK_TIME
 	bool "Show timing information on printks"
 	depends on PRINTK
@@ -3421,3 +3430,7 @@ config RUST_INLINE_HELPERS
 endmenu # "Rust"
 
 endmenu # Kernel hacking
+
+config PANIC_ON_SCHED_BUG
+	bool "Use fatal scheduler diagnostics on Osborn debug builds"
+	depends on DEBUG_ATOMIC_SLEEP && OSBORN_CORE_COMPAT

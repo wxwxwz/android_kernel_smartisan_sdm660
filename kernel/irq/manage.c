@@ -9,6 +9,7 @@
 #define pr_fmt(fmt) "genirq: " fmt
 
 #include <linux/irq.h>
+#include <linux/osborn_qos.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/random.h>
@@ -298,6 +299,7 @@ int irq_do_set_affinity(struct irq_data *data, const struct cpumask *mask, bool 
 		fallthrough;
 	case IRQ_SET_MASK_OK_NOCOPY:
 		irq_validate_effective_affinity(data);
+		osborn_qos_irq_changed(data->irq, irq_data_get_affinity_mask(data));
 		irq_set_thread_affinity(desc);
 		ret = 0;
 	}
@@ -314,6 +316,7 @@ static inline int irq_set_affinity_pending(struct irq_data *data,
 
 	irqd_set_move_pending(data);
 	irq_copy_pending(desc, dest);
+	osborn_qos_irq_changed(data->irq, dest);
 	return 0;
 }
 #else
@@ -359,6 +362,7 @@ static bool irq_set_affinity_deactivated(struct irq_data *data,
 
 	cpumask_copy(desc->irq_common_data.affinity, mask);
 	irq_data_update_effective_affinity(data, mask);
+	osborn_qos_irq_changed(data->irq, mask);
 	irqd_set(data, IRQD_AFFINITY_SET);
 	return true;
 }
@@ -396,6 +400,7 @@ int irq_set_affinity_locked(struct irq_data *data, const struct cpumask *mask,
 	} else {
 		irqd_set_move_pending(data);
 		irq_copy_pending(desc, mask);
+		osborn_qos_irq_changed(data->irq, mask);
 	}
 
 	if (desc->affinity_notify)

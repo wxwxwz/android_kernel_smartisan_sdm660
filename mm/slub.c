@@ -1236,6 +1236,8 @@ static void object_err(struct kmem_cache *s, struct slab *slab,
 		return;
 
 	slab_bug(s, reason);
+	if (IS_ENABLED(CONFIG_SLUB_DEBUG_PANIC_ON))
+		panic("%s", reason);
 	if (!object || !check_valid_pointer(s, slab, object)) {
 		print_slab_info(slab);
 		pr_err("Invalid pointer 0x%p\n", object);
@@ -1268,6 +1270,8 @@ static void __slab_err(struct slab *slab)
 
 	print_slab_info(slab);
 	add_taint(TAINT_BAD_PAGE, LOCKDEP_NOW_UNRELIABLE);
+	if (IS_ENABLED(CONFIG_SLUB_DEBUG_PANIC_ON))
+		panic("slab error");
 
 	WARN_ON(1);
 }
@@ -1361,6 +1365,8 @@ check_bytes_and_report(struct kmem_cache *s, struct slab *slab,
 
 	if (slab_obj_print)
 		object_err(s, slab, object, "Object corrupt");
+	if (IS_ENABLED(CONFIG_SLUB_DEBUG_PANIC_ON))
+		panic("object poison overwritten");
 
 skip_bug_print:
 	restore_bytes(s, what, value, fault, end);

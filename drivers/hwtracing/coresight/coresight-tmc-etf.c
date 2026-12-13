@@ -230,10 +230,14 @@ static int tmc_enable_etf_sink_sysfs(struct coresight_device *csdev)
 	}
 	ret = tmc_etb_enable_hw(drvdata);
 	if (!ret) {
+		if (drvdata->osborn)
+			drvdata->osborn_captured = true;
 		coresight_set_mode(csdev, CS_MODE_SYSFS);
 		csdev->refcnt++;
 	} else {
-		/* Free up the buffer if we failed to enable */
+		/* Do not leave the failed allocation attached after kfree. */
+		if (drvdata->osborn && used)
+			drvdata->buf = NULL;
 		used = false;
 	}
 out:
@@ -715,6 +719,11 @@ int tmc_read_prepare_etb(struct tmc_drvdata *drvdata)
 		return -EINVAL;
 
 	raw_spin_lock_irqsave(&drvdata->spinlock, flags);
+
+	if (drvdata->osborn && !drvdata->osborn_captured) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	if (drvdata->reading) {
 		ret = -EBUSY;

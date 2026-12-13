@@ -8,6 +8,19 @@
 #ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
 #include <linux/usb/android_configfs_uevent.h>
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+struct osborn_midi_binding {
+	struct list_head node;
+	struct android_uevent_opts *owner;
+	int card;
+	int device;
+};
+
+void osborn_midi_publish(struct osborn_midi_binding *entry,
+			 struct android_uevent_opts *owner, int card, int device);
+void osborn_midi_remove(struct osborn_midi_binding *entry);
+#endif
+
 /**
  * android_class_create - essentially the __init() function for the
  * configfs_uevent library, since it is not a standalone driver.
@@ -17,6 +30,21 @@
  * Returns: the result of class_register (0 for success, err otherwise)
  */
 int android_class_create(void);
+
+#if IS_ENABLED(CONFIG_USB_F_AUDIO_SRC)
+#include <linux/usb/composite.h>
+
+/* Shared only by configfs and the Android audio_source function. */
+struct android_audio_instance {
+	struct usb_function_instance inst;
+	const struct attribute_group **groups;
+	struct device *dev;
+	int id;
+};
+
+int android_audio_source_create(struct usb_function_instance *fi,
+				struct android_uevent_opts *owner);
+#endif
 
 /**
  * android_class_destroy - essentially the __exit() function for the

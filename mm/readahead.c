@@ -138,7 +138,17 @@
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/mm.h>
 
+#include <linux/of.h>
 #include "internal.h"
+
+static bool osborn_readahead __ro_after_init;
+
+static int __init osborn_readahead_init(void)
+{
+	osborn_readahead = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+early_initcall(osborn_readahead_init);
 
 EXPORT_TRACEPOINT_SYMBOL_GPL(page_cache_sync_ra);
 EXPORT_TRACEPOINT_SYMBOL_GPL(page_cache_async_ra);
@@ -436,7 +446,7 @@ static unsigned long get_init_ra_size(unsigned long size, unsigned long max)
 {
 	unsigned long newsize = roundup_pow_of_two(size);
 
-	if (newsize <= max / 32)
+	if (newsize <= (osborn_readahead ? 1 : max / 32))
 		newsize = newsize * 4;
 	else if (newsize <= max / 4)
 		newsize = newsize * 2;

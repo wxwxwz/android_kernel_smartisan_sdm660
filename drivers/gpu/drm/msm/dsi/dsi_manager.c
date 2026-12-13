@@ -275,6 +275,41 @@ static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
 	dsi_mgr_phy_disable(id);
 }
 
+static void dsi_mgr_osborn_qos_init(struct msm_dsi *dsi)
+{
+	struct device *mdss = dsi->pdev->dev.parent;
+	int irq;
+
+	if (!IS_ENABLED(CONFIG_OSBORN_CPU_QOS) || dsi->id != DSI_0 ||
+	    !of_machine_is_compatible("smartisan,osborn") ||
+	    !mdss || !dev_is_platform(mdss) ||
+	    !of_device_is_compatible(mdss->of_node, "qcom,mdss"))
+		return;
+
+	/* DSI0 is MDSS child IRQ 4. The shared parent is routed to a CPU. */
+	irq = platform_get_irq(to_platform_device(mdss), 0);
+	if (irq < 0)
+		return;
+
+	osborn_qos_add_irq(&dsi->unblank_qos, irq, PM_QOS_DEFAULT_VALUE);
+	dsi->unblank_qos_enabled = true;
+}
+
+static void dsi_mgr_release_unblank_qos(struct msm_dsi *dsi)
+{
+	if (dsi->unblank_qos_enabled)
+		osborn_qos_update(&dsi->unblank_qos, PM_QOS_DEFAULT_VALUE);
+}
+
+static void dsi_mgr_bridge_enable(struct drm_bridge *bridge)
+{
+	/*
+	 * TD4310 sets prepare_prev_first. The panel has now had a chance
+	 * to send its on commands, whether or not preparation succeeded.
+	 */
+	dsi_mgr_release_unblank_qos(dsi_mgr_get_dsi(dsi_mgr_bridge_get_id(bridge)));
+}
+
 static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
@@ -290,10 +325,13 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		return;
 
+	if (msm_dsi->unblank_qos_enabled)
+		osborn_qos_update(&msm_dsi->unblank_qos, 100);
+
 	ret = dsi_mgr_bridge_power_on(bridge);
 	if (ret) {
 		dev_err(&msm_dsi->pdev->dev, "Power on failed: %d\n", ret);
-		return;
+		goto release_qos;
 	}
 
 	ret = msm_dsi_host_enable(host);
@@ -316,6 +354,8 @@ host1_en_fail:
 	msm_dsi_host_disable(host);
 host_en_fail:
 	dsi_mgr_bridge_power_off(bridge);
+release_qos:
+	dsi_mgr_release_unblank_qos(msm_dsi);
 }
 
 void msm_dsi_manager_tpg_enable(void)
@@ -350,6 +390,8 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		goto disable_phy;
 
+	/* Also unwind pre-enable if the enable phase was skipped. */
+	dsi_mgr_release_unblank_qos(msm_dsi);
 	ret = msm_dsi_host_disable(host);
 	if (ret)
 		pr_err("%s: host %d disable failed, %d\n", __func__, id, ret);
@@ -447,6 +489,7 @@ static int dsi_mgr_bridge_attach(struct drm_bridge *bridge,
 static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
 	.attach = dsi_mgr_bridge_attach,
 	.pre_enable = dsi_mgr_bridge_pre_enable,
+	.enable = dsi_mgr_bridge_enable,
 	.post_disable = dsi_mgr_bridge_post_disable,
 	.mode_set = dsi_mgr_bridge_mode_set,
 	.mode_valid = dsi_mgr_bridge_mode_valid,
@@ -586,6 +629,7 @@ int msm_dsi_manager_register(struct msm_dsi *msm_dsi)
 		goto fail;
 	}
 
+	dsi_mgr_osborn_qos_init(msm_dsi);
 	return 0;
 
 fail:
@@ -596,6 +640,11 @@ fail:
 void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi)
 {
 	struct msm_dsi_manager *msm_dsim = &msm_dsim_glb;
+
+	if (msm_dsi->unblank_qos_enabled) {
+		osborn_qos_remove(&msm_dsi->unblank_qos);
+		msm_dsi->unblank_qos_enabled = false;
+	}
 
 	if (msm_dsi->host)
 		msm_dsi_host_unregister(msm_dsi->host);

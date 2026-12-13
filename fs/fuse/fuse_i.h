@@ -359,6 +359,8 @@ struct fuse_file {
 #ifdef CONFIG_FUSE_PASSTHROUGH
 	/** Reference to backing file in passthrough mode */
 	struct file *passthrough;
+	/* A 7.23 Osborn mapping switches subsequent I/O back to FUSE. */
+	bool osborn_mapped;
 	const struct cred *cred;
 #endif
 
@@ -412,8 +414,12 @@ struct fuse_args {
 	/* Used for kvec iter backed by vmalloc address */
 	void *vmap_base;
 
-	/* Path used for completing d_canonical_path */
-	struct path *canonical_path;
+	union {
+		/* Path used for completing d_canonical_path */
+		struct path *canonical_path;
+		/* Only synchronous FUSE_OPEN and FUSE_CREATE can set this. */
+		struct fuse_file *osborn_open;
+	};
 };
 
 struct fuse_args_pages {
@@ -982,6 +988,10 @@ struct fuse_conn {
 
 	/** Passthrough support for read/write IO */
 	unsigned int passthrough:1;
+
+	/* The 7.23 Osborn daemon sends a file descriptor instead of an ID. */
+	unsigned int osborn_fd:1;
+	unsigned int is_osborn:1;
 
 	/* Use pages instead of pointer for kernel I/O */
 	unsigned int use_pages_for_kvec_io:1;
@@ -1652,6 +1662,14 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map);
 int fuse_backing_close(struct fuse_conn *fc, int backing_id);
 
 /* passthrough.c */
+#ifdef CONFIG_FUSE_PASSTHROUGH
+void fuse_osborn_capture_fd(struct fuse_args *args);
+void fuse_osborn_finish_fd(struct file *file);
+#else
+static inline void fuse_osborn_capture_fd(struct fuse_args *args) {}
+static inline void fuse_osborn_finish_fd(struct file *file) {}
+#endif
+
 static inline struct fuse_backing *fuse_inode_backing(struct fuse_inode *fi)
 {
 #ifdef CONFIG_FUSE_PASSTHROUGH

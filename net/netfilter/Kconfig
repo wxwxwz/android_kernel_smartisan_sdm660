@@ -941,6 +941,15 @@ config NETFILTER_XT_TARGET_IDLETIMER
 
 	  To compile it as a module, choose M here.  If unsure, say N.
 
+config NETFILTER_XT_TARGET_HARDIDLETIMER
+	tristate "Osborn HARDIDLETIMER target support"
+	depends on NETFILTER_ADVANCED && OF
+	default y if IP_OSBORN_COMPAT
+	help
+	  Enable the Smartisan HARDIDLETIMER revision 1 target. Matching
+	  packets refresh a wakeup alarm. Timer state changes notify sysfs
+	  readers and optionally emit a uevent, including after suspend.
+
 config NETFILTER_XT_TARGET_LED
 	tristate '"LED" target support'
 	depends on LEDS_CLASS && LEDS_TRIGGERS

@@ -41,6 +41,7 @@
 
 #include <linux/kernel_stat.h>
 #include <linux/mm.h>
+#include <linux/of.h>
 #include <linux/mm_inline.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/numa_balancing.h>
@@ -90,6 +91,7 @@
 
 #include "pgalloc-track.h"
 #include "internal.h"
+#include <linux/osborn_zram.h>
 #include "swap.h"
 
 #if defined(LAST_CPUPID_NOT_IN_PAGE_FLAGS) && !defined(CONFIG_COMPILE_TEST)
@@ -4342,7 +4344,8 @@ static inline bool should_try_to_free_swap(struct folio *folio,
 {
 	if (!folio_test_swapcache(folio))
 		return false;
-	if (mem_cgroup_swap_full(folio) || (vma->vm_flags & VM_LOCKED) ||
+	if (osborn_zram_swap(__swap_entry_to_info(folio->swap)) ||
+	    mem_cgroup_swap_full(folio) || (vma->vm_flags & VM_LOCKED) ||
 	    folio_test_mlocked(folio))
 		return true;
 	/*
@@ -5636,6 +5639,15 @@ unlock:
 
 static unsigned long fault_around_pages __read_mostly =
 	65536 >> PAGE_SHIFT;
+
+static int __init osborn_fault_around_init(void)
+{
+	/* Stock uses a single 4 KiB page. Leave the debugfs override usable. */
+	if (of_machine_is_compatible("smartisan,osborn"))
+		fault_around_pages = 1;
+	return 0;
+}
+early_initcall(osborn_fault_around_init);
 
 #ifdef CONFIG_DEBUG_FS
 static int fault_around_bytes_get(void *data, u64 *val)

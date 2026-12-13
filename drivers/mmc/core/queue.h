@@ -85,6 +85,10 @@ struct mmc_queue {
 	unsigned int		cqe_busy;
 #define MMC_CQE_DCMD_BUSY	BIT(0)
 	bool			busy;
+	bool			small_read_pending;
+	bool			osborn;
+	bool			sg_allocating;
+	unsigned short		sg_limit;
 	bool			recovery_needed;
 	bool			in_recovery;
 	bool			rw_wait;
@@ -100,7 +104,7 @@ struct mmc_queue {
 struct gendisk *mmc_init_queue(struct mmc_queue *mq, struct mmc_card *card,
 		unsigned int features);
 extern void mmc_cleanup_queue(struct mmc_queue *);
-extern void mmc_queue_suspend(struct mmc_queue *);
+int mmc_queue_suspend(struct mmc_queue *mq, bool wait);
 extern void mmc_queue_resume(struct mmc_queue *);
 extern unsigned int mmc_queue_map_sg(struct mmc_queue *,
 				     struct mmc_queue_req *);

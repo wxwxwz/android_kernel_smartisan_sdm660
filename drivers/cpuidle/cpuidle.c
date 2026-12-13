@@ -19,6 +19,7 @@
 #include <linux/pm_qos.h>
 #include <linux/cpu.h>
 #include <linux/cpuidle.h>
+#include <linux/osborn_idle.h>
 #include <linux/ktime.h>
 #include <linux/hrtimer.h>
 #include <linux/module.h>
@@ -254,6 +255,7 @@ noinstr int cpuidle_enter_state(struct cpuidle_device *dev,
 
 	/* Take note of the planned idle state. */
 	sched_idle_set_state(target_state);
+	osborn_idle_record(index);
 
 	trace_cpu_idle(index, dev->cpu);
 	time_start = ns_to_ktime(local_clock_noinstr());
@@ -294,6 +296,7 @@ noinstr int cpuidle_enter_state(struct cpuidle_device *dev,
 	trace_android_vh_cpu_idle_exit(entered_state, dev);
 
 	/* The cpu is no longer idle or about to enter idle. */
+	osborn_idle_record(-1);
 	sched_idle_set_state(NULL);
 
 	if (broadcast)

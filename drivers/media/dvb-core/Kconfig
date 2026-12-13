@@ -16,6 +16,13 @@ config DVB_MMAP
 	  Support for it is experimental. Use with care. If unsure,
 	  say N.
 
+config DVB_OSBORN_COMPAT
+	bool "Smartisan Osborn legacy demux buffers"
+	depends on DVB_CORE=y && DMABUF_OSBORN_ION && !DVB_MMAP && OF
+	help
+	  Support the Osborn 4.4 demux and DVR output buffer commands.
+	  The internal read-only mmap path is separate from DVB vb2.
+
 config DVB_NET
 	bool "DVB Network Support"
 	default (NET && INET)

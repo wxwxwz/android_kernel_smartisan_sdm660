@@ -6,6 +6,7 @@
  *             http://www.samsung.com/
  */
 #include <linux/fs.h>
+#include "../osborn_write_log.h"
 #include <linux/f2fs_fs.h>
 #include <linux/stat.h>
 #include <linux/writeback.h>
@@ -5684,6 +5685,12 @@ static ssize_t f2fs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	int preallocated;
 	ssize_t ret;
 	loff_t bufio_start_pos;
+
+	if (unlikely(osborn_log_write(iocb->ki_filp, FS_LOG_F2FS_WRITE)))
+		printk_ratelimited(KERN_DEBUG
+			"osborn_f2fs pid=%d inode=%lu len=%zu pos=%lld direct=%d\n",
+			task_pid_nr(current), inode->i_ino, iov_iter_count(from),
+			(long long)iocb->ki_pos, !!(iocb->ki_flags & IOCB_DIRECT));
 
 	if (unlikely(f2fs_cp_error(F2FS_I_SB(inode)))) {
 		ret = -EIO;

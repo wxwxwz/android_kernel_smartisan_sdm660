@@ -13,6 +13,7 @@
 #include <linux/time.h>
 #include <linux/compat.h>
 #include <linux/mount.h>
+#include <linux/of.h>
 #include <linux/file.h>
 #include <linux/quotaops.h>
 #include <linux/random.h>
@@ -1771,15 +1772,21 @@ resizefs_out:
 		return err;
 	}
 
+	case FIDTRIM:
 	case FITRIM:
 	{
 		struct fstrim_range range;
-		int ret = 0;
+		bool secure = cmd == FIDTRIM;
+		int ret;
+
+		if (secure && !of_machine_is_compatible("smartisan,osborn"))
+			return -ENOTTY;
 
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
 
-		if (!bdev_max_discard_sectors(sb->s_bdev))
+		if (!bdev_max_discard_sectors(sb->s_bdev) ||
+		    (secure && !bdev_max_secure_erase_sectors(sb->s_bdev)))
 			return -EOPNOTSUPP;
 
 		/*
@@ -1793,7 +1800,16 @@ resizefs_out:
 		    sizeof(range)))
 			return -EFAULT;
 
-		ret = ext4_trim_fs(sb, &range);
+		if (secure) {
+			ret = mnt_want_write_file(filp);
+			if (ret)
+				return ret;
+			range.minlen = max_t(u64, range.minlen,
+					     bdev_discard_granularity(sb->s_bdev));
+		}
+		ret = ext4_trim_fs(sb, &range, secure);
+		if (secure)
+			mnt_drop_write_file(filp);
 		if (ret < 0)
 			return ret;
 
@@ -1975,6 +1991,7 @@ long ext4_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 	case EXT4_IOC_MOVE_EXT:
 	case EXT4_IOC_RESIZE_FS:
+	case FIDTRIM:
 	case FITRIM:
 	case EXT4_IOC_PRECACHE_EXTENTS:
 	case FS_IOC_SET_ENCRYPTION_POLICY:

@@ -15,6 +15,26 @@ config ANDROID_BINDER_IPC
 	  Android process, using Binder to identify, invoke and pass arguments
 	  between said processes.
 
+config ANDROID_BINDER_OSBORN_TID
+	bool "Smartisan Osborn Binder server thread lookup"
+	depends on ANDROID_BINDER_IPC
+	help
+	  Support the factory ANR diagnostic ioctl for a thread in the
+	  calling Binder process. Zero selects the main thread.
+
+config ANDROID_BINDER_OSBORN_BG
+	bool "Smartisan Osborn background Binder readers"
+	depends on ANDROID_BINDER_IPC && CGROUP_SCHED
+	help
+	  Allow opting into the factory background read ioctl on a Binder
+	  device. Use the legacy CPU group bg_3rd_app for classification.
+
+config ANDROID_OSBORN_TIMERSLACK
+	bool "Smartisan Osborn per-thread timer slack prctl"
+	help
+	  Support the factory PR_SET_TIMERSLACK_PID request. Changing a
+	  different thread requires CAP_SYS_NICE and LSM permission.
+
 config ANDROID_BINDER_IPC_RUST
 	tristate "Rust version of Android Binder IPC Driver"
 	depends on RUST && MMU && NET

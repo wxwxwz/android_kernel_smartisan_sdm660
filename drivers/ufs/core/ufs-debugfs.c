@@ -468,6 +468,123 @@ static const struct ufs_debugfs_attr ufs_tx_eqtr_attrs[] = {
 	{ }
 };
 
+static int osborn_query_stats_show(struct seq_file *s, void *data)
+{
+	static const char * const names[] = {
+		"QUERY_OPCODE_NOP:", "QUERY_OPCODE_READ_DESC:",
+		"QUERY_OPCODE_WRITE_DESC:", "QUERY_OPCODE_READ_ATTR:",
+		"QUERY_OPCODE_WRITE_ATTR:", "QUERY_OPCODE_READ_FLAG:",
+		"QUERY_OPCODE_SET_FLAG:", "QUERY_OPCODE_CLEAR_FLAG:",
+		"QUERY_OPCODE_TOGGLE_FLAG:",
+	};
+	struct ufs_hba *hba = s->private;
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+	unsigned int i, j;
+
+	static_assert(ARRAY_SIZE(names) == ARRAY_SIZE(priv->osborn_queries));
+	seq_puts(s, "\nThe following table shows how many TIMES each IDN was sent to device for each QUERY OPCODE:\n\n");
+	guard(mutex)(&hba->dev_cmd.lock);
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		seq_printf(s, "%-30s", names[i]);
+		for (j = 0; j < ARRAY_SIZE(priv->osborn_queries[i]); j++) {
+			u32 n = priv->osborn_queries[i][j];
+
+			if (n)
+				seq_printf(s, "IDN 0x%02X: %u,\t", j, n);
+		}
+		seq_putc(s, '\n');
+	}
+	return 0;
+}
+
+static ssize_t osborn_query_stats_write(struct file *file, const char __user *buf,
+					 size_t count, loff_t *pos)
+{
+	struct seq_file *s = file->private_data;
+	struct ufs_hba *hba = s->private;
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+
+	guard(mutex)(&hba->dev_cmd.lock);
+	memset(priv->osborn_queries, 0, sizeof(priv->osborn_queries));
+	return count;
+}
+DEFINE_SHOW_STORE_ATTRIBUTE(osborn_query_stats);
+
+static int osborn_dbg_get(void *data, u64 *val)
+{
+	struct ufs_hba_priv *priv = data;
+
+	*val = READ_ONCE(priv->osborn_dbg_mask);
+	return 0;
+}
+
+static int osborn_dbg_set(void *data, u64 val)
+{
+	struct ufs_hba_priv *priv = data;
+
+	if (val & ~(u64)OSB_DBG_ALL)
+		return -EINVAL;
+	WRITE_ONCE(priv->osborn_dbg_mask, (u32)val);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osborn_dbg_fops, osborn_dbg_get, osborn_dbg_set, "%llu\n");
+
+static int osborn_err_state_get(void *data, u64 *val)
+{
+	struct ufs_hba_priv *priv = data;
+
+	*val = READ_ONCE(priv->osborn_err_state);
+	return 0;
+}
+
+static int osborn_err_state_clear(void *data, u64 val)
+{
+	struct ufs_hba_priv *priv = data;
+
+	WRITE_ONCE(priv->osborn_err_state, false);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osborn_err_state_fops, osborn_err_state_get,
+			 osborn_err_state_clear, "%llu\n");
+
+static int osborn_err_stats_show(struct seq_file *s, void *data)
+{
+	static const char * const names[] = {
+		[OSB_H8_EXIT] = "hibern8 exit",
+		[OSB_VOPS_SUSPEND] = "vops suspend",
+		[OSB_CLEAR_PENDING] = "clear xfer/tm",
+		[OSB_FATAL] = "fatal interrupt",
+		[OSB_UIC] = "uic interrupt error",
+		[OSB_CRYPTO] = "crypto engine",
+		[OSB_H8_ENTER] = "hibern8 enter",
+		[OSB_RESUME] = "resume error",
+		[OSB_SUSPEND] = "suspend error",
+		[OSB_LINK_STARTUP] = "linkstartup error",
+		[OSB_POWER_CHANGE] = "power change error",
+		[OSB_ABORT] = "abort callback",
+	};
+	struct ufs_hba_priv *priv = s->private;
+	unsigned int i;
+
+	static_assert(ARRAY_SIZE(names) == OSB_ERR_COUNT);
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		seq_printf(s, "%s:\t%u\n", names[i], atomic_read(&priv->osborn_err_stats[i]));
+	return 0;
+}
+
+static ssize_t osborn_err_stats_write(struct file *file, const char __user *buf,
+				      size_t count, loff_t *pos)
+{
+	struct seq_file *s = file->private_data;
+	struct ufs_hba_priv *priv = s->private;
+	unsigned int i;
+
+	for (i = 0; i < OSB_ERR_COUNT; i++)
+		atomic_set(&priv->osborn_err_stats[i], 0);
+	return count;
+}
+DEFINE_SHOW_STORE_ATTRIBUTE(osborn_err_stats);
+
 void ufs_debugfs_hba_init(struct ufs_hba *hba)
 {
 	const struct ufs_debugfs_attr *attr;
@@ -482,6 +599,17 @@ void ufs_debugfs_hba_init(struct ufs_hba *hba)
 		return;
 	hba->debugfs_root = root;
 	d_inode(root)->i_private = hba;
+	if (to_hba_priv(hba)->osborn) {
+		osborn_ufs_stats_debugfs(hba);
+		debugfs_create_file("query_stats", 0600, root, hba,
+				    &osborn_query_stats_fops);
+		debugfs_create_file("dbg_print_en", 0600, root, to_hba_priv(hba),
+				    &osborn_dbg_fops);
+		debugfs_create_file("err_state", 0600, root, to_hba_priv(hba),
+				    &osborn_err_state_fops);
+		debugfs_create_file("err_stats", 0600, root, to_hba_priv(hba),
+				    &osborn_err_stats_fops);
+	}
 	for (attr = ufs_attrs; attr->name; attr++)
 		debugfs_create_file(attr->name, attr->mode, root, (void *)attr,
 				    attr->fops);

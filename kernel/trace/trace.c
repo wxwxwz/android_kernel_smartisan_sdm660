@@ -31,6 +31,7 @@
 #include <linux/vmalloc.h>
 #include <linux/ftrace.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/percpu.h>
 #include <linux/splice.h>
 #include <linux/kdebug.h>
@@ -59,6 +60,7 @@
 
 #include "trace.h"
 #include "trace_output.h"
+#include "osborn_stm.h"
 
 #ifdef CONFIG_FTRACE_STARTUP_TEST
 /*
@@ -405,6 +407,9 @@ static struct trace_export __rcu *ftrace_exports_list __read_mostly;
 static DEFINE_STATIC_KEY_FALSE(trace_function_exports_enabled);
 static DEFINE_STATIC_KEY_FALSE(trace_event_exports_enabled);
 static DEFINE_STATIC_KEY_FALSE(trace_marker_exports_enabled);
+static DEFINE_STATIC_KEY_FALSE(osborn_ost_exports_enabled);
+static DEFINE_STATIC_KEY_FALSE(osborn_ost_events_enabled);
+static unsigned int osborn_ost_generation;
 
 static inline void ftrace_exports_enable(struct trace_export *export)
 {
@@ -416,6 +421,15 @@ static inline void ftrace_exports_enable(struct trace_export *export)
 
 	if (export->flags & TRACE_EXPORT_MARKER)
 		static_branch_inc(&trace_marker_exports_enabled);
+
+	if (export->flags & OSBORN_EXPORT_OST)
+		static_branch_inc(&osborn_ost_exports_enabled);
+
+	if (export->flags & OSBORN_EXPORT_EVENT) {
+		/* Do not reuse a reservation from an earlier subscription. */
+		WRITE_ONCE(osborn_ost_generation, osborn_ost_generation + 1);
+		static_branch_inc(&osborn_ost_events_enabled);
+	}
 }
 
 static inline void ftrace_exports_disable(struct trace_export *export)
@@ -428,6 +442,12 @@ static inline void ftrace_exports_disable(struct trace_export *export)
 
 	if (export->flags & TRACE_EXPORT_MARKER)
 		static_branch_dec(&trace_marker_exports_enabled);
+
+	if (export->flags & OSBORN_EXPORT_EVENT)
+		static_branch_dec(&osborn_ost_events_enabled);
+
+	if (export->flags & OSBORN_EXPORT_OST)
+		static_branch_dec(&osborn_ost_exports_enabled);
 }
 
 static void ftrace_exports(struct ring_buffer_event *event, int flag)
@@ -439,6 +459,27 @@ static void ftrace_exports(struct ring_buffer_event *event, int flag)
 	export = rcu_dereference_raw_check(ftrace_exports_list);
 	while (export) {
 		trace_process_export(export, event, flag);
+		export = rcu_dereference_raw_check(export->next);
+	}
+}
+
+/* Only the optional Osborn STM module subscribes to these payloads. */
+static __always_inline void osborn_export_ost(int flag, const void *buf,
+					       unsigned int len)
+{
+	struct trace_export *export;
+
+	if (!IS_ENABLED(CONFIG_OSBORN_CORE_COMPAT) ||
+	    !static_branch_unlikely(&osborn_ost_exports_enabled))
+		return;
+
+	guard(preempt_notrace)();
+	if (!len)
+		len = strlen(buf) + 1;
+	export = rcu_dereference_raw_check(ftrace_exports_list);
+	while (export) {
+		if (export->flags & flag)
+			export->write(export, buf, len);
 		export = rcu_dereference_raw_check(export->next);
 	}
 }
@@ -1168,8 +1209,11 @@ int __trace_array_puts(struct trace_array *tr, unsigned long ip,
 	if (entry->buf[size - 1] != '\n') {
 		entry->buf[size] = '\n';
 		entry->buf[size + 1] = '\0';
-	} else
+		osborn_export_ost(OSBORN_EXPORT_PRINTK, entry->buf, size + 2);
+	} else {
 		entry->buf[size] = '\0';
+		osborn_export_ost(OSBORN_EXPORT_PRINTK, entry->buf, size + 1);
+	}
 
 	__buffer_unlock_commit(buffer, event);
 	ftrace_trace_stack(tr, buffer, trace_ctx, 4, NULL);
@@ -1224,6 +1268,7 @@ int __trace_bputs(unsigned long ip, const char *str)
 	entry = ring_buffer_event_data(event);
 	entry->ip			= ip;
 	entry->str			= str;
+	osborn_export_ost(OSBORN_EXPORT_PRINTK, str, 0);
 
 	__buffer_unlock_commit(buffer, event);
 	ftrace_trace_stack(tr, buffer, trace_ctx, 4, NULL);
@@ -2730,6 +2775,41 @@ void trace_buffered_event_disable(void)
 
 static struct trace_buffer *temp_buffer;
 
+/*
+ * The ring aligns its data and may include padding in event_length(). OST
+ * needs the original request size. Reserve and commit run on the same CPU
+ * with preemption disabled. Nested interrupts have separate slots. On a
+ * same-context collision skip the displaced event, never emit padding.
+ */
+struct osborn_event_size {
+	struct ring_buffer_event *event;
+	unsigned int generation;
+	unsigned int len;
+};
+
+static DEFINE_PER_CPU(struct osborn_event_size[4], osborn_event_sizes);
+
+static __always_inline unsigned long
+osborn_event_size(struct ring_buffer_event *event, unsigned long len)
+{
+	struct osborn_event_size *slot;
+
+	if (!IS_ENABLED(CONFIG_OSBORN_CORE_COMPAT) ||
+	    !static_branch_unlikely(&osborn_ost_events_enabled))
+		return 0;
+	slot = &(*this_cpu_ptr(&osborn_event_sizes))[interrupt_context_level()];
+	if (len) {
+		slot->event = event;
+		slot->generation = READ_ONCE(osborn_ost_generation);
+		slot->len = len;
+		return 0;
+	}
+	if (slot->event != event || slot->generation != READ_ONCE(osborn_ost_generation))
+		return 0;
+	slot->event = NULL;
+	return slot->len;
+}
+
 struct ring_buffer_event *
 trace_event_buffer_lock_reserve(struct trace_buffer **current_rb,
 			  struct trace_event_file *trace_file,
@@ -2787,6 +2867,7 @@ trace_event_buffer_lock_reserve(struct trace_buffer **current_rb,
 			if (val == 1 && likely(len <= max_len)) {
 				trace_event_setup(entry, type, trace_ctx);
 				entry->array[0] = len;
+				osborn_event_size(entry, len);
 				/* Return with preemption disabled */
 				return entry;
 			}
@@ -2809,6 +2890,8 @@ trace_event_buffer_lock_reserve(struct trace_buffer **current_rb,
 		entry = __trace_buffer_lock_reserve(*current_rb, type, len,
 						    trace_ctx);
 	}
+	if (entry)
+		osborn_event_size(entry, len);
 	return entry;
 }
 EXPORT_SYMBOL_GPL(trace_event_buffer_lock_reserve);
@@ -2885,6 +2968,7 @@ void trace_event_buffer_commit(struct trace_event_buffer *fbuffer)
 {
 	enum event_trigger_type tt = ETT_NONE;
 	struct trace_event_file *file = fbuffer->trace_file;
+	unsigned long len = osborn_event_size(fbuffer->event, 0);
 
 	if (__event_trigger_test_discard(file, fbuffer->buffer, fbuffer->event,
 			fbuffer->entry, &tt))
@@ -2895,6 +2979,14 @@ void trace_event_buffer_commit(struct trace_event_buffer *fbuffer)
 
 	if (static_branch_unlikely(&trace_event_exports_enabled))
 		ftrace_exports(fbuffer->event, TRACE_EXPORT_EVENT);
+
+	/* A filtered reservation stores its exact data length in array[0],
+	 * while a normal ring event may also account for the length word.
+	 */
+	if (len && (fbuffer->event == this_cpu_read(trace_buffered_event) ?
+		    len == fbuffer->event->array[0] :
+		    len <= ring_buffer_event_length(fbuffer->event)))
+		osborn_export_ost(OSBORN_EXPORT_EVENT, fbuffer->entry, len);
 
 	trace_buffer_unlock_commit_regs(file->tr, fbuffer->buffer,
 			fbuffer->event, fbuffer->trace_ctx, fbuffer->regs);
@@ -3436,6 +3528,7 @@ int __trace_array_vprintk(struct trace_buffer *buffer,
 		entry->ip = ip;
 
 		memcpy(&entry->buf, tbuffer, len + 1);
+		osborn_export_ost(OSBORN_EXPORT_PRINTK, entry->buf, len + 1);
 		__buffer_unlock_commit(buffer, event);
 		ftrace_trace_stack(printk_trace, buffer, trace_ctx, 6, NULL);
 	}
@@ -4123,6 +4216,12 @@ static void print_func_help_header(struct array_buffer *buf, struct seq_file *m,
 
 	print_event_info(buf, m);
 
+	if (tgid && of_machine_is_compatible("smartisan,osborn")) {
+		seq_puts(m, "#           TASK-PID    TGID   CPU#      TIMESTAMP  FUNCTION\n");
+		seq_puts(m, "#              | |        |      |          |         |\n");
+		return;
+	}
+
 	seq_printf(m, "#           TASK-PID    %s CPU#     TIMESTAMP  FUNCTION\n", tgid ? "   TGID   " : "");
 	seq_printf(m, "#              | |      %s   |         |         |\n",      tgid ? "     |    " : "");
 }
@@ -4133,6 +4232,10 @@ static void print_func_help_header_irq(struct array_buffer *buf, struct seq_file
 	bool tgid = flags & TRACE_ITER_RECORD_TGID;
 	static const char space[] = "            ";
 	int prec = tgid ? 12 : 2;
+	bool compact = tgid && of_machine_is_compatible("smartisan,osborn");
+
+	if (compact)
+		prec = 8;
 
 	print_event_info(buf, m);
 
@@ -4142,8 +4245,8 @@ static void print_func_help_header_irq(struct array_buffer *buf, struct seq_file
 	seq_printf(m, "#                            %.*s|| / _--=> preempt-depth\n", prec, space);
 	seq_printf(m, "#                            %.*s||| / _-=> migrate-disable\n", prec, space);
 	seq_printf(m, "#                            %.*s|||| /     delay\n", prec, space);
-	seq_printf(m, "#           TASK-PID  %.*s CPU#  |||||  TIMESTAMP  FUNCTION\n", prec, "     TGID   ");
-	seq_printf(m, "#              | |    %.*s   |   |||||     |         |\n", prec, "       |    ");
+	seq_printf(m, "#           TASK-PID  %.*s CPU#  |||||  TIMESTAMP  FUNCTION\n", prec, compact ? "  TGID  " : "     TGID   ");
+	seq_printf(m, "#              | |    %.*s   |   |||||     |         |\n", prec, compact ? "    |   " : "       |    ");
 }
 
 void
@@ -5164,6 +5267,10 @@ static int tracing_trace_options_show(struct seq_file *m, void *v)
 			seq_printf(m, "no%s\n", trace_options[i]);
 	}
 
+	if (of_machine_is_compatible("smartisan,osborn"))
+		seq_printf(m, "%sprint-tgid\n",
+			   tr->trace_flags & TRACE_ITER_RECORD_TGID ? "" : "no");
+
 	for (i = 0; trace_opts[i].name; i++) {
 		if (tracer_flags & trace_opts[i].bit)
 			seq_printf(m, "%s\n", trace_opts[i].name);
@@ -5312,6 +5419,10 @@ int trace_set_options(struct trace_array *tr, char *option)
 		neg = 1;
 
 	cmp += len;
+
+	/* Share the record-tgid map, lifecycle and lock ordering. */
+	if (!strcmp(cmp, "print-tgid") && of_machine_is_compatible("smartisan,osborn"))
+		cmp = "record-tgid";
 
 	mutex_lock(&event_mutex);
 	mutex_lock(&trace_types_lock);
@@ -7217,8 +7328,11 @@ static ssize_t write_marker_to_buffer(struct trace_array *tr, const char *buf,
 	if (entry->buf[cnt - 1] != '\n') {
 		entry->buf[cnt] = '\n';
 		entry->buf[cnt + 1] = '\0';
-	} else
+		osborn_export_ost(OSBORN_EXPORT_MARKER, entry->buf, cnt + 2);
+	} else {
 		entry->buf[cnt] = '\0';
+		osborn_export_ost(OSBORN_EXPORT_MARKER, entry->buf, cnt + 1);
+	}
 
 	if (static_branch_unlikely(&trace_marker_exports_enabled))
 		ftrace_exports(event, TRACE_EXPORT_MARKER);
@@ -9550,8 +9664,12 @@ static void create_trace_options_dir(struct trace_array *tr)
 
 	for (i = 0; trace_options[i]; i++) {
 		if (top_level ||
-		    !((1 << i) & TOP_LEVEL_TRACE_FLAGS))
+		    !((1 << i) & TOP_LEVEL_TRACE_FLAGS)) {
 			create_trace_option_core_file(tr, trace_options[i], i);
+			if (!strcmp(trace_options[i], "record-tgid") &&
+			    of_machine_is_compatible("smartisan,osborn"))
+				create_trace_option_core_file(tr, "print-tgid", i);
+		}
 	}
 }
 

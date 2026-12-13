@@ -168,6 +168,12 @@ static inline void scsi_netlink_exit(void) {}
 #endif
 
 /* scsi_pm.c */
+#if defined(CONFIG_OSBORN_CORE_COMPAT) && defined(CONFIG_PM)
+void scsi_osborn_runtime_release(struct scsi_device *sdev);
+#else
+static inline void scsi_osborn_runtime_release(struct scsi_device *sdev) {}
+#endif
+
 #ifdef CONFIG_PM
 extern const struct dev_pm_ops scsi_bus_pm_ops;
 

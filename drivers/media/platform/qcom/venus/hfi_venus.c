@@ -10,6 +10,8 @@
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/osborn_qos.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 
 #include "core.h"
@@ -117,6 +119,9 @@ struct venus_hfi_device {
 	u32 last_packet_type;
 	bool power_enabled;
 	bool suspended;
+	struct osborn_qos_request irq_qos;
+	u32 irq_latency_us;
+	bool irq_qos_added;
 	enum venus_state state;
 	/* serialize read / write to the shared memory */
 	struct mutex lock;
@@ -132,7 +137,6 @@ struct venus_hfi_device {
 static bool venus_pkt_debug;
 int venus_fw_debug = HFI_DEBUG_MSG_ERROR | HFI_DEBUG_MSG_FATAL;
 static bool venus_fw_low_power_mode = true;
-static int venus_hw_rsp_timeout = 1000;
 static bool venus_fw_coverage;
 
 static void venus_set_state(struct venus_hfi_device *hdev,
@@ -402,6 +406,17 @@ static int venus_iface_cmdq_write_nolock(struct venus_hfi_device *hdev,
 
 	cmd_packet = (struct hfi_pkt_hdr *)pkt;
 	hdev->last_packet_type = cmd_packet->pkt_type;
+	if (cmd_packet->pkt_type == HFI_CMD_SYS_SESSION_INIT) {
+		struct hfi_queue_header *cmd = hdev->queues[IFACEQ_CMD_IDX].qhdr;
+		struct hfi_queue_header *msg = hdev->queues[IFACEQ_MSG_IDX].qhdr;
+
+		dev_info(dev, "HFI session init, command %u/%u req %u, response %u/%u req %u, status %x cpu %x irq %x\n",
+			 cmd->read_idx, cmd->write_idx, cmd->rx_req, msg->read_idx,
+			 msg->write_idx, msg->rx_req,
+			 readl(hdev->core->cpu_cs_base + CPU_CS_SCIACMDARG0),
+			 readl(hdev->core->wrapper_base + WRAPPER_CPU_STATUS),
+			 readl(hdev->core->wrapper_base + WRAPPER_INTR_STATUS));
+	}
 
 	queue = &hdev->queues[IFACEQ_CMD_IDX];
 
@@ -643,6 +658,39 @@ skip_aon_mvp_noc:
 	return 0;
 }
 
+/* The factory resource is optional. A missing or zero value means no vote. */
+static int venus_read_irq_latency(struct venus_hfi_device *hdev)
+{
+	struct device *dev = hdev->core->dev;
+	u32 latency;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_OSBORN_CPU_QOS) || !hdev->core->is_osborn ||
+	    !device_property_present(dev, "qcom,pm-qos-latency-us"))
+		return 0;
+
+	ret = device_property_read_u32(dev, "qcom,pm-qos-latency-us", &latency);
+	if (ret || latency > S32_MAX)
+		return dev_err_probe(dev, ret ?: -ERANGE, "invalid Venus IRQ latency\n");
+
+	hdev->irq_latency_us = latency;
+	return 0;
+}
+
+static void venus_irq_qos(struct venus_hfi_device *hdev, bool active)
+{
+	lockdep_assert_held(&hdev->lock);
+
+	if (!hdev->irq_latency_us || hdev->irq_qos_added == active)
+		return;
+
+	if (active)
+		osborn_qos_add_irq(&hdev->irq_qos, hdev->core->irq, hdev->irq_latency_us);
+	else
+		osborn_qos_remove(&hdev->irq_qos);
+	hdev->irq_qos_added = active;
+}
+
 static int venus_power_off(struct venus_hfi_device *hdev)
 {
 	int ret;
@@ -650,13 +698,15 @@ static int venus_power_off(struct venus_hfi_device *hdev)
 	if (!hdev->power_enabled)
 		return 0;
 
+	venus_irq_qos(hdev, false);
 	ret = venus_set_hw_state_suspend(hdev->core);
-	if (ret)
+	if (!ret)
+		ret = venus_halt_axi(hdev);
+	if (ret) {
+		/* Runtime PM keeps the core active when collapse fails. */
+		venus_irq_qos(hdev, hdev->state == VENUS_STATE_INIT);
 		return ret;
-
-	ret = venus_halt_axi(hdev);
-	if (ret)
-		return ret;
+	}
 
 	hdev->power_enabled = false;
 
@@ -679,6 +729,9 @@ static int venus_power_on(struct venus_hfi_device *hdev)
 		goto err_suspend;
 
 	hdev->power_enabled = true;
+	/* Initial boot precedes SYS_INIT. Only a resume restores the vote. */
+	if (hdev->state == VENUS_STATE_INIT)
+		venus_irq_qos(hdev, true);
 
 	return 0;
 
@@ -996,7 +1049,10 @@ static void venus_flush_debug_queue(struct venus_hfi_device *hdev)
 		if (pkt->hdr.pkt_type != HFI_MSG_SYS_COV) {
 			struct hfi_msg_sys_debug_pkt *pkt = packet;
 
-			dev_dbg(dev, VDBGFW "%s", pkt->msg_data);
+			if (pkt->hdr.size > sizeof(*pkt))
+				dev_info_ratelimited(dev, "HFI firmware %.*s",
+					(int)min_t(size_t, pkt->msg_size, pkt->hdr.size - sizeof(*pkt)),
+					pkt->msg_data);
 		}
 	}
 }
@@ -1004,7 +1060,7 @@ static void venus_flush_debug_queue(struct venus_hfi_device *hdev)
 static int venus_prepare_power_collapse(struct venus_hfi_device *hdev,
 					bool wait)
 {
-	unsigned long timeout = msecs_to_jiffies(venus_hw_rsp_timeout);
+	unsigned long timeout = venus_response_timeout(hdev->core);
 	struct hfi_sys_pc_prep_pkt pkt;
 	int ret;
 
@@ -1100,8 +1156,18 @@ static irqreturn_t venus_isr_thread(struct venus_core *core)
 	res = hdev->core->res;
 	pkt = hdev->pkt_buf;
 
+	/* A firmware watchdog does not post a normal message in the queue. */
+	if (core->is_osborn && (READ_ONCE(hdev->irq_status) & WRAPPER_INTR_STATUS_A2HWD_MASK)) {
+		venus_set_state(hdev, VENUS_STATE_DEINIT);
+		venus_sfr_print(hdev);
+		hfi_process_watchdog_timeout(core);
+		return IRQ_HANDLED;
+	}
 
 	while (!venus_iface_msgq_read(hdev, pkt)) {
+		dev_info_ratelimited(core->dev, "HFI received %x size %u\n",
+				     ((struct hfi_pkt_hdr *)pkt)->pkt_type,
+				     ((struct hfi_pkt_hdr *)pkt)->size);
 		msg_ret = hfi_process_msg_packet(core, pkt);
 		switch (msg_ret) {
 		case HFI_MSG_EVENT_NOTIFY:
@@ -1144,7 +1210,9 @@ static irqreturn_t venus_isr(struct venus_core *core)
 
 	status = readl(wrapper_base + WRAPPER_INTR_STATUS);
 
-	if (IS_AR50_LITE(core)) {
+	if (core->is_osborn) {
+		WRITE_ONCE(hdev->irq_status, status);
+	} else if (IS_AR50_LITE(core)) {
 		if (status & WRAPPER_INTR_STATUS_A2H_MASK ||
 		    status & WRAPPER_INTR_STATUS_A2HWD_MASK_V4_LITE ||
 		    status & CPU_CS_SCIACMDARG0_INIT_IDLE_MSG_MASK)
@@ -1193,6 +1261,11 @@ static int venus_core_init(struct venus_core *core)
 	if (ret)
 		return ret;
 
+	mutex_lock(&hdev->lock);
+	if (hdev->state == VENUS_STATE_INIT && hdev->power_enabled)
+		venus_irq_qos(hdev, true);
+	mutex_unlock(&hdev->lock);
+
 	return 0;
 }
 
@@ -1200,9 +1273,12 @@ static int venus_core_deinit(struct venus_core *core)
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(core);
 
-	venus_set_state(hdev, VENUS_STATE_DEINIT);
+	mutex_lock(&hdev->lock);
+	venus_irq_qos(hdev, false);
+	hdev->state = VENUS_STATE_DEINIT;
 	hdev->suspended = true;
 	hdev->power_enabled = false;
+	mutex_unlock(&hdev->lock);
 
 	return 0;
 }
@@ -1443,6 +1519,14 @@ static int venus_session_set_property(struct venus_inst *inst, u32 ptype,
 		return 0;
 	if (ret)
 		return ret;
+
+	/* Osborn's HFI 3xx firmware uses the VDEC OX config range.
+	 * Translate only the wire ID after the generic serializer has
+	 * validated the property and packed the enable flag.
+	 */
+	if (inst->core->is_osborn && IS_V3(inst->core) &&
+	    ptype == HFI_PROPERTY_CONFIG_VDEC_POST_LOOP_DEBLOCKER)
+		pkt->data[0] = HFI_DOMAIN_BASE_VDEC + HFI_ARCH_OX_OFFSET + 0x4001;
 
 	return venus_iface_cmdq_write(hdev, pkt, false);
 }
@@ -1689,11 +1773,11 @@ void venus_hfi_destroy(struct venus_core *core)
 {
 	struct venus_hfi_device *hdev = to_hfi_priv(core);
 
+	venus_core_deinit(core);
 	core->priv = NULL;
 	venus_interface_queues_release(hdev);
 	mutex_destroy(&hdev->lock);
 	kfree(hdev);
-	disable_irq(core->irq);
 	core->ops = NULL;
 }
 
@@ -1709,6 +1793,9 @@ int venus_hfi_create(struct venus_core *core)
 	mutex_init(&hdev->lock);
 
 	hdev->core = core;
+	ret = venus_read_irq_latency(hdev);
+	if (ret)
+		goto err_kfree;
 	hdev->suspended = true;
 	core->priv = hdev;
 	core->ops = &venus_hfi_ops;
@@ -1720,6 +1807,7 @@ int venus_hfi_create(struct venus_core *core)
 	return 0;
 
 err_kfree:
+	mutex_destroy(&hdev->lock);
 	kfree(hdev);
 	core->priv = NULL;
 	core->ops = NULL;

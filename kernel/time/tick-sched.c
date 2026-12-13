@@ -26,12 +26,15 @@
 #include <linux/irq_work.h>
 #include <linux/posix-timers.h>
 #include <linux/context_tracking.h>
+#include <linux/osborn_compat.h>
 #include <linux/mm.h>
 #include <trace/hooks/sched.h>
 
 #include <asm/irq_regs.h>
 
+#include "osborn_rq_stats.h"
 #include "tick-internal.h"
+#include "osborn_deferrable.h"
 
 #include <trace/events/timer.h>
 
@@ -51,6 +54,32 @@ struct tick_sched *tick_get_tick_sched(int cpu)
  * consistent view of jiffies and last_jiffies_update.
  */
 static ktime_t last_jiffies_update;
+
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+u64 jiffy_to_ktime_ns(u64 *now, u64 *jiffy_ktime_ns)
+{
+	unsigned int seq;
+	u64 ticks;
+
+	do {
+		seq = read_seqcount_begin(&jiffies_seq);
+		*now = ktime_get_ns();
+		*jiffy_ktime_ns = ktime_to_ns(last_jiffies_update);
+		ticks = get_jiffies_64();
+	} while (read_seqcount_retry(&jiffies_seq, seq));
+	return ticks;
+}
+
+ktime_t *get_next_event_cpu(unsigned int cpu)
+{
+	struct clock_event_device *evt;
+
+	if (cpu >= nr_cpu_ids || !cpu_possible(cpu))
+		return NULL;
+	evt = READ_ONCE(per_cpu(tick_cpu_device, cpu).evtdev);
+	return evt ? &evt->next_event : NULL;
+}
+#endif
 
 /*
  * Must be called with interrupts disabled !
@@ -296,10 +325,14 @@ static enum hrtimer_restart tick_nohz_handler(struct hrtimer *timer)
 	 * Do not call when we are not in IRQ context and have
 	 * no valid 'regs' pointer
 	 */
-	if (regs)
+	if (regs) {
 		tick_sched_handle(ts, regs);
-	else
+		if (IS_ENABLED(CONFIG_OSBORN_RQ_STATS) &&
+		    READ_ONCE(tick_do_timer_cpu) == smp_processor_id())
+			osborn_rq_tick();
+	} else {
 		ts->next_tick = 0;
+	}
 
 	/*
 	 * In dynticks mode, tick reprogram is deferred:
@@ -1266,6 +1299,8 @@ void tick_nohz_idle_enter(void)
 
 	tick_sched_flag_set(ts, TS_FLAG_INIDLE);
 	tick_nohz_start_idle(ts);
+	if (osborn_deferred_due())
+		raise_softirq_irqoff(TIMER_SOFTIRQ);
 
 	local_irq_enable();
 }

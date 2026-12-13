@@ -1336,7 +1336,27 @@ static char *block_devnode(const struct device *dev, umode_t *mode,
 	return NULL;
 }
 
+/* Legacy Android volume discovery needs the number of nonempty partitions. */
+static int disk_partitions_uevent(const struct device *dev, struct kobj_uevent_env *env)
+{
+	struct gendisk *disk = dev_to_disk(dev);
+	struct block_device *part;
+	unsigned long index;
+	unsigned int count = 0;
+
+	rcu_read_lock();
+	xa_for_each_start(&disk->part_tbl, index, part, 1) {
+		if (bdev_nr_sectors(part))
+			count++;
+	}
+	rcu_read_unlock();
+
+	add_uevent_var(env, "NPARTS=%u", count);
+	return 0;
+}
+
 const struct device_type disk_type = {
+	.uevent		= disk_partitions_uevent,
 	.name		= "disk",
 	.groups		= disk_attr_groups,
 	.release	= disk_release,

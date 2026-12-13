@@ -74,6 +74,12 @@ config RPMSG_QCOM_SMD
 	  providing communication channels to remote processors in Qualcomm
 	  platforms.
 
+config RPMSG_OSBORN_PKT
+	bool "Smartisan Osborn GLINK packet ports"
+	depends on RPMSG_QCOM_GLINK_SMEM=y && OF && NET
+	help
+	  Expose the six factory SMEM packet ports on Osborn boards.
+
 config RPMSG_VIRTIO
 	tristate "Virtio RPMSG bus driver"
 	depends on HAS_DMA

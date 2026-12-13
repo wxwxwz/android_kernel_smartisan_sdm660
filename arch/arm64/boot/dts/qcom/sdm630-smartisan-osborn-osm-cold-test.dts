@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Hardware validation only. */
+#include "sdm630-smartisan-osborn.dts"
+#include "sdm630-smartisan-osborn-osm-cold.dtsi"

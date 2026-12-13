@@ -11,6 +11,7 @@
 #include <linux/clk.h>
 #include <linux/devfreq.h>
 #include <linux/interconnect.h>
+#include <linux/osborn_qos.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
 
@@ -112,6 +113,14 @@ struct msm_gpu_fault_info {
 	int asid;
 };
 
+/* Independent KGSL-compatible windows. All fields protected by df->lock. */
+struct msm_osborn_activity {
+	u64 window_busy, window_total;
+	u64 last_busy, last_total;
+	u64 cycles;
+	u64 clock_us[];
+};
+
 /**
  * struct msm_gpu_devfreq - devfreq related state
  */
@@ -147,6 +156,23 @@ struct msm_gpu_devfreq {
 	 */
 	u64 busy_cycles;
 
+	/** activity: Optional unscaled activity and per-OPP microseconds. */
+	struct msm_osborn_activity *activity;
+	/** osborn_busy: Busy microseconds normalized to the top enabled OPP. */
+	u64 osborn_busy;
+	/** osborn_total: Sampled microseconds since gpu_load was read. */
+	u64 osborn_total;
+	/** osborn_sleep_ms: Accumulated suspended milliseconds. */
+	u64 osborn_sleep_ms;
+	/** osborn_since_ms: Start of the unreported suspend interval. */
+	u64 osborn_since_ms;
+	/** osborn_stats_added: Whether the devfreq files need removal. */
+	bool osborn_stats_added;
+	/** ipeak_voted: GPU limit manager vote held under lock. */
+	bool ipeak_voted;
+	/** ipeak: SDM660 CX vote registers or an error blocking high OPPs. */
+	void __iomem *ipeak;
+
 	/** time: Time of last sampling period. */
 	ktime_t time;
 
@@ -170,6 +196,17 @@ struct msm_gpu_devfreq {
 
 	/** suspended: tracks if we're suspended */
 	bool suspended;
+};
+
+struct msm_gpu_osborn_qos {
+	struct osborn_qos_request irq, l2;
+	u32 wakeup_us, active_us;
+	bool enabled;
+
+	/* Optional KGSL L2 power-collapse vote for the submitting CPU group. */
+	u32 l2_mask, l2_us;
+	struct timer_list l2_timer;
+	spinlock_t l2_lock;
 };
 
 struct msm_gpu {
@@ -241,6 +278,13 @@ struct msm_gpu {
 
 	/* Power Control: */
 	struct regulator *gpu_reg, *gpu_cx;
+	struct msm_gpu_osborn_qos osborn_qos;
+	/* Optional Smartisan CPR4 consumer, only on the factory OPP test DT. */
+	struct regulator *osborn_gfx;
+	struct mutex osborn_gfx_lock;
+	unsigned long osborn_boot_rate;
+	unsigned int osborn_gfx_corner;
+	bool osborn_gfx_enabled, osborn_gfx_fault;
 	struct clk_bulk_data *grp_clks;
 	int nr_clocks;
 	struct clk *ebi1_clk, *core_clk, *rbbmtimer_clk;
@@ -679,6 +723,7 @@ static inline void gpu_write64(struct msm_gpu *gpu, u32 reg, u64 val)
 
 int msm_gpu_pm_suspend(struct msm_gpu *gpu);
 int msm_gpu_pm_resume(struct msm_gpu *gpu);
+int msm_gpu_apply_opp(struct msm_gpu *gpu, struct dev_pm_opp *opp);
 
 void msm_gpu_show_fdinfo(struct msm_gpu *gpu, struct msm_context *ctx,
 			 struct drm_printer *p);
@@ -715,6 +760,8 @@ void msm_devfreq_init(struct msm_gpu *gpu);
 void msm_devfreq_cleanup(struct msm_gpu *gpu);
 void msm_devfreq_resume(struct msm_gpu *gpu);
 void msm_devfreq_suspend(struct msm_gpu *gpu);
+void msm_devfreq_ipeak_gated(struct msm_gpu *gpu);
+ssize_t msm_osborn_clock_stats(struct msm_gpu *gpu, char *buf);
 void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor);
 void msm_devfreq_active(struct msm_gpu *gpu);
 void msm_devfreq_idle(struct msm_gpu *gpu);
@@ -727,6 +774,7 @@ int msm_gpu_perfcntr_sample(struct msm_gpu *gpu, uint32_t *activetime,
 		uint32_t *totaltime, uint32_t ncntrs, uint32_t *cntrs);
 
 void msm_gpu_retire(struct msm_gpu *gpu);
+void msm_gpu_osborn_submit_qos(struct msm_gpu *gpu);
 void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit);
 
 int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,

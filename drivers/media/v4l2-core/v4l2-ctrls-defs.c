@@ -6,6 +6,7 @@
  */
 
 #include <linux/export.h>
+#include <linux/of.h>
 #include <media/v4l2-ctrls.h>
 
 /*
@@ -263,10 +264,23 @@ const char * const *v4l2_ctrl_get_menu(u32 id)
 		"Joined With 1st Frame",
 		NULL,
 	};
+	static const char * const osborn_header_mode[] = {
+		"Separate Buffer",
+		"Joined With 1st Frame",
+		"Joined With I frame",
+		NULL,
+	};
 	static const char * const multi_slice[] = {
 		"Single",
 		"Max Macroblocks",
 		"Max Bytes",
+		NULL,
+	};
+	static const char * const osborn_multi_slice[] = {
+		"Single",
+		"Max Macroblocks",
+		"Max Bytes",
+		"GOB",
 		NULL,
 	};
 	static const char * const entropy_mode[] = {
@@ -671,10 +685,14 @@ const char * const *v4l2_ctrl_get_menu(u32 id)
 	case V4L2_CID_FLASH_STROBE_SOURCE:
 		return flash_strobe_source;
 	case V4L2_CID_MPEG_VIDEO_HEADER_MODE:
+		if (of_machine_is_compatible("smartisan,osborn"))
+			return osborn_header_mode;
 		return header_mode;
 	case V4L2_CID_MPEG_VIDEO_FRAME_SKIP_MODE:
 		return mpeg_video_frame_skip;
 	case V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MODE:
+		if (of_machine_is_compatible("smartisan,osborn"))
+			return osborn_multi_slice;
 		return multi_slice;
 	case V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE:
 		return entropy_mode;

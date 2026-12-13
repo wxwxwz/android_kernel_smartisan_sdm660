@@ -811,6 +811,19 @@ struct fuse_open_out {
 	int32_t		backing_id;
 };
 
+/*
+ * Osborn protocol 7.23 without FUSE_INIT_EXT only. Bit 18 means
+ * FUSE_PARALLEL_DIROPS in current FUSE. The old reply transports a
+ * descriptor from the daemon, not a registered backing ID.
+ */
+#define FUSE_OSBORN_PASSTHROUGH (1U << 18)
+
+struct fuse_osborn_open_out {
+	uint64_t	fh;
+	uint32_t	open_flags;
+	int32_t		passthrough_fd;
+};
+
 struct fuse_release_in {
 	uint64_t	fh;
 	uint32_t	flags;

@@ -7,9 +7,15 @@
 #include <linux/bitfield.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
+#include <linux/delay.h>
+#include <linux/kobject.h>
+#include <linux/math64.h>
+#include <linux/mutex.h>
+#include <linux/sizes.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 
@@ -260,6 +266,11 @@ static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *
 	if (config->dynamic_offset) {
 		stats_offset = readl(reg + RPM_DYNAMIC_ADDR);
 		stats_offset &= RPM_DYNAMIC_ADDR_MASK;
+		if (of_machine_is_compatible("smartisan,osborn") &&
+		    (!IS_ALIGNED(stats_offset, 4) || stats_offset < 0x20 ||
+		     stats_offset > SZ_64K - 2 * (sizeof(struct sleep_stats) +
+						  sizeof(struct appended_stats))))
+			return;
 	}
 
 	for (i = 0; i < config->num_records; i++) {
@@ -300,21 +311,449 @@ static void qcom_create_subsystem_stat_files(struct dentry *root,
 				    &qcom_subsystem_sleep_stats_fops);
 }
 
+/*
+ * Osborn firmware pointers are offsets from 0x200000. The shared RAM
+ * slice already mapped by the sleep-stats driver begins at 0x290000.
+ * Validate complete ranges before dereferencing a firmware pointer.
+ */
+#define OSBORN_RPM_START	0x290000
+#define OSBORN_RPM_OFFSET	0x90000
+#define OSBORN_RPM_HZ		19200000
+#define OSBORN_RPM_RAIL		0x0c
+#define OSBORN_RPM_ULOG		0x18
+#define OSBORN_RPM_HEAP		0x1c
+
+static void __iomem *osborn_rpm_data(void __iomem *reg, u32 addr, u32 bytes)
+{
+	if (!IS_ALIGNED(addr, 4) || addr < OSBORN_RPM_OFFSET + 0x20 ||
+	    bytes > SZ_64K || addr - OSBORN_RPM_OFFSET > SZ_64K - bytes)
+		return NULL;
+
+	return reg + (addr - OSBORN_RPM_OFFSET);
+}
+
+/* The original millisecond figures are truncated to whole seconds first. */
+static int osborn_rpm_format(void __iomem *reg, char *buf, size_t size, bool system)
+{
+	struct {
+		struct sleep_stats stats;
+		struct appended_stats votes;
+	} rows[2];
+	const char *indent = system ? "\t" : "";
+	void __iomem *data;
+	int i, len = 0;
+
+	data = osborn_rpm_data(reg, readl(reg + RPM_DYNAMIC_ADDR), sizeof(rows));
+	if (!data)
+		return -ENODATA;
+
+	memcpy_fromio(rows, data, sizeof(rows));
+	for (i = 0; i < ARRAY_SIZE(rows); i++) {
+		struct sleep_stats *st = &rows[i].stats;
+		u64 now = arch_timer_read_counter();
+		u64 start = st->last_entered_at;
+		u64 end = st->last_exited_at;
+		char name[5] = {};
+
+		memcpy(name, &st->stat_type, sizeof(st->stat_type));
+		len += scnprintf(buf + len, size - len,
+				 "RPM Mode:%s\n\t%scount:%d\n%stime in last mode(msec):%llu\n"
+				 "%stime since last mode(sec):%llu\n%sactual last sleep(msec):%llu\n"
+				 "%sclient votes: %#010x\n\n", name, system ? "" : " ",
+				 st->count, indent,
+				 div_u64(end >= start ? end - start : 0, OSBORN_RPM_HZ) * 1000,
+				 indent, div_u64(now >= end ? now - end : 0, OSBORN_RPM_HZ),
+				 indent, div_u64(st->accumulated, OSBORN_RPM_HZ) * 1000,
+				 indent, rows[i].votes.client_votes);
+	}
+	return len;
+}
+
+static int osborn_rpm_sleep_show(struct seq_file *s, void *unused)
+{
+	char buf[512];
+	int len = osborn_rpm_format((void __iomem *)s->private, buf, sizeof(buf), false);
+
+	if (len < 0)
+		return len;
+	seq_write(s, buf, len);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_rpm_sleep);
+
+static int osborn_rpm_heap_show(struct seq_file *s, void *unused)
+{
+	void __iomem *reg = (void __iomem *)s->private;
+
+	seq_printf(s, "RPM FREE HEAP SPACE is 0x%x Bytes\n", readl(reg + OSBORN_RPM_HEAP));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_rpm_heap);
+
+static int osborn_rpm_rail_show(struct seq_file *s, void *unused)
+{
+	void __iomem *reg = (void __iomem *)s->private;
+	struct {
+		u32 num_rails, reserved;
+		u8 entries[SZ_256 - 8];
+	} snapshot;
+	struct {
+		u32 rail, num_corners, current_corner, last_entered;
+	} rail;
+	struct {
+		u64 time;
+		u32 corner, reserved;
+	} corner;
+	u32 i, j, pos = 0;
+	void __iomem *data;
+	char name[5] = {};
+
+	data = osborn_rpm_data(reg, readl(reg + OSBORN_RPM_RAIL), sizeof(snapshot));
+	if (!data)
+		return -ENODATA;
+	memcpy_fromio(&snapshot, data, sizeof(snapshot));
+	if (snapshot.num_rails > sizeof(snapshot.entries) / sizeof(rail))
+		return -EINVAL;
+	seq_printf(s, "Number of Rails:%u\n", snapshot.num_rails);
+	for (i = 0; i < snapshot.num_rails; i++) {
+		if (sizeof(snapshot.entries) - pos < sizeof(rail))
+			return -EINVAL;
+		memcpy(&rail, snapshot.entries + pos, sizeof(rail));
+		pos += sizeof(rail);
+		if (rail.num_corners > (sizeof(snapshot.entries) - pos) / sizeof(corner))
+			return -EINVAL;
+		memcpy(name, &rail.rail, sizeof(rail.rail));
+		seq_printf(s, "\trail:%-2s \tnum_corners:%-2u current_corner:%-2u last_entered:%-8u\n",
+			   name, rail.num_corners, rail.current_corner, rail.last_entered);
+		for (j = 0; j < rail.num_corners; j++) {
+			memcpy(&corner, snapshot.entries + pos, sizeof(corner));
+			pos += sizeof(corner);
+			memcpy(name, &corner.corner, sizeof(corner.corner));
+			seq_printf(s, "\t\tcorner:%-5s time:%-16llu\n", name, corner.time);
+		}
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_rpm_rail);
+
+/* ULog v0x1000. Each reader tracks its own cursor and partial reads. */
+struct osborn_rpm_log {
+	struct mutex lock;
+	void __iomem *header;
+	void __iomem *ring;
+	u32 size;
+	u32 cursor;
+	loff_t pos;
+	size_t len;
+	char text[];
+};
+
+static int osborn_rpm_log_open(struct inode *inode, struct file *file)
+{
+	void __iomem *reg = (void __iomem *)inode->i_private;
+	struct osborn_rpm_log *log;
+	void __iomem *header, *ring;
+	u32 size;
+
+	header = osborn_rpm_data(reg, readl(reg + OSBORN_RPM_ULOG), 0x40);
+	if (!header || readl(header + 4) != 0x1000)
+		return -ENODATA;
+	size = readl(header + 0x28);
+	if (size < 4 || size > SZ_16K || !is_power_of_2(size) ||
+	    readl(header + 0x2c) != size - 1)
+		return -EINVAL;
+	ring = osborn_rpm_data(reg, readl(header + 0x24), size);
+	if (!ring)
+		return -EINVAL;
+
+	log = kvzalloc(struct_size(log, text, 6 * size + 3), GFP_KERNEL);
+	if (!log)
+		return -ENOMEM;
+	mutex_init(&log->lock);
+	log->header = header;
+	log->ring = ring;
+	log->size = size;
+	log->cursor = readl(header + 0x3c);
+	file->private_data = log;
+	return nonseekable_open(inode, file);
+}
+
+/* Consume at most one ring per refill, even when the writer stays busy. */
+static int osborn_rpm_log_refill(struct osborn_rpm_log *log)
+{
+	u32 tail = readl(log->header + 0x38);
+	u32 head = readl(log->header + 0x3c);
+	u32 mask = log->size - 1;
+	u32 pos = 0;
+
+	if (!IS_ALIGNED(tail | head | log->cursor, 4))
+		return -EINVAL;
+	if (tail - head > log->size)
+		return -EAGAIN;
+	if (tail - log->cursor > tail - head)
+		log->cursor = head;
+
+	while (tail != log->cursor) {
+		u32 len, i, word = 0, old = pos;
+		u32 check_tail, check_head;
+
+		len = readl(log->ring + (log->cursor & mask)) >> 16;
+		if (len < 4 || ALIGN(len, 4) > tail - log->cursor)
+			break;
+		log->text[pos++] = '-';
+		log->text[pos++] = ' ';
+		for (i = 0; i < len - 4; i++) {
+			if (IS_ALIGNED(i, 4))
+				word = readl(log->ring + ((log->cursor + 4 + i) & mask));
+			pos += scnprintf(log->text + pos, 7, "0x%02X, ", word & 0xff);
+			word >>= 8;
+		}
+		log->text[pos++] = '\n';
+
+		/* The producer may have overwritten the message during the copy. */
+		check_tail = readl(log->header + 0x38);
+		check_head = readl(log->header + 0x3c);
+		if (check_tail - check_head > log->size ||
+		    check_tail - log->cursor > check_tail - check_head) {
+			pos = old;
+			break;
+		}
+		log->cursor += ALIGN(len, 4);
+	}
+
+	if (!pos)
+		return -EAGAIN;
+	log->pos = 0;
+	log->len = pos;
+	return 0;
+}
+
+static ssize_t osborn_rpm_log_read(struct file *file, char __user *buf,
+				   size_t count, loff_t *ppos)
+{
+	struct osborn_rpm_log *log = file->private_data;
+	int ret;
+
+	if (!count)
+		return 0;
+	if (mutex_lock_interruptible(&log->lock))
+		return -ERESTARTSYS;
+	while (log->pos == log->len) {
+		if (d_unlinked(file_dentry(file))) {
+			ret = -ENODEV;
+			goto out;
+		}
+		ret = osborn_rpm_log_refill(log);
+		if (!ret)
+			break;
+		if (ret != -EAGAIN || file->f_flags & O_NONBLOCK)
+			goto out;
+		if (msleep_interruptible(50)) {
+			ret = -ERESTARTSYS;
+			goto out;
+		}
+	}
+	ret = simple_read_from_buffer(buf, count, &log->pos, log->text, log->len);
+out:
+	mutex_unlock(&log->lock);
+	return ret;
+}
+
+static int osborn_rpm_log_release(struct inode *inode, struct file *file)
+{
+	kvfree(file->private_data);
+	return 0;
+}
+
+static const struct file_operations osborn_rpm_log_fops = {
+	.owner = THIS_MODULE,
+	.open = osborn_rpm_log_open,
+	.read = osborn_rpm_log_read,
+	.release = osborn_rpm_log_release,
+};
+
+#if IS_BUILTIN(CONFIG_QCOM_STATS) && IS_ENABLED(CONFIG_PM)
+struct osborn_rpm_attr {
+	struct kobj_attribute attr;
+	struct kobject *kobj;
+	void __iomem *reg;
+};
+
+static ssize_t osborn_rpm_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	struct osborn_rpm_attr *rpm = container_of(attr, struct osborn_rpm_attr, attr);
+
+	return osborn_rpm_format(rpm->reg, buf, PAGE_SIZE, false);
+}
+
+static void osborn_rpm_sysfs_remove(void *data)
+{
+	struct osborn_rpm_attr *rpm = data;
+
+	sysfs_remove_file(rpm->kobj, &rpm->attr.attr);
+	kobject_put(rpm->kobj);
+}
+
+static void osborn_rpm_sysfs_add(struct device *dev, void __iomem *reg)
+{
+	struct osborn_rpm_attr *rpm;
+
+	if (!power_kobj)
+		return;
+	rpm = devm_kzalloc(dev, sizeof(*rpm), GFP_KERNEL);
+	if (!rpm)
+		return;
+	rpm->reg = reg;
+	rpm->kobj = kobject_create_and_add("system_sleep", power_kobj);
+	if (!rpm->kobj)
+		return;
+	sysfs_attr_init(&rpm->attr.attr);
+	rpm->attr.attr.name = "stats";
+	rpm->attr.attr.mode = 0444;
+	rpm->attr.show = osborn_rpm_show;
+	if (sysfs_create_file(rpm->kobj, &rpm->attr.attr)) {
+		kobject_put(rpm->kobj);
+		return;
+	}
+	if (devm_add_action_or_reset(dev, osborn_rpm_sysfs_remove, rpm))
+		dev_warn(dev, "failed to retain RPM sleep statistics\n");
+}
+#endif
+
+static void osborn_rpm_remove(void *data)
+{
+	debugfs_remove(data);
+}
+
+/* Stock system_stats concatenates sleep modes and master records. */
+struct osborn_rpm_master {
+	u32 active_cores, shutdowns;
+	u64 shutdown_req, wakeup_ind, bringup_req, bringup_ack;
+	u32 wakeup_reason, sleep_duration, wake_duration, xo_count;
+	u64 xo_enter, xo_exit, xo_total;
+};
+
+struct osborn_system_stats {
+	void __iomem *reg;
+	void __iomem *masters[5];
+	const char *names[5];
+};
+
+static int osborn_system_show(struct seq_file *s, void *unused)
+{
+	struct osborn_system_stats *data = s->private;
+	struct osborn_rpm_master st;
+	char buf[512];
+	int i, len;
+
+	len = osborn_rpm_format(data->reg, buf, sizeof(buf), true);
+	if (len < 0)
+		return len;
+	seq_write(s, buf, len);
+	for (i = 0; i < ARRAY_SIZE(data->masters); i++) {
+		memcpy_fromio(&st, data->masters[i], sizeof(st));
+		seq_printf(s, "%s\n", data->names[i]);
+		seq_printf(s, "\tShutdown Request:0x%llX\n", st.shutdown_req);
+		seq_printf(s, "\tWakeup interrupt:0x%llX\n", st.wakeup_ind);
+		seq_printf(s, "\tBringup Req::0x%llX\n", st.bringup_req);
+		seq_printf(s, "\tBringup Ack:0x%llX\n", st.bringup_ack);
+		seq_printf(s, "\tLast XO Entry:0x%llX\n", st.xo_enter);
+		seq_printf(s, "\tLast XO Exit:0x%llX\n", st.xo_exit);
+		seq_printf(s, "\tAccumulated XO duration:0x%llX\n", st.xo_total);
+		seq_printf(s, "\tLast sleep transition duration:0x%x\n", st.sleep_duration);
+		seq_printf(s, "\tLast wake transition duration:0x%x\n", st.wake_duration);
+		seq_printf(s, "\tXO Count:0x%x\n", st.xo_count);
+		seq_printf(s, "\tWakeup Reason:0x%s\n", st.wakeup_reason ? "Sched" : "Rude");
+		seq_printf(s, "\tNum Shutdowns:0x%x\n", st.shutdowns);
+		seq_printf(s, "\tActive Cores:0x%x\n", st.active_cores);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_system);
+
+static void osborn_system_add(struct device *dev, void __iomem *reg)
+{
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "qcom,rpm-master-stats");
+	struct osborn_system_stats *data;
+	struct dentry *file;
+	struct resource res;
+	int i;
+
+	if (!np || !of_device_is_available(np))
+		return;
+	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return;
+	data->reg = reg;
+
+	for (i = 0; i < ARRAY_SIZE(data->masters); i++) {
+		struct device_node *slot __free(device_node) =
+			of_parse_phandle(np, "qcom,rpm-msg-ram", i);
+
+		if (!slot || of_address_to_resource(slot, 0, &res) ||
+		    res.start != 0x778150 + i * SZ_4K ||
+		    resource_size(&res) != sizeof(struct osborn_rpm_master))
+			return;
+		if (of_property_read_string_index(np, "qcom,master-names", i, &data->names[i]))
+			return;
+		data->masters[i] = devm_ioremap(dev, res.start, resource_size(&res));
+		if (!data->masters[i])
+			return;
+	}
+	file = debugfs_create_file("system_stats", 0444, NULL, data, &osborn_system_fops);
+	if (!IS_ERR_OR_NULL(file) && devm_add_action_or_reset(dev, osborn_rpm_remove, file))
+		dev_warn(dev, "failed to retain system_stats\n");
+}
+
+static void osborn_rpm_add(struct device *dev, void __iomem *reg)
+{
+	static const struct {
+		const char *name;
+		const struct file_operations *ops;
+	} files[] = {
+		{ "rpm_stats", &osborn_rpm_sleep_fops },
+		{ "rpm_heap", &osborn_rpm_heap_fops },
+		{ "rpm_rail_stats", &osborn_rpm_rail_fops },
+		{ "rpm_log", &osborn_rpm_log_fops },
+	};
+	struct dentry *file;
+	int i;
+
+#if IS_BUILTIN(CONFIG_QCOM_STATS) && IS_ENABLED(CONFIG_PM)
+	osborn_rpm_sysfs_add(dev, reg);
+#endif
+	osborn_system_add(dev, reg);
+	for (i = 0; i < ARRAY_SIZE(files); i++) {
+		if (files[i].ops == &osborn_rpm_rail_fops && !readl(reg + OSBORN_RPM_RAIL))
+			continue;
+		file = debugfs_create_file(files[i].name, 0444, NULL,
+					   (void __force *)reg, files[i].ops);
+		if (!IS_ERR_OR_NULL(file) && devm_add_action_or_reset(dev, osborn_rpm_remove, file))
+			dev_warn(dev, "failed to retain %s\n", files[i].name);
+	}
+}
+
 static int qcom_stats_probe(struct platform_device *pdev)
 {
 	void __iomem *reg;
 	struct dentry *root;
 	const struct stats_config *config;
 	struct stats_data *d;
+	struct resource *res;
 	int i;
 
 	config = device_get_match_data(&pdev->dev);
 	if (!config)
 		return -ENODEV;
 
-	reg = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
+	reg = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(reg))
 		return -ENOMEM;
+
+	if (of_machine_is_compatible("smartisan,osborn") && config->dynamic_offset &&
+	    (res->start != OSBORN_RPM_START || resource_size(res) != SZ_64K))
+		return dev_err_probe(&pdev->dev, -EINVAL, "unexpected RPM shared RAM window\n");
 
 	d = devm_kcalloc(&pdev->dev, config->num_records,
 			 sizeof(*d), GFP_KERNEL);
@@ -344,6 +783,8 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	qcom_create_subsystem_stat_files(root, config);
 	qcom_create_soc_sleep_stat_files(root, reg, d, config);
 	qcom_create_ddr_stat_files(root, reg, config);
+	if (of_machine_is_compatible("smartisan,osborn") && config->dynamic_offset)
+		osborn_rpm_add(&pdev->dev, reg);
 
 	platform_set_drvdata(pdev, root);
 

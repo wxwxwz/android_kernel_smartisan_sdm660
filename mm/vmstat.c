@@ -12,6 +12,7 @@
  */
 #include <linux/fs.h>
 #include <linux/mm.h>
+#include <linux/of.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -31,6 +32,18 @@
 #include <linux/page_size_compat_defs.h>
 
 #include <trace/hooks/mm.h>
+#include "osborn_vmstat.h"
+
+/* Preserve the ACK event numbering and the nr_swapcached spelling. */
+bool osborn_vmstat __ro_after_init;
+DEFINE_PER_CPU(unsigned long, osborn_pgpgoutclean);
+
+static int __init osborn_vmstat_init(void)
+{
+	osborn_vmstat = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+early_initcall(osborn_vmstat_init);
 #include "internal.h"
 
 #ifdef CONFIG_PROC_FS
@@ -1954,6 +1967,22 @@ static int vmstat_show(struct seq_file *m, void *arg)
 		 * breaking userspace which might depend on them being present.
 		 */
 		seq_puts(m, "nr_unstable 0\n");
+		if (!osborn_vmstat)
+			return 0;
+#ifdef CONFIG_SWAP
+		seq_printf(m, "nr_swapcache %lu\n",
+			   ((unsigned long *)m->private)[NR_VM_ZONE_STAT_ITEMS +
+				NR_VM_NUMA_EVENT_ITEMS + NR_SWAPCACHE]);
+#endif
+		if (IS_ENABLED(CONFIG_VM_EVENT_COUNTERS)) {
+			unsigned long total = 0;
+			int cpu;
+
+			/* Values stay with the CPU across offline/online cycles. */
+			for_each_possible_cpu(cpu)
+				total += READ_ONCE(per_cpu(osborn_pgpgoutclean, cpu));
+			seq_printf(m, "pgpgoutclean %lu\n", total);
+		}
 	}
 	return 0;
 }
@@ -2044,7 +2073,8 @@ static int vmstat_refresh(const struct ctl_table *table, int write,
 
 static void vmstat_update(struct work_struct *w)
 {
-	if (refresh_cpu_vm_stats(true)) {
+	if (refresh_cpu_vm_stats(true) &&
+	    (!osborn_vmstat || !cpu_is_isolated(smp_processor_id()))) {
 		/*
 		 * Counters were updated so we expect more updates
 		 * to occur in the future. Keep on running the
@@ -2094,6 +2124,15 @@ void quiet_vmstat(void)
 {
 	if (system_state != SYSTEM_RUNNING)
 		return;
+
+	if (osborn_vmstat) {
+		/* NOHZ: stop local updates and fold all remaining deltas. */
+		do {
+			if (delayed_work_pending(this_cpu_ptr(&vmstat_work)))
+				cancel_delayed_work(this_cpu_ptr(&vmstat_work));
+		} while (refresh_cpu_vm_stats(false));
+		return;
+	}
 
 	if (!delayed_work_pending(this_cpu_ptr(&vmstat_work)))
 		return;

@@ -22,6 +22,8 @@
 #include <linux/ww_mutex.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/rt.h>
+#include <linux/delay.h>
+#include <linux/osborn_idle.h>
 #include <linux/sched/wake_q.h>
 #include <linux/sched/debug.h>
 #include <linux/export.h>
@@ -488,6 +490,11 @@ mutex_optimistic_spin(struct mutex *lock, struct ww_acquire_ctx *ww_ctx,
 		 * values at the cost of a few extra spins.
 		 */
 		cpu_relax();
+#ifdef CONFIG_OSBORN_CPU_QOS
+		/* Space out competing atomics after an owner change. */
+		if (!waiter && osborn_track_idle)
+			udelay(1);
+#endif
 	}
 
 	if (!waiter)

@@ -22,6 +22,8 @@
 #include <linux/ppp_defs.h>
 #include <linux/stddef.h>
 #include <linux/if_ether.h>
+#include <linux/if_rmnet.h>
+#include <linux/of.h>
 #include <linux/if_hsr.h>
 #include <linux/mpls.h>
 #include <linux/tcp.h>
@@ -1035,6 +1037,27 @@ static bool is_pppoe_ses_hdr_valid(const struct pppoe_hdr *hdr)
 	return hdr->ver == 1 && hdr->type == 1 && hdr->code == 0;
 }
 
+static bool osborn_map_enabled __ro_after_init;
+
+/* A single unextended MAP data frame carries one network flow. */
+static __be16 osborn_map_inner(const u8 *hdr, unsigned int len)
+{
+	unsigned int bytes, pad;
+
+	if (len < 5 || hdr[0] & (MAP_CMD_FLAG | MAP_NEXT_HEADER_FLAG))
+		return 0;
+	bytes = (hdr[2] << 8) | hdr[3];
+	pad = hdr[0] & MAP_PAD_LEN_MASK;
+	/* The length field already includes padding. Reject aggregation. */
+	if (bytes != len - 4 || pad >= bytes)
+		return 0;
+	if ((hdr[4] >> 4) == 4 && bytes - pad >= sizeof(struct iphdr))
+		return htons(ETH_P_IP);
+	if ((hdr[4] >> 4) == 6 && bytes - pad >= sizeof(struct ipv6hdr))
+		return htons(ETH_P_IPV6);
+	return 0;
+}
+
 /**
  * __skb_flow_dissect - extract the flow_keys struct and return it
  * @net: associated network namespace, derived from @skb if NULL
@@ -1461,6 +1484,26 @@ proto_again:
 					       target_container, data,
 					       nhoff, hlen);
 		break;
+
+	case htons(RMNET_OSBORN_MAP_PROTO):
+	case htons(ETH_P_MAP): {
+		u8 tmp[5];
+		const u8 *hdr;
+		unsigned int len = skb ? skb->len : hlen;
+
+		fdret = FLOW_DISSECT_RET_OUT_BAD;
+		if (!osborn_map_enabled || nhoff < 0 || nhoff > len || len - nhoff < 5)
+			break;
+		hdr = __skb_header_pointer(skb, nhoff, sizeof(tmp), data, hlen, tmp);
+		if (!hdr)
+			break;
+		proto = osborn_map_inner(hdr, len - nhoff);
+		if (proto) {
+			nhoff += sizeof(struct rmnet_map_header);
+			fdret = FLOW_DISSECT_RET_PROTO_AGAIN;
+		}
+		break;
+	}
 
 	case htons(ETH_P_BATMAN):
 		fdret = __skb_flow_dissect_batadv(skb, key_control, data,
@@ -2084,6 +2127,7 @@ EXPORT_SYMBOL(flow_keys_basic_dissector);
 
 static int __init init_default_flow_dissectors(void)
 {
+	osborn_map_enabled = of_machine_is_compatible("smartisan,osborn");
 	skb_flow_dissector_init(&flow_keys_dissector,
 				flow_keys_dissector_keys,
 				ARRAY_SIZE(flow_keys_dissector_keys));

@@ -12,3 +12,6 @@ obj-$(CONFIG_PPP_SYNC_TTY) += ppp_synctty.o
 obj-$(CONFIG_PPPOE) += pppox.o pppoe.o
 obj-$(CONFIG_PPPOL2TP) += pppox.o
 obj-$(CONFIG_PPTP) += pppox.o pptp.o
+ifneq ($(filter y,$(CONFIG_PPPOLAC) $(CONFIG_PPPOPNS)),)
+obj-y += pppox.o osborn_pppox.o
+endif

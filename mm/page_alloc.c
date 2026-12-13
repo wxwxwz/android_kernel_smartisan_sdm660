@@ -61,7 +61,9 @@
 #include <trace/hooks/mm.h>
 
 #include <asm/div64.h>
+#include <linux/of.h>
 #include "internal.h"
+#include "osborn_vmstat.h"
 #include "shuffle.h"
 #include "page_reporting.h"
 
@@ -351,6 +353,8 @@ int min_free_kbytes = 1024;
 int user_min_free_kbytes = -1;
 static int watermark_boost_factor __read_mostly = 15000;
 static int watermark_scale_factor = 10;
+static int extra_free_kbytes;
+static unsigned long osborn_pagecache_pages;
 int defrag_mode;
 
 /* movable_zone is the "real" zone pages in ZONE_MOVABLE are taken from */
@@ -2186,10 +2190,30 @@ static int fallbacks[MIGRATE_PCPTYPES][MIGRATE_FALLBACKS - 1] = {
 	[MIGRATE_RECLAIMABLE] = { MIGRATE_UNMOVABLE,   MIGRATE_MOVABLE   },
 };
 
+/*
+ * While Osborn is clearing a contiguous range, avoid consuming CMA pages
+ * from that zone for buddy fallback. Count disjoint in-flight requests
+ * independently so the first completion does not reopen a busy zone.
+ */
+static inline atomic_t *osborn_cma_users(struct zone *zone)
+{
+#if defined(CONFIG_CMA) && defined(CONFIG_OSBORN_CORE_COMPAT)
+	static atomic_t users[MAX_NUMNODES][MAX_NR_ZONES];
+
+	if (osborn_vmstat)
+		return &users[zone_to_nid(zone)][zone_idx(zone)];
+#endif
+	return NULL;
+}
+
 #ifdef CONFIG_CMA
 static __always_inline struct page *__rmqueue_cma_fallback(struct zone *zone,
 					unsigned int order)
 {
+	atomic_t *users = osborn_cma_users(zone);
+
+	if (users && atomic_read(users))
+		return NULL;
 	return __rmqueue_smallest(zone, order, MIGRATE_CMA);
 }
 #else
@@ -2547,6 +2571,10 @@ try_to_claim_block(struct zone *zone, struct page *page,
 {
 	int free_pages, movable_pages, alike_pages;
 	unsigned long start_pfn;
+
+	/* A stale fallback must not take ownership of an atomic reserve. */
+	if (osborn_vmstat && get_pageblock_migratetype(page) == MIGRATE_HIGHATOMIC)
+		return NULL;
 
 	/* Take ownership for orders >= pageblock_order */
 	if (current_order >= pageblock_order) {
@@ -3388,7 +3416,8 @@ int __isolate_free_page(struct page *page, unsigned int order)
 		 * exists.
 		 */
 		watermark = zone->_watermark[WMARK_MIN] + (1UL << order);
-		if (!zone_watermark_ok(zone, 0, watermark, 0, ALLOC_CMA))
+		if (!(osborn_vmstat && is_migrate_cma(mt)) &&
+		    !zone_watermark_ok(zone, 0, watermark, 0, ALLOC_CMA))
 			return 0;
 	}
 
@@ -3802,6 +3831,11 @@ static bool unreserve_highatomic_pageblock(const struct alloc_context *ac,
 
 			page = get_page_from_free_area(area, MIGRATE_HIGHATOMIC);
 			if (!page)
+				continue;
+
+			/* An earlier pass may have already converted the block. */
+			if (osborn_vmstat &&
+			    get_pageblock_migratetype(page) != MIGRATE_HIGHATOMIC)
 				continue;
 
 			size = max(pageblock_nr_pages, 1UL << order);
@@ -6320,6 +6354,7 @@ void __ref build_all_zonelists(pg_data_t *pgdat)
 	}
 	/* Get the number of free pages beyond high watermark in all zones. */
 	vm_total_pages = nr_free_zone_pages(gfp_zone(GFP_HIGHUSER_MOVABLE));
+	WRITE_ONCE(osborn_pagecache_pages, vm_total_pages);
 	/*
 	 * Disable grouping by mobility if the number of pages in the
 	 * system is too low to allow the mechanism to work. It would be
@@ -6858,9 +6893,23 @@ static void setup_per_zone_lowmem_reserve(void)
 	calculate_totalreserve_pages();
 }
 
+/* Keep the extra reserve separate from the emergency minimum. */
+static unsigned long osborn_zone_reserve(unsigned long managed,
+					 unsigned long pages, unsigned long total)
+{
+	if (!pages || !total)
+		return 0;
+
+	return mul_u64_u64_div_u64(pages, managed, total);
+}
+
 static void __setup_per_zone_wmarks(void)
 {
 	unsigned long pages_min = min_free_kbytes >> (PAGE_SHIFT - 10);
+	unsigned long extra = READ_ONCE(extra_free_kbytes) >> (PAGE_SHIFT - 10);
+	unsigned long total = READ_ONCE(osborn_pagecache_pages);
+	bool factory_wmarks = of_machine_is_compatible("smartisan,osborn") &&
+			      READ_ONCE(watermark_scale_factor) == 10;
 	unsigned long lowmem_pages = 0;
 	struct zone *zone;
 	unsigned long flags;
@@ -6905,13 +6954,23 @@ static void __setup_per_zone_wmarks(void)
 		 * scale factor in proportion to available memory, but
 		 * ensure a minimum size on small systems.
 		 */
-		tmp = max_t(u64, tmp >> 2,
-			    mult_frac(zone_managed_pages(zone),
-				      watermark_scale_factor, 10000));
-
 		zone->watermark_boost = 0;
-		zone->_watermark[WMARK_LOW]  = min_wmark_pages(zone) + tmp;
-		zone->_watermark[WMARK_HIGH] = low_wmark_pages(zone) + tmp;
+		if (factory_wmarks) {
+			/* Stock rounds the two distances independently. */
+			u64 base = min_wmark_pages(zone) +
+				osborn_zone_reserve(zone_managed_pages(zone), extra, total);
+
+			zone->_watermark[WMARK_LOW] = base + (tmp >> 2);
+			zone->_watermark[WMARK_HIGH] = base + (tmp >> 1);
+			tmp >>= 2;
+		} else {
+			tmp = max_t(u64, tmp >> 2,
+				    mult_frac(zone_managed_pages(zone),
+					      watermark_scale_factor, 10000));
+			zone->_watermark[WMARK_LOW] = min_wmark_pages(zone) + tmp +
+				osborn_zone_reserve(zone_managed_pages(zone), extra, total);
+			zone->_watermark[WMARK_HIGH] = low_wmark_pages(zone) + tmp;
+		}
 		zone->_watermark[WMARK_PROMO] = high_wmark_pages(zone) + tmp;
 		trace_mm_setup_per_zone_wmarks(zone);
 		trace_android_vh_init_adjust_zone_wmark(zone, tmp);
@@ -7248,9 +7307,22 @@ static const struct ctl_table page_alloc_sysctl_table[] = {
 #endif
 };
 
+static const struct ctl_table osborn_vm_sysctls[] = {
+	{
+		.procname = "extra_free_kbytes",
+		.data = &extra_free_kbytes,
+		.maxlen = sizeof(extra_free_kbytes),
+		.mode = 0644,
+		.proc_handler = watermark_scale_factor_sysctl_handler,
+		.extra1 = SYSCTL_ZERO,
+	},
+};
+
 void __init page_alloc_sysctl_init(void)
 {
 	register_sysctl_init("vm", page_alloc_sysctl_table);
+	if (of_machine_is_compatible("smartisan,osborn"))
+		register_sysctl_init("vm", osborn_vm_sysctls);
 }
 
 #ifdef CONFIG_CONTIG_ALLOC
@@ -7455,6 +7527,7 @@ int alloc_contig_range_noprof(unsigned long start, unsigned long end,
 			      acr_flags_t alloc_flags, gfp_t gfp_mask)
 {
 	const unsigned int order = ilog2(end - start);
+	atomic_t *cma_users = NULL;
 	unsigned long outer_start, outer_end;
 	int ret = 0;
 
@@ -7513,6 +7586,9 @@ int alloc_contig_range_noprof(unsigned long start, unsigned long end,
 	if (ret)
 		goto done;
 
+	cma_users = osborn_cma_users(cc.zone);
+	if (cma_users)
+		atomic_inc(cma_users);
 	drain_all_pages(cc.zone);
 
 	/*
@@ -7593,6 +7669,8 @@ int alloc_contig_range_noprof(unsigned long start, unsigned long end,
 		     start, end, outer_start, outer_end);
 	}
 done:
+	if (cma_users)
+		atomic_dec(cma_users);
 	undo_isolate_page_range(start, end);
 	return ret;
 }

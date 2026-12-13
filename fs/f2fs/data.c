@@ -4896,6 +4896,10 @@ static int f2fs_iomap_begin(struct inode *inode, loff_t offset, loff_t length,
 	pgoff_t next_pgofs = 0;
 	int err;
 
+	/* Check the full logical index before narrowing it to block_t. */
+	if (unlikely(F2FS_BYTES_TO_BLK(sbi, offset) >= max_file_blocks(sbi, inode)))
+		return -EFBIG;
+
 	map.m_lblk = F2FS_BYTES_TO_BLK(sbi, offset);
 	map.m_len = F2FS_BYTES_TO_BLK(sbi, offset + length - 1) -
 							map.m_lblk + 1;

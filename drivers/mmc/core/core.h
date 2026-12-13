@@ -91,8 +91,46 @@ int mmc_attach_sd_uhs2(struct mmc_host *host);
 /* Module parameters */
 extern bool use_spi_crc;
 
+#ifdef CONFIG_MMC_PERF_PROFILING
+struct mmc_latency_hist {
+	bool enabled;
+	u32 epoch;
+	u64 bins[2][24];
+};
+extern const u16 mmc_latency_limits[23];
+#endif
+
+enum mmc_osborn_bkops_event {
+	MMC_OSB_MANUAL, MMC_OSB_HPI, MMC_OSB_AUTO_ON, MMC_OSB_AUTO_OFF,
+	MMC_OSB_LEVEL,
+};
+
+#ifdef CONFIG_MMC_RING_BUFFER
+void mmc_osborn_bkops_count(struct mmc_card *card, unsigned int event);
+#else
+static inline void mmc_osborn_bkops_count(struct mmc_card *card, unsigned int event) {}
+#endif
+
+#ifdef CONFIG_MMC_RING_BUFFER
+void mmc_record_sdio_pm(struct mmc_host *host, bool resume, bool done, int err);
+void mmc_record_card_pm(struct mmc_host *host, const char *func, bool done, int err);
+#else
+static inline void mmc_record_card_pm(struct mmc_host *host, const char *func,
+				      bool done, int err) {}
+static inline void mmc_record_sdio_pm(struct mmc_host *host, bool resume,
+				      bool done, int err) {}
+#endif
+
+extern bool mmc_is_osborn;
+
 /* Debugfs information for hosts and cards */
 #ifdef CONFIG_DEBUG_FS
+#ifdef CONFIG_MMC_RING_BUFFER
+void mmc_osborn_log_init(struct mmc_host *host);
+void mmc_osborn_clock_change(struct mmc_host *host);
+unsigned int mmc_osborn_last_clock(struct mmc_host *host);
+void mmc_osborn_record(struct mmc_host *host, struct mmc_request *mrq, bool done);
+#endif
 void mmc_add_host_debugfs(struct mmc_host *host);
 void mmc_remove_host_debugfs(struct mmc_host *host);
 

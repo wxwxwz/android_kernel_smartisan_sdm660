@@ -15,6 +15,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/osborn_platform.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/rt.h>
 #include <linux/sched/debug.h>
@@ -61,10 +62,16 @@
 static int __read_mostly sysrq_enabled = CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE;
 static bool __read_mostly sysrq_always_enabled;
 
-static bool sysrq_on(void)
+#ifndef CONFIG_OSBORN_CORE_COMPAT
+static
+#endif
+bool sysrq_on(void)
 {
 	return sysrq_enabled || sysrq_always_enabled;
 }
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+EXPORT_SYMBOL(sysrq_on);
+#endif
 
 /**
  * sysrq_mask - Getter for sysrq_enabled mask.

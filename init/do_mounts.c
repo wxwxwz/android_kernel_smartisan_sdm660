@@ -26,6 +26,7 @@
 #include <linux/raid/detect.h>
 #include <uapi/linux/mount.h>
 
+#include <linux/osborn_dm.h>
 #include "do_mounts.h"
 
 int root_mountflags = MS_RDONLY | MS_SILENT;
@@ -479,6 +480,7 @@ void __init prepare_namespace(void)
 	wait_for_device_probe();
 
 	md_run_setup();
+	osborn_dm_run_setup();
 
 	if (saved_root_name[0])
 		ROOT_DEV = parse_root_device(saved_root_name);

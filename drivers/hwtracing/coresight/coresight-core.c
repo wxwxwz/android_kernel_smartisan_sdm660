@@ -19,6 +19,7 @@
 #include <linux/clk.h>
 #include <linux/coresight.h>
 #include <linux/property.h>
+#include <linux/of.h>
 #include <linux/delay.h>
 #include <linux/pm_runtime.h>
 #include <linux/panic_notifier.h>
@@ -775,6 +776,9 @@ static int _coresight_build_path(struct coresight_device *csdev,
 	bool found = false;
 	struct coresight_node *node;
 
+	if (!csdev)
+		return -EINVAL;
+
 	/* The sink has been found.  Enqueue the element */
 	if (csdev == sink)
 		goto out;
@@ -1351,6 +1355,9 @@ struct coresight_device *coresight_register(struct coresight_desc *desc)
 
 	if (csdev->type == CORESIGHT_DEV_TYPE_SINK ||
 	    csdev->type == CORESIGHT_DEV_TYPE_LINKSINK) {
+		if (of_machine_is_compatible("smartisan,osborn") &&
+		    device_property_present(desc->dev, "arm,default-sink"))
+			csdev->sysfs_sink_activated = true;
 		raw_spin_lock_init(&csdev->perf_sink_id_map.lock);
 		csdev->perf_sink_id_map.cpu_map = alloc_percpu(atomic_t);
 		if (!csdev->perf_sink_id_map.cpu_map) {
@@ -1535,6 +1542,12 @@ char *coresight_alloc_device_name(struct coresight_dev_list *dict,
 	int idx;
 	char *name = NULL;
 	struct fwnode_handle **list;
+	const char *legacy;
+
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    !device_property_read_string(dev, "coresight-name", &legacy) &&
+	    *legacy && !strchr(legacy, '/'))
+		return devm_kstrdup(dev, legacy, GFP_KERNEL);
 
 	mutex_lock(&coresight_mutex);
 

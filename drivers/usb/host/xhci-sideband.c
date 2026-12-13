@@ -10,6 +10,7 @@
 
 #include <linux/usb/xhci-sideband.h>
 #include <linux/dma-direct.h>
+#include <linux/overflow.h>
 
 #include "xhci.h"
 
@@ -25,9 +26,16 @@ xhci_ring_to_sgtable(struct xhci_sideband *sb, struct xhci_ring *ring)
 	size_t sz;
 	int i;
 
+	if (!ring || !ring->num_segs ||
+	    (READ_ONCE(sb->xhci->xhc_state) & (XHCI_STATE_HALTED | XHCI_STATE_DYING)))
+		return NULL;
 	dev = xhci_to_hcd(sb->xhci)->self.sysdev;
-	sz = ring->num_segs * TRB_SEGMENT_SIZE;
+	if (check_mul_overflow((size_t)ring->num_segs, (size_t)TRB_SEGMENT_SIZE, &sz))
+		return NULL;
 	n_pages = PAGE_ALIGN(sz) >> PAGE_SHIFT;
+	/* Each iteration below contributes one independently allocated page. */
+	if (n_pages != ring->num_segs)
+		return NULL;
 	pages = kvmalloc_array(n_pages, sizeof(struct page *), GFP_KERNEL);
 	if (!pages)
 		return NULL;
@@ -48,8 +56,14 @@ xhci_ring_to_sgtable(struct xhci_sideband *sb, struct xhci_ring *ring)
 	 * that page links are created.
 	 */
 	for (i = 0; i < ring->num_segs; i++) {
-		dma_get_sgtable(dev, sgt, seg->trbs, seg->dma,
-				TRB_SEGMENT_SIZE);
+		if (!seg || !seg->trbs ||
+		    dma_get_sgtable(dev, sgt, seg->trbs, seg->dma, TRB_SEGMENT_SIZE))
+			goto err;
+		if (sgt->orig_nents != 1 || !sgt->sgl || sgt->sgl->offset ||
+		    sgt->sgl->length < TRB_SEGMENT_SIZE) {
+			sg_free_table(sgt);
+			goto err;
+		}
 		pages[i] = sg_page(sgt->sgl);
 		sg_free_table(sgt);
 		seg = seg->next;
@@ -280,6 +294,67 @@ xhci_sideband_get_event_buffer(struct xhci_sideband *sb)
 }
 EXPORT_SYMBOL_GPL(xhci_sideband_get_event_buffer);
 
+/*
+ * Osborn's legacy QMI service expects the address stored in
+ * DCBAA[slot_id]. Return only that device's isolated context page while
+ * its sideband is registered; the host retains ownership of the memory.
+ */
+struct sg_table *xhci_sideband_get_dcba_buffer(struct xhci_sideband *sb)
+{
+	struct xhci_container_ctx *ctx;
+	struct usb_device *udev;
+	struct xhci_hcd *xhci;
+	struct usb_hcd *hcd;
+	struct sg_table *sgt;
+	unsigned int slot;
+
+	if (!sb || !xhci_osborn_dcba_page())
+		return NULL;
+	guard(mutex)(&sb->mutex);
+	if (!sb->vdev || !sb->xhci || !sb->xhci->dcbaa || !sb->intf)
+		return NULL;
+
+	udev = interface_to_usbdev(sb->intf);
+	xhci = sb->xhci;
+	hcd = xhci_to_hcd(xhci);
+	if (READ_ONCE(udev->state) == USB_STATE_NOTATTACHED ||
+	    !HCD_RH_RUNNING(hcd) || HCD_DEAD(hcd) ||
+	    (READ_ONCE(xhci->xhc_state) &
+	     (XHCI_STATE_HALTED | XHCI_STATE_DYING | XHCI_STATE_REMOVING)))
+		return NULL;
+
+	slot = READ_ONCE(udev->slot_id);
+	if (!slot || slot >= MAX_HC_SLOTS || sb->vdev->udev != udev ||
+	    sb->vdev->sideband != sb || sb->vdev->slot_id != slot ||
+	    READ_ONCE(xhci->devs[slot]) != sb->vdev)
+		return NULL;
+
+	ctx = sb->vdev->out_ctx;
+	if (!ctx || ctx->type != XHCI_CTX_TYPE_DEVICE || !ctx->bytes ||
+	    !ctx->dma || !IS_ALIGNED(ctx->dma, PAGE_SIZE) ||
+	    le64_to_cpu(READ_ONCE(xhci->dcbaa->dev_context_ptrs[slot])) != ctx->dma)
+		return NULL;
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return NULL;
+	if (dma_get_sgtable(hcd->self.sysdev, sgt, ctx->bytes, ctx->dma, PAGE_SIZE))
+		goto free_sgt;
+	if (sgt->orig_nents != 1 || !sgt->sgl || sgt->sgl->offset ||
+	    sgt->sgl->length != PAGE_SIZE || !IS_ALIGNED(sg_phys(sgt->sgl), PAGE_SIZE)) {
+		sg_free_table(sgt);
+		goto free_sgt;
+	}
+	sg_dma_address(sgt->sgl) = ctx->dma;
+	return sgt;
+
+free_sgt:
+	kfree(sgt);
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(xhci_sideband_get_dcba_buffer);
+
+
 /**
  * xhci_sideband_check - check the existence of active sidebands
  * @hcd: the host controller driver associated with the target host controller
@@ -329,7 +404,8 @@ xhci_sideband_create_interrupter(struct xhci_sideband *sb, int num_seg,
 
 	guard(mutex)(&sb->mutex);
 
-	if (!sb->vdev)
+	if (!sb->vdev || (READ_ONCE(sb->xhci->xhc_state) &
+			  (XHCI_STATE_HALTED | XHCI_STATE_DYING | XHCI_STATE_REMOVING)))
 		return -ENODEV;
 
 	if (sb->ir)

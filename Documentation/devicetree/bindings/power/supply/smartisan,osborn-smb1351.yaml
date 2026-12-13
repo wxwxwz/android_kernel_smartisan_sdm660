@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/smartisan,osborn-smb1351.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Smartisan Osborn SMB1351 auxiliary charging monitor
+
+maintainers:
+  - Linux ARM MSM <linux-arm-msm@vger.kernel.org>
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: smartisan,osborn-smb1351
+  reg:
+    const: 0x1d
+  power-supplies: true
+  qcom,float-voltage-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Factory pack float voltage in millivolts.
+  qcom,recharge-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Recharge threshold offset in millivolts.
+  qcom,parallel-en-pin-polarity:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Logic level enabling the external pin (one means high).
+    enum: [0, 1]
+  qcom,parallel-external-current-sense:
+    type: boolean
+    description: External rather than main BATFET current sense.
+  smartisan,parallel-controlled:
+    type: boolean
+    description: Allow only the primary charger coordinator to configure and enable this auxiliary input.
+  smartisan,monitor-only:
+    type: boolean
+    description: Keep the auxiliary input suspended in the experimental charging DTB.
+not:
+  required:
+    - smartisan,parallel-controlled
+    - smartisan,monitor-only
+
+required:
+  - compatible
+  - reg
+additionalProperties: false

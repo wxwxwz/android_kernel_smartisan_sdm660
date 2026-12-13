@@ -289,6 +289,11 @@ int iio_read_channel_attribute(struct iio_channel *chan, int *val,
  */
 int iio_write_channel_raw(struct iio_channel *chan, int val);
 
+static inline int iio_write_channel_processed(struct iio_channel *chan, int val)
+{
+	return iio_write_channel_attribute(chan, val, 0, IIO_CHAN_INFO_PROCESSED);
+}
+
 /**
  * iio_read_max_channel_raw() - read maximum available raw value from a given
  *				channel, i.e. the maximum possible value.

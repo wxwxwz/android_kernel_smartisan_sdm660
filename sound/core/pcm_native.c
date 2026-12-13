@@ -6,6 +6,7 @@
 
 #include <linux/compat.h>
 #include <linux/mm.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/file.h>
 #include <linux/slab.h>
@@ -19,6 +20,7 @@
 #include <sound/control.h>
 #include <sound/info.h>
 #include <sound/pcm.h>
+#include <uapi/sound/osborn_compress_offload.h>
 #include <sound/pcm_params.h>
 #include <sound/timer.h>
 #include <sound/minors.h>
@@ -847,8 +849,20 @@ static int snd_pcm_hw_params(struct snd_pcm_substream *substream,
 	runtime->silence_threshold = 0;
 	runtime->silence_size = 0;
 	runtime->boundary = runtime->buffer_size;
-	while (runtime->boundary * 2 <= LONG_MAX - runtime->buffer_size)
-		runtime->boundary *= 2;
+	if (IS_ENABLED(CONFIG_SND_SOC_OSBORN) &&
+	    of_machine_is_compatible("smartisan,osborn")) {
+		/* Bound the interleaved sample count without overflowing the
+		 * intermediate product of frame count and channel count.
+		 */
+		snd_pcm_uframes_t limit = (LONG_MAX - runtime->buffer_size) /
+					   max(runtime->channels, 1U);
+
+		while (runtime->boundary && runtime->boundary <= limit / 2)
+			runtime->boundary *= 2;
+	} else {
+		while (runtime->boundary * 2 <= LONG_MAX - runtime->buffer_size)
+			runtime->boundary *= 2;
+	}
 
 	/* clear the buffer for avoiding possible kernel info leaks */
 	if (runtime->dma_area && !substream->ops->copy) {
@@ -944,7 +958,8 @@ static int snd_pcm_hw_free(struct snd_pcm_substream *substream)
 		goto unlock;
 	result = do_hw_free(substream);
 	snd_pcm_set_state(substream, SNDRV_PCM_STATE_OPEN);
-	cpu_latency_qos_remove_request(&substream->latency_pm_qos_req);
+	if (cpu_latency_qos_request_active(&substream->latency_pm_qos_req))
+		cpu_latency_qos_remove_request(&substream->latency_pm_qos_req);
  unlock:
 	snd_pcm_buffer_access_unlock(runtime);
 	return result;
@@ -1442,6 +1457,7 @@ static int snd_pcm_pre_start(struct snd_pcm_substream *substream,
 	if (runtime->state != SNDRV_PCM_STATE_PREPARED)
 		return -EBADFD;
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    !substream->hw_no_buffer &&
 	    !snd_pcm_playback_data(substream))
 		return -EPIPE;
 	runtime->trigger_tstamp_latched = false;
@@ -3468,6 +3484,39 @@ static int snd_pcm_common_ioctl(struct file *file,
 	return -ENOTTY;
 }
 
+/* Only the Osborn PCM frontends used the old compressed and user commands.
+ * Keep the 4.4 wire sizes distinct from the native compressed-device ABI.
+ */
+static int osborn_pcm_ioctl(struct snd_pcm_substream *substream, unsigned int cmd,
+			    void __user *arg)
+{
+	struct device *dev = substream->pcm->card->dev;
+
+	if (!IS_ENABLED(CONFIG_SND_SOC_OSBORN) || !dev ||
+	    !of_device_is_compatible(dev->of_node, "smartisan,osborn-sndcard"))
+		return -ENOTTY;
+	if (_IOC_TYPE(cmd) != 'U') {
+		if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+			return -ENOTTY;
+		switch (cmd) {
+		case OSBORN44_SNDRV_COMPRESS_GET_CAPS:
+		case OSBORN44_SNDRV_COMPRESS_GET_CODEC_CAPS:
+		case OSBORN44_SNDRV_COMPRESS_SET_PARAMS:
+		case OSBORN44_SNDRV_COMPRESS_GET_PARAMS:
+		case OSBORN44_SNDRV_COMPRESS_TSTAMP:
+		case OSBORN44_SNDRV_COMPRESS_DRAIN:
+			break;
+		default:
+			return -ENOTTY;
+		}
+	}
+	if (!substream->runtime)
+		return -ENXIO;
+
+	/* The ordinary ASM PCM has only the generic lib ioctl handler. */
+	return snd_pcm_ops_ioctl(substream, cmd, (__force void *)arg);
+}
+
 static long snd_pcm_ioctl(struct file *file, unsigned int cmd,
 			  unsigned long arg)
 {
@@ -3475,8 +3524,8 @@ static long snd_pcm_ioctl(struct file *file, unsigned int cmd,
 
 	pcm_file = file->private_data;
 
-	if (((cmd >> 8) & 0xff) != 'A')
-		return -ENOTTY;
+	if (_IOC_TYPE(cmd) != 'A')
+		return osborn_pcm_ioctl(pcm_file->substream, cmd, (void __user *)arg);
 
 	return snd_pcm_common_ioctl(file, pcm_file->substream, cmd,
 				     (void __user *)arg);

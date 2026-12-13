@@ -18,3 +18,7 @@ obj-$(CONFIG_STM_SOURCE_FTRACE)		+= stm_ftrace.o
 stm_console-y		:= console.o
 stm_heartbeat-y		:= heartbeat.o
 stm_ftrace-y		:= ftrace.o
+
+ifeq ($(CONFIG_OSBORN_CORE_COMPAT)$(CONFIG_TRACING),yy)
+obj-$(CONFIG_STM) += osborn-stm.o
+endif

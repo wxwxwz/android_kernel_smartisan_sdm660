@@ -8,6 +8,22 @@
 #ifdef CONFIG_PM
 static inline int blk_pm_resume_queue(const bool pm, struct request_queue *q)
 {
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	if (!q->dev && !pm && blk_queue_pm_only(q)) {
+		struct device *dev;
+		unsigned long flags;
+
+		/* Pair with runtime release before the SCSI device goes away. */
+		spin_lock_irqsave(&q->queue_lock, flags);
+		dev = get_device(q->osborn_pm_dev);
+		spin_unlock_irqrestore(&q->queue_lock, flags);
+		if (dev) {
+			pm_request_resume(dev);
+			put_device(dev);
+		}
+		return !blk_queue_pm_only(q);
+	}
+#endif
 	if (!q->dev || !blk_queue_pm_only(q))
 		return 1;	/* Nothing to do */
 	if (pm && q->rpm_status != RPM_SUSPENDED)

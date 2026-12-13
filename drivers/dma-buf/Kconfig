@@ -17,6 +17,27 @@ config SYNC_FILE
 	  Files fds, to the DRM driver for example. More details at
 	  Documentation/driver-api/sync_file.rst.
 
+config OSBORN_LEGACY_SYNC
+	bool "Smartisan Osborn Android sync file compatibility"
+	depends on SYNC_FILE && OF && ARM64
+	help
+	  Support Osborn legacy wait, merge and point-info ioctls without
+	  changing the current sync_file ABI.
+
+config ONESHOT_SYNC
+	bool "Independent DMA fences for Osborn timelines"
+	depends on OSBORN_LEGACY_SYNC
+	help
+	  Provide the original timeline API on DMA fences. Each point can
+	  complete independently, including when sync files are merged.
+
+config ONESHOT_SYNC_USER
+	bool "Expose the optional Osborn oneshot_sync device"
+	depends on ONESHOT_SYNC
+	help
+	  Expose user-signaled fences. Leave this disabled on production
+	  boards, as in the original Osborn configuration.
+
 config SW_SYNC
 	bool "Sync File Validation Framework"
 	default n
@@ -91,5 +112,13 @@ menuconfig DMABUF_SYSFS_STATS
 	   in quite some performance problems.
 
 source "drivers/dma-buf/heaps/Kconfig"
+
+config DMABUF_OSBORN_ION
+	bool "Smartisan Osborn legacy ION system heap"
+	depends on DMABUF_HEAPS_SYSTEM=y && ARM64 && OF
+	help
+	  Expose the Osborn /dev/ion handle interface for system heap
+	  allocations using DMA-BUF heaps. Secure and carveout requests
+	  are not supported and never fall back to ordinary memory.
 
 endmenu

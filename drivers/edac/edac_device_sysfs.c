@@ -11,6 +11,7 @@
  */
 
 #include <linux/ctype.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/edac.h>
@@ -59,6 +60,23 @@ static ssize_t edac_device_ctl_log_ce_store(struct edac_device_ctl_info
 	/* if parameter is zero, turn off flag, if non-zero turn on flag */
 	ctl_info->log_ce = (simple_strtoul(data, NULL, 0) != 0);
 
+	return count;
+}
+
+static ssize_t edac_device_ctl_panic_on_ce_show(struct edac_device_ctl_info *info,
+						char *data)
+{
+	return sysfs_emit(data, "%u\n", READ_ONCE(info->panic_on_ce));
+}
+
+static ssize_t edac_device_ctl_panic_on_ce_store(struct edac_device_ctl_info *info,
+						 const char *data, size_t count)
+{
+	unsigned long val;
+
+	if (kstrtoul(data, 0, &val))
+		return -EINVAL;
+	WRITE_ONCE(info->panic_on_ce, !!val);
 	return count;
 }
 
@@ -156,6 +174,9 @@ CTL_INFO_ATTR(log_ue, S_IRUGO | S_IWUSR,
 	edac_device_ctl_log_ue_show, edac_device_ctl_log_ue_store);
 CTL_INFO_ATTR(log_ce, S_IRUGO | S_IWUSR,
 	edac_device_ctl_log_ce_show, edac_device_ctl_log_ce_store);
+CTL_INFO_ATTR(panic_on_ce, 0644,
+	edac_device_ctl_panic_on_ce_show,
+	edac_device_ctl_panic_on_ce_store);
 CTL_INFO_ATTR(panic_on_ue, S_IRUGO | S_IWUSR,
 	edac_device_ctl_panic_on_ue_show,
 	edac_device_ctl_panic_on_ue_store);
@@ -164,13 +185,27 @@ CTL_INFO_ATTR(poll_msec, S_IRUGO | S_IWUSR,
 
 /* Base Attributes of the EDAC_DEVICE ECC object */
 static struct attribute *device_ctrl_attrs[] = {
+	&attr_ctl_info_panic_on_ce.attr,
 	&attr_ctl_info_panic_on_ue.attr,
 	&attr_ctl_info_log_ue.attr,
 	&attr_ctl_info_log_ce.attr,
 	&attr_ctl_info_poll_msec.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(device_ctrl);
+
+static umode_t device_ctrl_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+	if (attr == &attr_ctl_info_panic_on_ce.attr &&
+	    !of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+	return attr->mode;
+}
+
+static const struct attribute_group device_ctrl_group = {
+	.attrs = device_ctrl_attrs,
+	.is_visible = device_ctrl_visible,
+};
+__ATTRIBUTE_GROUPS(device_ctrl);
 
 /*
  * edac_device_ctrl_master_release

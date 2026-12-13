@@ -1429,7 +1429,7 @@ static void ncm_close(struct gether *geth)
 
 /* ethernet function driver setup/binding */
 
-static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
+static int ncm_do_bind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct usb_composite_dev *cdev = c->cdev;
 	struct f_ncm		*ncm = func_to_ncm(f);
@@ -1453,20 +1453,24 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 			return -ENOMEM;
 	}
 
-	scoped_guard(mutex, &ncm_opts->lock)
-		if (ncm_opts->bind_count == 0) {
-			if (!device_is_registered(&ncm_opts->net->dev)) {
-				ncm_opts->net->mtu = (ncm_opts->max_segment_size - ETH_HLEN);
-				gether_set_gadget(ncm_opts->net, cdev->gadget);
-				status = gether_register_netdev(ncm_opts->net);
-			} else
-				status = gether_attach_gadget(ncm_opts->net, cdev->gadget);
-
-			if (status)
-				return status;
-			net = ncm_opts->net;
+	if (ncm_opts->bind_count == 0) {
+		if (!device_is_registered(&ncm_opts->net->dev)) {
+			ncm_opts->net->mtu = ncm_opts->max_segment_size - ETH_HLEN;
+			gether_set_gadget(ncm_opts->net, cdev->gadget);
+			status = gether_register_netdev(ncm_opts->net);
+		} else {
+			status = gether_attach_gadget(ncm_opts->net, cdev->gadget);
 		}
+		if (status)
+			return status;
+		net = ncm_opts->net;
+	}
 
+	status = gether_get_host_addr_cdc(ncm_opts->net, ncm->ethaddr,
+					  sizeof(ncm->ethaddr));
+	if (status < 12)
+		return -EINVAL;
+	ncm->port.ioport = netdev_priv(ncm_opts->net);
 	ncm_string_defs[1].s = ncm->ethaddr;
 
 	us = usb_gstrings_attach(cdev, ncm_strings,
@@ -1573,6 +1577,53 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 			ncm->port.in_ep->name, ncm->port.out_ep->name,
 			ncm->notify->name);
 	return 0;
+}
+
+/* The function descriptors are shared until the per-function copy. */
+static DEFINE_MUTEX(ncm_bind_lock);
+
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+static void ncm_restore_config(struct f_ncm_opts *opts)
+{
+	struct net_device *net = opts->net;
+
+	if (!opts->config_net)
+		return;
+	opts->net = opts->config_net;
+	opts->config_net = NULL;
+	if (device_is_registered(&net->dev))
+		gether_cleanup(netdev_priv(net));
+	else
+		free_netdev(net);
+}
+#endif
+
+static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
+{
+	struct f_ncm_opts *opts = container_of(f->fi, struct f_ncm_opts, func_inst);
+	int ret;
+
+	guard(mutex)(&ncm_bind_lock);
+	guard(mutex)(&opts->lock);
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	if (!opts->bind_count) {
+		struct net_device *net = gether_osborn_clone(opts->net);
+
+		if (IS_ERR(net))
+			return PTR_ERR(net);
+		opts->config_net = opts->net;
+		opts->net = net;
+	}
+#endif
+	ret = ncm_do_bind(c, f);
+	if (ret) {
+		func_to_ncm(f)->port.ioport = NULL;
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+		if (!opts->bind_count)
+			ncm_restore_config(opts);
+#endif
+	}
+	return ret;
 }
 
 static inline struct f_ncm_opts *to_f_ncm_opts(struct config_item *item)
@@ -1732,9 +1783,11 @@ static void ncm_unbind(struct usb_configuration *c, struct usb_function *f)
 	hrtimer_cancel(&ncm->task_timer);
 
 	kfree(f->os_desc_table);
+	f->os_desc_table = NULL;
 	f->os_desc_n = 0;
 
-	ncm_string_defs[0].id = 0;
+	scoped_guard(mutex, &ncm_bind_lock)
+		ncm_string_defs[0].id = 0;
 	usb_free_all_descriptors(f);
 
 	if (atomic_read(&ncm->notify_count)) {
@@ -1745,16 +1798,21 @@ static void ncm_unbind(struct usb_configuration *c, struct usb_function *f)
 	kfree(ncm->notify_req->buf);
 	usb_ep_free_request(ncm->notify, ncm->notify_req);
 
-	ncm_opts->bind_count--;
-	if (ncm_opts->bind_count == 0)
+	ncm->port.ioport = NULL;
+	guard(mutex)(&ncm_opts->lock);
+	if (!--ncm_opts->bind_count) {
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+		ncm_restore_config(ncm_opts);
+#else
 		gether_detach_gadget(ncm_opts->net);
+#endif
+	}
 }
 
 static struct usb_function *ncm_alloc(struct usb_function_instance *fi)
 {
 	struct f_ncm		*ncm;
 	struct f_ncm_opts	*opts;
-	int status;
 
 	/* allocate and initialize one new instance */
 	ncm = kzalloc(sizeof(*ncm), GFP_KERNEL);
@@ -1765,18 +1823,8 @@ static struct usb_function *ncm_alloc(struct usb_function_instance *fi)
 	mutex_lock(&opts->lock);
 	opts->refcnt++;
 
-	/* export host's Ethernet address in CDC format */
-	status = gether_get_host_addr_cdc(opts->net, ncm->ethaddr,
-				      sizeof(ncm->ethaddr));
-	if (status < 12) { /* strlen("01234567890a") */
-		kfree(ncm);
-		mutex_unlock(&opts->lock);
-		return ERR_PTR(-EINVAL);
-	}
-
 	spin_lock_init(&ncm->lock);
 	ncm_reset_values(ncm);
-	ncm->port.ioport = netdev_priv(opts->net);
 	mutex_unlock(&opts->lock);
 	ncm->port.is_fixed = true;
 	ncm->port.supports_multi_frame = true;

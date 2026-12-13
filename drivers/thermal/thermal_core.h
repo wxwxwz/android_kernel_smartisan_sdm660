@@ -149,6 +149,11 @@ struct thermal_zone_device {
 	struct thermal_debugfs *debugfs;
 #endif
 	struct list_head user_thresholds;
+	struct list_head osborn_thresholds;
+	spinlock_t osborn_sensor_lock;
+	struct work_struct osborn_notify;
+	bool osborn_sensor;
+	struct osborn_user_trip *osborn_user_trips;
 	struct thermal_trip_desc trips[] __counted_by(num_trips);
 };
 

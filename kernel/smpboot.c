@@ -14,6 +14,7 @@
 #include <linux/export.h>
 #include <linux/percpu.h>
 #include <linux/kthread.h>
+#include <linux/kmemleak.h>
 #include <linux/smpboot.h>
 
 #include "smpboot.h"
@@ -174,6 +175,7 @@ __smpboot_create_thread(struct smp_hotplug_thread *ht, unsigned int cpu)
 	td = kzalloc_node(sizeof(*td), GFP_KERNEL, cpu_to_node(cpu));
 	if (!td)
 		return -ENOMEM;
+	kmemleak_not_leak(td);
 	td->cpu = cpu;
 	td->ht = ht;
 

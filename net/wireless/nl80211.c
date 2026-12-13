@@ -25,6 +25,7 @@
 #include <net/net_namespace.h>
 #include <net/genetlink.h>
 #include <net/cfg80211.h>
+#include <net/osborn_cfg80211.h>
 #include <net/sock.h>
 #include <net/inet_connection_sock.h>
 #include "core.h"
@@ -20615,6 +20616,24 @@ static void nl80211_send_mlme_event(struct cfg80211_registered_device *rdev,
  nla_put_failure:
 	nlmsg_free(msg);
 }
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+/* Legacy single-link AP notification. It carries an empty FRAME attribute,
+ * no WME data, and the caller's allocation context.
+ */
+void cfg80211_ap_stopped(struct net_device *netdev, gfp_t gfp)
+{
+	struct wireless_dev *wdev = netdev->ieee80211_ptr;
+	const struct nl80211_mlme_event event = {
+		.cmd = NL80211_CMD_STOP_AP,
+		.buf = (const u8 *)"",
+		.uapsd_queues = -1,
+	};
+
+	nl80211_send_mlme_event(wiphy_to_rdev(wdev->wiphy), netdev, &event, gfp);
+}
+EXPORT_SYMBOL(cfg80211_ap_stopped);
+#endif
 
 void nl80211_send_rx_auth(struct cfg80211_registered_device *rdev,
 			  struct net_device *netdev, const u8 *buf,

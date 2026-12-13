@@ -151,8 +151,9 @@ struct snd_card {
 	int mixer_oss_change_count;
 #endif
 
-	ANDROID_KABI_RESERVE(1);
-	ANDROID_KABI_RESERVE(2);
+	/* The audio DSP can be offline without the card being disconnected. */
+	ANDROID_KABI_USE2(1, bool offline, atomic_t offline_change);
+	ANDROID_KABI_USE(2, wait_queue_head_t __rcu *offline_poll_wait);
 };
 
 #define dev_to_snd_card(p)	container_of(p, struct snd_card, card_dev)
@@ -303,6 +304,8 @@ void snd_card_free_when_closed(struct snd_card *card);
 int snd_card_free_on_error(struct device *dev, int ret);
 void snd_card_set_id(struct snd_card *card, const char *id);
 int snd_card_register(struct snd_card *card);
+void snd_card_change_online_state(struct snd_card *card, int online);
+bool snd_card_is_online_state(struct snd_card *card);
 int snd_card_info_init(void);
 int snd_card_add_dev_attr(struct snd_card *card,
 			  const struct attribute_group *group);

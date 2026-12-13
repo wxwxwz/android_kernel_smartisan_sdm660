@@ -47,6 +47,13 @@ struct gserial {
 	/* REVISIT avoid this CDC-ACM support harder ... */
 	struct usb_cdc_line_coding port_line_coding;	/* 9600-8-N-1 etc */
 
+	/* Optional host handshake / modem line state for vendor serial. */
+	int (*get_mctrl)(struct gserial *p);
+	int (*set_mctrl)(struct gserial *p, unsigned int set, unsigned int clear);
+
+	/* Optional CDC handshake callback, called in setup context. */
+	void (*notify_modem)(void *gser, u8 portno, int ctrl_bits);
+
 	/* notification callbacks */
 	void (*connect)(struct gserial *p);
 	void (*disconnect)(struct gserial *p);

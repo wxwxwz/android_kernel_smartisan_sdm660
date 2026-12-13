@@ -12,6 +12,7 @@
  */
 
 #include <linux/bitmap.h>
+#include <linux/unaligned.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/irq.h>
@@ -47,6 +48,12 @@ void rmi_free_function_list(struct rmi_device *rmi_dev)
 		rmi_unregister_function(fn);
 	}
 
+	/* The function IRQ mappings are gone, including during F34 reprobe. */
+	if (data->irqdomain) {
+		irq_domain_remove(data->irqdomain);
+		data->irqdomain = NULL;
+	}
+
 	devm_kfree(&rmi_dev->dev, data->irq_memory);
 	data->irq_memory = NULL;
 	data->irq_status = NULL;
@@ -55,6 +62,7 @@ void rmi_free_function_list(struct rmi_device *rmi_dev)
 	data->new_irq_mask = NULL;
 
 	data->f01_container = NULL;
+	data->f01_product_info_valid = false;
 	data->f34_container = NULL;
 }
 
@@ -959,31 +967,138 @@ EXPORT_SYMBOL_GPL(rmi_driver_suspend);
 
 int rmi_driver_resume(struct rmi_device *rmi_dev, bool clear_wake)
 {
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
 	int retval;
+
+	if (!data || !data->f01_container || !data->irq_memory)
+		return -ENODEV;
 
 	rmi_enable_irq(rmi_dev, clear_wake);
 
 	retval = rmi_resume_functions(rmi_dev);
 	if (retval)
-		dev_warn(&rmi_dev->dev, "Failed to suspend functions: %d\n",
+		dev_warn(&rmi_dev->dev, "Failed to resume functions: %d\n",
 			retval);
 
 	return retval;
 }
 EXPORT_SYMBOL_GPL(rmi_driver_resume);
 
+/* Restore functions and interrupt masks after the panel reset the sensor. */
+int rmi_driver_reset_resume(struct rmi_device *rmi_dev)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+	int error;
+
+	if (!data || !data->f01_container || !data->irq_memory)
+		return -ENODEV;
+
+	error = rmi_resume_functions(rmi_dev);
+	if (error)
+		return error;
+
+	error = rmi_driver_reset_handler(rmi_dev);
+	if (error)
+		return error;
+
+	rmi_enable_irq(rmi_dev, false);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rmi_driver_reset_resume);
+
+/* U3ProKernel DSX tools look up these values on the input device. */
+static bool osborn_dsx_enabled(struct rmi_device *rmi_dev)
+{
+	return !rmi_dev->xport->input &&
+	       of_machine_is_compatible("smartisan,osborn") &&
+	       of_device_is_compatible(rmi_dev->xport->dev->of_node, "syna,rmi4-i2c");
+}
+
+static ssize_t osborn_dsx_read(struct rmi_driver_data *data,
+			       struct device_attribute *attr, char *buf);
+
+static ssize_t osborn_dsx_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct device *parent = dev->parent;
+	ssize_t ret;
+
+	/* F34 replaces both function descriptors. Never wait behind removal. */
+	if (!device_trylock(parent))
+		return -EBUSY;
+	ret = osborn_dsx_read(dev_get_drvdata(parent), attr, buf);
+	device_unlock(parent);
+	return ret;
+}
+
+static DEVICE_ATTR(productinfo, 0444, osborn_dsx_show, NULL);
+static DEVICE_ATTR(buildid, 0444, osborn_dsx_show, NULL);
+static DEVICE_ATTR(flashprog, 0444, osborn_dsx_show, NULL);
+
+static struct attribute *osborn_dsx_attrs[] = {
+	&dev_attr_productinfo.attr,
+	&dev_attr_buildid.attr,
+	&dev_attr_flashprog.attr,
+	NULL
+};
+static const struct attribute_group osborn_dsx_group = {
+	.attrs = osborn_dsx_attrs,
+};
+static const struct attribute_group *osborn_dsx_groups[] = {
+	&osborn_dsx_group,
+#ifdef CONFIG_RMI4_F54
+	&osborn_f54_group,
+#endif
+	NULL
+};
+
+static ssize_t osborn_dsx_read(struct rmi_driver_data *data,
+			       struct device_attribute *attr, char *buf)
+{
+	struct rmi_function *fn;
+	u8 raw[3];
+	int ret;
+
+	if (!data || !data->f01_container)
+		return -ENODEV;
+	if (attr == &dev_attr_productinfo) {
+		if (!data->f01_product_info_valid)
+			return -ENODEV;
+		return sysfs_emit(buf, "0x%02x 0x%02x\n",
+				  data->f01_product_info[0], data->f01_product_info[1]);
+	}
+
+	guard(mutex)(&data->enabled_mutex);
+	if (!data->enabled)
+		return -EHOSTDOWN;
+
+	fn = data->f01_container;
+	if (attr == &dev_attr_buildid) {
+		ret = rmi_read_block(data->rmi_dev, fn->fd.query_base_addr + 18,
+				     raw, 3);
+		if (ret)
+			return ret;
+		return sysfs_emit(buf, "%u\n", get_unaligned_le24(raw));
+	}
+	if (attr != &dev_attr_flashprog)
+		return -EINVAL;
+
+	ret = rmi_read(data->rmi_dev, fn->fd.data_base_addr, raw);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", !!(raw[0] & BIT(6)));
+}
+
 static int rmi_driver_remove(struct device *dev)
 {
 	struct rmi_device *rmi_dev = to_rmi_device(dev);
 	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
 
-	rmi_disable_irq(rmi_dev, false);
-
+	if (osborn_dsx_enabled(rmi_dev))
+		sysfs_remove_groups(&data->input->dev.kobj, osborn_dsx_groups);
 	rmi_f34_remove_sysfs(rmi_dev);
+	rmi_disable_irq(rmi_dev, false);
 	rmi_free_function_list(rmi_dev);
-
-	irq_domain_remove(data->irqdomain);
-	data->irqdomain = NULL;
 
 	return 0;
 }
@@ -1051,6 +1166,8 @@ int rmi_probe_interrupts(struct rmi_driver_data *data)
 	size = BITS_TO_LONGS(data->irq_count) * sizeof(unsigned long);
 	data->irq_memory = devm_kcalloc(dev, size, 4, GFP_KERNEL);
 	if (!data->irq_memory) {
+		irq_domain_remove(data->irqdomain);
+		data->irqdomain = NULL;
 		dev_err(dev, "Failed to allocate memory for irq masks.\n");
 		return -ENOMEM;
 	}
@@ -1078,9 +1195,10 @@ int rmi_init_functions(struct rmi_driver_data *data)
 		goto err_destroy_functions;
 	}
 
-	if (!data->f01_container) {
-		dev_err(dev, "Missing F01 container!\n");
-		retval = -EINVAL;
+	if (!data->f01_container || !data->f01_container->dev.driver ||
+	    !dev_get_drvdata(&data->f01_container->dev)) {
+		dev_err(dev, "F01 is missing or failed to bind\n");
+		retval = -ENODEV;
 		goto err_destroy_functions;
 	}
 
@@ -1157,9 +1275,12 @@ static int rmi_driver_probe(struct device *dev)
 	 * and leave the customer's device unusable.  So we warn them, and
 	 * continue processing.
 	 */
-	retval = rmi_scan_pdt(rmi_dev, NULL, rmi_initial_reset);
-	if (retval < 0)
-		dev_warn(dev, "RMI initial reset failed! Continuing in spite of this.\n");
+	/* A panel-integrated sensor was reset by the panel power sequence. */
+	if (!device_property_present(rmi_dev->xport->dev, "panel")) {
+		retval = rmi_scan_pdt(rmi_dev, NULL, rmi_initial_reset);
+		if (retval < 0)
+			dev_warn(dev, "RMI initial reset failed! Continuing in spite of this.\n");
+	}
 
 	retval = rmi_read(rmi_dev, PDT_PROPERTIES_LOCATION, &data->pdt_props);
 	if (retval < 0) {
@@ -1193,22 +1314,18 @@ static int rmi_driver_probe(struct device *dev)
 			dev_err(dev, "%s: Failed to allocate input device.\n",
 				__func__);
 			retval = -ENOMEM;
-			goto err;
+			goto err_destroy_functions;
 		}
 		rmi_driver_set_input_params(rmi_dev, data->input);
 		data->input->phys = devm_kasprintf(dev, GFP_KERNEL,
 						   "%s/input0", dev_name(dev));
 		if (!data->input->phys) {
 			retval = -ENOMEM;
-			goto err;
+			goto err_destroy_functions;
 		}
 	}
 
 	retval = rmi_init_functions(data);
-	if (retval)
-		goto err;
-
-	retval = rmi_f34_create_sysfs(rmi_dev);
 	if (retval)
 		goto err;
 
@@ -1233,6 +1350,19 @@ static int rmi_driver_probe(struct device *dev)
 		retval = rmi_enable_sensor(rmi_dev);
 		if (retval)
 			goto err_disable_irq;
+	}
+
+	/* Publish attributes only once input registration and IRQ setup succeeded. */
+	retval = rmi_f34_create_sysfs(rmi_dev);
+	if (retval)
+		goto err_disable_irq;
+
+	if (osborn_dsx_enabled(rmi_dev)) {
+		retval = sysfs_create_groups(&data->input->dev.kobj, osborn_dsx_groups);
+		if (retval) {
+			rmi_f34_remove_sysfs(rmi_dev);
+			goto err_disable_irq;
+		}
 	}
 
 	return 0;

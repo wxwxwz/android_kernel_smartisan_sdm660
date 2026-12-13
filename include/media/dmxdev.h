@@ -36,6 +36,16 @@
 #include <media/dvb_ringbuffer.h>
 #include <media/dvb_vb2.h>
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+#include <linux/iosys-map.h>
+
+struct osborn_dmx_output {
+	bool external;
+	struct dma_buf *buf;
+	struct iosys_map map;
+};
+#endif
+
 /**
  * enum dmxdev_type - type of demux filter type.
  *
@@ -149,6 +159,12 @@ struct dmxdev_filter {
 	struct timer_list timer;
 	int todo;
 	u8 secheader[3];
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	struct osborn_event_queue *osborn_events;
+	struct list_head osborn_insertions;
+	struct osborn_dmx_output osborn;
+	u32 osborn_out_format;
+#endif
 };
 
 /**
@@ -192,7 +208,20 @@ struct dmxdev {
 
 	struct mutex mutex;
 	spinlock_t lock;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	struct osborn_dmx_output osborn_dvr;
+	struct mutex osborn_read;
+	/* Nonzero only for the corresponding MPQ memory input (DVR0..3). */
+	u32 osborn_source;
+	bool osborn_writing;
+#endif
 };
+
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+#define OSBORN_MPQ_DEMUX_COUNT 4
+#define OSBORN_MPQ_FILTER_COUNT 128
+extern struct dvb_adapter osborn_mpq_adapter;
+#endif
 
 /**
  * dvb_dmxdev_init - initializes a digital TV demux and registers both demux

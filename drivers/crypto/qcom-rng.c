@@ -7,6 +7,7 @@
 #include <linux/acpi.h>
 #include <linux/clk.h>
 #include <linux/crypto.h>
+#include <linux/delay.h>
 #include <linux/hw_random.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -36,6 +37,7 @@ struct qcom_rng {
 	void __iomem *base;
 	struct clk *clk;
 	struct hwrng hwrng;
+	bool osborn;
 	struct qcom_rng_match_data *match_data;
 };
 
@@ -50,17 +52,35 @@ struct qcom_rng_match_data {
 
 static struct qcom_rng *qcom_rng_dev;
 
+static int qcom_rng_wait_data(struct qcom_rng *rng, unsigned int *retries)
+{
+	u32 val;
+
+	if (!rng->osborn)
+		return readl_poll_timeout(rng->base + PRNG_STATUS, val,
+					  val & PRNG_STATUS_DATA_AVAIL,
+					  200, 10000);
+
+	/* Osborn shares one retry budget across all words of a read. */
+	while (!(readl(rng->base + PRNG_STATUS) & PRNG_STATUS_DATA_AVAIL)) {
+		if (*retries >= 10)
+			return -ETIMEDOUT;
+		(*retries)++;
+		if (msleep_interruptible(10))
+			return -EINTR;
+	}
+	return 0;
+}
+
 static int qcom_rng_read(struct qcom_rng *rng, u8 *data, unsigned int max)
 {
-	unsigned int currsize = 0;
+	unsigned int currsize = 0, retries = 0;
 	u32 val;
 	int ret;
 
 	/* read random data from hardware */
 	do {
-		ret = readl_poll_timeout(rng->base + PRNG_STATUS, val,
-					 val & PRNG_STATUS_DATA_AVAIL,
-					 200, 10000);
+		ret = qcom_rng_wait_data(rng, &retries);
 		if (ret)
 			return ret;
 
@@ -178,8 +198,20 @@ static struct rng_alg qcom_rng_alg = {
 
 static int qcom_rng_probe(struct platform_device *pdev)
 {
+	struct device_node *np = pdev->dev.of_node;
+	bool legacy = of_device_is_compatible(np, "qcom,msm-rng");
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
+	const char *clk_name = "core";
 	struct qcom_rng *rng;
 	int ret;
+
+	if (legacy) {
+		/* Only the firmware-configured Osborn binding was verified. */
+		if (!osborn || !of_property_read_bool(np, "qcom,no-qrng-config"))
+			return -ENODEV;
+		clk_name = of_property_read_bool(np, "qcom,msm-rng-iface-clk") ?
+			   "iface_clk" : "core_clk";
+	}
 
 	rng = devm_kzalloc(&pdev->dev, sizeof(*rng), GFP_KERNEL);
 	if (!rng)
@@ -192,7 +224,11 @@ static int qcom_rng_probe(struct platform_device *pdev)
 	if (IS_ERR(rng->base))
 		return PTR_ERR(rng->base);
 
-	rng->clk = devm_clk_get_optional(&pdev->dev, "core");
+	rng->osborn = osborn && (legacy || of_device_is_compatible(np, "qcom,prng-ee"));
+	if (rng->osborn)
+		rng->clk = devm_clk_get(&pdev->dev, clk_name);
+	else
+		rng->clk = devm_clk_get_optional(&pdev->dev, clk_name);
 	if (IS_ERR(rng->clk))
 		return PTR_ERR(rng->clk);
 
@@ -255,6 +291,7 @@ MODULE_DEVICE_TABLE(acpi, qcom_rng_acpi_match);
 static const struct of_device_id __maybe_unused qcom_rng_of_match[] = {
 	{ .compatible = "qcom,prng", .data = &qcom_prng_match_data },
 	{ .compatible = "qcom,prng-ee", .data = &qcom_prng_ee_match_data },
+	{ .compatible = "qcom,msm-rng", .data = &qcom_prng_ee_match_data },
 	{ .compatible = "qcom,trng", .data = &qcom_trng_match_data },
 	{}
 };

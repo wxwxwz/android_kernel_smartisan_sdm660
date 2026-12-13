@@ -21,6 +21,7 @@
 
 #include <trace/events/block.h>
 #include "blk.h"
+#include "osborn-perf.h"
 #include "blk-rq-qos.h"
 #include "blk-cgroup.h"
 
@@ -1637,6 +1638,7 @@ again:
 	if (!bio_integrity_endio(bio))
 		return;
 
+	osborn_bio_perf(bio, true);
 	blk_zone_bio_endio(bio);
 
 	rq_qos_done_bio(bio);

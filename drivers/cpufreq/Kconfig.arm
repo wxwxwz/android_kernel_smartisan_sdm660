@@ -157,6 +157,16 @@ config ARM_QCOM_CPUFREQ_NVMEM
 
 	  If in doubt, say N.
 
+config ARM_OSBORN_CPUFREQ
+	bool "Smartisan OS105 SDM630/660 OSM"
+	depends on ARCH_QCOM && OF && NVMEM && COMMON_CLK && REGULATOR
+	depends on QCOM_SCM=y
+	help
+	  Report and validate the boot-time OSM LUTs. The explicit lab
+	  device tree also permits the factory TZ-preinitialized cold-start
+	  path with calibrated CPRh providers. Keep built in because the
+	  CPU auxiliary clock must remain held after cold activation.
+
 config ARM_QCOM_CPUFREQ_HW
 	tristate "QCOM CPUFreq HW driver"
 	depends on ARCH_QCOM || COMPILE_TEST

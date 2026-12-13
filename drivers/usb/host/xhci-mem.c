@@ -2441,8 +2441,12 @@ int xhci_mem_init(struct xhci_hcd *xhci, gfp_t flags)
 		goto fail;
 
 	/* See Table 46 and Note on Figure 55 */
-	xhci->device_pool = dma_pool_create("xHCI input/output contexts", dev, 2112, 64,
-					    xhci->page_size);
+	if (xhci_osborn_dcba_page())
+		xhci->device_pool = dma_pool_create("xHCI input/output contexts", dev,
+						    PAGE_SIZE, PAGE_SIZE, xhci->page_size);
+	else
+		xhci->device_pool = dma_pool_create("xHCI input/output contexts", dev,
+						    2112, 64, xhci->page_size);
 	if (!xhci->device_pool)
 		goto fail;
 

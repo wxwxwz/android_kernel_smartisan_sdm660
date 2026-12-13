@@ -19,7 +19,99 @@
 #include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/printk.h>
+#include <linux/of.h>
 #include <linux/vmpressure.h>
+#include <linux/vmpressure_notifier.h>
+#include <linux/moduleparam.h>
+#include <linux/math.h>
+#include <linux/math64.h>
+#include <linux/sched/mm.h>
+
+static unsigned long vmpressure_scale_max = 100;
+module_param(vmpressure_scale_max, ulong, 0644);
+static unsigned long allocstall_threshold = 70;
+module_param(allocstall_threshold, ulong, 0644);
+
+static BLOCKING_NOTIFIER_HEAD(vmpressure_chain);
+static DEFINE_SPINLOCK(global_vmpressure_lock);
+static unsigned long global_window = SWAP_CLUSTER_MAX * 16;
+static unsigned long total_scanned, total_reclaimed, direct_scanned;
+
+int vmpressure_notifier_register(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&vmpressure_chain, nb);
+}
+
+int vmpressure_notifier_unregister(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&vmpressure_chain, nb);
+}
+
+static unsigned long global_pressure_window(void)
+{
+	long pages = global_node_page_state(NR_FILE_PAGES);
+
+	pages -= global_node_page_state(NR_SHMEM);
+	pages -= total_swapcache_pages();
+	pages += global_zone_page_state(NR_FREE_PAGES);
+	return int_sqrt(max(pages, 1L));
+}
+
+static unsigned long global_pressure_score(unsigned long scanned,
+					  unsigned long reclaimed,
+					  unsigned long stall)
+{
+	unsigned long scale, pressure, ceiling;
+
+	if (reclaimed >= scanned)
+		return 0;
+	scale = scanned + reclaimed;
+	pressure = scale - mul_u64_u64_div_u64(reclaimed, scale, scanned);
+	pressure = mul_u64_u64_div_u64(pressure, 100, scale);
+	ceiling = min(READ_ONCE(vmpressure_scale_max), 100UL);
+	if (pressure >= READ_ONCE(allocstall_threshold) && pressure < ceiling)
+		pressure += mul_u64_u64_div_u64(ceiling - pressure, stall, scanned);
+	return pressure;
+}
+
+void vmpressure_global(gfp_t gfp, unsigned long scanned, unsigned long reclaimed)
+{
+	unsigned long stall, pressure;
+
+	if (!scanned || !(gfp & (__GFP_HIGHMEM | __GFP_MOVABLE | __GFP_IO | __GFP_FS)))
+		return;
+
+	spin_lock(&global_vmpressure_lock);
+	if (!total_scanned)
+		WRITE_ONCE(global_window, global_pressure_window());
+	total_scanned += scanned;
+	total_reclaimed += reclaimed;
+	if (!current_is_kswapd())
+		direct_scanned += scanned;
+	if (total_scanned < global_window) {
+		spin_unlock(&global_vmpressure_lock);
+		return;
+	}
+
+	/* Snapshot and reset together so concurrent reclaim is never lost. */
+	scanned = total_scanned;
+	reclaimed = total_reclaimed;
+	stall = direct_scanned;
+	total_scanned = total_reclaimed = direct_scanned = 0;
+	spin_unlock(&global_vmpressure_lock);
+
+	pressure = global_pressure_score(scanned, reclaimed, stall);
+	blocking_notifier_call_chain(&vmpressure_chain, pressure, NULL);
+}
+
+void vmpressure_global_prio(gfp_t gfp, int prio)
+{
+	if (prio <= ilog2(100 / 10))
+		vmpressure_global(gfp, READ_ONCE(global_window), 0);
+}
+
+#ifdef CONFIG_MEMCG
+
 
 /*
  * The window size (vmpressure_win) is the number of scanned pages before
@@ -35,7 +127,21 @@
  * TODO: Make the window size depend on machine size, as we do for vmstat
  * thresholds. Currently we set it to 512 pages (2MB for 4KB pages).
  */
-static const unsigned long vmpressure_win = SWAP_CLUSTER_MAX * 16;
+static bool osborn_pressure __ro_after_init;
+
+static int __init osborn_pressure_init(void)
+{
+	osborn_pressure = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+early_initcall(osborn_pressure_init);
+
+static unsigned long vmpressure_window(void)
+{
+	if (osborn_pressure)
+		return READ_ONCE(global_window);
+	return SWAP_CLUSTER_MAX * 16;
+}
 
 /*
  * These thresholds are used when we account memory pressure through
@@ -285,7 +391,7 @@ void vmpressure(gfp_t gfp, struct mem_cgroup *memcg, bool tree,
 		vmpr->tree_reclaimed += reclaimed;
 		spin_unlock(&vmpr->sr_lock);
 
-		if (scanned < vmpressure_win)
+		if (scanned < vmpressure_window())
 			return;
 		schedule_work(&vmpr->work);
 	} else {
@@ -298,7 +404,7 @@ void vmpressure(gfp_t gfp, struct mem_cgroup *memcg, bool tree,
 		spin_lock(&vmpr->sr_lock);
 		scanned = vmpr->scanned += scanned;
 		reclaimed = vmpr->reclaimed += reclaimed;
-		if (scanned < vmpressure_win) {
+		if (scanned < vmpressure_window()) {
 			spin_unlock(&vmpr->sr_lock);
 			return;
 		}
@@ -348,7 +454,7 @@ void vmpressure_prio(gfp_t gfp, struct mem_cgroup *memcg, int prio)
 	 * to the vmpressure() basically means that we signal 'critical'
 	 * level.
 	 */
-	vmpressure(gfp, memcg, true, vmpressure_win, 0);
+	vmpressure(gfp, memcg, true, vmpressure_window(), 0);
 }
 
 #define MAX_VMPRESSURE_ARGS_LEN	(strlen("critical") + strlen("hierarchy") + 2)
@@ -438,6 +544,8 @@ void vmpressure_unregister_event(struct mem_cgroup *memcg,
 	struct vmpressure *vmpr = memcg_to_vmpressure(memcg);
 	struct vmpressure_event *ev;
 
+	if (WARN_ON_ONCE(!vmpr))
+		return;
 	mutex_lock(&vmpr->events_lock);
 	list_for_each_entry(ev, &vmpr->events, node) {
 		if (ev->efd != eventfd)
@@ -479,3 +587,5 @@ void vmpressure_cleanup(struct vmpressure *vmpr)
 	 */
 	flush_work(&vmpr->work);
 }
+
+#endif /* CONFIG_MEMCG */

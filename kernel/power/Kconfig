@@ -215,6 +215,21 @@ config PM
 	  responsible for the actual handling of device suspend requests and
 	  wake-up events.
 
+config OSBORN_CPU_QOS
+	bool "Smartisan Osborn CPU and IRQ scoped latency requests"
+	depends on ARCH_QCOM && OF && ARM64 && CPU_IDLE && SMP && PM
+	select IRQ_WORK
+	help
+	  Keep peripheral DMA latency requests local to a CPU mask or an
+	  interrupt's affinity. Existing system-wide constraints still apply.
+
+config OSBORN_PM_DIAGNOSTICS
+	bool "Smartisan Osborn suspend and resume diagnostics"
+	depends on PM_SLEEP && FREEZER && GENERIC_SCHED_CLOCK && ARCH_QCOM && OF
+	help
+	  Log the scheduler clock epochs across suspend and resume. Report
+	  wakeup aborts separately from tasks that fail to freeze on Osborn.
+
 config PM_DEBUG
 	bool "Power Management Debug Support"
 	depends on PM

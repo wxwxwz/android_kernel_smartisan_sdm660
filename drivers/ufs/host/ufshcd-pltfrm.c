@@ -82,6 +82,15 @@ static int ufshcd_parse_clock_info(struct ufs_hba *hba)
 		if (ret)
 			goto out;
 
+		/* The SDM660 symbol clocks must wait for the PHY PLL. */
+		if (of_machine_is_compatible("smartisan,osborn") &&
+		    of_device_is_compatible(np, "qcom,sdm660-ufshc") &&
+		    (!strcmp(name, "rx_lane0_sync_clk") ||
+		     !strcmp(name, "tx_lane0_sync_clk") ||
+		     !strcmp(name, "rx_lane1_sync_clk") ||
+		     !strcmp(name, "tx_lane1_sync_clk")))
+			continue;
+
 		clki = devm_kzalloc(dev, sizeof(*clki), GFP_KERNEL);
 		if (!clki) {
 			ret = -ENOMEM;

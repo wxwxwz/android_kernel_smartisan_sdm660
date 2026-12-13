@@ -72,3 +72,7 @@ obj-$(CONFIG_TCP_AO) += tcp_ao.o
 ifeq ($(CONFIG_BPF_JIT),y)
 obj-$(CONFIG_BPF_SYSCALL) += bpf_tcp_ca.o
 endif
+
+ifdef CONFIG_SYSFS
+obj-$(CONFIG_IP_OSBORN_COMPAT) += sysfs_net_ipv4.o
+endif

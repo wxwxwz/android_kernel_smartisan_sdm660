@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"GICv3: " fmt
 
+#include <linux/osborn_platform.h>
 #include <linux/acpi.h>
 #include <linux/cpu.h>
 #include <linux/cpu_pm.h>
@@ -39,6 +40,7 @@
 
 #include "irq-gic-common.h"
 
+static bool gic_osborn __ro_after_init;
 static u8 dist_prio_irq __ro_after_init = GICV3_PRIO_IRQ;
 static u8 dist_prio_nmi __ro_after_init = GICV3_PRIO_NMI;
 
@@ -1468,8 +1470,13 @@ static int gic_set_affinity(struct irq_data *d, const struct cpumask *mask_val,
 	 * If the interrupt was enabled, enabled it again. Otherwise,
 	 * just wait for the distributor to have digested our changes.
 	 */
-	if (enabled)
-		gic_unmask_irq(d);
+	if (enabled) {
+		/* Preserve a lazy software disable across the IROUTER write. */
+		if (gic_osborn && irqd_irq_disabled(d))
+			osborn_irq_mark_masked(d);
+		else
+			gic_unmask_irq(d);
+	}
 
 	irq_data_update_effective_affinity(d, cpumask_of(cpu));
 
@@ -1521,6 +1528,13 @@ static int gic_v3_suspend(void)
 	trace_android_vh_gic_v3_suspend(&gic_data);
 	return 0;
 }
+
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+static void gic_osborn_resume(void)
+{
+	msm_show_resume_irq(gic_data.dist_base, gic_data.domain, GIC_LINE_NR);
+}
+#endif
 
 static struct syscore_ops gic_syscore_ops = {
 	.suspend = gic_v3_suspend,
@@ -2269,6 +2283,20 @@ static int __init gic_of_init(struct device_node *node, struct device_node *pare
 		redist_stride = 0;
 
 	gic_enable_of_quirks(node, gic_quirks, &gic_data);
+
+	/*
+	 * All three Osborn firmware profiles leave GICR_WAKER and ITS
+	 * ownership with firmware. Apply this before boot CPU setup and
+	 * keep the same restrictions across CPU hotplug and suspend.
+	 */
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		gic_osborn = true;
+		gic_data.flags |= FLAGS_WORKAROUND_GICR_WAKER_MSM8996;
+		gicv3_nolpi = true;
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+		gic_syscore_ops.resume = gic_osborn_resume;
+#endif
+	}
 
 	err = gic_init_bases(dist_phys_base, dist_base, rdist_regs,
 			     nr_redist_regions, redist_stride, &node->fwnode);

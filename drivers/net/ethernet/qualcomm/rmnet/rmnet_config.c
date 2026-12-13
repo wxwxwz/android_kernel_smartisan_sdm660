@@ -8,6 +8,8 @@
 #include <linux/module.h>
 #include <linux/netlink.h>
 #include <linux/netdevice.h>
+#include <linux/of.h>
+#include <linux/if_rmnet.h>
 #include "rmnet_config.h"
 #include "rmnet_handlers.h"
 #include "rmnet_vnd.h"
@@ -498,9 +500,14 @@ int rmnet_del_bridge(struct net_device *rmnet_dev,
 
 /* Startup/Shutdown */
 
+__be16 rmnet_map_protocol __ro_after_init = cpu_to_be16(ETH_P_MAP);
+
 static int __init rmnet_init(void)
 {
 	int rc;
+
+	if (of_machine_is_compatible("smartisan,osborn"))
+		rmnet_map_protocol = htons(RMNET_OSBORN_MAP_PROTO);
 
 	rc = register_netdevice_notifier(&rmnet_dev_notifier);
 	if (rc != 0)

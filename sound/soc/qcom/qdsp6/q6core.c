@@ -13,6 +13,9 @@
 #include <linux/soc/qcom/apr.h>
 #include "q6core.h"
 #include "q6dsp-errno.h"
+#if IS_ENABLED(CONFIG_SND_SOC_OSBORN)
+#include "q6core-osborn-avtimer.h"
+#endif
 
 #define ADSP_STATE_READY_TIMEOUT_MS    3000
 #define Q6_READY_TIMEOUT_MS 100
@@ -75,6 +78,11 @@ static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 
 	result = data->payload;
 	switch (hdr->opcode) {
+#if IS_ENABLED(CONFIG_SND_SOC_OSBORN)
+	case AVT_RESPONSE:
+		avt_reply(data);
+		return 0;
+#endif
 	case APR_BASIC_RSP_RESULT:{
 		result = data->payload;
 		switch (result->opcode) {
@@ -336,6 +344,9 @@ static int q6core_probe(struct apr_device *adev)
 	mutex_init(&g_core->lock);
 	g_core->adev = adev;
 	init_waitqueue_head(&g_core->wait);
+#if IS_ENABLED(CONFIG_SND_SOC_OSBORN)
+	avt_attach(adev);
+#endif
 	return 0;
 }
 
@@ -343,6 +354,9 @@ static void q6core_exit(struct apr_device *adev)
 {
 	struct q6core *core = dev_get_drvdata(&adev->dev);
 
+#if IS_ENABLED(CONFIG_SND_SOC_OSBORN)
+	avt_detach(adev);
+#endif
 	if (core->fwk_version_supported)
 		kfree(core->fwk_version);
 	if (core->get_version_supported)

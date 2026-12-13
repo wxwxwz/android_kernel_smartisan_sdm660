@@ -97,10 +97,14 @@ static inline void snd_mask_reset_range(struct snd_mask *mask,
 
 static inline void snd_mask_leave(struct snd_mask *mask, unsigned int val)
 {
+	unsigned int index = MASK_OFS(val);
 	unsigned int v;
-	v = mask->bits[MASK_OFS(val)] & MASK_BIT(val);
+
+	if (index >= ARRAY_SIZE(mask->bits))
+		return;
+	v = mask->bits[index] & MASK_BIT(val);
 	snd_mask_none(mask);
-	mask->bits[MASK_OFS(val)] = v;
+	mask->bits[index] = v;
 }
 
 static inline void snd_mask_intersect(struct snd_mask *mask,

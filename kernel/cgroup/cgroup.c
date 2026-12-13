@@ -28,6 +28,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/osborn_binder.h>
 #include "cgroup-internal.h"
 
 #include <linux/bpf-cgroup.h>
@@ -2633,6 +2634,88 @@ struct task_struct *cgroup_taskset_next(struct cgroup_taskset *tset,
 }
 EXPORT_SYMBOL_GPL(cgroup_taskset_next);
 
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+/*
+ * U3Pro uses a direct child of the legacy CPU hierarchy. Never retain
+ * a cgroup pointer across unmount, removal, or controller rebind.
+ */
+static bool osborn_cpu_bg(struct cgroup_subsys_state *css)
+{
+	char name[sizeof("bg_3rd_app")];
+
+	if (!css || !css->parent || css->parent->parent ||
+	    cgroup_on_dfl(css->cgroup))
+		return false;
+
+	return cgroup_name(css->cgroup, name, sizeof(name)) >= 0 &&
+	       !strcmp(name, "bg_3rd_app");
+}
+
+static bool osborn_binder_bg_task(struct task_struct *task)
+{
+	bool bg;
+
+	rcu_read_lock();
+	bg = osborn_cpu_bg(task_css(task, cpu_cgrp_id));
+	rcu_read_unlock();
+	return bg;
+}
+
+bool osborn_binder_bg_current(void)
+{
+	return osborn_binder_bg_task(current);
+}
+
+/* Never nest a Binder lock with css_set_lock. Keep pid objects, not
+ * numbers, so that delayed consumption cannot match a recycled pid.
+ */
+static struct pid *osborn_released[OSBORN_RELEASED_PIDS];
+static unsigned int osborn_released_count;
+static bool osborn_bg_active;
+
+static void osborn_note_migration(struct task_struct *task,
+				  struct css_set *from, struct css_set *to)
+{
+	const unsigned int half = ARRAY_SIZE(osborn_released) / 2;
+	unsigned int count, i;
+
+	lockdep_assert_held(&css_set_lock);
+	if (!READ_ONCE(osborn_bg_active) || !thread_group_leader(task) ||
+	    from->subsys[cpu_cgrp_id] == to->subsys[cpu_cgrp_id] ||
+	    !osborn_cpu_bg(from->subsys[cpu_cgrp_id]))
+		return;
+
+	count = osborn_released_count;
+	if (count == ARRAY_SIZE(osborn_released)) {
+		for (i = 0; i < half; i++)
+			put_pid(osborn_released[i]);
+		memmove(osborn_released, osborn_released + half,
+			half * sizeof(*osborn_released));
+		count = half;
+	}
+	osborn_released[count] = get_pid(task_pid(task));
+	WRITE_ONCE(osborn_released_count, count + 1);
+}
+
+unsigned int osborn_binder_take_released(struct pid **pids, bool enable)
+{
+	unsigned long flags;
+	unsigned int count;
+
+	if (enable && !READ_ONCE(osborn_bg_active))
+		WRITE_ONCE(osborn_bg_active, true);
+	if (!READ_ONCE(osborn_released_count))
+		return 0;
+
+	spin_lock_irqsave(&css_set_lock, flags);
+	count = osborn_released_count;
+	memcpy(pids, osborn_released, count * sizeof(*pids));
+	WRITE_ONCE(osborn_released_count, 0);
+	spin_unlock_irqrestore(&css_set_lock, flags);
+	return count;
+}
+#endif
+
 /**
  * cgroup_migrate_execute - migrate a taskset
  * @mgctx: migration context
@@ -2649,6 +2732,9 @@ static int cgroup_migrate_execute(struct cgroup_mgctx *mgctx)
 	struct task_struct *task, *tmp_task;
 	struct css_set *cset, *tmp_cset;
 	int ssid, failed_ssid, ret;
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	bool osborn_seen_leader = false;
+#endif
 
 	/* check that we can legitimately attach to the cgroup */
 	if (tset->nr_tasks) {
@@ -2675,6 +2761,13 @@ static int cgroup_migrate_execute(struct cgroup_mgctx *mgctx)
 			struct css_set *from_cset = task_css_set(task);
 			struct css_set *to_cset = cset->mg_dst_cset;
 
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+			/* U3Pro considers only the first process leader in a taskset. */
+			if (!osborn_seen_leader && task == task->group_leader) {
+				osborn_seen_leader = true;
+				osborn_note_migration(task, from_cset, to_cset);
+			}
+#endif
 			get_css_set(to_cset);
 			to_cset->nr_tasks++;
 			css_set_move_task(task, from_cset, to_cset, true);
@@ -2740,6 +2833,44 @@ out_release_tset:
 	tset->csets    = &tset->src_csets;
 	return ret;
 }
+
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+/* Legacy callers hold a task reference and start tracking on first lookup. */
+bool cgroup_task_in_cpu_bg(struct task_struct *p)
+{
+	if (!p)
+		return false;
+
+	WRITE_ONCE(osborn_bg_active, true);
+	return osborn_binder_bg_task(p);
+}
+EXPORT_SYMBOL(cgroup_task_in_cpu_bg);
+
+/*
+ * The legacy and Binder interfaces consume the same queue. A short read
+ * discards the tail, as on U3Pro. Drop all references outside css_set_lock.
+ */
+int __cgroup_get_bg_released_pids(int *pids, int length)
+{
+	struct pid *released[OSBORN_RELEASED_PIDS];
+	int i, count, copied;
+
+	if (!READ_ONCE(osborn_released_count))
+		return 0;
+	if (!pids || length < 1)
+		return -EINVAL;
+
+	count = osborn_binder_take_released(released, false);
+	copied = min(count, length);
+	for (i = 0; i < count; i++) {
+		if (i < copied)
+			pids[i] = pid_nr(released[i]);
+		put_pid(released[i]);
+	}
+	return copied;
+}
+EXPORT_SYMBOL(__cgroup_get_bg_released_pids);
+#endif
 
 /**
  * cgroup_migrate_vet_dst - verify whether a cgroup can be migration destination

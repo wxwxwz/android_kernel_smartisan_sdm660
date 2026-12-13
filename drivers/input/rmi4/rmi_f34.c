@@ -10,9 +10,12 @@
 #include <linux/firmware.h>
 #include <linux/unaligned.h>
 #include <linux/bitops.h>
+#include <linux/of.h>
 
 #include "rmi_driver.h"
 #include "rmi_f34.h"
+
+DEFINE_FREE(device_unlock, struct device *, device_unlock(_T))
 
 static int rmi_f34_write_bootloader_id(struct f34_data *f34)
 {
@@ -105,6 +108,9 @@ static irqreturn_t rmi_f34_attention(int irq, void *ctx)
 	int ret;
 	u8 status;
 
+	if (f34->bl_version == 6)
+		return IRQ_HANDLED;
+
 	if (f34->bl_version == 5) {
 		ret = rmi_read(f34->fn->rmi_dev, f34->v5.ctrl_address,
 			       &status);
@@ -167,8 +173,7 @@ static int rmi_f34_write_blocks(struct f34_data *f34, const void *data,
 
 		data += f34->v5.block_size;
 		f34->update_progress += f34->v5.block_size;
-		f34->update_status = (f34->update_progress * 100) /
-			f34->update_size;
+		rmi_f34_report_progress(f34);
 	}
 
 	return 0;
@@ -298,15 +303,21 @@ static ssize_t rmi_driver_bootloader_id_show(struct device *dev,
 	struct rmi_function *fn;
 	struct f34_data *f34;
 
+	if (!device_trylock(dev))
+		return -EBUSY;
+	struct device *locked __free(device_unlock) = dev;
 	fn = data->f34_container;
 	if (!fn)
 		return -ENODEV;
+	if (!device_trylock(&fn->dev))
+		return -EBUSY;
+	struct device *child __free(device_unlock) = &fn->dev;
 
 	f34 = dev_get_drvdata(&fn->dev);
 	if (!f34)
 		return -ENODEV;
 
-	if (f34->bl_version == 5)
+	if (f34->bl_version == 5 || f34->bl_version == 6)
 		return sysfs_emit(buf, "%c%c\n",
 				  f34->bootloader_id[0],
 				  f34->bootloader_id[1]);
@@ -323,12 +334,18 @@ static ssize_t rmi_driver_configuration_id_show(struct device *dev,
 						char *buf)
 {
 	struct rmi_driver_data *data = dev_get_drvdata(dev);
-	struct rmi_function *fn = data->f34_container;
+	struct rmi_function *fn;
 	struct f34_data *f34;
 
+	if (!device_trylock(dev))
+		return -EBUSY;
+	struct device *locked __free(device_unlock) = dev;
 	fn = data->f34_container;
 	if (!fn)
 		return -ENODEV;
+	if (!device_trylock(&fn->dev))
+		return -EBUSY;
+	struct device *child __free(device_unlock) = &fn->dev;
 
 	f34 = dev_get_drvdata(&fn->dev);
 	if (!f34)
@@ -347,7 +364,7 @@ static int rmi_firmware_update(struct rmi_driver_data *data,
 	struct rmi_device *rmi_dev = data->rmi_dev;
 	struct device *dev = &rmi_dev->dev;
 	struct f34_data *f34;
-	int ret;
+	int ret, flash_ret;
 
 	if (!data->f34_container) {
 		dev_warn(dev, "%s: No F34 present!\n", __func__);
@@ -365,6 +382,8 @@ static int rmi_firmware_update(struct rmi_driver_data *data,
 			dev_err(dev, "%s: LTS not supported\n", __func__);
 			return -ENODEV;
 		}
+	} else if (f34->bl_version == 6) {
+		return -EOPNOTSUPP;
 	} else if (f34->bl_version != 5) {
 		dev_warn(dev, "F34 V%d not supported!\n",
 			 data->f34_container->fd.function_version);
@@ -386,21 +405,32 @@ static int rmi_firmware_update(struct rmi_driver_data *data,
 
 	ret = rmi_probe_interrupts(data);
 	if (ret)
-		return ret;
+		goto restore;
 
 	ret = rmi_init_functions(data);
 	if (ret)
-		return ret;
+		goto restore;
 
 	if (!data->bootloader_mode || !data->f34_container) {
 		dev_warn(dev, "%s: No F34 present or not in bootloader!\n",
 				__func__);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto restore;
 	}
 
 	rmi_enable_irq(rmi_dev, false);
 
 	f34 = dev_get_drvdata(&data->f34_container->dev);
+
+	if (!f34) {
+		ret = -ENODEV;
+		goto restore;
+	}
+
+	if (f34->bl_version == 6) {
+		ret = -EOPNOTSUPP;
+		goto restore;
+	}
 
 	/* Perform firmware update */
 	if (f34->bl_version >= 7)
@@ -408,41 +438,36 @@ static int rmi_firmware_update(struct rmi_driver_data *data,
 	else
 		ret = rmi_f34_update_firmware(f34, fw);
 
-	if (ret) {
-		f34->update_status = ret;
-		dev_err(&f34->fn->dev,
-			"Firmware update failed, status: %d\n", ret);
-	} else {
-		dev_info(&f34->fn->dev, "Firmware update complete\n");
-	}
+restore:
+	/* Even a failed bootloader probe must try to restore normal input. */
+	flash_ret = ret;
+	if (ret)
+		dev_err(dev, "Firmware update failed, status: %d\n", ret);
 
 	rmi_disable_irq(rmi_dev, false);
-
-	/* Re-probe */
-	rmi_dbg(RMI_DEBUG_FN, dev, "Re-probing device\n");
 	rmi_free_function_list(rmi_dev);
 
 	ret = rmi_scan_pdt(rmi_dev, NULL, rmi_initial_reset);
-	if (ret < 0)
-		dev_warn(dev, "RMI reset failed!\n");
+	if (ret < 0) {
+		dev_warn(dev, "RMI reset failed: %d\n", ret);
+		if (!flash_ret)
+			flash_ret = ret;
+	}
 
 	ret = rmi_probe_interrupts(data);
 	if (ret)
-		return ret;
+		return flash_ret ?: ret;
 
 	ret = rmi_init_functions(data);
 	if (ret)
-		return ret;
+		return flash_ret ?: ret;
 
 	rmi_enable_irq(rmi_dev, false);
+	ret = rmi_enable_sensor(rmi_dev);
+	if (!ret && data->bootloader_mode)
+		ret = -EIO;
 
-	if (data->f01_container->dev.driver)
-		/* Driver already bound, so enable ATTN now. */
-		return rmi_enable_sensor(rmi_dev);
-
-	rmi_dbg(RMI_DEBUG_FN, dev, "%s complete\n", __func__);
-
-	return ret;
+	return flash_ret ?: ret;
 }
 
 static ssize_t rmi_driver_update_fw_store(struct device *dev,
@@ -468,9 +493,18 @@ static ssize_t rmi_driver_update_fw_store(struct device *dev,
 	if (error)
 		return error;
 
+	/* Exclude panel power transitions, concurrent updates and removal. */
+	if (!device_trylock(dev))
+		return -EBUSY;
+	if (!READ_ONCE(data->enabled)) {
+		device_unlock(dev);
+		return -EHOSTDOWN;
+	}
 	dev_info(dev, "Flashing %s\n", fw_name);
-
+	WRITE_ONCE(data->fw_update_status, 0);
 	error = rmi_firmware_update(data, fw);
+	WRITE_ONCE(data->fw_update_status, error);
+	device_unlock(dev);
 	if (error)
 		return error;
 
@@ -484,20 +518,9 @@ static ssize_t rmi_driver_update_fw_status_show(struct device *dev,
 						char *buf)
 {
 	struct rmi_driver_data *data = dev_get_drvdata(dev);
-	struct f34_data *f34;
-	int update_status = -ENODEV;
 
-	/*
-	 * The status is the percentage complete, or once complete,
-	 * zero for success or a negative return code.
-	 */
-	if (data->f34_container) {
-		f34 = dev_get_drvdata(&data->f34_container->dev);
-		if (f34)
-			update_status = f34->update_status;
-	}
-
-	return sysfs_emit(buf, "%d\n", update_status);
+	/* F34 is replaced twice while the update is running. */
+	return sysfs_emit(buf, "%d\n", READ_ONCE(data->fw_update_status));
 }
 
 static DEVICE_ATTR(update_fw_status, 0444,
@@ -511,7 +534,22 @@ static struct attribute *rmi_firmware_attrs[] = {
 	NULL
 };
 
+static umode_t rmi_firmware_visible(struct kobject *kobj,
+				    struct attribute *attr, int index)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(kobj_to_dev(kobj));
+
+	/* The Osborn version 1 handler exposes queries, never flashing. */
+	if (attr == &dev_attr_update_fw.attr && data->f34_container &&
+	    data->f34_container->fd.function_version == 1 &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+
+	return attr->mode;
+}
+
 static const struct attribute_group rmi_firmware_attr_group = {
+	.is_visible = rmi_firmware_visible,
 	.attrs = rmi_firmware_attrs,
 };
 
@@ -574,6 +612,89 @@ static int rmi_f34v5_probe(struct f34_data *f34)
 	return 0;
 }
 
+/* Version 1 uses the v6 register layout, not the v7 partition table.
+ * This path exposes queries only. Firmware writes require a v6 TDDI
+ * sequencer that also handles the panel configuration.
+ */
+static int rmi_f34v6_probe(struct f34_data *f34)
+{
+	struct rmi_function *fn = f34->fn;
+	struct rmi_device *rmi = fn->rmi_dev;
+	struct f34v5_data *v6 = &f34->v5;
+	u16 base = fn->fd.query_base_addr;
+	u8 props, buf[10];
+	int ret, off = 4, len = 4;
+
+	f34->bl_version = 6;
+	ret = rmi_read_block(rmi, base, f34->bootloader_id, 2);
+	if (ret)
+		return ret;
+	ret = rmi_read_block(rmi, base + 2, buf, 2);
+	if (ret)
+		return ret;
+	v6->block_size = get_unaligned_le16(buf);
+	if (!v6->block_size)
+		return -EINVAL;
+
+	ret = rmi_read(rmi, base + 1, &props);
+	if (ret)
+		return ret;
+	if (props & BIT(3))
+		len += 2;
+	if (props & BIT(4))
+		len += 2;
+	if (props & BIT(5))
+		len += 2;
+	ret = rmi_read_block(rmi, base + 3, buf, len);
+	if (ret)
+		return ret;
+	v6->fw_blocks = get_unaligned_le16(buf);
+	v6->config_blocks = get_unaligned_le16(buf + 2);
+	if (props & BIT(3)) {
+		v6->pm_blocks = get_unaligned_le16(buf + off);
+		off += 2;
+	}
+	if (props & BIT(4)) {
+		v6->bl_blocks = get_unaligned_le16(buf + off);
+		off += 2;
+	}
+	if (props & BIT(5))
+		v6->display_blocks = get_unaligned_le16(buf + off);
+
+	if (props & BIT(7)) {
+		/* V6 uses one query index per two-byte count. Only advertised
+		 * entries consume an index. Bits 1 and 2 have no size field.
+		 */
+		u16 * const counts[] = {
+			&v6->guest_blocks, NULL, NULL, &v6->force_blocks,
+			&v6->lockdown_blocks, &v6->lcm_blocks, &v6->oem_blocks,
+		};
+		unsigned int bit;
+		u16 query = base + 5;
+
+		ret = rmi_read(rmi, base + 4, &props);
+		if (ret)
+			return ret;
+		for (bit = 0; bit < ARRAY_SIZE(counts); bit++) {
+			if (!counts[bit] || !(props & BIT(bit)))
+				continue;
+			ret = rmi_read_block(rmi, query++, buf, 2);
+			if (ret)
+				return ret;
+			*counts[bit] = get_unaligned_le16(buf);
+		}
+	}
+
+	/* DSX reads the four control bytes even without has_config_id. */
+	ret = rmi_read_block(rmi, fn->fd.control_base_addr, buf, 4);
+	if (ret)
+		return ret;
+	v6->config_id_last = buf[3];
+	snprintf(f34->configuration_id, sizeof(f34->configuration_id),
+		 "%02x%02x%02x%02x", buf[0], buf[1], buf[2], buf[3]);
+	return 0;
+}
+
 static int rmi_f34_probe(struct rmi_function *fn)
 {
 	struct f34_data *f34;
@@ -586,8 +707,12 @@ static int rmi_f34_probe(struct rmi_function *fn)
 
 	f34->fn = fn;
 
-	/* v5 code only supported version 0 */
-	error = version == 0 ? rmi_f34v5_probe(f34) : rmi_f34v7_probe(f34);
+	if (!version)
+		error = rmi_f34v5_probe(f34);
+	else if (version == 1 && of_machine_is_compatible("smartisan,osborn"))
+		error = rmi_f34v6_probe(f34);
+	else
+		error = rmi_f34v7_probe(f34);
 	if (error)
 		return error;
 
@@ -596,13 +721,109 @@ static int rmi_f34_probe(struct rmi_function *fn)
 	return 0;
 }
 
+static ssize_t osborn_f34_show(struct device *dev, struct device_attribute *attr,
+			       char *buf);
+
+static DEVICE_ATTR(config_id, 0444, osborn_f34_show, NULL);
+static DEVICE_ATTR(blocksize, 0444, osborn_f34_show, NULL);
+static DEVICE_ATTR(fwblockcount, 0444, osborn_f34_show, NULL);
+static DEVICE_ATTR(configblockcount, 0444, osborn_f34_show, NULL);
+static DEVICE_ATTR(permconfigblockcount, 0444, osborn_f34_show, NULL);
+static DEVICE_ATTR(blconfigblockcount, 0444, osborn_f34_show, NULL);
+static DEVICE_ATTR(dispconfigblockcount, 0444, osborn_f34_show, NULL);
+static DEVICE_ATTR(guestcodeblockcount, 0444, osborn_f34_show, NULL);
+static DEVICE_ATTR(uppblockcount, 0444, osborn_f34_show, NULL);
+
+static ssize_t osborn_f34_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct device *parent = dev->parent;
+	struct rmi_driver_data *data;
+	struct f34_data *f34;
+	ssize_t ret = -ENODEV;
+
+	if (!device_trylock(parent))
+		return -EBUSY;
+	data = dev_get_drvdata(parent);
+	if (!data || !data->f34_container)
+		goto out;
+	if (!device_trylock(&data->f34_container->dev)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	f34 = dev_get_drvdata(&data->f34_container->dev);
+	if (!f34 || f34->bl_version != 6)
+		goto unlock_fn;
+
+	if (attr == &dev_attr_config_id)
+		ret = sysfs_emit(buf, "%x\n", f34->v5.config_id_last);
+	else if (attr == &dev_attr_blocksize)
+		ret = sysfs_emit(buf, "%u\n", f34->v5.block_size);
+	else if (attr == &dev_attr_fwblockcount)
+		ret = sysfs_emit(buf, "%u\n", f34->v5.fw_blocks);
+	else if (attr == &dev_attr_configblockcount)
+		ret = sysfs_emit(buf, "%u\n", f34->v5.config_blocks);
+	else if (attr == &dev_attr_permconfigblockcount)
+		ret = sysfs_emit(buf, "%u\n", f34->v5.pm_blocks);
+	else if (attr == &dev_attr_blconfigblockcount)
+		ret = sysfs_emit(buf, "%u\n", f34->v5.bl_blocks);
+	else if (attr == &dev_attr_dispconfigblockcount)
+		ret = sysfs_emit(buf, "%u\n", f34->v5.display_blocks);
+	else if (attr == &dev_attr_guestcodeblockcount)
+		ret = sysfs_emit(buf, "%u\n", f34->v5.guest_blocks);
+	else if (attr == &dev_attr_uppblockcount)
+		/* Utility parameters exist only in the later partition map. */
+		ret = sysfs_emit(buf, "0\n");
+unlock_fn:
+	device_unlock(&data->f34_container->dev);
+out:
+	device_unlock(parent);
+	return ret;
+}
+
+static struct attribute *osborn_f34_attrs[] = {
+	&dev_attr_config_id.attr,
+	&dev_attr_blocksize.attr,
+	&dev_attr_fwblockcount.attr,
+	&dev_attr_configblockcount.attr,
+	&dev_attr_permconfigblockcount.attr,
+	&dev_attr_blconfigblockcount.attr,
+	&dev_attr_dispconfigblockcount.attr,
+	&dev_attr_guestcodeblockcount.attr,
+	&dev_attr_uppblockcount.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(osborn_f34);
+
+static bool osborn_f34_input(struct rmi_device *rmi_dev)
+{
+	return !rmi_dev->xport->input && of_machine_is_compatible("smartisan,osborn") &&
+	       of_device_is_compatible(rmi_dev->xport->dev->of_node, "syna,rmi4-i2c");
+}
+
 int rmi_f34_create_sysfs(struct rmi_device *rmi_dev)
 {
-	return sysfs_create_group(&rmi_dev->dev.kobj, &rmi_firmware_attr_group);
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+	int ret;
+
+	data->fw_update_status = data->f34_container &&
+		dev_get_drvdata(&data->f34_container->dev) ? 0 : -ENODEV;
+	ret = sysfs_create_group(&rmi_dev->dev.kobj, &rmi_firmware_attr_group);
+	if (ret || !osborn_f34_input(rmi_dev))
+		return ret;
+
+	ret = sysfs_create_groups(&data->input->dev.kobj, osborn_f34_groups);
+	if (ret)
+		sysfs_remove_group(&rmi_dev->dev.kobj, &rmi_firmware_attr_group);
+	return ret;
 }
 
 void rmi_f34_remove_sysfs(struct rmi_device *rmi_dev)
 {
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+
+	if (osborn_f34_input(rmi_dev))
+		sysfs_remove_groups(&data->input->dev.kobj, osborn_f34_groups);
 	sysfs_remove_group(&rmi_dev->dev.kobj, &rmi_firmware_attr_group);
 }
 

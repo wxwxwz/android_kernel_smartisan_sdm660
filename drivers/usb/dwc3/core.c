@@ -31,6 +31,7 @@
 #include <linux/reset.h>
 #include <linux/bitfield.h>
 
+#include <linux/usb.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/of.h>
@@ -156,11 +157,69 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
 
 	reg &= ~(DWC3_GCTL_PRTCAPDIR(DWC3_GCTL_PRTCAP_OTG));
 	reg |= DWC3_GCTL_PRTCAPDIR(mode);
+	if (dwc->is_osborn) {
+		/* Use the factory suspend-clock divisor for both roles. */
+		reg &= ~(DWC3_GCTL_PWRDNSCALE_MASK | DWC3_GCTL_SOFITPSYNC);
+		reg |= DWC3_GCTL_PWRDNSCALE(2) | DWC3_GCTL_U2RSTECN |
+		       DWC3_GCTL_U2EXIT_LFPS;
+		if (mode != DWC3_GCTL_PRTCAP_DEVICE && DWC3_VER_IS_PRIOR(DWC3, 250A))
+			reg |= DWC3_GCTL_SOFITPSYNC;
+	}
 	dwc3_writel(dwc, DWC3_GCTL, reg);
+
+	if (dwc->is_osborn && mode != DWC3_GCTL_PRTCAP_DEVICE &&
+	    !DWC3_VER_IS_PRIOR(DWC3, 250A)) {
+		reg = dwc3_readl(dwc, DWC3_GFLADJ);
+		reg |= DWC3_GFLADJ_REFCLK_LPM_SEL;
+		dwc3_writel(dwc, DWC3_GFLADJ, reg);
+	}
 
 	dwc->current_dr_role = mode;
 	trace_dwc3_set_prtcap(mode);
 }
+
+/*
+ * U3ProKernel dwc3-msm.c: USB_BUS_DIED queues the OTG state machine,
+ * stops the failed host and starts it again only if ID still selects host.
+ * Keep the notifier atomic; all teardown/reset happens in drd_work.
+ */
+#if IS_REACHABLE(CONFIG_USB) && IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)
+static int dwc3_osborn_bus_died(struct notifier_block *nb,
+			       unsigned long action, void *data)
+{
+	struct dwc3 *dwc = container_of(nb, struct dwc3, host_death_nb);
+	struct usb_bus *bus = data;
+
+	if (action != USB_BUS_DIED || !bus || !bus->controller ||
+	    bus->controller->parent != dwc->dev)
+		return NOTIFY_DONE;
+
+	if (!atomic_xchg(&dwc->host_death_pending, 1))
+		queue_work(system_freezable_wq, &dwc->drd_work);
+
+	return NOTIFY_OK;
+}
+
+static void dwc3_osborn_recovery_init(struct dwc3 *dwc)
+{
+	/* Only cable-driven OTG on the factory board, not generic DWC3. */
+	if (!of_machine_is_compatible("smartisan,osborn") || !dwc->edev ||
+	    device_property_read_bool(dwc->dev, "usb-role-switch"))
+		return;
+
+	dwc->host_death_nb.notifier_call = dwc3_osborn_bus_died;
+	usb_register_atomic_notify(&dwc->host_death_nb);
+}
+
+static void dwc3_osborn_recovery_exit(struct dwc3 *dwc)
+{
+	if (dwc->host_death_nb.notifier_call)
+		usb_unregister_atomic_notify(&dwc->host_death_nb);
+}
+#else
+static void dwc3_osborn_recovery_init(struct dwc3 *dwc) { }
+static void dwc3_osborn_recovery_exit(struct dwc3 *dwc) { }
+#endif
 
 static void __dwc3_set_mode(struct work_struct *work)
 {
@@ -169,6 +228,7 @@ static void __dwc3_set_mode(struct work_struct *work)
 	int ret;
 	u32 reg;
 	u32 desired_dr_role;
+	bool recover;
 	int i;
 
 	mutex_lock(&dwc->mutex);
@@ -176,7 +236,13 @@ static void __dwc3_set_mode(struct work_struct *work)
 	desired_dr_role = dwc->desired_dr_role;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
-	pm_runtime_get_sync(dwc->dev);
+	recover = atomic_xchg(&dwc->host_death_pending, 0) &&
+		  dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST &&
+		  desired_dr_role == DWC3_GCTL_PRTCAP_HOST &&
+		  dwc->xhci && !dwc->host_recovery_attempted;
+	ret = pm_runtime_get_sync(dwc->dev);
+	if (recover && ret < 0)
+		goto out;
 
 	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_OTG)
 		dwc3_otg_update(dwc, 0);
@@ -184,7 +250,7 @@ static void __dwc3_set_mode(struct work_struct *work)
 	if (!desired_dr_role)
 		goto out;
 
-	if (desired_dr_role == dwc->current_dr_role)
+	if (desired_dr_role == dwc->current_dr_role && !recover)
 		goto out;
 
 	if (desired_dr_role == DWC3_GCTL_PRTCAP_OTG && dwc->edev)
@@ -192,7 +258,21 @@ static void __dwc3_set_mode(struct work_struct *work)
 
 	switch (dwc->current_dr_role) {
 	case DWC3_GCTL_PRTCAP_HOST:
+		if (recover) {
+			dwc->host_recovery_attempted = true;
+			dev_warn(dwc->dev, "host controller died, recovering once\n");
+		}
 		dwc3_host_exit(dwc);
+		/* A death notification from the removed HCD is obsolete. */
+		atomic_set(&dwc->host_death_pending, 0);
+		if (recover) {
+			/* Honour a cable change received while removing xHCI. */
+			spin_lock_irqsave(&dwc->lock, flags);
+			desired_dr_role = dwc->desired_dr_role;
+			spin_unlock_irqrestore(&dwc->lock, flags);
+		}
+		if (desired_dr_role != DWC3_GCTL_PRTCAP_HOST)
+			dwc->host_recovery_attempted = false;
 		break;
 	case DWC3_GCTL_PRTCAP_DEVICE:
 		dwc3_gadget_exit(dwc);
@@ -317,10 +397,11 @@ u32 dwc3_core_fifo_space(struct dwc3_ep *dep, u8 type)
 }
 
 /**
- * dwc3_core_soft_reset - Issues core soft reset and PHY reset
+ * __dwc3_core_soft_reset - Issues core soft reset and PHY reset
  * @dwc: pointer to our context structure
+ * @pullup: reset before reconnecting the gadget
  */
-int dwc3_core_soft_reset(struct dwc3 *dwc)
+static int __dwc3_core_soft_reset(struct dwc3 *dwc, bool pullup)
 {
 	u32		reg;
 	int		retries = 1000;
@@ -346,6 +427,21 @@ int dwc3_core_soft_reset(struct dwc3 *dwc)
 					      dwc->usb3_generic_phy,
 					      SOFT_RESET_INITIATED);
 
+	/* Osborn allows 10 ms for DCTL reset on pullup, independently of
+	 * the initial reset. Never start EP0 if the core is still in reset.
+	 */
+	if (pullup && dwc->is_osborn && DWC3_IP_IS(DWC3)) {
+		ktime_t deadline = ktime_add_ms(ktime_get(), 10);
+
+		do {
+			reg = dwc3_readl(dwc, DWC3_DCTL);
+			if (!(reg & DWC3_DCTL_CSFTRST))
+				goto done;
+			cpu_relax();
+		} while (ktime_before(ktime_get(), deadline));
+		goto timeout;
+	}
+
 	/*
 	 * For DWC_usb31 controller 1.90a and later, the DCTL.CSFRST bit
 	 * is cleared only after all the clocks are synchronized. This can
@@ -366,6 +462,7 @@ int dwc3_core_soft_reset(struct dwc3 *dwc)
 			udelay(1);
 	} while (--retries);
 
+timeout:
 	trace_android_vh_dwc3_core_soft_reset(dwc->dev, dwc->regs,
 					      dwc->usb3_generic_phy,
 					      POST_SOFT_RESET);
@@ -385,6 +482,16 @@ done:
 					      dwc->usb3_generic_phy,
 					      POST_SOFT_RESET);
 	return 0;
+}
+
+int dwc3_core_soft_reset(struct dwc3 *dwc)
+{
+	return __dwc3_core_soft_reset(dwc, false);
+}
+
+int dwc3_core_soft_reset_for_pullup(struct dwc3 *dwc)
+{
+	return __dwc3_core_soft_reset(dwc, true);
 }
 
 /*
@@ -583,6 +690,17 @@ int dwc3_event_buffers_setup(struct dwc3 *dwc)
 		return 0;
 
 	evt = dwc->ev_buf;
+	/*
+	 * Osborn reuses the same normal event ring across soft reconnects.
+	 * Only clear a stopped engine's buffer, never the live DMA producer
+	 * or an event batch already handed to the threaded IRQ.
+	 */
+	if (dwc->is_osborn && !(READ_ONCE(evt->flags) & DWC3_EVENT_PENDING) &&
+	    (dwc3_readl(dwc, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) {
+		memset(evt->buf, 0, evt->length);
+		memset(evt->cache, 0, evt->length);
+		evt->count = 0;
+	}
 	evt->lpos = 0;
 	dwc3_writel(dwc, DWC3_GEVNTADRLO(0),
 		    lower_32_bits(evt->dma));
@@ -721,6 +839,17 @@ static int dwc3_ss_phy_setup(struct dwc3 *dwc, int index)
 	if (dwc->dis_del_phy_power_chg_quirk)
 		reg &= ~DWC3_GUSB3PIPECTL_DEPOCHANGE;
 
+	if (dwc->is_osborn && !index && DWC3_IP_IS(DWC3)) {
+		/* The factory core calls DEPOCHANGE DELAYP1TRANS. */
+		reg &= ~DWC3_GUSB3PIPECTL_DEPOCHANGE;
+		if (dwc->revision <= DWC3_REVISION_310A)
+			reg |= DWC3_GUSB3PIPECTL_UX_EXIT_PX;
+		/* The factory HS-only port leaves the nominal value intact. */
+		if (dwc->maximum_speed != USB_SPEED_HIGH &&
+		    !device_property_read_bool(dwc->dev, "snps,nominal-elastic-buffer"))
+			reg &= ~DWC3_GUSB3PIPECTL_ELASTIC_BUF_MODE;
+	}
+
 	dwc3_writel(dwc, DWC3_GUSB3PIPECTL(index), reg);
 
 	return 0;
@@ -831,8 +960,26 @@ static int dwc3_phy_init(struct dwc3 *dwc)
 	int i;
 	int j;
 
-	usb_phy_init(dwc->usb2_phy);
-	usb_phy_init(dwc->usb3_phy);
+	ret = usb_phy_init(dwc->usb2_phy);
+	if (dwc->is_osborn && ret)
+		return ret;
+
+	/* A shared SS PHY may be busy on Osborn. Keep the generic PHY
+	 * sequence intact, but never suspend or release an unstarted
+	 * legacy PHY. Its devm reference lives until driver unbind.
+	 */
+	if (dwc->is_osborn && dwc->maximum_speed == USB_SPEED_HIGH) {
+		dwc->usb3_phy = NULL;
+	} else {
+		ret = usb_phy_init(dwc->usb3_phy);
+		if (dwc->is_osborn && ret == -EBUSY) {
+			dwc->maximum_speed = USB_SPEED_HIGH;
+			dwc->usb3_phy = NULL;
+		} else if (dwc->is_osborn && ret) {
+			usb_phy_shutdown(dwc->usb2_phy);
+			return ret;
+		}
+	}
 
 	for (i = 0; i < dwc->num_usb2_ports; i++) {
 		ret = phy_init(dwc->usb2_generic_phy[i]);
@@ -1079,6 +1226,10 @@ static void dwc3_core_setup_global_control(struct dwc3 *dwc)
 	 */
 	if (power_opt != DWC3_GHWPARAMS1_EN_PWROPT_NO &&
 	    hw_mode != DWC3_GHWPARAMS0_MODE_GADGET && DWC3_VER_IS(DWC31, 200A))
+		reg |= DWC3_GCTL_DSBLCLKGTNG;
+
+	/* Some integrations can stall the RAM clock on low-power entry. */
+	if (device_property_read_bool(dwc->dev, "snps,disable-clk-gating"))
 		reg |= DWC3_GCTL_DSBLCLKGTNG;
 
 	/* check if current dwc3 is on simulation board */
@@ -1652,9 +1803,14 @@ static int dwc3_core_init_mode(struct dwc3 *dwc)
 		break;
 	case USB_DR_MODE_OTG:
 		INIT_WORK(&dwc->drd_work, __dwc3_set_mode);
+		atomic_set(&dwc->host_death_pending, 0);
+		dwc3_osborn_recovery_init(dwc);
 		ret = dwc3_drd_init(dwc);
-		if (ret)
+		if (ret) {
+			dwc3_osborn_recovery_exit(dwc);
+			cancel_work_sync(&dwc->drd_work);
 			return dev_err_probe(dev, ret, "failed to initialize dual-role\n");
+		}
 		break;
 	default:
 		dev_err(dev, "Unsupported mode of operation %d\n", dwc->dr_mode);
@@ -1674,6 +1830,7 @@ static void dwc3_core_exit_mode(struct dwc3 *dwc)
 		dwc3_host_exit(dwc);
 		break;
 	case USB_DR_MODE_OTG:
+		dwc3_osborn_recovery_exit(dwc);
 		dwc3_drd_exit(dwc);
 		break;
 	default:
@@ -1722,6 +1879,8 @@ static void dwc3_get_properties(struct dwc3 *dwc)
 	u8			tx_max_burst_prd = 0;
 	u8			tx_fifo_resize_max_num;
 	u16			num_hc_interrupters;
+
+	dwc->is_osborn = of_machine_is_compatible("smartisan,osborn");
 
 	/* default to highest possible threshold */
 	lpm_nyet_threshold = 0xf;
@@ -1829,6 +1988,11 @@ static void dwc3_get_properties(struct dwc3 *dwc)
 				"snps,dis-u1-entry-quirk");
 	dwc->dis_u2_entry_quirk = device_property_read_bool(dev,
 				"snps,dis-u2-entry-quirk");
+	if (dwc->is_osborn && (dwc->maximum_speed == USB_SPEED_HIGH ||
+			       device_property_read_bool(dev, "snps,usb3-u1u2-disable"))) {
+		dwc->dis_u1_entry_quirk = true;
+		dwc->dis_u2_entry_quirk = true;
+	}
 	dwc->dis_rxdet_inp3_quirk = device_property_read_bool(dev,
 				"snps,dis_rxdet_inp3_quirk");
 	dwc->dis_u2_freeclk_exists_quirk = device_property_read_bool(dev,
@@ -2298,16 +2462,23 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
 
 	spin_lock_init(&dwc->lock);
 	mutex_init(&dwc->mutex);
+	dwc3_osborn_qos_init(dwc);
 
 	pm_runtime_get_noresume(dev);
 	pm_runtime_set_active(dev);
 	pm_runtime_use_autosuspend(dev);
-	pm_runtime_set_autosuspend_delay(dev, DWC3_DEFAULT_AUTOSUSPEND_DELAY);
+	if (dwc->is_osborn && device_property_read_bool(dev, "snps,bus-suspend-enable"))
+		pm_runtime_set_autosuspend_delay(dev, 500);
+	else
+		pm_runtime_set_autosuspend_delay(dev, DWC3_DEFAULT_AUTOSUSPEND_DELAY);
 	pm_runtime_enable(dev);
 
 	pm_runtime_forbid(dev);
 
-	ret = dwc3_alloc_event_buffers(dwc, DWC3_EVENT_BUFFERS_SIZE);
+	/* Osborn uses two pages for its normal ring. The size field is 16 bits. */
+	ret = dwc3_alloc_event_buffers(dwc, dwc->is_osborn && 2 * PAGE_SIZE <=
+				       DWC3_GEVNTCOUNT_MASK ? 2 * PAGE_SIZE :
+				       DWC3_EVENT_BUFFERS_SIZE);
 	if (ret) {
 		dev_err(dwc->dev, "failed to allocate event buffers\n");
 		ret = -ENOMEM;
@@ -2530,6 +2701,7 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 		break;
 	}
 
+	dwc3_osborn_qos_pause(dwc, true);
 	return 0;
 }
 
@@ -2602,6 +2774,7 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 		dwc3_enable_susphy(dwc, dwc->susphy_state);
 	}
 
+	dwc3_osborn_qos_pause(dwc, false);
 	return 0;
 }
 

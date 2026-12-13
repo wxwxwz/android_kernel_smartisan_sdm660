@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Factory WCN3990 hardware-enable wiring. Optional validation DT.
+ * L6/L9/L19: PCEN=2, PCMD=2, active and sleep. Bluetooth keeps SWEN.
+ */
+&osborn_pm660_rpm {
+	osborn_l6_pin: l6-pin-ctrl {
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1370000>;
+		regulator-allow-set-load;
+	};
+
+	osborn_l9_pin: l9-pin-ctrl {
+		regulator-min-microvolt = <1750000>;
+		regulator-max-microvolt = <1900000>;
+		regulator-allow-set-load;
+	};
+
+	osborn_l19_pin: l19-pin-ctrl {
+		regulator-min-microvolt = <3200000>;
+		regulator-max-microvolt = <3400000>;
+		regulator-allow-set-load;
+	};
+};
+
+&wifi {
+	vdd-1.8-xo-supply = <&osborn_l9_pin>;
+	vdd-1.3-rfa-supply = <&osborn_l6_pin>;
+	vdd-3.3-ch0-supply = <&osborn_l19_pin>;
+};

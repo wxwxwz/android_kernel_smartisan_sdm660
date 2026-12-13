@@ -125,6 +125,10 @@ extern void dvb_ringbuffer_flush_spinlock_wakeup(struct dvb_ringbuffer *rbuf);
 #define DVB_RINGBUFFER_PEEK(rbuf, offs)	\
 			((rbuf)->data[((rbuf)->pread + (offs)) % (rbuf)->size])
 
+/* Publish data already written by the producer after checking free space. */
+#define DVB_RINGBUFFER_PUSH(rbuf, num) \
+	smp_store_release(&(rbuf)->pwrite, ((rbuf)->pwrite + (num)) % (rbuf)->size)
+
 /**
  * DVB_RINGBUFFER_SKIP - advance read ptr by @num bytes
  *
@@ -220,6 +224,29 @@ extern ssize_t dvb_ringbuffer_pkt_write(struct dvb_ringbuffer *rbuf, u8 *buf,
 					size_t len);
 
 /**
+ * dvb_ringbuffer_pkt_start - start a packet written in several fragments
+ *
+ * @rbuf: Ringbuffer concerned.
+ * @len: Total payload size in bytes (1..65535).
+ *
+ * Serialize writers until close and use dvb_ringbuffer_write() for the
+ * payload. Readers must handle a negative result from pkt_next().
+ *
+ * Return: Packet index, -EINVAL for invalid size, or -ENOSPC.
+ */
+ssize_t dvb_ringbuffer_pkt_start(struct dvb_ringbuffer *rbuf, size_t len);
+
+/**
+ * dvb_ringbuffer_pkt_close - publish a completed multi-part packet
+ *
+ * @rbuf: Ringbuffer concerned.
+ * @idx: Index returned by dvb_ringbuffer_pkt_start().
+ *
+ * Return: Zero on success or -EINVAL for a bad index or unfinished packet.
+ */
+int dvb_ringbuffer_pkt_close(struct dvb_ringbuffer *rbuf, ssize_t idx);
+
+/**
  * dvb_ringbuffer_pkt_read_user - Read from a packet in the ringbuffer.
  *
  * @rbuf: Ringbuffer concerned.
@@ -272,7 +299,7 @@ extern void dvb_ringbuffer_pkt_dispose(struct dvb_ringbuffer *rbuf, size_t idx);
  * @idx: Previous packet index, or -1 to return the first packet index.
  * @pktlen: On success, will be updated to contain the length of the packet
  *          in bytes.
- * returns Packet index (if >=0), or -1 if no packets available.
+ * Return: Packet index, -1 if unavailable, or -EFAULT for a pending packet.
  */
 extern ssize_t dvb_ringbuffer_pkt_next(struct dvb_ringbuffer *rbuf,
 				       size_t idx, size_t *pktlen);

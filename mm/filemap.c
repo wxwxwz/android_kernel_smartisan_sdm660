@@ -37,6 +37,7 @@
 #include <linux/hugetlb.h>
 #include <linux/memcontrol.h>
 #include <linux/cleancache.h>
+#include "osborn_vmstat.h"
 #include <linux/shmem_fs.h>
 #include <linux/rmap.h>
 #include <linux/delayacct.h>
@@ -184,10 +185,12 @@ static void filemap_unaccount_folio(struct address_space *mapping,
 	 * invalidate any existing cleancache entries.  We can't leave
 	 * stale data around in the cleancache once our page is gone
 	 */
-	if (folio_test_uptodate(folio) && folio_test_mappedtodisk(folio))
+	if (folio_test_uptodate(folio) && folio_test_mappedtodisk(folio)) {
+		osborn_count_clean(folio_nr_pages(folio));
 		cleancache_put_page(&folio->page);
-	else
+	} else {
 		cleancache_invalidate_page(mapping, &folio->page);
+	}
 
 	VM_BUG_ON_FOLIO(folio_mapped(folio), folio);
 	if (!IS_ENABLED(CONFIG_DEBUG_VM) && unlikely(folio_mapped(folio))) {

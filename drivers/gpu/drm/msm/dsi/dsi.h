@@ -7,6 +7,7 @@
 #define __DSI_CONNECTOR_H__
 
 #include <linux/of_platform.h>
+#include <linux/osborn_qos.h>
 #include <linux/platform_device.h>
 
 #include <drm/drm_bridge.h>
@@ -43,6 +44,9 @@ struct msm_dsi {
 
 	struct device *phy_dev;
 	bool phy_enabled;
+
+	struct osborn_qos_request unblank_qos;
+	bool unblank_qos_enabled;
 
 	int id;
 };

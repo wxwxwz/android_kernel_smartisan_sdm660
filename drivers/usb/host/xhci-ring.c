@@ -3191,6 +3191,24 @@ void xhci_skip_sec_intr_events(struct xhci_hcd *xhci,
 		return;
 	}
 
+	/*
+	 * The Osborn DSP owns the legacy single-segment ring and advances
+	 * ERDP without updating our software dequeue pointer. Start with
+	 * the last acknowledged TRB, after validating its DMA offset.
+	 */
+	if (xhci_osborn_dcba_page() && ir->intr_num == 2 && ring->num_segs == 1) {
+		struct xhci_segment *seg = ring->first_seg;
+		dma_addr_t offset;
+
+		if (!seg || !seg->trbs || deq < seg->dma)
+			return;
+		offset = deq - seg->dma;
+		if (offset >= TRB_SEGMENT_SIZE || !IS_ALIGNED(offset, sizeof(*current_trb)))
+			return;
+		ring->deq_seg = seg;
+		ring->dequeue = &seg->trbs[offset / sizeof(*current_trb)];
+	}
+
 	current_trb = ir->event_ring->dequeue;
 	/* read cycle state of the last acked trb to find out CCS */
 	ring->cycle_state = le32_to_cpu(current_trb->event_cmd.flags) & TRB_CYCLE;

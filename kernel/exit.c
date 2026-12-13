@@ -854,21 +854,25 @@ static void check_stack_usage(void)
 {
 	static DEFINE_SPINLOCK(low_water_lock);
 	static int lowest_to_date = THREAD_SIZE;
+	bool lower = false;
 	unsigned long free;
 
 	free = stack_not_used(current);
 	kstack_histogram(THREAD_SIZE - free);
 
-	if (free >= lowest_to_date)
+	if (free >= READ_ONCE(lowest_to_date))
 		return;
 
 	spin_lock(&low_water_lock);
 	if (free < lowest_to_date) {
-		pr_info("%s (%d) used greatest stack depth: %lu bytes left\n",
-			current->comm, task_pid_nr(current), free);
-		lowest_to_date = free;
+		WRITE_ONCE(lowest_to_date, free);
+		lower = true;
 	}
 	spin_unlock(&low_water_lock);
+
+	if (lower)
+		pr_warn("%s (%d) used greatest stack depth: %lu bytes left\n",
+			current->comm, task_pid_nr(current), free);
 }
 #else /* !CONFIG_DEBUG_STACK_USAGE */
 static inline void check_stack_usage(void) {}

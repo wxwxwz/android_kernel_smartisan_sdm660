@@ -96,7 +96,11 @@ struct ipv6_devconf {
 
 	struct ctl_table_header *sysctl_header;
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	ANDROID_KABI_USE(1, __s32 accept_ra_prefix_route);
+#else
 	ANDROID_KABI_RESERVE(1);
+#endif
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);

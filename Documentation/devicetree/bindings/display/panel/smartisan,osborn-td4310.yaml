@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/smartisan,osborn-td4310.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Smartisan Osborn TD4310 MIPI DSI panel with two identification pins
+
+maintainers:
+  - Linux ARM MSM <linux-arm-msm@vger.kernel.org>
+
+description: |
+  Osborn uses a single DSI link with one of three TD4310 panel assemblies.
+  Two input straps select the initialization commands and brightness table.
+  In GPIO list order, 01 selects Tianma, 10 selects TXD and 00 selects BOE.
+  The positive and negative bias outputs share an enable on PM660L.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: smartisan,osborn-td4310
+
+  reg:
+    maxItems: 1
+
+  panel-id-gpios:
+    items:
+      - description: First panel strap on TLMM GPIO62
+      - description: Second panel strap on TLMM GPIO40
+
+  reset-gpios: true
+  backlight: true
+  port: true
+
+  iovcc-supply:
+    description: Digital IO rail
+
+  vsp-supply:
+    description: Positive panel bias
+
+  vsn-supply:
+    description: Negative panel bias
+
+required:
+  - compatible
+  - reg
+  - panel-id-gpios
+  - reset-gpios
+  - iovcc-supply
+  - vsp-supply
+  - vsn-supply
+  - backlight
+  - port
+
+unevaluatedProperties: false

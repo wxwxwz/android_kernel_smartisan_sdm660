@@ -38,6 +38,8 @@
 #include <sound/soc.h>
 #include <sound/initval.h>
 
+#include "soc-osborn.h"
+
 #include <trace/events/asoc.h>
 
 #define DAPM_UPDATE_STAT(widget, val) widget->dapm->card->dapm_stats.val++;
@@ -307,10 +309,13 @@ static void dapm_path_invalidate(struct snd_soc_dapm_path *p)
 void snd_soc_dapm_mark_endpoints_dirty(struct snd_soc_card *card)
 {
 	struct snd_soc_dapm_widget *w;
+	bool osborn = soc_card_is_osborn(card);
 
 	snd_soc_dapm_mutex_lock_root(card);
 
 	for_each_card_widgets(card, w) {
+		if (osborn && w->ignore_suspend)
+			continue;
 		if (w->is_ep) {
 			dapm_mark_dirty(w, "Rechecking endpoints");
 			if (w->is_ep & SND_SOC_DAPM_EP_SINK)
@@ -1736,11 +1741,28 @@ static int dapm_always_on_check_power(struct snd_soc_dapm_widget *w)
 	return w->connected;
 }
 
+/* Preserve the Osborn ADC/AIF grouping, including register coalescing and
+ * component notifications. The numeric sequence indices changed after 4.4.
+ */
+static int dapm_seq_rank(const int *sort, int id, bool osborn)
+{
+	if (osborn) {
+		if (id == snd_soc_dapm_adc)
+			return sort == dapm_up_seq ? sort[snd_soc_dapm_dai_in] :
+						     sort[snd_soc_dapm_mixer];
+		if (id == snd_soc_dapm_aif_in || id == snd_soc_dapm_aif_out)
+			return sort == dapm_up_seq ? sort[snd_soc_dapm_pga] :
+						     sort[snd_soc_dapm_adc];
+	}
+	return sort[id];
+}
+
 static int dapm_seq_compare(struct snd_soc_dapm_widget *a,
 			    struct snd_soc_dapm_widget *b,
-			    bool power_up)
+			    bool power_up, bool osborn)
 {
 	int *sort;
+	int delta;
 
 	BUILD_BUG_ON(ARRAY_SIZE(dapm_up_seq) != SND_SOC_DAPM_TYPE_COUNT);
 	BUILD_BUG_ON(ARRAY_SIZE(dapm_down_seq) != SND_SOC_DAPM_TYPE_COUNT);
@@ -1753,8 +1775,9 @@ static int dapm_seq_compare(struct snd_soc_dapm_widget *a,
 	WARN_ONCE(sort[a->id] == 0, "offset a->id %d not initialized\n", a->id);
 	WARN_ONCE(sort[b->id] == 0, "offset b->id %d not initialized\n", b->id);
 
-	if (sort[a->id] != sort[b->id])
-		return sort[a->id] - sort[b->id];
+	delta = dapm_seq_rank(sort, a->id, osborn) - dapm_seq_rank(sort, b->id, osborn);
+	if (delta)
+		return delta;
 	if (a->subseq != b->subseq) {
 		if (power_up)
 			return a->subseq - b->subseq;
@@ -1775,9 +1798,10 @@ static void dapm_seq_insert(struct snd_soc_dapm_widget *new_widget,
 			    bool power_up)
 {
 	struct snd_soc_dapm_widget *w;
+	bool osborn = soc_card_is_osborn(new_widget->dapm->card);
 
 	list_for_each_entry(w, list, power_list)
-		if (dapm_seq_compare(new_widget, w, power_up) < 0) {
+		if (dapm_seq_compare(new_widget, w, power_up, osborn) < 0) {
 			list_add_tail(&new_widget->power_list, &w->power_list);
 			return;
 		}
@@ -1910,6 +1934,7 @@ static void dapm_seq_run(struct snd_soc_card *card,
 	struct snd_soc_dapm_context *cur_dapm = NULL;
 	int i;
 	int *sort;
+	bool osborn = soc_card_is_osborn(card);
 
 	if (power_up)
 		sort = dapm_up_seq;
@@ -1918,16 +1943,17 @@ static void dapm_seq_run(struct snd_soc_card *card,
 
 	list_for_each_entry_safe(w, n, list, power_list) {
 		int ret = 0;
+		int rank = dapm_seq_rank(sort, w->id, osborn);
 
 		/* Do we need to apply any queued changes? */
-		if (sort[w->id] != cur_sort || w->reg != cur_reg ||
+		if (rank != cur_sort || w->reg != cur_reg ||
 		    w->dapm != cur_dapm || w->subseq != cur_subseq) {
-			if (!list_empty(&pending))
+			if ((!osborn || cur_dapm) && !list_empty(&pending))
 				dapm_seq_run_coalesced(card, &pending);
 
 			if (cur_dapm && cur_dapm->component) {
 				for (i = 0; i < ARRAY_SIZE(dapm_up_seq); i++)
-					if (sort[i] == cur_sort)
+					if (dapm_seq_rank(sort, i, osborn) == cur_sort)
 						snd_soc_component_seq_notifier(
 							cur_dapm->component,
 							i, cur_subseq);
@@ -1970,7 +1996,7 @@ static void dapm_seq_run(struct snd_soc_card *card,
 
 		default:
 			/* Queue it up for application */
-			cur_sort = sort[w->id];
+			cur_sort = rank;
 			cur_subseq = w->subseq;
 			cur_reg = w->reg;
 			cur_dapm = w->dapm;
@@ -1978,17 +2004,21 @@ static void dapm_seq_run(struct snd_soc_card *card,
 			break;
 		}
 
+		if (osborn)
+			dev_dbg(w->dapm->dev, "dapm: powering %s widget %s\n",
+				power_up ? "up" : "down", w->name);
+
 		if (ret < 0)
 			dev_err(w->dapm->dev,
 				"ASoC: Failed to apply widget power: %d\n", ret);
 	}
 
-	if (!list_empty(&pending))
+	if ((!osborn || cur_dapm) && !list_empty(&pending))
 		dapm_seq_run_coalesced(card, &pending);
 
 	if (cur_dapm && cur_dapm->component) {
 		for (i = 0; i < ARRAY_SIZE(dapm_up_seq); i++)
-			if (sort[i] == cur_sort)
+			if (dapm_seq_rank(sort, i, osborn) == cur_sort)
 				snd_soc_component_seq_notifier(
 					cur_dapm->component,
 					i, cur_subseq);

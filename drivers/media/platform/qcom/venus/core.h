@@ -8,7 +8,9 @@
 #define __VENUS_CORE_H_
 
 #include <linux/bitops.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
+#include <linux/wait.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -139,6 +141,8 @@ struct venus_format {
  * @wrapper_tz_base:	IO memory wrapper TZ base address
  * @aon_base:	AON base address
  * @irq:		Venus irq
+ * @is_osborn:	use the OS105 VIDC timing and IRQ policy
+ * @stopping:	stop new sessions and release recovery waiters
  * @clks:	an array of struct clk pointers
  * @vcodec0_clks: an array of vcodec0 struct clk pointers
  * @vcodec1_clks: an array of vcodec1 struct clk pointers
@@ -193,6 +197,8 @@ struct venus_core {
 	void __iomem *wrapper_tz_base;
 	void __iomem *aon_base;
 	int irq;
+	bool is_osborn;
+	bool stopping;
 	struct clk *clks[VIDC_CLKS_NUM_MAX];
 	struct clk *vcodec0_clks[VIDC_VCODEC_CLKS_NUM_MAX];
 	struct clk *vcodec1_clks[VIDC_VCODEC_CLKS_NUM_MAX];
@@ -532,6 +538,42 @@ struct venus_inst {
 #define IS_IRIS1(core)		((core)->res->vpu_version == VPU_VERSION_IRIS1)
 #define IS_IRIS2(core)		((core)->res->vpu_version == VPU_VERSION_IRIS2)
 #define IS_IRIS2_1(core)	((core)->res->vpu_version == VPU_VERSION_IRIS2_1)
+
+/* The OS105 firmware command timeout is distinct from its idle delay. */
+static inline unsigned long venus_response_timeout(const struct venus_core *core)
+{
+	return msecs_to_jiffies(core->is_osborn ? 2000 : 1000);
+}
+
+static inline int venus_wait_for_recovery(struct venus_inst *inst)
+{
+	struct venus_core *core = inst->core;
+	int err;
+
+	if (READ_ONCE(core->stopping))
+		return -ENODEV;
+	if (!test_bit(0, &core->sys_error))
+		return 0;
+	if (inst->nonblock)
+		return -EAGAIN;
+
+	if (core->is_osborn) {
+		long ret;
+
+		ret = wait_event_interruptible_timeout(core->sys_err_done,
+				!test_bit(0, &core->sys_error) || READ_ONCE(core->stopping),
+				venus_response_timeout(core));
+		if (ret <= 0)
+			return ret ?: -ETIMEDOUT;
+		return READ_ONCE(core->stopping) ? -ENODEV : 0;
+	}
+
+	err = wait_event_interruptible(core->sys_err_done,
+				       !test_bit(0, &core->sys_error) || READ_ONCE(core->stopping));
+	if (err)
+		return err;
+	return READ_ONCE(core->stopping) ? -ENODEV : 0;
+}
 
 static inline bool is_lite(struct venus_core *core)
 {

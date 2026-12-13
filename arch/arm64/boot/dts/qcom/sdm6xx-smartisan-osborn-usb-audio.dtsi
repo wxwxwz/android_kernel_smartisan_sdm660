@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Factory usb_audio_qmi_dev: LPASS stream ID 6, xHCI interrupter 2.
+ * Separate lab-only configuration for the legacy QMI/DCBA consumer.
+ */
+#include "sdm6xx-smartisan-osborn-otg.dtsi"
+
+&q6afe {
+	osborn_q6usb: usbd {
+		compatible = "qcom,q6usb";
+		iommus = <&lpass_smmu 6>;
+		#sound-dai-cells = <1>;
+		qcom,usb-audio-intr-idx = /bits/ 16 <2>;
+		smartisan,legacy-dcba;
+	};
+};
+
+&usb3_dwc3 {
+	/* Interrupter zero is primary; factory audio uses index two. */
+	num-hc-interrupters = /bits/ 16 <3>;
+	usb-soc-be = <&osborn_q6usb>;
+};
+
+&sound {
+	usb-dai-link {
+		link-name = "USB Playback";
+		codec { sound-dai = <&osborn_q6usb USB_RX>; };
+		cpu { sound-dai = <&q6afedai USB_RX>; };
+		platform { sound-dai = <&q6routing>; };
+	};
+};

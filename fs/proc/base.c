@@ -49,6 +49,7 @@
  */
 
 #include <linux/uaccess.h>
+#include <linux/of.h>
 
 #include <linux/errno.h>
 #include <linux/time.h>
@@ -74,6 +75,7 @@
 #include <linux/mount.h>
 #include <linux/security.h>
 #include <linux/ptrace.h>
+#include <linux/process_reclaim.h>
 #include <linux/printk.h>
 #include <linux/cache.h>
 #include <linux/cgroup.h>
@@ -88,6 +90,7 @@
 #include <linux/fs_parser.h>
 #include <linux/fs_struct.h>
 #include <linux/slab.h>
+#include <linux/osborn_wake.h>
 #include <linux/sched/autogroup.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/coredump.h>
@@ -1115,6 +1118,17 @@ static const struct file_operations proc_auxv_operations = {
 	.release	= mem_release,
 };
 
+static int proc_oom_legacy_adj(int score)
+{
+	int sign = score < 0 ? -1 : 1;
+
+	if (score == OOM_SCORE_ADJ_MAX)
+		return OOM_ADJUST_MAX;
+	if (proc_osborn)
+		return sign * DIV_ROUND_UP(sign * score * -OOM_DISABLE, OOM_SCORE_ADJ_MAX);
+	return min(score * -OOM_DISABLE / OOM_SCORE_ADJ_MAX, OOM_ADJUST_MAX);
+}
+
 static ssize_t oom_adj_read(struct file *file, char __user *buf, size_t count,
 			    loff_t *ppos)
 {
@@ -1125,14 +1139,8 @@ static ssize_t oom_adj_read(struct file *file, char __user *buf, size_t count,
 
 	if (!task)
 		return -ESRCH;
-	if (task->signal->oom_score_adj == OOM_SCORE_ADJ_MAX)
-		oom_adj = OOM_ADJUST_MAX;
-	else
-		oom_adj = (task->signal->oom_score_adj * -OOM_DISABLE) /
-			  OOM_SCORE_ADJ_MAX;
+	oom_adj = proc_oom_legacy_adj(READ_ONCE(task->signal->oom_score_adj));
 	put_task_struct(task);
-	if (oom_adj > OOM_ADJUST_MAX)
-		oom_adj = OOM_ADJUST_MAX;
 	len = snprintf(buffer, sizeof(buffer), "%d\n", oom_adj);
 	return simple_read_from_buffer(buf, count, ppos, buffer, len);
 }
@@ -2709,7 +2717,13 @@ static struct dentry *proc_pident_instantiate(struct dentry *dentry,
 	struct inode *inode;
 	struct proc_inode *ei;
 
-	inode = proc_pid_make_inode(dentry->d_sb, task, p->mode);
+	umode_t mode = p->mode;
+
+	/* The factory policy covers both process and thread views. */
+	if (proc_osborn && (p->fop == &proc_oom_adj_operations ||
+			    p->fop == &proc_oom_score_adj_operations))
+		mode = S_IFREG | S_IRUSR;
+	inode = proc_pid_make_inode(dentry->d_sb, task, mode);
 	if (!inode)
 		return ERR_PTR(-ENOENT);
 
@@ -3474,7 +3488,91 @@ static int proc_dmabuf_pss_show(struct seq_file *m, struct pid_namespace *ns,
 static const struct file_operations proc_task_operations;
 static const struct inode_operations proc_task_inode_operations;
 
+#ifdef CONFIG_PROCESS_RECLAIM
+static ssize_t reclaim_write(struct file *file, const char __user *buf,
+			     size_t count, loff_t *ppos)
+{
+	struct task_struct *task;
+	struct mm_struct *mm;
+	char command[200];
+	int ret;
+
+	if (!count || count >= sizeof(command))
+		return -EINVAL;
+	if (copy_from_user(command, buf, count))
+		return -EFAULT;
+	command[count] = 0;
+	task = get_proc_task(file_inode(file));
+	if (!task)
+		return -ESRCH;
+	mm = mm_access(task, PTRACE_MODE_ATTACH_FSCREDS);
+	put_task_struct(task);
+	if (IS_ERR_OR_NULL(mm))
+		return mm ? PTR_ERR(mm) : -ESRCH;
+	ret = process_reclaim_write(mm, command);
+	mmput(mm);
+	if (ret)
+		return ret;
+	return count;
+}
+
+static const struct file_operations proc_reclaim_operations = {
+	.write = reclaim_write,
+	.llseek = noop_llseek,
+};
+#endif
+
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+static int sched_wake_up_idle_show(struct seq_file *m, void *v)
+{
+	struct task_struct *p = get_proc_task(m->private);
+
+	if (!p)
+		return -ESRCH;
+	seq_printf(m, "%d\n", sched_get_wake_up_idle(p));
+	put_task_struct(p);
+	return 0;
+}
+
+static int sched_wake_up_idle_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sched_wake_up_idle_show, inode);
+}
+
+static ssize_t sched_wake_up_idle_write(struct file *file, const char __user *buf,
+					size_t count, loff_t *offset)
+{
+	struct task_struct *p;
+	char buffer[PROC_NUMBUF] = {};
+	int enable, ret;
+
+	count = min(count, sizeof(buffer) - 1);
+	if (copy_from_user(buffer, buf, count))
+		return -EFAULT;
+	ret = kstrtoint(strstrip(buffer), 0, &enable);
+	if (ret)
+		return ret;
+	p = get_proc_task(file_inode(file));
+	if (!p)
+		return -ESRCH;
+	sched_set_wake_up_idle(p, !!enable);
+	put_task_struct(p);
+	return count;
+}
+
+static const struct file_operations proc_pid_sched_wake_up_idle_operations = {
+	.open = sched_wake_up_idle_open,
+	.read = seq_read,
+	.write = sched_wake_up_idle_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+#endif
+
 static const struct pid_entry tgid_base_stuff[] = {
+#ifdef CONFIG_PROCESS_RECLAIM
+	REG("reclaim", S_IWUSR, proc_reclaim_operations),
+#endif
 	DIR("task",       S_IRUGO|S_IXUGO, proc_task_inode_operations, proc_task_operations),
 	DIR("fd",         S_IRUSR|S_IXUSR, proc_fd_inode_operations, proc_fd_operations),
 	DIR("map_files",  S_IRUSR|S_IXUSR, proc_map_files_inode_operations, proc_map_files_operations),
@@ -3594,12 +3692,25 @@ static const struct pid_entry tgid_base_stuff[] = {
 	REG("dmabuf_rss_hwm", 0644, proc_dmabuf_rss_hwm_operations),
 	ONE("dmabuf_pss", 0444, proc_dmabuf_pss_show),
 #endif
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+	/* Keep last so both lookup and readdir can omit it on other boards. */
+	REG("sched_wake_up_idle", 0644, proc_pid_sched_wake_up_idle_operations),
+#endif
 };
+
+static unsigned int proc_tgid_base_count(void)
+{
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+	if (!proc_osborn)
+		return ARRAY_SIZE(tgid_base_stuff) - 1;
+#endif
+	return ARRAY_SIZE(tgid_base_stuff);
+}
 
 static int proc_tgid_base_readdir(struct file *file, struct dir_context *ctx)
 {
 	return proc_pident_readdir(file, ctx,
-				   tgid_base_stuff, ARRAY_SIZE(tgid_base_stuff));
+				   tgid_base_stuff, proc_tgid_base_count());
 }
 
 static const struct file_operations proc_tgid_base_operations = {
@@ -3620,7 +3731,7 @@ static struct dentry *proc_tgid_base_lookup(struct inode *dir, struct dentry *de
 {
 	return proc_pident_lookup(dir, dentry,
 				  tgid_base_stuff,
-				  tgid_base_stuff + ARRAY_SIZE(tgid_base_stuff));
+				  tgid_base_stuff + proc_tgid_base_count());
 }
 
 static const struct inode_operations proc_tgid_base_inode_operations = {
@@ -4180,8 +4291,11 @@ static const struct file_operations proc_task_operations = {
 	.llseek		= proc_dir_llseek,
 };
 
+bool proc_osborn __ro_after_init;
+
 void __init set_proc_pid_nlink(void)
 {
+	proc_osborn = of_machine_is_compatible("smartisan,osborn");
 	nlink_tid = pid_entry_nlink(tid_base_stuff, ARRAY_SIZE(tid_base_stuff));
 	nlink_tgid = pid_entry_nlink(tgid_base_stuff, ARRAY_SIZE(tgid_base_stuff));
 }

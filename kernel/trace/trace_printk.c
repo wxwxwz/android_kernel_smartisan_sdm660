@@ -17,7 +17,10 @@
 #include <linux/list.h>
 #include <linux/slab.h>
 
+#include <linux/of.h>
 #include "trace.h"
+
+static bool osborn_hide_formats __ro_after_init;
 
 #ifdef CONFIG_MODULES
 
@@ -317,7 +320,8 @@ static int t_show(struct seq_file *m, void *v)
 	if (!*fmt)
 		return 0;
 
-	seq_printf(m, "0x%lx : \"", *(unsigned long *)fmt);
+	seq_printf(m, "0x%lx : \"",
+		   osborn_hide_formats ? 0UL : *(unsigned long *)fmt);
 
 	/*
 	 * Tabs and new lines need to be converted.
@@ -380,6 +384,7 @@ static __init int init_trace_printk_function_export(void)
 {
 	int ret;
 
+	osborn_hide_formats = of_machine_is_compatible("smartisan,osborn");
 	ret = tracing_init_dentry();
 	if (ret)
 		return 0;

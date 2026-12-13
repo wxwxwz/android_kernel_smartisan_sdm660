@@ -28,6 +28,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/spinlock.h>
+#include <linux/pinctrl/consumer.h>
 #include <dt-bindings/input/gpio-keys.h>
 
 struct gpio_button_data {
@@ -378,6 +379,9 @@ static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 			input_event(input, type, button->code, button->value);
 	} else {
 		input_event(input, type, *bdata->code, state);
+		if (of_machine_is_compatible("smartisan,osborn") && type == EV_KEY)
+			dev_dbg(&input->dev, "Button:EV_KEY (keycode = %d  value = %d)\n",
+				*bdata->code, state);
 	}
 }
 
@@ -1045,10 +1049,19 @@ static int gpio_keys_suspend(struct device *dev)
 	struct input_dev *input = ddata->input;
 	int error;
 
-	if (device_may_wakeup(dev)) {
-		error = gpio_keys_enable_wakeup(ddata);
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		error = pinctrl_pm_select_sleep_state(dev);
 		if (error)
 			return error;
+	}
+
+	if (device_may_wakeup(dev)) {
+		error = gpio_keys_enable_wakeup(ddata);
+		if (error) {
+			if (of_machine_is_compatible("smartisan,osborn"))
+				pinctrl_pm_select_default_state(dev);
+			return error;
+		}
 	} else {
 		guard(mutex)(&input->mutex);
 
@@ -1064,6 +1077,15 @@ static int gpio_keys_resume(struct device *dev)
 	struct gpio_keys_drvdata *ddata = dev_get_drvdata(dev);
 	struct input_dev *input = ddata->input;
 	int error;
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		error = pinctrl_pm_select_default_state(dev);
+		if (error) {
+			if (device_may_wakeup(dev))
+				gpio_keys_disable_wakeup(ddata);
+			return error;
+		}
+	}
 
 	if (device_may_wakeup(dev)) {
 		gpio_keys_disable_wakeup(ddata);

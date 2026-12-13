@@ -11,6 +11,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/init.h>
 #include <linux/rtc.h>
+#include <linux/alarmtimer.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_wakeirq.h>
@@ -27,6 +28,11 @@
 #define PM8xxx_RTC_ALARM_ENABLE		BIT(7)
 
 #define NUM_8_BIT_RTC_REGS		0x4
+
+/* Original factory driver exposed this explicit shutdown-retention switch. */
+static bool poweron_alarm;
+module_param(poweron_alarm, bool, 0644);
+MODULE_PARM_DESC(poweron_alarm, "Retain the Osborn PMIC RTC alarm at shutdown");
 
 /**
  * struct pm8xxx_rtc_regs - describe RTC registers per PMIC versions
@@ -657,12 +663,30 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		clear_bit(RTC_FEATURE_ALARM, rtc_dd->rtc->features);
 	}
 
-	return devm_rtc_register_device(rtc_dd->rtc);
+	rc = devm_rtc_register_device(rtc_dd->rtc);
+	if (!rc)
+		alarmtimer_poweroff_init(rtc_dd->rtc);
+	return rc;
 }
 
 static void pm8xxx_shutdown(struct platform_device *pdev)
 {
 	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
+	u32 alarm_pwrup = 0;
+	int ret;
+
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    of_device_is_compatible(pdev->dev.of_node, "qcom,pm8941-rtc") &&
+	    rtc_dd->alarm_irq) {
+		of_property_read_u32(pdev->dev.of_node,
+				     "qcom,qpnp-rtc-alarm-pwrup", &alarm_pwrup);
+		if (!alarm_pwrup && !READ_ONCE(poweron_alarm) &&
+		    !alarmtimer_poweroff_should_persist(rtc_dd->rtc)) {
+			ret = pm8xxx_rtc_alarm_irq_enable(&pdev->dev, 0);
+			if (ret)
+				dev_warn(&pdev->dev, "failed to clear shutdown alarm: %d\n", ret);
+		}
+	}
 
 	if (rtc_dd->offset_dirty) {
 		if (rtc_dd->nvmem_cell)

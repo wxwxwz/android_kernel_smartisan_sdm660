@@ -1763,6 +1763,8 @@ static int ath10k_snoc_probe(struct platform_device *pdev)
 	}
 
 	ar_snoc->num_vregs = ARRAY_SIZE(ath10k_regulators);
+	if (of_device_is_compatible(pdev->dev.of_node, "smartisan,osborn-wcn3990-wifi"))
+		ar_snoc->num_vregs--; /* Stock board has no CH1 rail. */
 	ar_snoc->vregs = devm_kcalloc(&pdev->dev, ar_snoc->num_vregs,
 				      sizeof(*ar_snoc->vregs), GFP_KERNEL);
 	if (!ar_snoc->vregs) {

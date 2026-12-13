@@ -32,7 +32,8 @@
 #include <net/sock.h>
 #include <net/inet_sock.h>
 
-#define NLMSG_MAX_SIZE 64
+#include <linux/osborn_napi.h>
+#include <net/osborn_idletimer.h>
 
 struct idletimer_tg {
 	struct list_head entry;
@@ -560,7 +561,7 @@ static int idletimer_tg_checkentry(const struct xt_tgchk_param *par)
 	struct idletimer_tg_info *info = par->targinfo;
 	int ret;
 
-	pr_debug("checkentry targinfo%s\n", info->label);
+	pr_debug("checkentry targinfo%.*s\n", MAX_IDLETIMER_LABEL_SIZE, info->label);
 
 	ret = idletimer_tg_helper(info);
 	if(ret < 0)
@@ -600,7 +601,7 @@ static int idletimer_tg_checkentry_v1(const struct xt_tgchk_param *par)
 	struct idletimer_tg_info_v1 *info = par->targinfo;
 	int ret;
 
-	pr_debug("checkentry targinfo%s\n", info->label);
+	pr_debug("checkentry targinfo%.*s\n", MAX_IDLETIMER_LABEL_SIZE, info->label);
 
 	ret = idletimer_tg_helper((struct idletimer_tg_info *)info);
 	if(ret < 0)
@@ -765,6 +766,60 @@ static struct xt_target idletimer_tg[] __read_mostly = {
 	},
 #endif
 };
+
+#if defined(CONFIG_IP_OSBORN_COMPAT) && IS_BUILTIN(CONFIG_NETFILTER_XT_TARGET_IDLETIMER)
+/*
+ * The original layout has the same size and timer offset as v1, but byte
+ * 33 is padding, not a request for an alarm. Never interpret it as a flag.
+ */
+static_assert(sizeof(struct idletimer_tg_info_osborn) ==
+	      sizeof(struct idletimer_tg_info_v1));
+static_assert(offsetof(struct idletimer_tg_info_osborn, timer) ==
+	      offsetof(struct idletimer_tg_info_v1, timer));
+static_assert(offsetof(struct idletimer_tg_info_osborn, send_nl_msg) ==
+	      offsetof(struct idletimer_tg_info_v1, send_nl_msg));
+
+static int osborn_idle_check(const struct xt_tgchk_param *par)
+{
+	struct idletimer_tg_info_v1 *info = par->targinfo;
+
+	info->timer_type = 0;
+	info->send_nl_msg = !!info->send_nl_msg;
+	return idletimer_tg_checkentry_v1(par);
+}
+
+/*
+ * Keep the registered revision and its module reference. A separate
+ * descriptor preserves revision zero on readback and clears all padding
+ * and the private timer pointer in xt_data_to_user().
+ */
+static struct xt_target osborn_idle __read_mostly = {
+	.name = "IDLETIMER",
+	.family = NFPROTO_UNSPEC,
+	.target = idletimer_tg_target_v1,
+	.targetsize = sizeof(struct idletimer_tg_info_osborn),
+	.usersize = offsetof(struct idletimer_tg_info_v1, timer_type),
+	.checkentry = osborn_idle_check,
+	.destroy = idletimer_tg_destroy_v1,
+	.me = THIS_MODULE,
+};
+
+struct xt_target *osborn_idletimer_target(struct xt_target *target,
+					  unsigned int size)
+{
+	if (size != sizeof(struct idletimer_tg_info_osborn) || !osborn_softnet)
+		return target;
+
+	if (target == &idletimer_tg[0])
+		return &osborn_idle;
+#if IS_ENABLED(CONFIG_IP6_NF_IPTABLES)
+	if (target == &idletimer_tg[2])
+		return &osborn_idle;
+#endif
+	return target;
+}
+EXPORT_SYMBOL_GPL(osborn_idletimer_target);
+#endif
 
 static struct class *idletimer_tg_class;
 

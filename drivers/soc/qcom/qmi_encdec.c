@@ -10,6 +10,9 @@
 #include <linux/errno.h>
 #include <linux/string.h>
 #include <linux/soc/qcom/qmi.h>
+#ifdef CONFIG_QMI_ENCDEC
+#include <linux/qmi_encdec.h>
+#endif
 
 #define QMI_ENCDEC_ENCODE_TLV(type, length, p_dst) do { \
 	*p_dst++ = type; \
@@ -809,6 +812,95 @@ int qmi_decode_message(const void *buf, size_t len,
 			  len - sizeof(struct qmi_header), 1);
 }
 EXPORT_SYMBOL_GPL(qmi_decode_message);
+
+#ifdef CONFIG_QMI_ENCDEC
+/* The legacy API takes only the payload, without a transport header. */
+static_assert(sizeof(struct elem_info) == sizeof(struct qmi_elem_info));
+static_assert(sizeof(struct qmi_header) == QMI_HEADER_SIZE);
+#define OSBORN_QMI_FIELD(a, b) static_assert(offsetof(struct elem_info, a) == \
+					      offsetof(struct qmi_elem_info, b))
+OSBORN_QMI_FIELD(data_type, data_type);
+OSBORN_QMI_FIELD(elem_len, elem_len);
+OSBORN_QMI_FIELD(elem_size, elem_size);
+OSBORN_QMI_FIELD(is_array, array_type);
+OSBORN_QMI_FIELD(tlv_type, tlv_type);
+OSBORN_QMI_FIELD(offset, offset);
+OSBORN_QMI_FIELD(ei_array, ei_array);
+#undef OSBORN_QMI_FIELD
+
+static int osborn_qmi_max(const struct elem_info *ei, unsigned int depth)
+{
+	u64 total = 0;
+
+	if (!ei || depth > 16)
+		return -EINVAL;
+	for (; ei->data_type != QMI_EOTI; ei++) {
+		u64 width = ei->elem_size;
+
+		if (ei->data_type == QMI_OPT_FLAG)
+			continue;
+		if (ei->data_type == QMI_DATA_LEN) {
+			total += width == 1 ? 1 : 2;
+		} else {
+			if (ei->data_type == QMI_STRUCT) {
+				int child = osborn_qmi_max(ei->ei_array, depth + 1);
+
+				if (child < 0)
+					return child;
+				width = child;
+			} else if (ei->data_type == QMI_STRING && depth > 1) {
+				total += ei->elem_len <= U8_MAX ? 1 : 2;
+			}
+			if (width * ei->elem_len > U16_MAX)
+				return -E2BIG;
+			total += width * ei->elem_len;
+			if (depth == 1)
+				total += TLV_TYPE_SIZE + TLV_LEN_SIZE;
+		}
+		if (total > U16_MAX)
+			return -E2BIG;
+	}
+	return total;
+}
+
+bool qmi_verify_max_msg_len(struct msg_desc *desc)
+{
+	return desc && desc->max_msg_len >= 0 &&
+	       osborn_qmi_max(desc->ei_array, 1) == desc->max_msg_len;
+}
+EXPORT_SYMBOL_GPL(qmi_verify_max_msg_len);
+
+int qmi_kernel_encode(struct msg_desc *desc, void *out, u32 len, void *in)
+{
+	const struct qmi_elem_info *ei;
+
+	if (!desc || desc->max_msg_len < 0 || desc->max_msg_len > U16_MAX)
+		return -EINVAL;
+	ei = (const struct qmi_elem_info *)desc->ei_array;
+	if (!in)
+		return qmi_calc_min_msg_len(ei, 1) ? -EINVAL : 0;
+	if (!out || !ei)
+		return -EINVAL;
+	if (len > desc->max_msg_len)
+		return -ETOOSMALL;
+	return qmi_encode(ei, out, in, len, 1);
+}
+EXPORT_SYMBOL_GPL(qmi_kernel_encode);
+
+int qmi_kernel_decode(struct msg_desc *desc, void *out, void *in, u32 len)
+{
+	int ret;
+
+	if (!desc || !desc->ei_array || !out || !in || !len ||
+	    desc->max_msg_len < 0 || desc->max_msg_len > U16_MAX ||
+	    len > desc->max_msg_len)
+		return -EINVAL;
+	ret = qmi_decode((const struct qmi_elem_info *)desc->ei_array,
+			 out, in, len, 1);
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(qmi_kernel_decode);
+#endif
 
 /* Common header in all QMI responses */
 const struct qmi_elem_info qmi_response_type_v01_ei[] = {

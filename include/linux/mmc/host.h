@@ -490,6 +490,15 @@ struct mmc_host {
 
 	/* private data */
 	spinlock_t		lock;		/* lock for claim and bus ops */
+#ifdef CONFIG_MMC_PERF_PROFILING
+	spinlock_t		factory_perf_lock;
+	bool			factory_perf_enabled;
+	u64			factory_perf_epoch;
+	u64			factory_perf_read_bytes;
+	u64			factory_perf_write_bytes;
+	u64			factory_perf_read_ns;
+	u64			factory_perf_write_ns;
+#endif
 
 	struct mmc_ios		ios;		/* current io bus settings */
 
@@ -586,8 +595,8 @@ struct mmc_host {
 	u32			err_stats[MMC_ERR_MAX];
 	u32			max_sd_hs_hz;
 
-	ANDROID_KABI_RESERVE(1);
-	ANDROID_KABI_RESERVE(2);
+	ANDROID_KABI_USE(1, struct mmc_osborn_log *osborn_log);
+	ANDROID_KABI_USE(2, struct mmc_latency_hist *latency_hist);
 
 	unsigned long		private[] ____cacheline_aligned;
 };

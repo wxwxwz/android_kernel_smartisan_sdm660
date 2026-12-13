@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Stock OS105 battery characterization data, U3ProKernel. */
+battery-atl {
+
+/* #2952031_Smartisan_OdinATL_3500mAh_averaged_MasterSlave_May17th2017*/
+	qcom,max-voltage-uv = <4402500>;
+	qcom,fastchg-current-ma = <3500>;
+	qcom,nom-batt-capacity-mah = <3500>;
+	qcom,batt-id-kohm = <10>;
+	qcom,battery-beta = <3435>;
+	qcom,battery-type = "smartisan_oscar_atl";
+	qcom,checksum = <0xBC5F>;
+	qcom,gui-version = "PM660GUI - 0.0.0.44";
+	qcom,fg-profile-data = [
+		 1F 1F 2D FC
+		 20 0A A6 06
+		 65 1D 7B EC
+		 00 12 75 14
+		 2C 19 A6 22
+		 DC 45 5A 52
+		 4C 00 00 00
+		 0D 00 00 00
+		 00 00 43 C5
+		 A9 CD 58 CA
+		 23 00 08 00
+		 58 E3 F5 EC
+		 A9 FD 0B F2
+		 87 FA 91 12
+		 BB FC AE 2B
+		 1C 06 09 20
+		 27 00 14 00
+		 DC 20 33 04
+		 84 0B 55 05
+		 22 1D 60 01
+		 E7 F5 AB FC
+		 21 19 CA 22
+		 A4 45 B2 52
+		 61 00 00 00
+		 0C 00 00 00
+		 00 00 26 CC
+		 20 C2 03 CA
+		 1C 00 00 00
+		 36 F2 F5 EC
+		 A5 F4 5F EA
+		 BA E4 AD 02
+		 16 07 A9 1A
+		 9C 33 CC FF
+		 07 10 00 00
+		 8D 0D 66 46
+		 1C 00 40 00
+		 47 01 0A FA
+		 FF 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+	];
+};
+
+battery-scud {
+
+/* #2952042_Smartisan_ODINscud_3500mAh_averaged_MasterSlave_May17th2017*/
+	qcom,fastchg-current-ma = <3500>;
+	qcom,max-voltage-uv = <4402500>;
+	qcom,nom-batt-capacity-mah = <3500>;
+	qcom,batt-id-kohm = <100>;
+	qcom,battery-beta = <3380>;
+	qcom,battery-type = "smartisan_oscar_scud";
+	qcom,checksum = <0x0484>;
+	qcom,gui-version = "PM660GUI - 0.0.0.42";
+	qcom,fg-profile-data = [
+		 AF 1F 64 05
+		 AB 0A 2B FC
+		 4D 1D EF E2
+		 03 0A 77 0C
+		 77 18 46 23
+		 15 45 8C 53
+		 5A 00 00 00
+		 0E 00 00 00
+		 00 00 B3 C4
+		 A6 C4 89 C2
+		 1A 00 08 00
+		 08 D2 17 E5
+		 77 FD A3 00
+		 F4 00 28 12
+		 B6 05 D9 2A
+		 19 06 09 20
+		 27 00 14 00
+		 B1 1F 9E 05
+		 71 0A B1 FC
+		 5B 1D C7 EB
+		 30 0A 76 15
+		 2F 19 E3 22
+		 74 45 0A 53
+		 54 00 00 00
+		 0D 00 00 00
+		 00 00 33 CD
+		 D8 C2 78 BC
+		 16 00 00 00
+		 A9 EA 17 E5
+		 51 F4 72 EB
+		 F2 00 38 0B
+		 57 03 57 22
+		 C2 33 CC FF
+		 07 10 00 00
+		 A7 0D 66 46
+		 16 00 40 00
+		 4A 01 0A FA
+		 FF 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+		 00 00 00 00
+	];
+};

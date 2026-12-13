@@ -485,6 +485,13 @@ config INPUT_CM109
 	  To compile this driver as a module, choose M here: the module will be
 	  called cm109.
 
+config INPUT_OSBORN_HAPTICS
+	tristate "Smartisan osborn PM660 timed vibrator"
+	depends on MFD_SPMI_PMIC
+	help
+	  Expose bounded vibration pulses on the Android timed_output
+	  interface used by osborn recovery.
+
 config INPUT_REGULATOR_HAPTIC
 	tristate "Regulator haptics support"
 	depends on REGULATOR
@@ -992,4 +999,32 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+config INPUT_FPC1020_OSBORN
+	bool "Smartisan Osborn FPC1020 fingerprint board control"
+	depends on ARCH_QCOM && OF && GPIOLIB && PINCTRL && REGULATOR
+	help
+	  Provide reset, power and IRQ notification for the fingerprint reader
+	  selected by Osborn's bootloader. SPI transfers are handled in the TEE.
+
 endif
+
+config INPUT_KEYCHORD
+	depends on INPUT_MISC
+	tristate "Key chord input driver support"
+	help
+	  Say Y here if you want to enable the key chord driver
+	  accessible at /dev/keychord.  This driver can be used
+	  for receiving notifications when client specified key
+	  combinations are pressed.
+
+config INPUT_GOODIX_OSBORN
+	bool "Smartisan osborn Goodix fingerprint transport"
+	depends on INPUT_FPC1020_OSBORN && DRM_PANEL && NET
+	help
+	  GPIO, IRQ and legacy TEE HAL device interface for osborn Goodix sensor.
+
+config INPUT_GPIO
+	bool "Legacy GPIO event platform devices"
+	depends on INPUT_MISC && GPIOLIB && PM_SLEEP
+	help
+	  Support platform-data GPIO keys, outputs, matrices and axes.

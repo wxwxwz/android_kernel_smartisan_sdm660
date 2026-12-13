@@ -482,6 +482,12 @@ struct binder_proc {
 	struct dentry *binderfs_entry;
 	bool oneway_spam_detection_enabled;
 	ANDROID_OEM_DATA(1);
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	/* The following fields are protected by inner_lock. */
+	bool bg_enabled;
+	struct list_head bg_todo;
+	struct list_head bg_waiters;
+#endif
 };
 
 /**

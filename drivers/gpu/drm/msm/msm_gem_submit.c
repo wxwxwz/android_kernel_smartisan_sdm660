@@ -802,6 +802,9 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 
 	msm_rd_dump_submit(priv->rd, submit, NULL);
 
+	/* Match KGSL dispatch before handing off to the scheduler thread. */
+	if (IS_ENABLED(CONFIG_OSBORN_CPU_QOS))
+		msm_gpu_osborn_submit_qos(gpu);
 	drm_sched_entity_push_job(&submit->base);
 
 	args->fence = submit->fence_id;

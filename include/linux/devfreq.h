@@ -71,6 +71,9 @@ struct devfreq_dev_status {
  * bound (greatest lower bound)
  */
 #define DEVFREQ_FLAG_LEAST_UPPER_BOUND		0x1
+#define DEVFREQ_FLAG_WAKEUP_MAXFREQ		0x2
+#define DEVFREQ_FLAG_FAST_HINT			0x4
+#define DEVFREQ_FLAG_SLOW_HINT			0x8
 
 /**
  * struct devfreq_dev_profile - Devfreq's user device profile
@@ -290,12 +293,16 @@ struct devfreq *devfreq_get_devfreq_by_phandle(struct device *dev,
  *			Specify 0 to use the default. Valid value = 0 to 100.
  *			downdifferential < upthreshold must hold.
  *
+ * @simple_scaling:	Use only the two frequency limits, retaining the
+ *			previous frequency between thresholds.
+ *
  * If the fed devfreq_simple_ondemand_data pointer is NULL to the governor,
  * the governor uses the default values.
  */
 struct devfreq_simple_ondemand_data {
 	unsigned int upthreshold;
 	unsigned int downdifferential;
+	unsigned int simple_scaling;
 };
 
 enum devfreq_parent_dev_type {

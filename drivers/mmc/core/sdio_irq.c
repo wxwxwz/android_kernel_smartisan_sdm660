@@ -64,8 +64,15 @@ static int process_sdio_pending_irqs(struct mmc_host *host)
 	struct sdio_func *func;
 
 	/* Don't process SDIO IRQs if the card is suspended. */
-	if (mmc_card_suspended(card))
+	if (mmc_card_suspended(card)) {
+		/*
+		 * Preserve the pending IRQ until resume, for both kthread and
+		 * workqueue hosts. A polling tick alone must not prevent sleep.
+		 */
+		if (mmc_is_osborn && sdio_irq_pending && device_may_wakeup(&card->dev))
+			pm_wakeup_event(&card->dev, 100);
 		return 0;
+	}
 
 	/* Clear the flag to indicate that we have processed the IRQ. */
 	host->sdio_irq_pending = false;

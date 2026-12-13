@@ -12,8 +12,10 @@
 #include <linux/slab.h>
 #include <net/icmp.h>
 #include <net/ip.h>
+#include "osborn_compat.h"
 #include <net/ip_fib.h>
 #include <net/tcp.h>
+#include "tcp_osborn.h"
 #include <net/udp.h>
 #include <net/cipso_ipv4.h>
 #include <net/ping.h>
@@ -525,7 +527,80 @@ static void proc_fib_multipath_hash_set_seed(struct net *net, u32 user_seed)
 
 #endif
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+int sysctl_tcp_default_init_rwnd __read_mostly = 2 * TCP_INIT_CWND;
+int sysctl_tcp_delack_seg __read_mostly = 1;
+EXPORT_SYMBOL(sysctl_tcp_delack_seg);
+int sysctl_tcp_use_userconfig __read_mostly;
+EXPORT_SYMBOL(sysctl_tcp_use_userconfig);
+
+/* Values are segments. The factory HZ=100 build accepted 4..60. */
+static int osborn_delack_min = 4;
+static int osborn_delack_max = 60;
+
+static int osborn_rwnd_ctl(const struct ctl_table *ctl, int write,
+			   void *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct ctl_table tmp = *ctl;
+	int value = READ_ONCE(sysctl_tcp_default_init_rwnd);
+	int ret;
+
+	/* Preserve the old successful no-op for out-of-range writes. */
+	tmp.data = &value;
+	ret = proc_dointvec(&tmp, write, buffer, lenp, ppos);
+	if (!ret && write && value >= 3 && value <= 100)
+		WRITE_ONCE(sysctl_tcp_default_init_rwnd, value);
+	return ret;
+}
+
+static int osborn_userconfig_ctl(const struct ctl_table *ctl, int write,
+				 void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dointvec_minmax(ctl, write, buffer, lenp, ppos);
+
+	if (!ret && write && !READ_ONCE(sysctl_tcp_use_userconfig))
+		WRITE_ONCE(sysctl_tcp_delack_seg, 1);
+	return ret;
+}
+#endif
+
 static struct ctl_table ipv4_table[] = {
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	{
+		.procname	= "tcp_default_init_rwnd",
+		.data		= &sysctl_tcp_default_init_rwnd,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= osborn_rwnd_ctl,
+	},
+	{
+		.procname	= "tcp_delack_seg",
+		.data		= &sysctl_tcp_delack_seg,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &osborn_delack_min,
+		.extra2		= &osborn_delack_max,
+	},
+	{
+		.procname	= "tcp_use_userconfig",
+		.data		= &sysctl_tcp_use_userconfig,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= osborn_userconfig_ctl,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	{
+		.procname	= "reserved_port_bind",
+		.data		= &sysctl_reserved_port_bind,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+#endif
 	{
 		.procname	= "tcp_max_orphans",
 		.data		= &sysctl_tcp_max_orphans,

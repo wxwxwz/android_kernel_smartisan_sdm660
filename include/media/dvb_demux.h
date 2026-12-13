@@ -153,6 +153,10 @@ struct dvb_demux_feed {
 	enum dmx_ts_pes pes_type;
 
 	int cc;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	bool first_cc;
+	u8 scrambling_bits;
+#endif
 	bool pusi_seen;
 
 	u16 peslen;
@@ -227,6 +231,14 @@ struct dvb_demux {
 	struct list_head feed_list;
 	u8 tsbuf[204];
 	int tsbufp;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+#define DVB_OSBORN_TIMESTAMP_LEN 4
+	bool osborn;
+	u32 tsp_format;
+	u32 ts_packet_size;
+	u8 ts192[188 + DVB_OSBORN_TIMESTAMP_LEN];
+	size_t ts192_pos;
+#endif
 
 	struct mutex mutex;
 	spinlock_t lock;

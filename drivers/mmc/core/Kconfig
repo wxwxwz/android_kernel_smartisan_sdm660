@@ -2,6 +2,12 @@
 #
 # MMC core configuration
 #
+config MMC_PARANOID_SD_INIT
+	bool "Retry SD card initialization and status checks"
+	help
+	  Retry switch reads and card status checks after transient errors.
+	  Retry failed SD initialization and resume with a power cycle.
+
 config PWRSEQ_EMMC
 	tristate "HW reset support for eMMC"
 	default y
@@ -91,3 +97,19 @@ config MMC_CRYPTO
 	  Enabling this makes it possible for the kernel to use the crypto
 	  capabilities of the MMC device (if present) to perform crypto
 	  operations on data being transferred to/from the device.
+
+
+config MMC_RING_BUFFER
+	bool "Record recent MMC requests in debugfs"
+	depends on DEBUG_FS
+	help
+	  Record start and completion events for legacy and queued requests
+	  in a bounded per-host ring. The ring_buffer file is read-only.
+
+config MMC_PERF_PROFILING
+	bool "Factory MMC request performance profiling"
+	depends on MMC
+	help
+	  Expose the legacy per-host perf attribute. Counters are disabled
+	  until enabled through sysfs. Account per-request elapsed time
+	  and bytes, including concurrently active CQE requests.

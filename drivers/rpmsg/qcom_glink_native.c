@@ -739,9 +739,7 @@ static int qcom_glink_advertise_intent(struct qcom_glink *glink,
 				       channel->lcid, channel->rcid,
 				       cmd.count, cmd.size, cmd.liid);
 
-	qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
-
-	return 0;
+	return qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
 }
 
 static struct glink_core_rx_intent *
@@ -1143,6 +1141,47 @@ static int qcom_glink_set_flow_control(struct rpmsg_endpoint *ept, bool pause, u
 	return qcom_glink_tx(glink, &msg, sizeof(msg), NULL, 0, true);
 }
 
+#ifdef CONFIG_RPMSG_OSBORN_PKT
+int osborn_glink_set(struct rpmsg_endpoint *ept, u32 signals)
+{
+	struct glink_channel *ch = to_glink_channel(ept);
+	struct glink_msg msg = {
+		.cmd = cpu_to_le16(GLINK_CMD_SIGNALS),
+		.param1 = cpu_to_le16(ch->lcid),
+		.param2 = cpu_to_le32(signals),
+	};
+
+	return qcom_glink_tx(ch->glink, &msg, sizeof(msg), NULL, 0, true);
+}
+
+int osborn_glink_intent(struct rpmsg_endpoint *ept, u32 size)
+{
+	struct glink_channel *ch = to_glink_channel(ept);
+	struct glink_core_rx_intent *it;
+	unsigned long flags;
+	int id, count = 0, ret;
+
+	spin_lock_irqsave(&ch->intent_lock, flags);
+	idr_for_each_entry(&ch->liids, it, id)
+		count++;
+	spin_unlock_irqrestore(&ch->intent_lock, flags);
+	if (count >= 32)
+		return -ENOSPC;
+	it = qcom_glink_alloc_intent(ch->glink, ch, size, false);
+	if (!it)
+		return -ENOMEM;
+	ret = qcom_glink_advertise_intent(ch->glink, ch, it);
+	if (ret) {
+		spin_lock_irqsave(&ch->intent_lock, flags);
+		idr_remove(&ch->liids, it->id);
+		spin_unlock_irqrestore(&ch->intent_lock, flags);
+		kfree(it->data);
+		kfree(it);
+	}
+	return ret;
+}
+#endif
+
 static void qcom_glink_handle_signals(struct qcom_glink *glink,
 				      unsigned int rcid, unsigned int sigs)
 {
@@ -1163,6 +1202,12 @@ static void qcom_glink_handle_signals(struct qcom_glink *glink,
 		return;
 	}
 
+#ifdef CONFIG_RPMSG_OSBORN_PKT
+	spin_lock_irqsave(&channel->recv_lock, flags);
+	if (channel->ept.cb && channel->ept.rpdev)
+		osborn_pkt_signals(channel->ept.rpdev, sigs);
+	spin_unlock_irqrestore(&channel->recv_lock, flags);
+#endif
 	enable = sigs & NATIVE_DSR_SIG || sigs & NATIVE_CTS_SIG;
 
 	if (channel->ept.flow_cb)

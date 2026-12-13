@@ -1101,6 +1101,14 @@ config CGROUP_WRITEBACK
 	depends on MEMCG && BLK_CGROUP
 	default y
 
+config SCHED_TUNE
+	bool "Osborn scheduler boost for CPU frequency selection"
+	depends on SMP && CPU_FREQ && OSBORN_CORE_COMPAT
+
+config CGROUP_SCHEDTUNE
+	bool "Osborn schedtune legacy cgroup controller"
+	depends on SCHED_TUNE
+
 menuconfig CGROUP_SCHED
 	bool "CPU controller"
 	default n

@@ -809,6 +809,16 @@ static void free_chmap(struct snd_pcm_str *pstr)
 		snd_ctl_remove(card, pstr->chmap_kctl);
 		pstr->chmap_kctl = NULL;
 	}
+#if IS_ENABLED(CONFIG_SND_SOC_OSBORN)
+	if (pstr->osborn_ctls) {
+		if (pstr->osborn_ctls->vol_kctl)
+			snd_ctl_remove(pstr->pcm->card, pstr->osborn_ctls->vol_kctl);
+		if (pstr->osborn_ctls->usr_kctl)
+			snd_ctl_remove(pstr->pcm->card, pstr->osborn_ctls->usr_kctl);
+		kfree(pstr->osborn_ctls);
+		pstr->osborn_ctls = NULL;
+	}
+#endif
 }
 
 static void snd_pcm_free_stream(struct snd_pcm_str * pstr)

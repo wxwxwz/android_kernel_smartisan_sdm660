@@ -24,6 +24,7 @@
 #include <linux/workqueue.h>
 #include <linux/highmem.h>
 #include <linux/firmware.h>
+#include <linux/osborn_firmware.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/file.h>
@@ -1205,8 +1206,65 @@ void release_firmware(const struct firmware *fw)
 }
 EXPORT_SYMBOL(release_firmware);
 
+struct osborn_fw_target {
+	phys_addr_t addr;
+	size_t size;
+	osborn_fw_map_t map;
+	osborn_fw_unmap_t unmap;
+	void *data;
+};
+
+#ifdef CONFIG_OSBORN_FW_BUFFER
+static bool osborn_fw_valid(const struct osborn_fw_target *t)
+{
+	phys_addr_t end;
+
+	return t->addr && t->size && t->size <= INT_MAX && t->map && t->unmap &&
+	       !check_add_overflow(t->addr, t->size - 1, &end);
+}
+
+static int osborn_fw_read(const char *name, struct device *dev,
+			  const struct osborn_fw_target *t, u32 flags)
+{
+	const struct firmware *fw;
+	void *buf;
+	int ret;
+
+	buf = t->map(t->addr, t->size, t->data);
+	if (IS_ERR_OR_NULL(buf))
+		return buf ? PTR_ERR(buf) : -ENOMEM;
+
+	ret = _request_firmware(&fw, name, dev, buf, t->size, 0,
+				flags | FW_OPT_NOCACHE);
+	if (!ret) {
+		ret = fw->size <= t->size ? (int)fw->size : -EINVAL;
+		release_firmware(fw);
+	}
+	t->unmap(buf, t->size, t->data);
+	return ret;
+}
+
+int osborn_request_firmware_into_buf(const char *name, struct device *dev,
+				    phys_addr_t addr, size_t size,
+				    osborn_fw_map_t map, osborn_fw_unmap_t unmap,
+				    void *data)
+{
+	struct osborn_fw_target t = { addr, size, map, unmap, data };
+
+	if (!name || !*name || !dev || !osborn_fw_valid(&t))
+		return -EINVAL;
+	if (fw_cache_is_setup(dev, name))
+		return -EOPNOTSUPP;
+	return osborn_fw_read(name, dev, &t, FW_OPT_UEVENT);
+}
+EXPORT_SYMBOL_GPL(osborn_request_firmware_into_buf);
+#endif
+
 /* Async support */
 struct firmware_work {
+#ifdef CONFIG_OSBORN_FW_BUFFER
+	struct osborn_fw_target target;
+#endif
 	struct work_struct work;
 	struct module *module;
 	const char *name;
@@ -1223,8 +1281,26 @@ static void request_firmware_work_func(struct work_struct *work)
 
 	fw_work = container_of(work, struct firmware_work, work);
 
-	_request_firmware(&fw, fw_work->name, fw_work->device, NULL, 0, 0,
-			  fw_work->opt_flags);
+#ifdef CONFIG_OSBORN_FW_BUFFER
+	if (fw_work->target.map) {
+		struct firmware *receipt = kzalloc(sizeof(*receipt), GFP_KERNEL);
+
+		if (receipt) {
+			int n = osborn_fw_read(fw_work->name, fw_work->device,
+					       &fw_work->target, fw_work->opt_flags);
+
+			if (n < 0) {
+				kfree(receipt);
+				receipt = NULL;
+			} else {
+				receipt->size = n;
+			}
+		}
+		fw = receipt;
+	} else
+#endif
+		_request_firmware(&fw, fw_work->name, fw_work->device, NULL,
+				  0, 0, fw_work->opt_flags);
 	fw_work->cont(fw, fw_work->context);
 	put_device(fw_work->device); /* taken in request_firmware_nowait() */
 
@@ -1237,7 +1313,8 @@ static void request_firmware_work_func(struct work_struct *work)
 static int _request_firmware_nowait(
 	struct module *module, bool uevent,
 	const char *name, struct device *device, gfp_t gfp, void *context,
-	void (*cont)(const struct firmware *fw, void *context), bool nowarn)
+	void (*cont)(const struct firmware *fw, void *context), bool nowarn,
+	const struct osborn_fw_target *target)
 {
 	struct firmware_work *fw_work;
 
@@ -1258,7 +1335,11 @@ static int _request_firmware_nowait(
 		(uevent ? FW_OPT_UEVENT : FW_OPT_USERHELPER) |
 		(nowarn ? FW_OPT_NO_WARN : 0);
 
-	if (!uevent && fw_cache_is_setup(device, name)) {
+#ifdef CONFIG_OSBORN_FW_BUFFER
+	if (target)
+		fw_work->target = *target;
+#endif
+	if ((!uevent || target) && fw_cache_is_setup(device, name)) {
 		kfree_const(fw_work->name);
 		kfree(fw_work);
 		return -EOPNOTSUPP;
@@ -1305,10 +1386,29 @@ int request_firmware_nowait(
 	void (*cont)(const struct firmware *fw, void *context))
 {
 	return _request_firmware_nowait(module, uevent, name, device, gfp,
-					context, cont, false);
+					context, cont, false, NULL);
 
 }
 EXPORT_SYMBOL(request_firmware_nowait);
+
+#ifdef CONFIG_OSBORN_FW_BUFFER
+int request_firmware_nowait_into_buf(struct module *module, bool uevent,
+				    const char *name, struct device *dev,
+				    gfp_t gfp, void *context,
+				    void (*cont)(const struct firmware *, void *),
+				    phys_addr_t addr, size_t size,
+				    osborn_fw_map_t map, osborn_fw_unmap_t unmap,
+				    void *data)
+{
+	struct osborn_fw_target t = { addr, size, map, unmap, data };
+
+	if (!name || !*name || !dev || !cont || !osborn_fw_valid(&t))
+		return -EINVAL;
+	return _request_firmware_nowait(module, uevent, name, dev, gfp,
+					context, cont, false, &t);
+}
+EXPORT_SYMBOL_GPL(request_firmware_nowait_into_buf);
+#endif
 
 /**
  * firmware_request_nowait_nowarn() - async version of request_firmware_nowarn
@@ -1331,7 +1431,7 @@ int firmware_request_nowait_nowarn(
 	void (*cont)(const struct firmware *fw, void *context))
 {
 	return _request_firmware_nowait(module, FW_ACTION_UEVENT, name, device,
-					gfp, context, cont, true);
+					gfp, context, cont, true, NULL);
 }
 EXPORT_SYMBOL_GPL(firmware_request_nowait_nowarn);
 

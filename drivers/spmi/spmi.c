@@ -64,7 +64,10 @@ int spmi_device_add(struct spmi_device *sdev)
 	struct spmi_controller *ctrl = sdev->ctrl;
 	int err;
 
-	dev_set_name(&sdev->dev, "%d-%02x", ctrl->nr, sdev->usid);
+	if (of_machine_is_compatible("smartisan,osborn"))
+		dev_set_name(&sdev->dev, "spmi%d-%02x", ctrl->nr, sdev->usid);
+	else
+		dev_set_name(&sdev->dev, "%d-%02x", ctrl->nr, sdev->usid);
 
 	err = device_add(&sdev->dev);
 	if (err < 0) {

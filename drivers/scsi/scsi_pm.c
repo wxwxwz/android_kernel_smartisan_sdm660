@@ -9,6 +9,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/export.h>
 #include <linux/blk-pm.h>
+#include <linux/blk-mq.h>
 
 #include <scsi/scsi.h>
 #include <scsi/scsi_device.h>
@@ -142,12 +143,84 @@ static int scsi_bus_restore(struct device *dev)
 
 #endif /* CONFIG_PM_SLEEP */
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+/*
+ * Unbound queues have no request-based PM.  Keep the runtime PM hold
+ * independent of quiesced_by: resume can run on another task and the
+ * system sleep path can hold its own reference at the same time.
+ */
+void scsi_osborn_runtime_release(struct scsi_device *sdev)
+{
+	struct request_queue *q = sdev->request_queue;
+
+	mutex_lock(&sdev->state_mutex);
+	if (q->osborn_pm_dev == &sdev->sdev_gendev) {
+		if (!sdev->quiesced_by && sdev->sdev_state == SDEV_QUIESCE)
+			scsi_device_set_state(sdev, SDEV_RUNNING);
+		spin_lock_irq(&q->queue_lock);
+		q->osborn_pm_dev = NULL;
+		spin_unlock_irq(&q->queue_lock);
+		blk_clear_pm_only(q);
+	}
+	mutex_unlock(&sdev->state_mutex);
+}
+
+static int scsi_osborn_runtime_hold(struct scsi_device *sdev)
+{
+	struct request_queue *q = sdev->request_queue;
+	unsigned int flags;
+	int err;
+
+	mutex_lock(&sdev->state_mutex);
+	if (sdev->quiesced_by || q->osborn_pm_dev ||
+	    sdev->sdev_state != SDEV_RUNNING) {
+		mutex_unlock(&sdev->state_mutex);
+		return -EBUSY;
+	}
+	spin_lock_irq(&q->queue_lock);
+	q->osborn_pm_dev = &sdev->sdev_gendev;
+	spin_unlock_irq(&q->queue_lock);
+	blk_set_pm_only(q);
+	mutex_unlock(&sdev->state_mutex);
+
+	/* Drain earlier I/O without holding state_mutex across error recovery. */
+	flags = blk_mq_freeze_queue(q);
+	synchronize_rcu();
+	blk_mq_unfreeze_queue(q, flags);
+
+	mutex_lock(&sdev->state_mutex);
+	if (sdev->quiesced_by || sdev->sdev_state != SDEV_RUNNING ||
+	    q->osborn_pm_dev != &sdev->sdev_gendev)
+		err = -EBUSY;
+	else
+		err = scsi_device_set_state(sdev, SDEV_QUIESCE);
+	mutex_unlock(&sdev->state_mutex);
+	if (err)
+		scsi_osborn_runtime_release(sdev);
+	return err;
+}
+#endif
+
 static int sdev_runtime_suspend(struct device *dev)
 {
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	struct scsi_device *sdev = to_scsi_device(dev);
 	int err = 0;
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	if (!sdev->request_queue->dev) {
+		err = scsi_osborn_runtime_hold(sdev);
+		if (!err && pm && pm->runtime_suspend) {
+			err = pm->runtime_suspend(dev);
+			if (err)
+				scsi_osborn_runtime_release(sdev);
+		}
+		if (err == -EAGAIN)
+			pm_schedule_suspend(dev, jiffies_to_msecs(
+					round_jiffies_up_relative(HZ / 10)));
+		return err;
+	}
+#endif
 	err = blk_pre_runtime_suspend(sdev->request_queue);
 	if (err)
 		return err;
@@ -177,6 +250,14 @@ static int sdev_runtime_resume(struct device *dev)
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	int err = 0;
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	if (!sdev->request_queue->dev) {
+		if (pm && pm->runtime_resume)
+			err = pm->runtime_resume(dev);
+		scsi_osborn_runtime_release(sdev);
+		return err;
+	}
+#endif
 	blk_pre_runtime_resume(sdev->request_queue);
 	if (pm && pm->runtime_resume)
 		err = pm->runtime_resume(dev);

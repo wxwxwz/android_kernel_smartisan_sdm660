@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* SDM660 UFS storage variant. Keep it separate from the eMMC boot DTB. */
+#include "sdm660-smartisan-osborn.dts"
+
+&sdhc_1 {
+	status = "disabled";
+};
+
+&osborn_ufs_vccq2 {
+	regulator-boot-on;
+	regulator-always-on;
+};
+
+&vreg_l1a_1p2 {
+	regulator-always-on;
+};
+
+&osborn_ufs {
+	status = "okay";
+};

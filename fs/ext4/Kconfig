@@ -90,3 +90,12 @@ config EXT4_KUNIT_TESTS
 	  to the KUnit documentation in Documentation/dev-tools/kunit/.
 
 	  If unsure, say N.
+
+config EXT4_OSBORN_NO_PUNCH_HOLE
+	bool "Osborn legacy ext4 hole-punch policy"
+	depends on EXT4_FS && ARCH_QCOM && OF
+	help
+	  Return EOPNOTSUPP on Osborn for ext4 hole-punch requests,
+	  following the Smartisan U3ProKernel policy. This can affect
+	  applications that rely on sparse file deallocation. It does not
+	  apply to tmpfs, ashmem, or other fallocate modes.

@@ -18,11 +18,20 @@
 #include <net/pkt_sched.h>
 #include <net/pkt_cls.h>
 
+/* Factory tc appends a byte to the standard 20-byte PRIO attribute. */
+struct osborn_prio_qopt {
+	struct tc_prio_qopt standard;
+	u8 enable_flow;
+	u8 reserved[3];
+};
+
 struct prio_sched_data {
 	int bands;
 	struct tcf_proto __rcu *filter_list;
 	struct tcf_block *block;
 	u8  prio2band[TC_PRIO_MAX+1];
+	u8 enable_flow;
+	bool osborn_layout;
 	struct Qdisc *queues[TCQ_PRIO_BANDS];
 };
 
@@ -99,6 +108,9 @@ static struct sk_buff *prio_peek(struct Qdisc *sch)
 	struct prio_sched_data *q = qdisc_priv(sch);
 	int prio;
 
+	if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && !q->enable_flow)
+		return NULL;
+
 	for (prio = 0; prio < q->bands; prio++) {
 		struct Qdisc *qdisc = q->queues[prio];
 		struct sk_buff *skb = qdisc->ops->peek(qdisc);
@@ -112,6 +124,9 @@ static struct sk_buff *prio_dequeue(struct Qdisc *sch)
 {
 	struct prio_sched_data *q = qdisc_priv(sch);
 	int prio;
+
+	if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && !q->enable_flow)
+		return NULL;
 
 	for (prio = 0; prio < q->bands; prio++) {
 		struct Qdisc *qdisc = q->queues[prio];
@@ -135,6 +150,7 @@ prio_reset(struct Qdisc *sch)
 
 	for (prio = 0; prio < q->bands; prio++)
 		qdisc_reset(q->queues[prio]);
+	q->enable_flow = 1;
 }
 
 static int prio_offload(struct Qdisc *sch, struct tc_prio_qopt *qopt)
@@ -180,6 +196,7 @@ static int prio_tune(struct Qdisc *sch, struct nlattr *opt,
 	struct Qdisc *queues[TCQ_PRIO_BANDS];
 	int oldbands = q->bands, i;
 	struct tc_prio_qopt *qopt;
+	bool resume;
 
 	if (nla_len(opt) < sizeof(*qopt))
 		return -EINVAL;
@@ -207,6 +224,17 @@ static int prio_tune(struct Qdisc *sch, struct nlattr *opt,
 
 	prio_offload(sch, qopt);
 	sch_tree_lock(sch);
+	resume = oldbands && !q->enable_flow;
+	q->osborn_layout = IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) &&
+			   nla_len(opt) == sizeof(struct osborn_prio_qopt);
+	if (q->osborn_layout) {
+		const struct osborn_prio_qopt *ext = nla_data(opt);
+
+		q->enable_flow = ext->enable_flow;
+	} else {
+		q->enable_flow = 1;
+	}
+	resume = resume && q->enable_flow;
 	q->bands = qopt->bands;
 	memcpy(q->prio2band, qopt->priomap, TC_PRIO_MAX+1);
 
@@ -223,6 +251,14 @@ static int prio_tune(struct Qdisc *sch, struct nlattr *opt,
 
 	for (i = q->bands; i < oldbands; i++)
 		qdisc_put(q->queues[i]);
+
+	if (resume && !test_bit(__QDISC_STATE_DEACTIVATED, &sch->state)) {
+		struct Qdisc *root = qdisc_root(sch);
+
+		if (root != &noop_qdisc &&
+		    !test_bit(__QDISC_STATE_DEACTIVATED, &root->state))
+			__netif_schedule(root);
+	}
 	return 0;
 }
 
@@ -263,17 +299,19 @@ static int prio_dump(struct Qdisc *sch, struct sk_buff *skb)
 {
 	struct prio_sched_data *q = qdisc_priv(sch);
 	unsigned char *b = skb_tail_pointer(skb);
-	struct tc_prio_qopt opt;
+	struct osborn_prio_qopt opt = {};
+	int len = q->osborn_layout ? sizeof(opt) : sizeof(opt.standard);
 	int err;
 
-	opt.bands = q->bands;
-	memcpy(&opt.priomap, q->prio2band, TC_PRIO_MAX + 1);
+	opt.standard.bands = q->bands;
+	memcpy(opt.standard.priomap, q->prio2band, TC_PRIO_MAX + 1);
+	opt.enable_flow = q->enable_flow;
 
 	err = prio_dump_offload(sch);
 	if (err)
 		goto nla_put_failure;
 
-	if (nla_put(skb, TCA_OPTIONS, sizeof(opt), &opt))
+	if (nla_put(skb, TCA_OPTIONS, len, &opt))
 		goto nla_put_failure;
 
 	return skb->len;

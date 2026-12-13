@@ -5,6 +5,7 @@
  */
 
 #include <clocksource/arm_arch_timer.h>
+#include <clocksource/arm_arch_timer_read.h>
 #include <linux/compiler.h>
 #include <linux/kvm_host.h>
 #include <linux/math64.h>
@@ -76,7 +77,7 @@ void __timer_enable_traps(struct kvm_vcpu *vcpu)
 
 static u64 pkvm_ticks_get(void)
 {
-	return __arch_counter_get_cntvct();
+	return arch_timer_read_virtual();
 }
 
 #define SEC_TO_US 1000000

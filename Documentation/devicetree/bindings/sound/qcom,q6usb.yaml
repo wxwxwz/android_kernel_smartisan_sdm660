@@ -38,6 +38,10 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint16
     maximum: 8
 
+  smartisan,legacy-dcba:
+    type: boolean
+    description: Legacy Osborn DSP firmware consumes the read-only DCBA in the QMI response.
+
 required:
   - compatible
   - "#sound-dai-cells"

@@ -27,6 +27,7 @@
 #include <linux/string.h>
 #include <linux/ctype.h>
 #include <linux/usb.h>
+#include <linux/of.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/usb/audio.h>
@@ -331,12 +332,18 @@ static int snd_usb_create_stream(struct snd_usb_audio *chip, int ctrlif, int int
 static int snd_usb_create_streams(struct snd_usb_audio *chip, int ctrlif)
 {
 	struct usb_device *dev = chip->dev;
+	struct usb_interface *usb_iface;
 	struct usb_host_interface *host_iface;
 	struct usb_interface_descriptor *altsd;
 	int i, protocol;
 
 	/* find audiocontrol interface */
-	host_iface = &usb_ifnum_to_if(dev, ctrlif)->altsetting[0];
+	usb_iface = usb_ifnum_to_if(dev, ctrlif);
+	if (!usb_iface || !usb_iface->num_altsetting || !usb_iface->altsetting) {
+		dev_err(&dev->dev, "Missing audio control interface %d\n", ctrlif);
+		return -EINVAL;
+	}
+	host_iface = &usb_iface->altsetting[0];
 	altsd = get_iface_desc(host_iface);
 	protocol = altsd->bInterfaceProtocol;
 
@@ -396,8 +403,7 @@ static int snd_usb_create_streams(struct snd_usb_audio *chip, int ctrlif)
 
 	case UAC_VERSION_2:
 	case UAC_VERSION_3: {
-		struct usb_interface_assoc_descriptor *assoc =
-			usb_ifnum_to_if(dev, ctrlif)->intf_assoc;
+		struct usb_interface_assoc_descriptor *assoc = usb_iface->intf_assoc;
 
 		if (!assoc) {
 			/*
@@ -1058,6 +1064,12 @@ static int usb_audio_probe(struct usb_interface *intf,
 	chip->intf[chip->num_interfaces] = intf;
 	chip->num_interfaces++;
 	usb_set_intfdata(intf, chip);
+	/* Keep known-broken devices awake even on the original Osborn host. */
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    !(chip->quirk_flags & QUIRK_FLAG_DISABLE_AUTOSUSPEND)) {
+		intf->needs_remote_wakeup = 1;
+		usb_enable_autosuspend(chip->dev);
+	}
 	atomic_dec(&chip->active);
 
 	if (platform_ops && platform_ops->connect_cb)

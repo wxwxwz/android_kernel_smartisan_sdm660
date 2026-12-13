@@ -213,6 +213,20 @@ int dwc3_gadget_ep0_queue(struct usb_ep *ep, struct usb_request *request,
 		goto out;
 	}
 
+	/* The active control transfer must leave USB2 L1 before queueing.
+	 * From 2.90a the controller does this via DEV_L1_EXIT_BY_HW.
+	 */
+	if (dwc->is_osborn && DWC3_VER_IS_PRIOR(DWC3, 290A) &&
+	    (dwc->gadget->speed == USB_SPEED_HIGH ||
+	     dwc->gadget->speed == USB_SPEED_FULL) &&
+	    dwc3_gadget_get_link_state(dwc) == DWC3_LINK_STATE_U2) {
+		ret = dwc3_gadget_set_link_state(dwc, DWC3_LINK_STATE_RECOV);
+		if (ret)
+			goto out;
+		if (IS_ENABLED(CONFIG_DEBUG_FS) && dwc->int_stats)
+			dwc->int_stats->counts.l1_remote_wakeup_cnt++;
+	}
+
 	ret = __dwc3_gadget_ep0_queue(dep, req);
 
 out:
@@ -258,6 +272,8 @@ int __dwc3_gadget_ep0_set_halt(struct usb_ep *ep, int value)
 	struct dwc3_ep			*dep = to_dwc3_ep(ep);
 	struct dwc3			*dwc = dep->dwc;
 
+	dwc3_osborn_event(dwc, dep->number, "EP0STAL", value, 0);
+	dev_dbg(dwc->dev, "ep%u EP0STAL %d\n", dep->number, value);
 	dwc3_ep0_stall_and_restart(dwc);
 
 	return 0;
@@ -291,6 +307,8 @@ void dwc3_ep0_out_start(struct dwc3 *dwc)
 	ret = dwc3_ep0_start_trans(dep);
 	if (ret < 0)
 		dev_err(dwc->dev, "ep0 out start transfer failed: %d\n", ret);
+	if (ret < 0)
+		dwc3_osborn_event(dwc, dep->number, "EOUTSTART", ret, 0);
 
 	for (i = 2; i < DWC3_ENDPOINTS_NUM; i++) {
 		struct dwc3_ep *dwc3_ep;
@@ -734,7 +752,10 @@ static void dwc3_ep0_set_sel_cmpl(struct usb_ep *ep, struct usb_request *req)
 	/* now that we have the time, issue DGCMD Set Sel */
 	ret = dwc3_send_gadget_generic_command(dwc,
 			DWC3_DGCMD_SET_PERIODIC_PAR, param);
-	WARN_ON(ret < 0);
+	if (WARN_ON_ONCE(ret < 0)) {
+		dwc3_osborn_event(dwc, dep->number, "ESET_SELCMPL", ret, 0);
+		dev_dbg(dwc->dev, "Set SEL command failed: %d\n", ret);
+	}
 }
 
 static int dwc3_ep0_set_sel(struct dwc3 *dwc, struct usb_ctrlrequest *ctrl)
@@ -834,6 +855,7 @@ static void dwc3_ep0_inspect_setup(struct dwc3 *dwc,
 		goto out;
 
 	trace_dwc3_ctrl_req(ctrl);
+	dwc3_osborn_setup(dwc, ctrl);
 
 	len = le16_to_cpu(ctrl->wLength);
 	if (!len) {
@@ -855,8 +877,12 @@ static void dwc3_ep0_inspect_setup(struct dwc3 *dwc,
 		dwc->delayed_status = true;
 
 out:
-	if (ret < 0)
+	if (ret < 0) {
+		dwc3_osborn_event(dwc, 0, "ERRSTAL", ret, ctrl->bRequest);
+		dev_dbg(dwc->dev, "Stalling control request %#x: %d\n",
+			ctrl->bRequest, ret);
 		dwc3_ep0_stall_and_restart(dwc);
+	}
 }
 
 static void dwc3_ep0_complete_data(struct dwc3 *dwc,
@@ -911,10 +937,12 @@ static void dwc3_ep0_complete_data(struct dwc3 *dwc,
 		dwc->ep0_bounced = false;
 	}
 
-	if ((epnum & 1) && ur->actual < ur->length)
+	if ((epnum & 1) && ur->actual < ur->length) {
+		dwc3_osborn_event(dwc, epnum, "INDATSTAL", 0, ur->actual);
 		dwc3_ep0_stall_and_restart(dwc);
-	else
+	} else {
 		dwc3_gadget_giveback(ep0, r, 0);
+	}
 }
 
 static void dwc3_ep0_complete_status(struct dwc3 *dwc,
@@ -943,6 +971,7 @@ static void dwc3_ep0_complete_status(struct dwc3 *dwc,
 		if (ret < 0) {
 			dev_err(dwc->dev, "invalid test #%d\n",
 					dwc->test_mode_nr);
+			dwc3_osborn_event(dwc, 0, "INVALTEST", ret, dwc->test_mode_nr);
 			dwc3_ep0_stall_and_restart(dwc);
 			return;
 		}
@@ -952,6 +981,8 @@ static void dwc3_ep0_complete_status(struct dwc3 *dwc,
 	if (status == DWC3_TRBSTS_SETUP_PENDING)
 		dwc->setup_packet_pending = true;
 
+	/* "DONE STATUS" carries STATUS in the OEM extra column. */
+	dwc3_osborn_print(dwc, dep->number, "DONE", status, "STATUS");
 	dwc->ep0state = EP0_SETUP_PHASE;
 	dwc3_ep0_out_start(dwc);
 }
@@ -1049,6 +1080,9 @@ static void __dwc3_ep0_do_control_data(struct dwc3 *dwc,
 					 trb_length, DWC3_TRBCTL_CONTROL_DATA,
 					 false);
 		ret = dwc3_ep0_start_trans(dep);
+		/* The ZLP is chained here instead of submitted after giveback. */
+		if (ret < 0 && dwc->is_osborn)
+			dev_warn_once(dwc->dev, "EP0 data/ZLP start failed: %d\n", ret);
 	} else {
 		ret = usb_gadget_map_request_by_dev(dwc->sysdev,
 				&req->request, dep->number);
@@ -1064,6 +1098,10 @@ static void __dwc3_ep0_do_control_data(struct dwc3 *dwc,
 		ret = dwc3_ep0_start_trans(dep);
 	}
 
+	dwc3_osborn_queue(dwc, dep->number, "QUEUE", ret,
+			   !req->request.no_interrupt, req->request.length);
+	if (ret < 0)
+		dwc3_osborn_event(dwc, dep->number, "ECTRL_DATA", ret, 0);
 	if (ret < 0)
 		dev_err(dwc->dev,
 			"ep0 data phase start transfer failed: %d\n", ret);
@@ -1086,6 +1124,8 @@ static void __dwc3_ep0_do_control_status(struct dwc3 *dwc, struct dwc3_ep *dep)
 	int	ret;
 
 	ret = dwc3_ep0_start_control_status(dep);
+	if (ret)
+		dwc3_osborn_event(dwc, dep->number, "ECTRLSTATUS", ret, 0);
 	if (ret)
 		dev_err(dwc->dev,
 			"ep0 status phase start transfer failed: %d\n", ret);
@@ -1134,6 +1174,8 @@ void dwc3_ep0_end_control_data(struct dwc3 *dwc, struct dwc3_ep *dep)
 	if (ret)
 		dev_err_ratelimited(dwc->dev,
 			"ep0 data phase end transfer failed: %d\n", ret);
+	if (ret)
+		dwc3_osborn_event(dwc, dep->number, "EENDXFER", ret, 0);
 
 	dep->resource_index = 0;
 }
@@ -1159,6 +1201,7 @@ static void dwc3_ep0_xfernotready(struct dwc3 *dwc,
 
 			dev_err(dwc->dev, "unexpected direction for Data Phase\n");
 			dwc3_ep0_end_control_data(dwc, dep);
+			dwc3_osborn_event(dwc, event->endpoint_number, "WRONGDR", 0, 0);
 			dwc3_ep0_stall_and_restart(dwc);
 			return;
 		}
@@ -1179,7 +1222,12 @@ static void dwc3_ep0_xfernotready(struct dwc3 *dwc,
 		if (dwc->delayed_status) {
 			struct dwc3_ep *dep = dwc->eps[0];
 
-			WARN_ON_ONCE(event->endpoint_number != 1);
+			if (event->endpoint_number != 1) {
+				dwc3_osborn_event(dwc, event->endpoint_number, "EEPNUM",
+						  event->status, 0);
+				dev_dbg(dwc->dev, "Delayed status on ep%u, status %#x\n",
+					event->endpoint_number, event->status);
+			}
 			/*
 			 * We should handle the delay STATUS phase here if the
 			 * request for handling delay STATUS has been queued

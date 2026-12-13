@@ -6,6 +6,7 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/of.h>
 #include "sync_debug.h"
 
 static struct dentry *dbgfs;
@@ -48,7 +49,11 @@ static void sync_print_fence(struct seq_file *s,
 	struct sync_timeline *parent = dma_fence_parent(fence);
 	int status;
 
-	status = dma_fence_get_status_locked(fence);
+	if (IS_ENABLED(CONFIG_OSBORN_LEGACY_SYNC))
+		status = test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags) ?
+			 (fence->error ?: 1) : 0;
+	else
+		status = dma_fence_get_status_locked(fence);
 
 	seq_printf(s, "  %s%sfence %s",
 		   show ? parent->name : "",
@@ -116,8 +121,11 @@ static __init int sync_debugfs_init(void)
 	 */
 	debugfs_create_file_unsafe("info", 0444, dbgfs, NULL,
 				   &sync_info_debugfs_fops);
-	debugfs_create_file_unsafe("sw_sync", 0644, dbgfs, NULL,
-				   &sw_sync_debugfs_fops);
+	/* All three Osborn profiles build SW_SYNC without SW_SYNC_USER. */
+	if (!IS_ENABLED(CONFIG_OSBORN_LEGACY_SYNC) ||
+	    !of_machine_is_compatible("smartisan,osborn"))
+		debugfs_create_file_unsafe("sw_sync", 0644, dbgfs, NULL,
+					   &sw_sync_debugfs_fops);
 
 	return 0;
 }

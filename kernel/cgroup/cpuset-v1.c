@@ -2,6 +2,7 @@
 
 #include "cgroup-internal.h"
 #include "cpuset-internal.h"
+#include <linux/of.h>
 
 /*
  * Legacy hierarchy call to cgroup_transfer_tasks() is handled asynchrously
@@ -261,7 +262,7 @@ static void remove_tasks_in_empty_cpuset(struct cpuset *cs)
 	 * has online cpus, so can't be empty).
 	 */
 	parent = parent_cs(cs);
-	while (cpumask_empty(parent->cpus_allowed) ||
+	while (cpumask_empty(parent->effective_cpus) ||
 			nodes_empty(parent->mems_allowed))
 		parent = parent_cs(parent);
 
@@ -286,10 +287,13 @@ void cpuset1_hotplug_update_tasks(struct cpuset *cs,
 			    struct cpumask *new_cpus, nodemask_t *new_mems,
 			    bool cpus_updated, bool mems_updated)
 {
+	bool keep_request = of_machine_is_compatible("smartisan,osborn");
 	bool is_empty;
 
 	cpuset_callback_lock_irq();
-	cpumask_copy(cs->cpus_allowed, new_cpus);
+	/* Legacy U3Pro keeps the request to restore it on CPU online. */
+	if (!keep_request)
+		cpumask_copy(cs->cpus_allowed, new_cpus);
 	cpumask_copy(cs->effective_cpus, new_cpus);
 	cs->mems_allowed = *new_mems;
 	cs->effective_mems = *new_mems;
@@ -299,12 +303,12 @@ void cpuset1_hotplug_update_tasks(struct cpuset *cs,
 	 * Don't call cpuset_update_tasks_cpumask() if the cpuset becomes empty,
 	 * as the tasks will be migrated to an ancestor.
 	 */
-	if (cpus_updated && !cpumask_empty(cs->cpus_allowed))
+	if (cpus_updated && !cpumask_empty(cs->effective_cpus))
 		cpuset_update_tasks_cpumask(cs, new_cpus);
 	if (mems_updated && !nodes_empty(cs->mems_allowed))
 		cpuset_update_tasks_nodemask(cs);
 
-	is_empty = cpumask_empty(cs->cpus_allowed) ||
+	is_empty = cpumask_empty(cs->effective_cpus) ||
 		   nodes_empty(cs->mems_allowed);
 
 	/*

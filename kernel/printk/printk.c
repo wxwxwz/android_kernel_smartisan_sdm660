@@ -1131,6 +1131,11 @@ static unsigned int __init add_to_rb(struct printk_ringbuffer *rb,
 	dest_r.info->flags = r->info->flags;
 	dest_r.info->ts_nsec = r->info->ts_nsec;
 	dest_r.info->caller_id = r->info->caller_id;
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	dest_r.info->writer_pid = r->info->writer_pid;
+	memcpy(dest_r.info->writer_comm, r->info->writer_comm,
+	       sizeof(dest_r.info->writer_comm));
+#endif
 	memcpy(&dest_r.info->dev_info, &r->info->dev_info, sizeof(dest_r.info->dev_info));
 
 	prb_final_commit(&e);
@@ -1392,6 +1397,12 @@ static size_t info_print_prefix(const struct printk_info  *info, bool syslog,
 	if (time)
 		len += print_time(info->ts_nsec, buf + len);
 
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	if (time)
+		len += scnprintf(buf + len, PRINTK_PREFIX_MAX - len,
+				 " [%5d|%-15.15s]", info->writer_pid,
+				 info->writer_comm);
+#endif
 	len += print_caller(info->caller_id, buf + len);
 
 	if (IS_ENABLED(CONFIG_PRINTK_CALLER) || time) {
@@ -2335,6 +2346,13 @@ int vprintk_store(int facility, int level,
 	r.info->flags = flags & 0x1f;
 	r.info->ts_nsec = ts_nsec;
 	r.info->caller_id = caller_id;
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	/* The console may drain records long after the writer has exited. */
+	r.info->writer_pid = current->pid;
+	strscpy(r.info->writer_comm, current->comm, sizeof(r.info->writer_comm));
+	strreplace(r.info->writer_comm, '\n', ' ');
+	strreplace(r.info->writer_comm, '\r', ' ');
+#endif
 	if (dev_info)
 		memcpy(&r.info->dev_info, dev_info, sizeof(r.info->dev_info));
 

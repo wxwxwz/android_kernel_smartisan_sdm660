@@ -1103,6 +1103,28 @@ config STACK_MAX_DEFAULT_SIZE_MB
 
 	  A sane initial value is 100 MB.
 
+config PROCESS_RECLAIM
+	bool "Enable process reclaim"
+	depends on PROC_FS && MMU
+	help
+	  Provide /proc/PID/reclaim and optional pressure-driven reclaim
+	  of anonymous pages from background processes.
+
+config BALANCE_ANON_FILE_RECLAIM
+	bool "Balance anonymous and file reclaim during cache trimming"
+	depends on SWAP
+	help
+	  Keep anonymous pages eligible for normal pressure balancing even
+	  when there is enough inactive page cache to trim.
+
+config KSWAPD_CPU_AFFINITY_MASK
+	string "Preferred CPU mask for kswapd"
+	depends on SMP
+	help
+	  Set a hexadecimal CPU mask for memory reclaim threads. For example,
+	  f selects CPUs 0 through 3. Leave empty for normal node placement.
+	  The scheduler still respects kernel thread housekeeping constraints.
+
 config DEFERRED_STRUCT_PAGE_INIT
 	bool "Defer initialisation of struct pages to kthreads"
 	depends on SPARSEMEM

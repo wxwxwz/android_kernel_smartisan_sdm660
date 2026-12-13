@@ -9,6 +9,7 @@
 
 #define pr_fmt(fmt) "dvb_demux: " fmt
 
+#include <linux/of.h>
 #include <linux/sched/signal.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
@@ -115,6 +116,19 @@ static inline int dvb_dmx_swfilter_payload(struct dvb_demux_feed *feed,
 
 	cc = buf[3] & 0x0f;
 	ccok = ((feed->cc + 1) & 0x0f) == cc;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (feed->demux->osborn) {
+		if (feed->first_cc)
+			ccok = 1;
+		feed->first_cc = false;
+		if (buf[1] & 0x40)
+			feed->pusi_seen = true;
+		if (!feed->pusi_seen) {
+			feed->cc = cc;
+			return 0;
+		}
+	}
+#endif
 	if (!ccok) {
 		set_buf_flags(feed, DMX_BUFFER_FLAG_DISCONTINUITY_DETECTED);
 		dprintk_sect_loss("missed packet: %d instead of %d!\n",
@@ -171,6 +185,10 @@ static inline int dvb_dmx_swfilter_section_feed(struct dvb_demux_feed *feed)
 		if (section_syntax_indicator &&
 		    demux->check_crc32(feed, sec->secbuf, sec->seclen)) {
 			set_buf_flags(feed, DMX_BUFFER_FLAG_HAD_CRC32_DISCARD);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+			if (demux->osborn && sec->osborn_crc_error)
+				sec->osborn_crc_error(&f->filter);
+#endif
 			return -1;
 		}
 	}
@@ -284,7 +302,7 @@ static int dvb_dmx_swfilter_section_copy_dump(struct dvb_demux_feed *feed,
 	return 0;
 }
 
-static int dvb_dmx_swfilter_section_packet(struct dvb_demux_feed *feed,
+static int dvb_dmx_swfilter_section_one_packet(struct dvb_demux_feed *feed,
 					   const u8 *buf)
 {
 	u8 p, count;
@@ -300,6 +318,15 @@ static int dvb_dmx_swfilter_section_packet(struct dvb_demux_feed *feed,
 
 	cc = buf[3] & 0x0f;
 	ccok = ((feed->cc + 1) & 0x0f) == cc;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (feed->demux->osborn) {
+		if (buf[1] & 0x80)
+			return -EINVAL;
+		if (feed->first_cc)
+			ccok = 1;
+		feed->first_cc = false;
+	}
+#endif
 
 	if (buf[3] & 0x20) {
 		/* adaption field present, check for discontinuity_indicator */
@@ -365,8 +392,33 @@ static int dvb_dmx_swfilter_section_packet(struct dvb_demux_feed *feed,
 	return 0;
 }
 
+static void dvb_dmx_swfilter_output_packet(struct dvb_demux_feed *feed,
+					    const u8 *buf, const u8 *stamp)
+{
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	u32 format = feed->feed.ts.osborn_out_format;
+
+	if (feed->demux->osborn && format != OSBORN_DMX_TSP_FORMAT_188) {
+		u8 packet[188 + DVB_OSBORN_TIMESTAMP_LEN];
+		bool head = format == OSBORN_DMX_TSP_FORMAT_192_HEAD;
+		u8 *ts = head ? packet : packet + 188;
+
+		if (stamp)
+			memcpy(ts, stamp, DVB_OSBORN_TIMESTAMP_LEN);
+		else
+			memset(ts, 0, DVB_OSBORN_TIMESTAMP_LEN);
+		memcpy(packet + (head ? DVB_OSBORN_TIMESTAMP_LEN : 0), buf, 188);
+		/* Reserve the complete record in the ring before publishing it. */
+		feed->cb.ts(packet, sizeof(packet), NULL, 0, &feed->feed.ts,
+			    &feed->buffer_flags);
+		return;
+	}
+#endif
+	feed->cb.ts(buf, 188, NULL, 0, &feed->feed.ts, &feed->buffer_flags);
+}
+
 static inline void dvb_dmx_swfilter_packet_type(struct dvb_demux_feed *feed,
-						const u8 *buf)
+						const u8 *buf, const u8 *stamp)
 {
 	switch (feed->type) {
 	case DMX_TYPE_TS:
@@ -376,8 +428,7 @@ static inline void dvb_dmx_swfilter_packet_type(struct dvb_demux_feed *feed,
 			if (feed->ts_type & TS_PAYLOAD_ONLY)
 				dvb_dmx_swfilter_payload(feed, buf);
 			else
-				feed->cb.ts(buf, 188, NULL, 0, &feed->feed.ts,
-					    &feed->buffer_flags);
+				dvb_dmx_swfilter_output_packet(feed, buf, stamp);
 		}
 		/* Used only on full-featured devices */
 		if (feed->ts_type & TS_DECODER)
@@ -388,7 +439,7 @@ static inline void dvb_dmx_swfilter_packet_type(struct dvb_demux_feed *feed,
 	case DMX_TYPE_SEC:
 		if (!feed->feed.sec.is_filtering)
 			break;
-		if (dvb_dmx_swfilter_section_packet(feed, buf) < 0)
+		if (dvb_dmx_swfilter_section_one_packet(feed, buf) < 0)
 			feed->feed.sec.seclen = feed->feed.sec.secbufp = 0;
 		break;
 
@@ -402,7 +453,57 @@ static inline void dvb_dmx_swfilter_packet_type(struct dvb_demux_feed *feed,
 	((f)->feed.ts.is_filtering) &&					\
 	(((f)->ts_type & (TS_PACKET | TS_DEMUX)) == TS_PACKET))
 
-static void dvb_dmx_swfilter_packet(struct dvb_demux *demux, const u8 *buf)
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+static inline u8 ts_scrambling_ctrl(const u8 *buf)
+{
+	return (buf[3] >> 6) & 3;
+}
+
+/* Called with demux->lock held. Transitions between two nonzero
+ * scrambling values only update GET_SCRAMBLING_BITS.
+ */
+static void osborn_update_scrambling(struct dvb_demux_feed *feed, u16 pid, u8 value)
+{
+	struct dvb_demux_filter *f;
+	u8 old = feed->scrambling_bits;
+
+	WRITE_ONCE(feed->scrambling_bits, value);
+	if (!!old == !!value)
+		return;
+
+	if (feed->type == DMX_TYPE_SEC) {
+		struct dmx_section_feed *sec = &feed->feed.sec;
+
+		if (sec->osborn_status && sec->is_filtering)
+			for (f = feed->filter; f; f = f->next)
+				sec->osborn_status(f->filter.priv, pid, old, value);
+	} else if (feed->type == DMX_TYPE_TS) {
+		struct dmx_ts_feed *ts = &feed->feed.ts;
+
+		if (ts->osborn_status && ts->is_filtering)
+			ts->osborn_status(ts->priv, pid, old, value);
+	}
+}
+
+static int osborn_ts_scrambling(struct dmx_ts_feed *ts, u8 *value)
+{
+	struct dvb_demux_feed *feed = container_of(ts, struct dvb_demux_feed, feed.ts);
+
+	*value = READ_ONCE(feed->scrambling_bits);
+	return 0;
+}
+
+static int osborn_sec_scrambling(struct dmx_section_feed *sec, u8 *value)
+{
+	struct dvb_demux_feed *feed = container_of(sec, struct dvb_demux_feed, feed.sec);
+
+	*value = READ_ONCE(feed->scrambling_bits);
+	return 0;
+}
+#endif
+
+static void dvb_dmx_swfilter_packet(struct dvb_demux *demux, const u8 *buf,
+				    const u8 *stamp)
 {
 	struct dvb_demux_feed *feed;
 	u16 pid = ts_pid(buf);
@@ -478,16 +579,19 @@ static void dvb_dmx_swfilter_packet(struct dvb_demux *demux, const u8 *buf)
 		if ((feed->pid != pid) && (feed->pid != 0x2000))
 			continue;
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+		if (demux->osborn && feed->state == DMX_STATE_GO)
+			osborn_update_scrambling(feed, pid, ts_scrambling_ctrl(buf));
+#endif
 		/* copy each packet only once to the dvr device, even
 		 * if a PID is in multiple filters (e.g. video + PCR) */
 		if ((DVR_FEED(feed)) && (dvr_done++))
 			continue;
 
 		if (feed->pid == pid)
-			dvb_dmx_swfilter_packet_type(feed, buf);
+			dvb_dmx_swfilter_packet_type(feed, buf, stamp);
 		else if (feed->pid == 0x2000)
-			feed->cb.ts(buf, 188, NULL, 0, &feed->feed.ts,
-				    &feed->buffer_flags);
+			dvb_dmx_swfilter_output_packet(feed, buf, stamp);
 	}
 }
 
@@ -500,7 +604,7 @@ void dvb_dmx_swfilter_packets(struct dvb_demux *demux, const u8 *buf,
 
 	while (count--) {
 		if (buf[0] == 0x47)
-			dvb_dmx_swfilter_packet(demux, buf);
+			dvb_dmx_swfilter_packet(demux, buf, NULL);
 		buf += 188;
 	}
 
@@ -543,6 +647,8 @@ static inline void _dvb_dmx_swfilter(struct dvb_demux *demux, const u8 *buf,
 
 	spin_lock_irqsave(&demux->lock, flags);
 
+	if (demux->tsbufp >= pktsize)
+		demux->tsbufp = 0;
 	if (demux->tsbufp) { /* tsbuf[0] is now 0x47. */
 		i = demux->tsbufp;
 		j = pktsize - i;
@@ -553,7 +659,7 @@ static inline void _dvb_dmx_swfilter(struct dvb_demux *demux, const u8 *buf,
 		}
 		memcpy(&demux->tsbuf[i], buf, j);
 		if (demux->tsbuf[0] == 0x47) /* double check */
-			dvb_dmx_swfilter_packet(demux, demux->tsbuf);
+			dvb_dmx_swfilter_packet(demux, demux->tsbuf, NULL);
 		demux->tsbufp = 0;
 		p += j;
 	}
@@ -572,7 +678,7 @@ static inline void _dvb_dmx_swfilter(struct dvb_demux *demux, const u8 *buf,
 			demux->tsbuf[0] = 0x47;
 			q = demux->tsbuf;
 		}
-		dvb_dmx_swfilter_packet(demux, q);
+		dvb_dmx_swfilter_packet(demux, q, NULL);
 		p += pktsize;
 	}
 
@@ -816,6 +922,14 @@ static int dvbdmx_allocate_ts_feed(struct dmx_demux *dmx,
 	(*ts_feed)->start_filtering = dmx_ts_feed_start_filtering;
 	(*ts_feed)->stop_filtering = dmx_ts_feed_stop_filtering;
 	(*ts_feed)->set = dmx_ts_feed_set;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	(*ts_feed)->get_scrambling_bits = osborn_ts_scrambling;
+	(*ts_feed)->osborn_status = NULL;
+	(*ts_feed)->osborn_out_format = OSBORN_DMX_TSP_FORMAT_188;
+	feed->first_cc = true;
+	feed->pusi_seen = false;
+	feed->scrambling_bits = 0;
+#endif
 
 	if (!(feed->filter = dvb_dmx_filter_alloc(demux))) {
 		feed->state = DMX_STATE_FREE;
@@ -851,6 +965,7 @@ static int dvbdmx_release_ts_feed(struct dmx_demux *dmx,
 	dvb_demux_feed_del(feed);
 
 	feed->pid = 0xffff;
+	ts_feed->priv = NULL;
 
 	if (feed->ts_type & TS_DECODER && feed->pes_type < DMX_PES_OTHER)
 		demux->pesfilter[feed->pes_type] = NULL;
@@ -962,6 +1077,10 @@ static int dmx_section_feed_start_filtering(struct dmx_section_feed *feed)
 	dvbdmxfeed->feed.sec.secbufp = 0;
 	dvbdmxfeed->feed.sec.seclen = 0;
 	dvbdmxfeed->pusi_seen = false;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	dvbdmxfeed->first_cc = true;
+	dvbdmxfeed->scrambling_bits = 0;
+#endif
 
 	if (!dvbdmx->start_feed) {
 		mutex_unlock(&dvbdmx->mutex);
@@ -995,6 +1114,11 @@ static int dmx_section_feed_stop_filtering(struct dmx_section_feed *feed)
 	if (!dvbdmx->stop_feed) {
 		mutex_unlock(&dvbdmx->mutex);
 		return -ENODEV;
+	}
+
+	if (dvbdmxfeed->state < DMX_STATE_GO) {
+		mutex_unlock(&dvbdmx->mutex);
+		return -EINVAL;
 	}
 
 	ret = dvbdmx->stop_feed(dvbdmxfeed);
@@ -1041,6 +1165,7 @@ static int dmx_section_feed_release_filter(struct dmx_section_feed *feed,
 		f->next = f->next->next;
 	}
 
+	filter->priv = NULL;
 	dvbdmxfilter->state = DMX_STATE_FREE;
 	spin_unlock_irq(&dvbdmx->lock);
 	mutex_unlock(&dvbdmx->mutex);
@@ -1082,6 +1207,11 @@ static int dvbdmx_allocate_section_feed(struct dmx_demux *demux,
 	(*feed)->start_filtering = dmx_section_feed_start_filtering;
 	(*feed)->stop_filtering = dmx_section_feed_stop_filtering;
 	(*feed)->release_filter = dmx_section_feed_release_filter;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	(*feed)->get_scrambling_bits = osborn_sec_scrambling;
+	(*feed)->osborn_crc_error = NULL;
+	(*feed)->osborn_status = NULL;
+#endif
 
 	mutex_unlock(&dvbdmx->mutex);
 	return 0;
@@ -1099,6 +1229,7 @@ static int dvbdmx_release_section_feed(struct dmx_demux *demux,
 		mutex_unlock(&dvbdmx->mutex);
 		return -EINVAL;
 	}
+	feed->priv = NULL;
 	dvbdmxfeed->state = DMX_STATE_FREE;
 
 	dvb_demux_feed_del(dvbdmxfeed);
@@ -1136,6 +1267,72 @@ static int dvbdmx_close(struct dmx_demux *demux)
 	return 0;
 }
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+static int dvbdmx_set_tsp_format(struct dmx_demux *dmx, u32 format)
+{
+	struct dvb_demux *demux = container_of(dmx, struct dvb_demux, dmx);
+	static const u16 sizes[] = { 188, 192, 192, 204 };
+
+	if (format >= ARRAY_SIZE(sizes))
+		return -EINVAL;
+	mutex_lock(&demux->mutex);
+	spin_lock_irq(&demux->lock);
+	if (demux->tsp_format != format) {
+		demux->tsbufp = 0;
+		demux->ts192_pos = 0;
+		demux->tsp_format = format;
+		demux->ts_packet_size = sizes[format];
+	}
+	spin_unlock_irq(&demux->lock);
+	mutex_unlock(&demux->mutex);
+	return 0;
+}
+
+static int dvbdmx_get_tsp_size(struct dmx_demux *dmx)
+{
+	struct dvb_demux *demux = container_of(dmx, struct dvb_demux, dmx);
+
+	return READ_ONCE(demux->ts_packet_size);
+}
+
+/* DVR writes may split the 4-byte timestamp or the TS payload anywhere. */
+static void osborn_dmx_swfilter_192(struct dvb_demux *demux, const u8 *data,
+				    size_t count)
+{
+	size_t head = demux->tsp_format == OSBORN_DMX_TSP_FORMAT_192_HEAD ?
+		      DVB_OSBORN_TIMESTAMP_LEN : 0;
+	u8 *pkt = demux->ts192;
+	size_t pos = demux->ts192_pos;
+
+	while (count) {
+		size_t n = min(count, sizeof(demux->ts192) - pos);
+
+		memcpy(pkt + pos, data, n);
+		data += n;
+		count -= n;
+		pos += n;
+		if (pos < sizeof(demux->ts192))
+			break;
+		if (pkt[head] == 0x47) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&demux->lock, flags);
+			dvb_dmx_swfilter_packet(demux, pkt + head,
+						head ? pkt : pkt + 188);
+			spin_unlock_irqrestore(&demux->lock, flags);
+			pos = 0;
+		} else {
+			const u8 *sync = memchr(pkt + head + 1, 0x47, pos - head - 1);
+			size_t skip = sync ? sync - pkt - head : pos - head;
+
+			pos -= skip;
+			memmove(pkt, pkt + skip, pos);
+		}
+	}
+	demux->ts192_pos = pos;
+}
+#endif
+
 static int dvbdmx_write(struct dmx_demux *demux, const char __user *buf, size_t count)
 {
 	struct dvb_demux *dvbdemux = (struct dvb_demux *)demux;
@@ -1151,7 +1348,14 @@ static int dvbdmx_write(struct dmx_demux *demux, const char __user *buf, size_t 
 		kfree(p);
 		return -ERESTARTSYS;
 	}
-	dvb_dmx_swfilter(dvbdemux, p, count);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (dvbdemux->osborn && dvbdemux->ts_packet_size == 192)
+		osborn_dmx_swfilter_192(dvbdemux, p, count);
+	else if (dvbdemux->osborn && dvbdemux->ts_packet_size == 204)
+		dvb_dmx_swfilter_204(dvbdemux, p, count);
+	else
+#endif
+		dvb_dmx_swfilter(dvbdemux, p, count);
 	kfree(p);
 	mutex_unlock(&dvbdemux->mutex);
 
@@ -1219,6 +1423,15 @@ static int dvbdmx_disconnect_frontend(struct dmx_demux *demux)
 	mutex_lock(&dvbdemux->mutex);
 
 	demux->frontend = NULL;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (dvbdemux->osborn) {
+		/* A new writer must not inherit the previous partial packet. */
+		spin_lock_irq(&dvbdemux->lock);
+		dvbdemux->ts192_pos = 0;
+		dvbdemux->tsbufp = 0;
+		spin_unlock_irq(&dvbdemux->lock);
+	}
+#endif
 	mutex_unlock(&dvbdemux->mutex);
 	return 0;
 }
@@ -1299,6 +1512,14 @@ int dvb_dmx_init(struct dvb_demux *dvbdemux)
 	dmx->connect_frontend = dvbdmx_connect_frontend;
 	dmx->disconnect_frontend = dvbdmx_disconnect_frontend;
 	dmx->get_pes_pids = dvbdmx_get_pes_pids;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	dvbdemux->osborn = of_machine_is_compatible("smartisan,osborn");
+	dvbdemux->tsp_format = OSBORN_DMX_TSP_FORMAT_188;
+	dvbdemux->ts_packet_size = 188;
+	dvbdemux->ts192_pos = 0;
+	dmx->set_tsp_format = dvbdmx_set_tsp_format;
+	dmx->get_tsp_size = dvbdmx_get_tsp_size;
+#endif
 
 	mutex_init(&dvbdemux->mutex);
 	spin_lock_init(&dvbdemux->lock);

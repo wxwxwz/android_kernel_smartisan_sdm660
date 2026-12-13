@@ -135,6 +135,12 @@ struct fb_cursor_user {
 #define FB_EVENT_FB_UNREGISTERED        0x06
 #endif
 
+/* Smartisan display notifications. The OEM reserves the two END codes. */
+#define LCD_EVENT_ON		0xff0
+#define LCD_EVENT_ON_END	0xff1
+#define LCD_EVENT_OFF		0xff2
+#define LCD_EVENT_OFF_END	0xff3
+
 struct fb_event {
 	struct fb_info *info;
 	void *data;
@@ -311,6 +317,23 @@ struct fb_ops {
 	int (*fb_debug_leave)(struct fb_info *info);
 };
 
+/*
+ * Opt in with FBINFO_FILE_OPS before registration. Embed the original
+ * table so fb_ops and fb_info keep their layouts. Only the character
+ * device passes a borrowed file; console users retain the original ops.
+ * Open and release run under info->lock. Private ioctl callbacks own
+ * their locking and may return -ENOIOCTLCMD to use the legacy handler.
+ */
+struct fb_file_ops {
+	struct fb_ops ops;
+	int (*fb_open_file)(struct fb_info *info, struct file *file);
+	void (*fb_release_file)(struct fb_info *info, struct file *file);
+	int (*fb_ioctl_v2)(struct fb_info *info, unsigned int cmd,
+			   unsigned long arg, struct file *file);
+	int (*fb_compat_ioctl_v2)(struct fb_info *info, unsigned int cmd,
+				  unsigned long arg, struct file *file);
+};
+
 #ifdef CONFIG_FB_TILEBLITTING
 #define FB_TILE_CURSOR_NONE        0
 #define FB_TILE_CURSOR_UNDERLINE   1
@@ -445,6 +468,8 @@ struct fb_tile_ops {
  * back. Instead dma-buf based buffer sharing should be used.
  */
 #define FBINFO_HIDE_SMEM_START  0x200000
+#define FBINFO_FILE_OPS         0x400000 /* fbops embedded in fb_file_ops */
+#define FBINFO_OSBORN_LCD       0x800000 /* primary LCD notifications */
 
 
 struct fb_info {

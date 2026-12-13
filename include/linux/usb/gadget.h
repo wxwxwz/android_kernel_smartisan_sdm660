@@ -53,6 +53,9 @@ struct usb_ep;
  *     by adding a zero length packet as needed;
  * @short_not_ok: When reading data, makes short packets be
  *     treated as errors (queue stops advancing till cleanup).
+ * @dma_pre_mapped: With USB_OSBORN_CONFIG_COMPAT, the function owns a
+ *	single-buffer mapping in @dma. Keep it valid until completion and
+ *	clear this flag before reusing the request for an unmapped buffer.
  * @dma_mapped: Indicates if request has been mapped to DMA (internal)
  * @sg_was_mapped: Set if the scatterlist has been mapped before the request
  * @complete: Function called when request completes, so this request and
@@ -116,6 +119,9 @@ struct usb_request {
 	unsigned		short_not_ok:1;
 	unsigned		dma_mapped:1;
 	unsigned		sg_was_mapped:1;
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	unsigned		dma_pre_mapped:1;
+#endif
 
 	void			(*complete)(struct usb_ep *ep,
 					struct usb_request *req);
@@ -1003,6 +1009,9 @@ extern struct usb_ep *usb_ep_autoconfig(struct usb_gadget *,
 extern struct usb_ep *usb_ep_autoconfig_ss(struct usb_gadget *,
 			struct usb_endpoint_descriptor *,
 			struct usb_ss_ep_comp_descriptor *);
+
+extern struct usb_ep *usb_ep_autoconfig_by_name(struct usb_gadget *,
+		struct usb_endpoint_descriptor *, const char *);
 
 extern void usb_ep_autoconfig_release(struct usb_ep *);
 

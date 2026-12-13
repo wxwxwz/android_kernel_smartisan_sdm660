@@ -33,7 +33,7 @@ description:
   For pm660, s1, s2, s3, s4, s5, s6, l1, l2, l3, l5, l6, l7, l8, l9, l10, l22,
   l12, l13, l14, l15, l16, l17, l18, l19
 
-  For pm660l s1, s2, s3, s5, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, bob
+  For pm660l s1, s2, s3, s5, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, bob, bob-pin1
 
   For pm8226, s1, s2, s3, s4, s5, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10,
   l11, l12, l13, l14, l15, l16, l17, l18, l19, l20, l21, l22, l23, l24, l25,
@@ -107,14 +107,52 @@ properties:
       - qcom,rpm-pmr735a-regulators
       - qcom,rpm-pms405-regulators
 
+  bob-pin1:
+    type: object
+    description: Fixed active voltage vote on the first PM660L BOB pin.
+    $ref: regulator.yaml#
+    properties:
+      qcom,pin-idle-microvolt:
+        description: RPM pin voltage vote after the last consumer disables it.
+    required:
+      - regulator-min-microvolt
+      - regulator-max-microvolt
+      - qcom,pin-idle-microvolt
+    unevaluatedProperties: false
+
+  bob:
+    type: object
+    $ref: regulator.yaml#
+    properties:
+      qcom,init-bob-mode:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Initial RPM BOB operating mode (bypass, PFM, auto or PWM).
+        enum: [0, 1, 2, 3]
+    unevaluatedProperties: false
+
 patternProperties:
   ".*-supply$":
     description: Input supply phandle(s) for this node
 
-  "^((s|l|lvs|5vs)[0-9]*)|(boost-bypass)|(bob)$":
+  "^((s|l|lvs|5vs)[0-9]*|boost-bypass)$":
     description: List of regulators and its properties
     $ref: regulator.yaml#
     unevaluatedProperties: false
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: qcom,rpm-pm660l-regulators
+    then:
+      dependentRequired:
+        bob-pin1: [vdd-bob-pin1-supply]
+    else:
+      properties:
+        bob-pin1: false
+        bob:
+          properties:
+            qcom,init-bob-mode: false
 
 additionalProperties: false
 

@@ -8,6 +8,7 @@
 
 #include <linux/errno.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/devfreq.h>
 #include <linux/math64.h>
 #include "governor.h"
@@ -40,6 +41,27 @@ static int devfreq_simple_ondemand_func(struct devfreq *df,
 	if (dfso_upthreshold > 100 ||
 	    dfso_upthreshold < dfso_downdifferential)
 		return -EINVAL;
+
+	/* The Osborn UFS controller only scales between two gears. */
+	if (data && (data->simple_scaling ||
+		     (dfso_upthreshold == 35 && dfso_downdifferential == 30 &&
+		      of_device_is_compatible(df->dev.parent->of_node, "qcom,sdm660-ufshc") &&
+		      of_machine_is_compatible("smartisan,osborn")))) {
+		u64 busy = stat->busy_time, total = stat->total_time;
+
+		/* Match the 4.4 simple_scaling thresholds, including idle samples. */
+		if (busy >= BIT(24) || total >= BIT(24)) {
+			busy >>= 7;
+			total >>= 7;
+		}
+		if (busy * 100 > total * dfso_upthreshold)
+			*freq = DEVFREQ_MAX_FREQ;
+		else if (busy * 100 < total * (dfso_upthreshold - dfso_downdifferential))
+			*freq = DEVFREQ_MIN_FREQ;
+		else
+			*freq = df->previous_freq;
+		return 0;
+	}
 
 	/* Assume MAX if it is going to be divided by zero */
 	if (stat->total_time == 0) {

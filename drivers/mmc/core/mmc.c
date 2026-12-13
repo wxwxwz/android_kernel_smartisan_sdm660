@@ -7,7 +7,9 @@
  *  MMCv4 support Copyright (C) 2006 Philip Langdale, All Rights Reserved.
  */
 
+#include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/kernel.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
@@ -25,6 +27,8 @@
 #include "host.h"
 #include "bus.h"
 #include "mmc_ops.h"
+#include "osborn.h"
+#include "osborn-trace.h"
 #include "quirks.h"
 #include "sd_ops.h"
 #include "pwrseq.h"
@@ -39,6 +43,11 @@ enum mmc_poweroff_type {
 	MMC_POWEROFF_UNDERVOLTAGE,
 	MMC_POWEROFF_UNBIND,
 };
+
+static bool mmc_osborn_cache_allowed(const struct mmc_card *card)
+{
+	return !of_machine_is_compatible("smartisan,osborn") || card->ext_csd.hpi_en;
+}
 
 static const unsigned int tran_exp[] = {
 	10000,		100000,		1000000,	10000000,
@@ -382,6 +391,7 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 	u64 part_size;
 	struct device_node *np;
 	bool broken_hpi = false;
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
 
 	/* Version is coded in the CSD_STRUCTURE byte in the EXT_CSD register */
 	card->ext_csd.raw_ext_csd_structure = ext_csd[EXT_CSD_STRUCTURE];
@@ -406,6 +416,16 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 	 * are authorized, see JEDEC JESD84-B50 section B.8.
 	 */
 	card->ext_csd.rev = ext_csd[EXT_CSD_REV];
+	if (osborn && card->ext_csd.rev >= 6 && !card->osborn) {
+		struct mmc_osborn_card *p = kzalloc(sizeof(*p), GFP_KERNEL);
+
+		/* Optional diagnostics must not make card discovery fail. */
+		if (p) {
+			spin_lock_init(&p->lock);
+			mmc_osborn_decode(p, card->ext_csd.rev, ext_csd);
+			card->osborn = p;
+		}
+	}
 
 	/* fixup device after ext_csd revision field is updated */
 	mmc_fixup_device(card, mmc_ext_csd_fixups);
@@ -537,9 +557,33 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 		if (card->cid.year < 2010)
 			card->cid.year += 16;
 
-		/* check whether the eMMC card supports BKOPS */
-		if (ext_csd[EXT_CSD_BKOPS_SUPPORT] & 0x1) {
+		/* check whether the eMMC card supports HPI */
+		if (!mmc_card_broken_hpi(card) &&
+		    !broken_hpi && (ext_csd[EXT_CSD_HPI_FEATURES] & 0x1)) {
+			card->ext_csd.hpi = 1;
+			if (ext_csd[EXT_CSD_HPI_FEATURES] & 0x2)
+				card->ext_csd.hpi_cmd =	MMC_STOP_TRANSMISSION;
+			else
+				card->ext_csd.hpi_cmd = MMC_SEND_STATUS;
+			/*
+			 * Indicate the maximum timeout to close
+			 * a command interrupted by HPI
+			 */
+			card->ext_csd.out_of_int_time =
+				ext_csd[EXT_CSD_OUT_OF_INTERRUPT_TIME] * 10;
+			if (osborn)
+				pr_info("%s: Out-of-interrupt timeout is %u[ms]\n",
+					mmc_hostname(card->host),
+					card->ext_csd.out_of_int_time);
+		}
+
+		/* Osborn needs HPI to interrupt a manual background operation. */
+		if ((ext_csd[EXT_CSD_BKOPS_SUPPORT] & 0x1) &&
+		    (!osborn || card->ext_csd.hpi)) {
 			card->ext_csd.bkops = 1;
+			if (osborn && !ext_csd[EXT_CSD_BKOPS_EN])
+				pr_info("%s: BKOPS_EN equals 0x0\n",
+					mmc_hostname(card->host));
 			card->ext_csd.man_bkops_en =
 					(ext_csd[EXT_CSD_BKOPS_EN] &
 						EXT_CSD_MANUAL_BKOPS_MASK);
@@ -556,24 +600,18 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 					mmc_hostname(card->host));
 		}
 
-		/* check whether the eMMC card supports HPI */
-		if (!mmc_card_broken_hpi(card) &&
-		    !broken_hpi && (ext_csd[EXT_CSD_HPI_FEATURES] & 0x1)) {
-			card->ext_csd.hpi = 1;
-			if (ext_csd[EXT_CSD_HPI_FEATURES] & 0x2)
-				card->ext_csd.hpi_cmd =	MMC_STOP_TRANSMISSION;
-			else
-				card->ext_csd.hpi_cmd = MMC_SEND_STATUS;
-			/*
-			 * Indicate the maximum timeout to close
-			 * a command interrupted by HPI
-			 */
-			card->ext_csd.out_of_int_time =
-				ext_csd[EXT_CSD_OUT_OF_INTERRUPT_TIME] * 10;
-		}
-
 		card->ext_csd.rel_param = ext_csd[EXT_CSD_WR_REL_PARAM];
 		card->ext_csd.rst_n_function = ext_csd[EXT_CSD_RST_N_FUNCTION];
+
+		/*
+		 * Some Osborn parts advertise 16 reliable sectors without
+		 * enhanced RPMB support. Limit writes to a single sector, but
+		 * never turn a zero capability into advertised FUA support.
+		 */
+		if (card->ext_csd.rel_sectors > 1 &&
+		    !(card->ext_csd.rel_param & EXT_CSD_WR_REL_PARAM_EN_RPMB_REL_WR) &&
+		    of_machine_is_compatible("smartisan,osborn"))
+			card->ext_csd.rel_sectors = 1;
 
 		/*
 		 * RPMB regions are defined in multiples of 128K.
@@ -688,8 +726,15 @@ out:
 	return err;
 }
 
+static void osborn_mmc_init_error(struct mmc_host *host, const char *op, int err)
+{
+	if (of_machine_is_compatible("smartisan,osborn"))
+		pr_err("%s: %s failed (%d)\n", mmc_hostname(host), op, err);
+}
+
 static int mmc_read_ext_csd(struct mmc_card *card)
 {
+	struct mmc_host *host = card->host;
 	u8 *ext_csd;
 	int err;
 
@@ -698,6 +743,7 @@ static int mmc_read_ext_csd(struct mmc_card *card)
 
 	err = mmc_get_ext_csd(card, &ext_csd);
 	if (err) {
+		osborn_mmc_init_error(host, "mmc_get_ext_csd", err);
 		/* If the host or the card can't do the switch,
 		 * fail more gracefully. */
 		if ((err != -EINVAL)
@@ -1021,12 +1067,12 @@ static void mmc_set_bus_speed(struct mmc_card *card)
  */
 static int mmc_select_bus_width(struct mmc_card *card)
 {
-	static unsigned ext_csd_bits[] = {
+	static const unsigned ext_csd_bits[] = {
 		EXT_CSD_BUS_WIDTH_8,
 		EXT_CSD_BUS_WIDTH_4,
 		EXT_CSD_BUS_WIDTH_1,
 	};
-	static unsigned bus_widths[] = {
+	static const unsigned bus_widths[] = {
 		MMC_BUS_WIDTH_8,
 		MMC_BUS_WIDTH_4,
 		MMC_BUS_WIDTH_1,
@@ -1128,8 +1174,8 @@ static int mmc_select_hs_ddr(struct mmc_card *card)
 			   EXT_CSD_BUS_WIDTH,
 			   ext_csd_bits,
 			   card->ext_csd.generic_cmd6_time,
-			   MMC_TIMING_MMC_DDR52,
-			   true, true, MMC_CMD_RETRIES);
+			   mmc_is_osborn ? 0 : MMC_TIMING_MMC_DDR52,
+			   !mmc_is_osborn, !mmc_is_osborn, MMC_CMD_RETRIES);
 	if (err) {
 		pr_err("%s: switch to bus width %d ddr failed\n",
 			mmc_hostname(host), 1 << bus_width);
@@ -1161,10 +1207,12 @@ static int mmc_select_hs_ddr(struct mmc_card *card)
 	 *
 	 * WARNING: eMMC rules are NOT the same as SD DDR
 	 */
+	if (mmc_is_osborn)
+		err = -EINVAL;
 	if (card->mmc_avail_type & EXT_CSD_CARD_TYPE_DDR_1_2V) {
 		err = mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_120);
 		if (!err)
-			return 0;
+			goto voltage_set;
 	}
 
 	if (card->mmc_avail_type & EXT_CSD_CARD_TYPE_DDR_1_8V &&
@@ -1175,6 +1223,12 @@ static int mmc_select_hs_ddr(struct mmc_card *card)
 	if (err)
 		err = mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_330);
 
+voltage_set:
+	/* Osborn switches signalling before CMD13 and checks its CRC. */
+	if (!err && mmc_is_osborn) {
+		mmc_set_timing(host, MMC_TIMING_MMC_DDR52);
+		err = mmc_switch_status(card, true);
+	}
 	return err;
 }
 
@@ -1335,7 +1389,7 @@ int mmc_hs400_to_hs200(struct mmc_card *card)
 	 * failed. If there really is a problem, we would expect tuning will
 	 * fail and the result ends up the same.
 	 */
-	err = mmc_switch_status(card, false);
+	err = mmc_switch_status(card, mmc_is_osborn);
 	if (err)
 		goto out_err;
 
@@ -1610,6 +1664,41 @@ static int mmc_hs200_tuning(struct mmc_card *card)
 	return mmc_execute_tuning(card);
 }
 
+/* AUTO_EN is volatile. Read the live byte on reinitialization as well. */
+static void mmc_osborn_auto_bkops(struct mmc_card *card)
+{
+	struct mmc_host *host = card->host;
+	u8 *ext, mode;
+	int err;
+
+	if (!of_machine_is_compatible("smartisan,osborn") || card->ext_csd.rev < 8)
+		return;
+
+	card->ext_csd.auto_bkops_en = false;
+	err = mmc_get_ext_csd(card, &ext);
+	if (err) {
+		pr_warn_ratelimited("%s: cannot read BKOPS mode (%d)\n",
+				    mmc_hostname(host), err);
+		return;
+	}
+	mode = ext[EXT_CSD_BKOPS_EN];
+	kfree(ext);
+	card->ext_csd.auto_bkops_en = !!(mode & EXT_CSD_AUTO_BKOPS_MASK);
+	if (card->ext_csd.auto_bkops_en)
+		return;
+
+	/* Preserve MANUAL_EN and all unrelated bits. */
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_BKOPS_EN,
+			 mode | EXT_CSD_AUTO_BKOPS_MASK, card->ext_csd.generic_cmd6_time);
+	if (err) {
+		pr_warn_ratelimited("%s: cannot enable automatic BKOPS (%d)\n",
+				    mmc_hostname(host), err);
+		return;
+	}
+	card->ext_csd.auto_bkops_en = true;
+	mmc_osborn_bkops_count(card, MMC_OSB_AUTO_ON);
+}
+
 /*
  * Handle the detection and initialisation of a card.
  *
@@ -1619,13 +1708,14 @@ static int mmc_hs200_tuning(struct mmc_card *card)
 static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	struct mmc_card *oldcard)
 {
-	struct mmc_card *card;
+	struct mmc_card *card, *newcard = NULL;
 	int err;
 	u32 cid[4];
 	u32 rocr;
 
 	WARN_ON(!host->claimed);
 
+reinit:
 	/* Set correct bus mode for MMC before attempting init */
 	if (!mmc_host_is_spi(host))
 		mmc_set_bus_mode(host, MMC_BUSMODE_OPENDRAIN);
@@ -1641,30 +1731,37 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 
 	/* The extra bit indicates that we support high capacity */
 	err = mmc_send_op_cond(host, ocr | (1 << 30), &rocr);
-	if (err)
+	if (err) {
+		osborn_mmc_init_error(host, "mmc_send_op_cond", err);
 		goto err;
+	}
 
 	/*
 	 * For SPI, enable CRC as appropriate.
 	 */
 	if (mmc_host_is_spi(host)) {
 		err = mmc_spi_set_crc(host, use_spi_crc);
-		if (err)
+		if (err) {
+			osborn_mmc_init_error(host, "mmc_spi_set_crc", err);
 			goto err;
+		}
 	}
 
 	/*
 	 * Fetch CID from card.
 	 */
 	err = mmc_send_cid(host, cid);
-	if (err)
+	if (err) {
+		osborn_mmc_init_error(host, "mmc_send_cid", err);
 		goto err;
+	}
 
 	if (oldcard) {
 		if (memcmp(cid, oldcard->raw_cid, sizeof(cid)) != 0) {
 			pr_debug("%s: Perhaps the card was replaced\n",
 				mmc_hostname(host));
 			err = -ENOENT;
+			osborn_mmc_init_error(host, "CID memcmp", err);
 			goto err;
 		}
 
@@ -1676,9 +1773,11 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		card = mmc_alloc_card(host, &mmc_type);
 		if (IS_ERR(card)) {
 			err = PTR_ERR(card);
+			osborn_mmc_init_error(host, "mmc_alloc_card", err);
 			goto err;
 		}
 
+		newcard = card;
 		card->ocr = ocr;
 		card->type = MMC_TYPE_MMC;
 		card->rca = 1;
@@ -1696,8 +1795,10 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 */
 	if (!mmc_host_is_spi(host)) {
 		err = mmc_set_relative_addr(card);
-		if (err)
-			goto free_card;
+		if (err) {
+			osborn_mmc_init_error(host, "mmc_set_relative_addr", err);
+			goto err;
+		}
 
 		mmc_set_bus_mode(host, MMC_BUSMODE_PUSHPULL);
 	}
@@ -1707,15 +1808,21 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		 * Fetch CSD from card.
 		 */
 		err = mmc_send_csd(card, card->raw_csd);
-		if (err)
-			goto free_card;
+		if (err) {
+			osborn_mmc_init_error(host, "mmc_send_csd", err);
+			goto err;
+		}
 
 		err = mmc_decode_csd(card);
-		if (err)
-			goto free_card;
+		if (err) {
+			osborn_mmc_init_error(host, "mmc_decode_csd", err);
+			goto err;
+		}
 		err = mmc_decode_cid(card);
-		if (err)
-			goto free_card;
+		if (err) {
+			osborn_mmc_init_error(host, "mmc_decode_cid", err);
+			goto err;
+		}
 	}
 
 	/*
@@ -1730,15 +1837,19 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 */
 	if (!mmc_host_is_spi(host)) {
 		err = mmc_select_card(card);
-		if (err)
-			goto free_card;
+		if (err) {
+			osborn_mmc_init_error(host, "mmc_select_card", err);
+			goto err;
+		}
 	}
 
 	if (!oldcard) {
 		/* Read extended CSD. */
 		err = mmc_read_ext_csd(card);
-		if (err)
-			goto free_card;
+		if (err) {
+			osborn_mmc_init_error(host, "mmc_read_ext_csd", err);
+			goto err;
+		}
 
 		/*
 		 * If doing byte addressing, check if required to do sector
@@ -1765,8 +1876,10 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 				 EXT_CSD_ERASE_GROUP_DEF, 1,
 				 card->ext_csd.generic_cmd6_time);
 
-		if (err && err != -EBADMSG)
-			goto free_card;
+		if (err && err != -EBADMSG) {
+			osborn_mmc_init_error(host, "mmc_switch ERASE_GRP_DEF", err);
+			goto err;
+		}
 
 		if (err) {
 			/*
@@ -1795,8 +1908,10 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_PART_CONFIG,
 				 card->ext_csd.part_config,
 				 card->ext_csd.part_time);
-		if (err && err != -EBADMSG)
-			goto free_card;
+		if (err && err != -EBADMSG) {
+			osborn_mmc_init_error(host, "mmc_switch PART_CONFIG", err);
+			goto err;
+		}
 	}
 
 	/*
@@ -1807,8 +1922,10 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 				 EXT_CSD_POWER_OFF_NOTIFICATION,
 				 EXT_CSD_POWER_ON,
 				 card->ext_csd.generic_cmd6_time);
-		if (err && err != -EBADMSG)
-			goto free_card;
+		if (err && err != -EBADMSG) {
+			osborn_mmc_init_error(host, "mmc_switch POWER_ON", err);
+			goto err;
+		}
 
 		/*
 		 * The err can be -EBADMSG or 0,
@@ -1830,8 +1947,10 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 * Select timing interface
 	 */
 	err = mmc_select_timing(card);
-	if (err)
-		goto free_card;
+	if (err) {
+		osborn_mmc_init_error(host, "mmc_select_timing", err);
+		goto err;
+	}
 
 	if (mmc_card_hs200(card)) {
 		host->doing_init_tune = 1;
@@ -1843,12 +1962,12 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		host->doing_init_tune = 0;
 
 		if (err)
-			goto free_card;
+			goto err;
 	} else if (mmc_card_hs400es(card)) {
 		if (host->ops->execute_hs400_tuning) {
 			err = host->ops->execute_hs400_tuning(host, card);
 			if (err)
-				goto free_card;
+				goto err;
 		}
 	} else {
 		/* Select the desired bus width optionally */
@@ -1856,7 +1975,7 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		if (err > 0 && mmc_card_hs(card)) {
 			err = mmc_select_hs_ddr(card);
 			if (err)
-				goto free_card;
+				goto err;
 		}
 	}
 
@@ -1872,8 +1991,10 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
 				EXT_CSD_HPI_MGMT, 1,
 				card->ext_csd.generic_cmd6_time);
-		if (err && err != -EBADMSG)
-			goto free_card;
+		if (err && err != -EBADMSG) {
+			osborn_mmc_init_error(host, "mmc_switch HPI_MGMT", err);
+			goto err;
+		}
 		if (err) {
 			pr_warn("%s: Enabling HPI failed\n",
 				mmc_hostname(card->host));
@@ -1892,12 +2013,14 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	 */
 	if (card->ext_csd.cache_size > 0) {
 		unsigned int timeout_ms = MIN_CACHE_EN_TIMEOUT_MS;
+		bool enable_cache = mmc_osborn_cache_allowed(card);
 
+		/* Program OFF explicitly on cards that may start with cache ON. */
 		timeout_ms = max(card->ext_csd.generic_cmd6_time, timeout_ms);
 		err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL,
-				EXT_CSD_CACHE_CTRL, 1, timeout_ms);
-		if (err && err != -EBADMSG)
-			goto free_card;
+				EXT_CSD_CACHE_CTRL, enable_cache, timeout_ms);
+		if (err && (!enable_cache || err != -EBADMSG))
+			goto err;
 
 		/*
 		 * Only if no error, cache is turned on successfully.
@@ -1907,9 +2030,11 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 				mmc_hostname(card->host), err);
 			card->ext_csd.cache_ctrl = 0;
 		} else {
-			card->ext_csd.cache_ctrl = 1;
+			card->ext_csd.cache_ctrl = enable_cache;
 		}
 	}
+
+	mmc_osborn_auto_bkops(card);
 
 	/*
 	 * Enable Command Queue if supported. Note that Packed Commands cannot
@@ -1918,8 +2043,11 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 	card->ext_csd.cmdq_en = false;
 	if (card->ext_csd.cmdq_support && host->caps2 & MMC_CAP2_CQE) {
 		err = mmc_cmdq_enable(card);
+		if (err && !oldcard && mmc_is_osborn &&
+		    !mmc_card_is_removable(host))
+			goto retry_legacy;
 		if (err && err != -EBADMSG)
-			goto free_card;
+			goto err;
 		if (err) {
 			pr_warn("%s: Enabling CMDQ failed\n",
 				mmc_hostname(card->host));
@@ -1936,6 +2064,9 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 
 	if (host->cqe_ops && !host->cqe_enabled) {
 		err = host->cqe_ops->cqe_enable(host, card);
+		if (err && card->ext_csd.cmdq_en && !oldcard &&
+		    mmc_is_osborn && !mmc_card_is_removable(host))
+			goto retry_legacy;
 		if (!err) {
 			host->cqe_enabled = true;
 
@@ -1955,18 +2086,34 @@ static int mmc_init_card(struct mmc_host *host, u32 ocr,
 		pr_err("%s: Host failed to negotiate down from 3.3V\n",
 			mmc_hostname(host));
 		err = -EINVAL;
-		goto free_card;
+		goto err;
 	}
 
-	if (!oldcard)
-		host->card = card;
+	if (newcard)
+		host->card = newcard;
 
 	return 0;
 
-free_card:
-	if (!oldcard)
-		mmc_remove_card(card);
+retry_legacy:
+	/*
+	 * A failed CMD6 or CQHCI allocation can leave CMDQ enabled on
+	 * the device but not on the host. Retry once before exposing any
+	 * queues. Reuse the decoded card, recheck its CID, and retain our
+	 * ownership on every exit. Never change a live queue on resume.
+	 */
+	pr_warn("%s: CMDQ setup failed (%d), retrying in legacy mode\n",
+		mmc_hostname(host), err);
+	card->ext_csd.cmdq_support = false;
+	card->ext_csd.cmdq_depth = 0;
+	card->ext_csd.cmdq_en = false;
+	card->reenable_cmdq = false;
+	oldcard = card;
+	mmc_power_cycle(host, ocr);
+	goto reinit;
+
 err:
+	if (newcard)
+		mmc_remove_card(newcard);
 	return err;
 }
 
@@ -2125,22 +2272,37 @@ static int _mmc_flush_cache(struct mmc_host *host)
 		err = mmc_switch(host->card, EXT_CSD_CMD_SET_NORMAL,
 				 EXT_CSD_FLUSH_CACHE, 1,
 				 CACHE_FLUSH_TIMEOUT_MS);
-		if (err)
+		if (err == -ETIMEDOUT && mmc_is_osborn) {
+			/* Interrupting PRG restores access, not data durability. */
+			pr_err("%s: cache flush timeout\n", mmc_hostname(host));
+			if (mmc_interrupt_hpi(host->card)) {
+				pr_err("%s: cache flush HPI failed\n", mmc_hostname(host));
+				err = -ENODEV;
+			}
+		} else if (err) {
 			pr_err("%s: cache flush error %d\n", mmc_hostname(host), err);
-		else
+		} else {
 			host->card->written_flag = false;
+		}
 	}
 
 	return err;
 }
 
+static unsigned int mmc_poweroff_notify_type(enum mmc_poweroff_type pm_type)
+{
+	/* Restart and poweroff both reach the shutdown callback. */
+	if (pm_type != MMC_POWEROFF_SHUTDOWN ||
+	    (system_state == SYSTEM_RESTART && of_machine_is_compatible("smartisan,osborn")))
+		return EXT_CSD_POWER_OFF_SHORT;
+
+	return EXT_CSD_POWER_OFF_LONG;
+}
+
 static int _mmc_suspend(struct mmc_host *host, enum mmc_poweroff_type pm_type)
 {
-	unsigned int notify_type = EXT_CSD_POWER_OFF_SHORT;
+	unsigned int notify_type = mmc_poweroff_notify_type(pm_type);
 	int err = 0;
-
-	if (pm_type == MMC_POWEROFF_SHUTDOWN)
-		notify_type = EXT_CSD_POWER_OFF_LONG;
 
 	mmc_claim_host(host);
 
@@ -2193,15 +2355,44 @@ static void mmc_remove(struct mmc_host *host)
  */
 static int mmc_suspend(struct mmc_host *host)
 {
+	ktime_t start = ktime_get();
 	int err;
 
+	mmc_record_card_pm(host, __func__, false, 0);
 	err = _mmc_suspend(host, MMC_POWEROFF_SUSPEND);
 	if (!err) {
 		pm_runtime_disable(&host->card->dev);
 		pm_runtime_set_suspended(&host->card->dev);
 	}
 
+	mmc_record_card_pm(host, __func__, true, err);
+	trace_mmc_suspend(mmc_hostname(host), err,
+			  ktime_us_delta(ktime_get(), start));
 	return err;
+}
+
+/* The caller holds the host and has already powered the card up. */
+static int mmc_resume_reinit(struct mmc_host *host)
+{
+	struct mmc_card *card = host->card;
+	int tries = !mmc_card_is_removable(host) &&
+		    of_machine_is_compatible("smartisan,osborn") ? 3 : 1;
+	int err;
+
+	for (;;) {
+		err = mmc_init_card(host, card->ocr, card);
+		if (!err || !--tries || err == -ENOENT || err == -ENOMEDIUM ||
+		    err == -ENOMEM)
+			return err;
+
+		pr_err("%s: eMMC re-init failed (%d), %d retries left\n",
+		       mmc_hostname(host), err, tries);
+		mmc_power_off(host);
+		usleep_range(5000, 5500);
+		mmc_power_up(host, card->ocr);
+		if (!mmc_select_voltage(host, card->ocr))
+			return -EINVAL;
+	}
 }
 
 /*
@@ -2218,7 +2409,7 @@ static int _mmc_resume(struct mmc_host *host)
 		goto out;
 
 	mmc_power_up(host, host->card->ocr);
-	err = mmc_init_card(host, host->card->ocr, host->card);
+	err = mmc_resume_reinit(host);
 	mmc_card_clr_suspended(host->card);
 
 out:
@@ -2260,7 +2451,13 @@ static int mmc_shutdown(struct mmc_host *host)
  */
 static int mmc_resume(struct mmc_host *host)
 {
+	ktime_t start = ktime_get();
+
+	mmc_record_card_pm(host, __func__, false, 0);
 	pm_runtime_enable(&host->card->dev);
+	mmc_record_card_pm(host, __func__, true, 0);
+	trace_mmc_resume(mmc_hostname(host), 0,
+			 ktime_us_delta(ktime_get(), start));
 	return 0;
 }
 
@@ -2269,16 +2466,21 @@ static int mmc_resume(struct mmc_host *host)
  */
 static int mmc_runtime_suspend(struct mmc_host *host)
 {
+	ktime_t start = ktime_get();
 	int err;
 
 	if (!(host->caps & MMC_CAP_AGGRESSIVE_PM))
 		return 0;
 
+	mmc_record_card_pm(host, __func__, false, 0);
 	err = _mmc_suspend(host, MMC_POWEROFF_SUSPEND);
 	if (err)
 		pr_err("%s: error %d doing aggressive suspend\n",
 			mmc_hostname(host), err);
 
+	mmc_record_card_pm(host, __func__, true, err);
+	trace_mmc_runtime_suspend(mmc_hostname(host), err,
+				  ktime_us_delta(ktime_get(), start));
 	return err;
 }
 
@@ -2287,14 +2489,19 @@ static int mmc_runtime_suspend(struct mmc_host *host)
  */
 static int mmc_runtime_resume(struct mmc_host *host)
 {
+	ktime_t start = ktime_get();
 	int err;
 
+	mmc_record_card_pm(host, __func__, false, 0);
 	err = _mmc_resume(host);
 	if (err && err != -ENOMEDIUM)
 		pr_err("%s: error %d doing runtime resume\n",
 			mmc_hostname(host), err);
 
-	return 0;
+	mmc_record_card_pm(host, __func__, true, err);
+	trace_mmc_runtime_resume(mmc_hostname(host), err,
+				 ktime_us_delta(ktime_get(), start));
+	return mmc_is_osborn ? err : 0;
 }
 
 static bool mmc_card_can_reset(struct mmc_card *card)

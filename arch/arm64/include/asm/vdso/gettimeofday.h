@@ -11,6 +11,7 @@
 
 #include <asm/alternative.h>
 #include <asm/arch_timer.h>
+#include <clocksource/arm_arch_timer_read.h>
 #include <asm/barrier.h>
 #include <asm/unistd.h>
 #include <asm/sysreg.h>
@@ -80,7 +81,7 @@ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
 	if (clock_mode == VDSO_CLOCKMODE_NONE)
 		return 0;
 
-	return __arch_counter_get_cntvct();
+	return arch_timer_read_virtual();
 }
 
 #if IS_ENABLED(CONFIG_CC_IS_GCC) && IS_ENABLED(CONFIG_PAGE_SIZE_64KB)

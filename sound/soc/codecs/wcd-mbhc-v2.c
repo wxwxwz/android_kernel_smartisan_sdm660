@@ -11,6 +11,9 @@
 #include <linux/kernel.h>
 #include <sound/soc.h>
 #include <sound/jack.h>
+#include <linux/input.h>
+#include <uapi/linux/osborn_input.h>
+#include "../soc-osborn.h"
 #include "wcd-mbhc-v2.h"
 
 #define HS_DETECT_PLUG_TIME_MS		(3 * 1000)
@@ -47,6 +50,9 @@ struct wcd_mbhc {
 	struct device *dev;
 	struct snd_soc_component *component;
 	struct snd_soc_jack *jack;
+	struct mutex osborn_ocp_lock;
+	struct snd_jack *osborn_jack;
+	u8 osborn_ocp_count[2];
 	struct wcd_mbhc_config *cfg;
 	const struct wcd_mbhc_cb *mbhc_cb;
 	const struct wcd_mbhc_intr *intr_ids;
@@ -78,6 +84,76 @@ struct wcd_mbhc {
 	/* Holds mbhc detection method - ADC/Legacy */
 	int mbhc_detection_logic;
 };
+
+/* Match the factory reporting threshold without replacing the codec's IRQ recovery. */
+#define OSBORN_OCP_ATTEMPTS 20
+
+static inline bool osborn_ocp_transition(u8 *count, bool asserted)
+{
+	if (!asserted) {
+		bool reported = *count > OSBORN_OCP_ATTEMPTS;
+
+		*count = 0;
+		return reported;
+	}
+	if (*count > OSBORN_OCP_ATTEMPTS)
+		return false;
+	return ++*count > OSBORN_OCP_ATTEMPTS;
+}
+
+static void osborn_ocp_locked(struct wcd_mbhc *mbhc, bool right, bool asserted)
+{
+#ifdef CONFIG_SND_JACK_INPUT_DEV
+	struct snd_jack *jack = mbhc->osborn_jack;
+	unsigned int code = right ? OSBORN44_SW_HPHR_OVERCURRENT :
+				    OSBORN44_SW_HPHL_OVERCURRENT;
+
+	if (!jack || !osborn_ocp_transition(&mbhc->osborn_ocp_count[right], asserted))
+		return;
+	guard(mutex)(&jack->input_dev_lock);
+	if (jack->input_dev) {
+		input_report_switch(jack->input_dev, code, asserted);
+		input_sync(jack->input_dev);
+	}
+#endif
+}
+
+static void osborn_ocp_report(struct wcd_mbhc *mbhc, bool right, bool asserted)
+{
+	guard(mutex)(&mbhc->osborn_ocp_lock);
+	osborn_ocp_locked(mbhc, right, asserted);
+}
+
+static void osborn_unsupported_locked(struct wcd_mbhc *mbhc, bool present)
+{
+#ifdef CONFIG_SND_JACK_INPUT_DEV
+	struct snd_jack *jack = mbhc->osborn_jack;
+
+	if (!jack)
+		return;
+	guard(mutex)(&jack->input_dev_lock);
+	if (jack->input_dev &&
+	    test_bit(OSBORN44_SW_UNSUPPORT_INSERT, jack->input_dev->swbit)) {
+		input_report_switch(jack->input_dev, OSBORN44_SW_UNSUPPORT_INSERT, present);
+		input_sync(jack->input_dev);
+	}
+#endif
+}
+
+static void osborn_unsupported_report(struct wcd_mbhc *mbhc, bool present)
+{
+	guard(mutex)(&mbhc->osborn_ocp_lock);
+	osborn_unsupported_locked(mbhc, present);
+}
+
+static void osborn_ocp_bind(struct wcd_mbhc *mbhc, struct snd_jack *jack)
+{
+	guard(mutex)(&mbhc->osborn_ocp_lock);
+	osborn_ocp_locked(mbhc, false, false);
+	osborn_ocp_locked(mbhc, true, false);
+	osborn_unsupported_locked(mbhc, false);
+	mbhc->osborn_jack = jack;
+}
 
 static inline int wcd_mbhc_write_field(const struct wcd_mbhc *mbhc,
 				       int field, int val)
@@ -221,6 +297,7 @@ int wcd_mbhc_event_notify(struct wcd_mbhc *mbhc, unsigned long event)
 
 		break;
 	case WCD_EVENT_POST_HPHL_PA_OFF:
+		osborn_ocp_report(mbhc, false, false);
 		clear_bit(WCD_MBHC_EVENT_PA_HPHL, &mbhc->event_state);
 
 		/* check if micbias is enabled */
@@ -232,6 +309,7 @@ int wcd_mbhc_event_notify(struct wcd_mbhc *mbhc, unsigned long event)
 			wcd_mbhc_curr_micbias_control(mbhc, WCD_MBHC_EN_CS);
 		break;
 	case WCD_EVENT_POST_HPHR_PA_OFF:
+		osborn_ocp_report(mbhc, true, false);
 		clear_bit(WCD_MBHC_EVENT_PA_HPHR, &mbhc->event_state);
 		/* check if micbias is enabled */
 		if (micbias2)
@@ -292,6 +370,8 @@ static void wcd_micbias_disable(struct wcd_mbhc *mbhc)
 static void wcd_mbhc_report_plug_removal(struct wcd_mbhc *mbhc,
 					 enum snd_jack_types jack_type)
 {
+	osborn_ocp_report(mbhc, false, false);
+	osborn_ocp_report(mbhc, true, false);
 	mbhc->hph_status &= ~jack_type;
 	/*
 	 * cancel possibly scheduled btn work and
@@ -408,6 +488,7 @@ static void wcd_mbhc_report_plug(struct wcd_mbhc *mbhc, int insertion,
 
 	WARN_ON(!mutex_is_locked(&mbhc->lock));
 
+	osborn_unsupported_report(mbhc, false);
 	if (!insertion) /* Report removal */
 		wcd_mbhc_report_plug_removal(mbhc, jack_type);
 	else
@@ -475,6 +556,7 @@ static void wcd_mbhc_find_plug_and_report(struct wcd_mbhc *mbhc,
 			wcd_mbhc_report_plug(mbhc, 0, SND_JACK_HEADPHONE);
 		if (mbhc->current_plug == MBHC_PLUG_TYPE_HEADSET)
 			wcd_mbhc_report_plug(mbhc, 0, SND_JACK_HEADSET);
+		osborn_unsupported_report(mbhc, true);
 		break;
 	default:
 		WARN(1, "Unexpected current plug_type %d, plug_type %d\n",
@@ -545,6 +627,7 @@ static void mbhc_plug_detect_fn(struct work_struct *work)
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_BTN_ISRC_CTL, 0);
 		mbhc->extn_cable_hph_rem = false;
 
+		osborn_unsupported_report(mbhc, false);
 		if (mbhc->current_plug == MBHC_PLUG_TYPE_NONE)
 			goto exit;
 
@@ -734,7 +817,7 @@ exit:
 static irqreturn_t wcd_mbhc_hph_ocp_irq(struct wcd_mbhc *mbhc, bool hphr)
 {
 
-	/* TODO Find a better way to report this to Userspace */
+	osborn_ocp_report(mbhc, hphr, true);
 	dev_err(mbhc->dev, "MBHC Over Current on %s detected\n",
 		hphr ? "HPHR" : "HPHL");
 
@@ -1439,12 +1522,22 @@ int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *cfg,
 	mbhc->cfg = cfg;
 	mbhc->jack = jack;
 
+	if (jack->card && soc_card_is_osborn(jack->card)) {
+		int ret;
+
+		osborn_ocp_bind(mbhc, jack->jack);
+		ret = wcd_mbhc_initialise(mbhc);
+		if (ret)
+			osborn_ocp_bind(mbhc, NULL);
+		return ret;
+	}
 	return wcd_mbhc_initialise(mbhc);
 }
 EXPORT_SYMBOL(wcd_mbhc_start);
 
 void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
 {
+	osborn_ocp_bind(mbhc, NULL);
 	mbhc->current_plug = MBHC_PLUG_TYPE_NONE;
 	mbhc->hph_status = 0;
 	disable_irq_nosync(mbhc->intr_ids->hph_left_ocp);
@@ -1532,6 +1625,7 @@ struct wcd_mbhc *wcd_mbhc_init(struct snd_soc_component *component,
 	INIT_DELAYED_WORK(&mbhc->mbhc_btn_dwork, wcd_btn_long_press_fn);
 
 	mutex_init(&mbhc->lock);
+	mutex_init(&mbhc->osborn_ocp_lock);
 
 	INIT_WORK(&mbhc->correct_plug_swch, wcd_correct_swch_plug);
 	INIT_WORK(&mbhc->mbhc_plug_detect_work, mbhc_plug_detect_fn);

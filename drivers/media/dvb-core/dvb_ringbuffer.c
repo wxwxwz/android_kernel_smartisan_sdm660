@@ -33,6 +33,7 @@
 
 #define PKT_READY 0
 #define PKT_DISPOSED 1
+#define PKT_PENDING 2
 
 
 void dvb_ringbuffer_init(struct dvb_ringbuffer *rbuf, void *data, size_t len)
@@ -205,33 +206,27 @@ ssize_t dvb_ringbuffer_write(struct dvb_ringbuffer *rbuf, const u8 *buf, size_t 
 }
 
 ssize_t dvb_ringbuffer_write_user(struct dvb_ringbuffer *rbuf,
-				  const u8 __user *buf, size_t len)
+				 const u8 __user *buf, size_t len)
 {
-	int status;
-	size_t todo = len;
-	size_t split;
+	size_t start = rbuf->pwrite;
+	size_t first;
 
-	split = (rbuf->pwrite + len > rbuf->size) ? rbuf->size - rbuf->pwrite : 0;
+	if (!len)
+		return 0;
+	if (len > dvb_ringbuffer_free(rbuf))
+		return -ENOSPC;
 
-	if (split > 0) {
-		status = copy_from_user(rbuf->data+rbuf->pwrite, buf, split);
-		if (status)
-			return len - todo;
-		buf += split;
-		todo -= split;
-		/* smp_store_release() for write pointer update to ensure that
-		 * written data is visible on other cpu cores before the pointer
-		 * update, this pairs with smp_load_acquire() in
-		 * dvb_ringbuffer_empty() or dvb_ringbuffer_avail()
-		 */
-		smp_store_release(&rbuf->pwrite, 0);
-	}
-	status = copy_from_user(rbuf->data+rbuf->pwrite, buf, todo);
-	if (status)
-		return len - todo;
-	/* smp_store_release() for write pointer update, see above */
-	smp_store_release(&rbuf->pwrite, (rbuf->pwrite + todo) % rbuf->size);
+	first = min(len, rbuf->size - start);
+	if (copy_from_user(rbuf->data + start, buf, first))
+		return -EFAULT;
+	if (len > first &&
+	    copy_from_user(rbuf->data, buf + first, len - first))
+		return -EFAULT;
 
+	/* Publish only after both copies succeed. Publishing the wrap before
+	 * the second copy would let a concurrent reader see a failed write.
+	 */
+	smp_store_release(&rbuf->pwrite, (start + len) % rbuf->size);
 	return len;
 }
 
@@ -249,6 +244,45 @@ ssize_t dvb_ringbuffer_pkt_write(struct dvb_ringbuffer *rbuf, u8* buf, size_t le
 	return status;
 }
 
+ssize_t dvb_ringbuffer_pkt_start(struct dvb_ringbuffer *rbuf, size_t len)
+{
+	ssize_t idx = rbuf->pwrite;
+
+	if (!len || len > U16_MAX || !rbuf->data || idx < 0 || idx >= rbuf->size)
+		return -EINVAL;
+	if (dvb_ringbuffer_free(rbuf) < len + DVB_RINGBUFFER_PKTHDRSIZE)
+		return -ENOSPC;
+
+	/* Publish the entire header at once, including across a wrap. */
+	rbuf->data[idx] = len >> 8;
+	rbuf->data[(idx + 1) % rbuf->size] = len;
+	rbuf->data[(idx + 2) % rbuf->size] = PKT_PENDING;
+	smp_store_release(&rbuf->pwrite, (idx + DVB_RINGBUFFER_PKTHDRSIZE) % rbuf->size);
+	return idx;
+}
+EXPORT_SYMBOL(dvb_ringbuffer_pkt_start);
+
+int dvb_ringbuffer_pkt_close(struct dvb_ringbuffer *rbuf, ssize_t idx)
+{
+	u8 *status;
+	size_t len;
+
+	if (idx < 0 || idx >= rbuf->size || !rbuf->data)
+		return -EINVAL;
+	status = &rbuf->data[(idx + 2) % rbuf->size];
+	if (READ_ONCE(*status) != PKT_PENDING)
+		return -EINVAL;
+
+	len = (rbuf->data[idx] << 8) | rbuf->data[(idx + 1) % rbuf->size];
+	if ((idx + DVB_RINGBUFFER_PKTHDRSIZE + len) % rbuf->size != rbuf->pwrite)
+		return -EINVAL;
+
+	/* Readers must not observe READY before all fragments are visible. */
+	smp_store_release(status, PKT_READY);
+	return 0;
+}
+EXPORT_SYMBOL(dvb_ringbuffer_pkt_close);
+
 ssize_t dvb_ringbuffer_pkt_read_user(struct dvb_ringbuffer *rbuf, size_t idx,
 				int offset, u8 __user *buf, size_t len)
 {
@@ -256,10 +290,15 @@ ssize_t dvb_ringbuffer_pkt_read_user(struct dvb_ringbuffer *rbuf, size_t idx,
 	size_t split;
 	size_t pktlen;
 
+	if (!rbuf->data || rbuf->size <= 0 || idx >= rbuf->size || offset < 0 ||
+	    smp_load_acquire(&rbuf->data[(idx + 2) % rbuf->size]) != PKT_READY)
+		return -EINVAL;
+
 	pktlen = rbuf->data[idx] << 8;
 	pktlen |= rbuf->data[(idx + 1) % rbuf->size];
 	if (offset > pktlen) return -EINVAL;
-	if ((offset + len) > pktlen) len = pktlen - offset;
+	if (len > pktlen - offset)
+		len = pktlen - offset;
 
 	idx = (idx + DVB_RINGBUFFER_PKTHDRSIZE + offset) % rbuf->size;
 	todo = len;
@@ -276,6 +315,7 @@ ssize_t dvb_ringbuffer_pkt_read_user(struct dvb_ringbuffer *rbuf, size_t idx,
 
 	return len;
 }
+EXPORT_SYMBOL(dvb_ringbuffer_pkt_read_user);
 
 ssize_t dvb_ringbuffer_pkt_read(struct dvb_ringbuffer *rbuf, size_t idx,
 				int offset, u8* buf, size_t len)
@@ -284,10 +324,15 @@ ssize_t dvb_ringbuffer_pkt_read(struct dvb_ringbuffer *rbuf, size_t idx,
 	size_t split;
 	size_t pktlen;
 
+	if (!rbuf->data || rbuf->size <= 0 || idx >= rbuf->size || offset < 0 ||
+	    smp_load_acquire(&rbuf->data[(idx + 2) % rbuf->size]) != PKT_READY)
+		return -EINVAL;
+
 	pktlen = rbuf->data[idx] << 8;
 	pktlen |= rbuf->data[(idx + 1) % rbuf->size];
 	if (offset > pktlen) return -EINVAL;
-	if ((offset + len) > pktlen) len = pktlen - offset;
+	if (len > pktlen - offset)
+		len = pktlen - offset;
 
 	idx = (idx + DVB_RINGBUFFER_PKTHDRSIZE + offset) % rbuf->size;
 	todo = len;
@@ -301,6 +346,7 @@ ssize_t dvb_ringbuffer_pkt_read(struct dvb_ringbuffer *rbuf, size_t idx,
 	memcpy(buf, rbuf->data+idx, todo);
 	return len;
 }
+EXPORT_SYMBOL(dvb_ringbuffer_pkt_read);
 
 void dvb_ringbuffer_pkt_dispose(struct dvb_ringbuffer *rbuf, size_t idx)
 {
@@ -320,30 +366,38 @@ void dvb_ringbuffer_pkt_dispose(struct dvb_ringbuffer *rbuf, size_t idx)
 		}
 	}
 }
+EXPORT_SYMBOL(dvb_ringbuffer_pkt_dispose);
 
 ssize_t dvb_ringbuffer_pkt_next(struct dvb_ringbuffer *rbuf, size_t idx, size_t* pktlen)
 {
-	int consumed;
+	size_t consumed;
+	size_t pread = rbuf->pread;
 	int curpktlen;
 	int curpktstatus;
 
 	if (idx == -1) {
-	       idx = rbuf->pread;
+		idx = pread;
 	} else {
+		if (idx >= rbuf->size)
+			return -1;
 		curpktlen = rbuf->data[idx] << 8;
 		curpktlen |= rbuf->data[(idx + 1) % rbuf->size];
 		idx = (idx + curpktlen + DVB_RINGBUFFER_PKTHDRSIZE) % rbuf->size;
 	}
 
-	consumed = (idx - rbuf->pread);
-	if (consumed < 0)
-		consumed += rbuf->size;
+	/* The next packet may have wrapped around the end of the ring. */
+	if (idx >= pread)
+		consumed = idx - pread;
+	else
+		consumed = rbuf->size - (pread - idx);
 
-	while((dvb_ringbuffer_avail(rbuf) - consumed) > DVB_RINGBUFFER_PKTHDRSIZE) {
+	while (dvb_ringbuffer_avail(rbuf) > consumed + DVB_RINGBUFFER_PKTHDRSIZE) {
 
 		curpktlen = rbuf->data[idx] << 8;
 		curpktlen |= rbuf->data[(idx + 1) % rbuf->size];
-		curpktstatus = rbuf->data[(idx + 2) % rbuf->size];
+		curpktstatus = smp_load_acquire(&rbuf->data[(idx + 2) % rbuf->size]);
+		if (curpktstatus == PKT_PENDING)
+			return -EFAULT;
 
 		if (curpktstatus == PKT_READY) {
 			*pktlen = curpktlen;
@@ -357,6 +411,7 @@ ssize_t dvb_ringbuffer_pkt_next(struct dvb_ringbuffer *rbuf, size_t idx, size_t*
 	// no packets available
 	return -1;
 }
+EXPORT_SYMBOL(dvb_ringbuffer_pkt_next);
 
 
 

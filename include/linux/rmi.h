@@ -209,10 +209,12 @@ struct rmi_device_platform_data_spi {
  * driver waits a few milliseconds to give the firmware a chance to
  * re-initialize.  You can override the default wait period here.
  * @irq: irq associated with the attn gpio line, or negative
+ * @panel_native_axes: the attached panel uses the original sensor axes
  */
 struct rmi_device_platform_data {
 	int reset_delay_ms;
 	int irq;
+	bool panel_native_axes;
 
 	struct rmi_device_platform_data_spi spi_data;
 
@@ -364,6 +366,13 @@ struct rmi_driver_data {
 
 	struct rmi4_attn_data attn_data;
 	DECLARE_KFIFO(attn_fifo, struct rmi4_attn_data, 16);
+
+	/* DSX reports the original query bytes even while the sensor sleeps. */
+	u8 f01_product_info[2];
+	bool f01_product_info_valid;
+
+	/* Survives F34 teardown and reprobe during a firmware update. */
+	int fw_update_status;
 };
 
 int rmi_register_transport_device(struct rmi_transport_dev *xport);

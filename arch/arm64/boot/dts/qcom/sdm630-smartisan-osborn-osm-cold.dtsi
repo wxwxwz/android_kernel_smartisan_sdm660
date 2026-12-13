@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Factory TZ-preinitialized OSM cold-start validation only. */
+&apc0_cpr {
+	smartisan,osm-controller = <&osborn_osm>;
+	status = "okay";
+};
+&apc1_cpr {
+	smartisan,osm-controller = <&osborn_osm>;
+	status = "okay";
+};
+
+&osborn_osm {
+	/* Factory apcs_common resource; PLL and ACD not programmed on TZ path. */
+	reg = <0x179c0000 0x4000>, <0x179d1000 0x1000>;
+	reg-names = "osm", "apcs_common";
+	clocks = <&gcc HMSS_GPLL0_CLK_SRC>, <&rpmcc RPM_SMD_XO_A_CLK_SRC>;
+	clock-names = "aux_clk", "xo_a";
+	vdd-pwrcl-supply = <&apc0_pwrcl_vreg>;
+	vdd-perfcl-supply = <&apc1_perfcl_vreg>;
+	smartisan,allow-cold-osm;
+	smartisan,osm-boot-hz = <1382400000 1670400000>;
+	qcom,up-timer = <1000 1000>;
+	qcom,down-timer = <1000 1000>;
+	qcom,pc-override-index = <0 0>;
+	qcom,set-ret-inactive;
+	qcom,enable-llm-freq-vote;
+	qcom,llm-freq-up-timer = <327675 327675>;
+	qcom,llm-freq-down-timer = <327675 327675>;
+	qcom,enable-llm-volt-vote;
+	qcom,llm-volt-up-timer = <327675 327675>;
+	qcom,llm-volt-down-timer = <327675 327675>;
+	qcom,cc-reads = <10>;
+	qcom,cc-delay = <5>;
+	qcom,cc-factor = <100>;
+	qcom,osm-clk-rate = <200000000>;
+	qcom,xo-clk-rate = <19200000>;
+	qcom,l-val-base = <0x17916004 0x17816004>;
+	qcom,apcs-itm-present = <0x179d143c 0x179d143c>;
+	qcom,apcs-pll-user-ctl = <0x1791600c 0x1781600c>;
+	qcom,apcs-cfg-rcgr = <0x17911054 0x17811054>;
+	qcom,apcs-cmd-rcgr = <0x17911050 0x17811050>;
+	qcom,apm-mode-ctl = <0x179d0004 0x179d0010>;
+	qcom,apm-ctrl-status = <0x179d000c 0x179d0018>;
+	qcom,apm-threshold-voltage = <872000>;
+	qcom,boost-fsm-en;
+	qcom,safe-fsm-en;
+	qcom,ps-fsm-en;
+	qcom,droop-fsm-en;
+	qcom,wfx-fsm-en;
+	qcom,pc-fsm-en;
+};

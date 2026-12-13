@@ -1627,11 +1627,26 @@ static void choose_wakeup(struct usb_device *udev, pm_message_t msg)
 	udev->do_remote_wakeup = w;
 }
 
+/* Leave an autosuspended device asleep until I/O or remote wakeup.
+ * A device suspended by system PM still needs its matching resume.
+ */
+static bool usb_osborn_keep_suspended(struct usb_device *udev)
+{
+	return udev->state == USB_STATE_SUSPENDED && !udev->reset_resume &&
+	       !(udev->quirks & USB_QUIRK_DISCONNECT_SUSPEND) &&
+	       device_may_wakeup(&udev->dev) == udev->do_remote_wakeup &&
+	       pm_runtime_status_suspended(&udev->dev) &&
+	       usb_osborn_dwc3_bus(udev->bus);
+}
+
 /* The device lock is held by the PM core */
 int usb_suspend(struct device *dev, pm_message_t msg)
 {
 	struct usb_device	*udev = to_usb_device(dev);
 	int r;
+
+	if (msg.event == PM_EVENT_SUSPEND && usb_osborn_keep_suspended(udev))
+		return 0;
 
 	unbind_no_pm_drivers_interfaces(udev);
 
@@ -1668,6 +1683,9 @@ int usb_resume(struct device *dev, pm_message_t msg)
 {
 	struct usb_device	*udev = to_usb_device(dev);
 	int			status;
+
+	if (msg.event == PM_EVENT_RESUME && usb_osborn_keep_suspended(udev))
+		return 0;
 
 	/* For all calls, take the device back to full power and
 	 * tell the PM core in case it was autosuspended previously.

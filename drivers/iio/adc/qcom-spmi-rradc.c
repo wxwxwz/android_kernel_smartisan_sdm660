@@ -210,6 +210,10 @@ enum rradc_channel_id {
 	RR_ADC_DIE_TEMP,
 	RR_ADC_CHG_TEMP,
 	RR_ADC_GPIO,
+	RR_ADC_CHG_HOT_TEMP,
+	RR_ADC_CHG_TOO_HOT_TEMP,
+	RR_ADC_SKIN_HOT_TEMP,
+	RR_ADC_SKIN_TOO_HOT_TEMP,
 	RR_ADC_CHAN_MAX
 };
 
@@ -316,6 +320,7 @@ static int rradc_get_fab_coeff(struct rradc_chip *chip, int64_t *offset,
 		default:
 			*offset = RR_ADC_CHG_TEMP_660_MGNA_OFFSET_UV;
 			*slope = RR_ADC_CHG_TEMP_660_MGNA_SLOPE_UV_PER_C;
+			return 0;
 		}
 	} else if (chip->pmic->subtype == PMI8998_SUBTYPE) {
 		switch (chip->pmic->fab_id) {
@@ -350,6 +355,33 @@ static int rradc_post_process_batt_id(struct rradc_chip *chip, u16 adc_code,
 	r_id = div64_s64(r_id, (RR_ADC_CHAN_MSB * current_value));
 	*result_ohms = (int)(r_id * MILLI);
 
+	return 0;
+}
+
+static int rradc_post_process_gpio(struct rradc_chip *chip, u16 code, int *mv)
+{
+	*mv = code * RR_ADC_GPIO_FS_RANGE / RR_ADC_CHAN_MSB;
+	return 0;
+}
+
+static int rradc_post_process_chg_hot(struct rradc_chip *chip, u16 code, int *mc)
+{
+	s64 offset, slope, uv;
+	int ret;
+
+	ret = rradc_get_fab_coeff(chip, &offset, &slope);
+	if (ret)
+		return ret;
+
+	uv = (s64)code * RR_ADC_CHG_THRESHOLD_SCALE * RR_ADC_TEMP_FS_VOLTAGE_NUM;
+	uv = div64_s64(uv, RR_ADC_TEMP_FS_VOLTAGE_DEN * RR_ADC_CHAN_MSB);
+	*mc = div64_s64((offset - uv) * MILLI, slope) + RR_ADC_CHG_TEMP_OFFSET_MILLI_DEGC;
+	return 0;
+}
+
+static int rradc_post_process_skin_hot(struct rradc_chip *chip, u16 code, int *mc)
+{
+	*mc = (code / 2 - 30) * 1000;
 	return 0;
 }
 
@@ -509,12 +541,13 @@ out_disable_batt_id:
 }
 
 static int rradc_do_conversion(struct rradc_chip *chip,
-			       enum rradc_channel_id chan_address, u16 *data)
+			       enum rradc_channel_id chan_address, u16 *data,
+			       int *processed)
 {
 	const struct rradc_channel *chan = &rradc_chans[chan_address];
 	const struct iio_chan_spec *iio_chan = &rradc_iio_chans[chan_address];
 	int ret;
-	__le16 buf[3];
+	__le16 buf[3] = {};
 
 	mutex_lock(&chip->conversion_lock);
 
@@ -528,6 +561,12 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		}
 		break;
 
+	case RR_ADC_CHG_HOT_TEMP:
+	case RR_ADC_CHG_TOO_HOT_TEMP:
+	case RR_ADC_SKIN_HOT_TEMP:
+	case RR_ADC_SKIN_TOO_HOT_TEMP:
+		/* These registers contain thresholds, not live ADC samples. */
+		break;
 	case RR_ADC_USBIN_V:
 	case RR_ADC_DIE_TEMP:
 		ret = rradc_read_status_in_cont_mode(chip, chan_address);
@@ -591,6 +630,10 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		 */
 		*data = le16_to_cpu(buf[0]);
 	}
+
+	/* Keep the battery ID sample and its selected current source together. */
+	if (processed)
+		ret = chan->scale_fn(chip, *data, processed);
 
 unlock_out:
 	mutex_unlock(&chip->conversion_lock);
@@ -745,7 +788,7 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 	case IIO_CHAN_INFO_OFFSET:
 		return rradc_read_offset(chip, chan_spec->address, val);
 	case IIO_CHAN_INFO_RAW:
-		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code);
+		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code, NULL);
 		if (ret < 0)
 			return ret;
 
@@ -755,12 +798,8 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 		chan = &rradc_chans[chan_spec->address];
 		if (!chan->scale_fn)
 			return -EINVAL;
-		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code);
-		if (ret < 0)
-			return ret;
-
-		*val = chan->scale_fn(chip, adc_code, val);
-		return IIO_VAL_INT;
+		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code, val);
+		return ret ?: IIO_VAL_INT;
 	default:
 		return -EINVAL;
 	}
@@ -839,17 +878,39 @@ static const struct rradc_channel rradc_chans[RR_ADC_CHAN_MAX] = {
 		.trigger_addr = RR_ADC_CHARGER_TEMP_TRIGGER,
 	}, {
 		.label = "gpio",
+		.scale_fn = rradc_post_process_gpio,
 		.lsb = RR_ADC_GPIO_LSB,
 		.status = RR_ADC_GPIO_STS,
 		.size = 2,
 		.trigger_addr = RR_ADC_GPIO_TRIGGER,
+	}, {
+		.label = "chg_temp_hot",
+		.lsb = RR_ADC_CHARGER_HOT,
+		.size = 1,
+		.scale_fn = rradc_post_process_chg_hot,
+	}, {
+		.label = "chg_temp_too_hot",
+		.lsb = RR_ADC_CHARGER_TOO_HOT,
+		.size = 1,
+		.scale_fn = rradc_post_process_chg_hot,
+	}, {
+		.label = "skin_temp_hot",
+		.lsb = RR_ADC_SKIN_HOT,
+		.size = 1,
+		.scale_fn = rradc_post_process_skin_hot,
+	}, {
+		.label = "skin_temp_too_hot",
+		.lsb = RR_ADC_SKIN_TOO_HOT,
+		.size = 1,
+		.scale_fn = rradc_post_process_skin_hot,
 	},
 };
 
 static const struct iio_chan_spec rradc_iio_chans[RR_ADC_CHAN_MAX] = {
 	{
 		.type = IIO_RESISTANCE,
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_PROCESSED),
 		.address = RR_ADC_BATT_ID,
 		.channel = 0,
 		.indexed = 1,
@@ -917,6 +978,34 @@ static const struct iio_chan_spec rradc_iio_chans[RR_ADC_CHAN_MAX] = {
 				      BIT(IIO_CHAN_INFO_SCALE),
 		.address = RR_ADC_GPIO,
 		.channel = 2,
+		.indexed = 1,
+	}, {
+		.type = IIO_TEMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_PROCESSED),
+		.address = RR_ADC_CHG_HOT_TEMP,
+		.channel = 4,
+		.indexed = 1,
+	}, {
+		.type = IIO_TEMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_PROCESSED),
+		.address = RR_ADC_CHG_TOO_HOT_TEMP,
+		.channel = 5,
+		.indexed = 1,
+	}, {
+		.type = IIO_TEMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_PROCESSED),
+		.address = RR_ADC_SKIN_HOT_TEMP,
+		.channel = 6,
+		.indexed = 1,
+	}, {
+		.type = IIO_TEMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_PROCESSED),
+		.address = RR_ADC_SKIN_TOO_HOT_TEMP,
+		.channel = 7,
 		.indexed = 1,
 	},
 };
@@ -994,7 +1083,8 @@ static int rradc_probe(struct platform_device *pdev)
 	indio_dev->modes = INDIO_DIRECT_MODE;
 	indio_dev->info = &rradc_info;
 	indio_dev->channels = rradc_iio_chans;
-	indio_dev->num_channels = ARRAY_SIZE(rradc_iio_chans);
+	indio_dev->num_channels = chip->pmic->subtype == PM660_SUBTYPE ?
+				 ARRAY_SIZE(rradc_iio_chans) : RR_ADC_CHG_HOT_TEMP;
 
 	return devm_iio_device_register(dev, indio_dev);
 }

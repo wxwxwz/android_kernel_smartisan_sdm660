@@ -406,12 +406,13 @@ static const struct proc_ops snd_info_text_entry_ops =
 	.proc_read	= seq_read,
 };
 
-static struct snd_info_entry *create_subdir(struct module *mod,
-					    const char *name)
+struct snd_info_entry *snd_register_module_info(struct module *mod,
+						const char *name,
+						struct snd_info_entry *parent)
 {
 	struct snd_info_entry *entry;
 
-	entry = snd_info_create_module_entry(mod, name, NULL);
+	entry = snd_info_create_module_entry(mod, name, parent);
 	if (!entry)
 		return NULL;
 	entry->mode = S_IFDIR | 0555;
@@ -420,6 +421,12 @@ static struct snd_info_entry *create_subdir(struct module *mod,
 		return NULL;
 	}
 	return entry;
+}
+EXPORT_SYMBOL(snd_register_module_info);
+
+static struct snd_info_entry *create_subdir(struct module *mod, const char *name)
+{
+	return snd_register_module_info(mod, name, NULL);
 }
 
 static struct snd_info_entry *

@@ -267,6 +267,7 @@ static void mmc_release_card(struct device *dev)
 
 	sdio_free_common_cis(card);
 
+	kfree(card->osborn);
 	kfree(card->info);
 
 	kfree(card);
@@ -304,6 +305,7 @@ int mmc_add_card(struct mmc_card *card)
 	const char *type;
 	const char *speed_mode = "";
 	const char *uhs_bus_speed_mode = "";
+	bool osborn_wake = false;
 	static const char *const uhs_speeds[] = {
 		[UHS_SDR12_BUS_SPEED] = "SDR12 ",
 		[UHS_SDR25_BUS_SPEED] = "SDR25 ",
@@ -378,9 +380,20 @@ int mmc_add_card(struct mmc_card *card)
 
 	device_enable_async_suspend(&card->dev);
 
+	if (mmc_card_sdio(card) && of_machine_is_compatible("smartisan,osborn")) {
+		ret = device_init_wakeup(&card->dev, true);
+		if (ret)
+			dev_warn(&card->dev, "failed to init wakeup: %d\n", ret);
+		else
+			osborn_wake = true;
+	}
+
 	ret = device_add(&card->dev);
-	if (ret)
+	if (ret) {
+		if (osborn_wake)
+			device_init_wakeup(&card->dev, false);
 		return ret;
+	}
 
 	mmc_card_set_present(card);
 

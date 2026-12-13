@@ -17,6 +17,7 @@
 #include <linux/random.h>
 #include <linux/compiler.h>
 #include <linux/key.h>
+#include <linux/of.h>
 #include <linux/namei.h>
 #include <linux/file.h>
 #include <linux/scatterlist.h>
@@ -535,6 +536,11 @@ int ecryptfs_init_crypt_ctx(struct ecryptfs_crypt_stat *crypt_stat)
 	char *full_alg_name;
 	int rc = -EINVAL;
 
+	/* Never process an ICE file as software CBC. */
+	if (ecryptfs_osborn && (crypt_stat->cipher_mode[0] ||
+				!strcmp(crypt_stat->cipher, "aes_xts")))
+		return -EOPNOTSUPP;
+
 	ecryptfs_printk(KERN_DEBUG,
 			"Initializing cipher [%s]; strlen = [%d]; "
 			"key_size_bits = [%zd]\n",
@@ -750,7 +756,6 @@ int ecryptfs_new_file_context(struct inode *ecryptfs_inode)
 	struct ecryptfs_mount_crypt_stat *mount_crypt_stat =
 	    &ecryptfs_superblock_to_private(
 		    ecryptfs_inode->i_sb)->mount_crypt_stat;
-	int cipher_name_len;
 	int rc = 0;
 
 	ecryptfs_set_default_crypt_stat_vals(crypt_stat, mount_crypt_stat);
@@ -764,12 +769,17 @@ int ecryptfs_new_file_context(struct inode *ecryptfs_inode)
 		       "to the inode key sigs; rc = [%d]\n", rc);
 		goto out;
 	}
-	cipher_name_len =
-		strlen(mount_crypt_stat->global_default_cipher_name);
-	memcpy(crypt_stat->cipher,
-	       mount_crypt_stat->global_default_cipher_name,
-	       cipher_name_len);
-	crypt_stat->cipher[cipher_name_len] = '\0';
+	if (strscpy(crypt_stat->cipher,
+		    mount_crypt_stat->global_default_cipher_name,
+		    sizeof(crypt_stat->cipher)) < 0) {
+		rc = -EINVAL;
+		goto out;
+	}
+	if (strscpy(crypt_stat->cipher_mode, mount_crypt_stat->global_default_cipher_mode,
+		    sizeof(crypt_stat->cipher_mode)) < 0) {
+		rc = -EINVAL;
+		goto out;
+	}
 	crypt_stat->key_size =
 		mount_crypt_stat->global_default_cipher_key_size;
 	ecryptfs_generate_new_key(crypt_stat);
@@ -875,6 +885,9 @@ void ecryptfs_write_crypt_stat_flags(char *page_virt,
 	(*written) = 4;
 }
 
+/* Private 4.4 header code, not a generic OpenPGP algorithm. */
+#define OSBORN_CIPHER_AES_XTS_256 0x0c
+
 struct ecryptfs_cipher_code_str_map_elem {
 	char cipher_str[16];
 	u8 cipher_code;
@@ -892,7 +905,8 @@ ecryptfs_cipher_code_str_map[] = {
 	{"twofish", RFC2440_CIPHER_TWOFISH},
 	{"cast6", RFC2440_CIPHER_CAST_6},
 	{"aes", RFC2440_CIPHER_AES_192},
-	{"aes", RFC2440_CIPHER_AES_256}
+	{"aes", RFC2440_CIPHER_AES_256},
+	{"aes_xts", OSBORN_CIPHER_AES_XTS_256}
 };
 
 /**
@@ -920,6 +934,9 @@ u8 ecryptfs_code_for_cipher_string(char *cipher_name, size_t key_bytes)
 		case 32:
 			code = RFC2440_CIPHER_AES_256;
 		}
+	} else if (!strcmp(cipher_name, "aes_xts")) {
+		if (ecryptfs_osborn && key_bytes == 32)
+			code = OSBORN_CIPHER_AES_XTS_256;
 	} else {
 		for (i = 0; i < ARRAY_SIZE(ecryptfs_cipher_code_str_map); i++)
 			if (strcmp(cipher_name, map[i].cipher_str) == 0) {
@@ -944,7 +961,8 @@ int ecryptfs_cipher_code_to_string(char *str, u8 cipher_code)
 
 	str[0] = '\0';
 	for (i = 0; i < ARRAY_SIZE(ecryptfs_cipher_code_str_map); i++)
-		if (cipher_code == ecryptfs_cipher_code_str_map[i].cipher_code)
+		if (cipher_code == ecryptfs_cipher_code_str_map[i].cipher_code &&
+		    (cipher_code != OSBORN_CIPHER_AES_XTS_256 || ecryptfs_osborn))
 			strcpy(str, ecryptfs_cipher_code_str_map[i].cipher_str);
 	if (str[0] == '\0') {
 		ecryptfs_printk(KERN_WARNING, "Cipher code not recognized: "
@@ -954,14 +972,46 @@ int ecryptfs_cipher_code_to_string(char *str, u8 cipher_code)
 	return rc;
 }
 
+/*
+ * Osborn reads the header before deciding how to handle the payload.
+ * Serialize the temporary readahead limit across concurrent header reads.
+ * Both callers hold a reference to the lower file.
+ */
+static int ecryptfs_read_header_lower(struct inode *inode, char *buf, size_t len)
+{
+	struct ecryptfs_inode_info *info;
+	struct file *lower;
+	unsigned int saved;
+	int ret;
+
+	if (!inode)
+		return -EIO;
+	info = ecryptfs_inode_to_private(inode);
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return ecryptfs_read_lower(buf, 0, len, inode);
+
+	mutex_lock(&info->lower_file_mutex);
+	lower = info->lower_file;
+	if (!lower) {
+		ret = -EIO;
+		goto out;
+	}
+	saved = READ_ONCE(lower->f_ra.ra_pages);
+	WRITE_ONCE(lower->f_ra.ra_pages, 0);
+	ret = ecryptfs_read_lower(buf, 0, len, inode);
+	WRITE_ONCE(lower->f_ra.ra_pages, saved);
+out:
+	mutex_unlock(&info->lower_file_mutex);
+	return ret;
+}
+
 int ecryptfs_read_and_validate_header_region(struct inode *inode)
 {
 	u8 file_size[ECRYPTFS_SIZE_AND_MARKER_BYTES];
 	u8 *marker = file_size + ECRYPTFS_FILE_SIZE_BYTES;
 	int rc;
 
-	rc = ecryptfs_read_lower(file_size, 0, ECRYPTFS_SIZE_AND_MARKER_BYTES,
-				 inode);
+	rc = ecryptfs_read_header_lower(inode, file_size, sizeof(file_size));
 	if (rc < 0)
 		return rc;
 	else if (rc < ECRYPTFS_SIZE_AND_MARKER_BYTES)
@@ -1367,6 +1417,9 @@ int ecryptfs_read_metadata(struct dentry *ecryptfs_dentry)
 		&ecryptfs_superblock_to_private(
 			ecryptfs_dentry->d_sb)->mount_crypt_stat;
 
+	if (!ecryptfs_inode_to_private(ecryptfs_inode)->lower_file)
+		return -EIO;
+
 	ecryptfs_copy_mount_wide_flags_to_inode_flags(crypt_stat,
 						      mount_crypt_stat);
 	/* Read the first page from the underlying file */
@@ -1375,8 +1428,8 @@ int ecryptfs_read_metadata(struct dentry *ecryptfs_dentry)
 		rc = -ENOMEM;
 		goto out;
 	}
-	rc = ecryptfs_read_lower(page_virt, 0, crypt_stat->extent_size,
-				 ecryptfs_inode);
+	rc = ecryptfs_read_header_lower(ecryptfs_inode, page_virt,
+					crypt_stat->extent_size);
 	if (rc >= 0)
 		rc = ecryptfs_read_headers_virt(page_virt, crypt_stat,
 						ecryptfs_dentry,

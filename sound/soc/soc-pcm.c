@@ -26,6 +26,28 @@
 #include <sound/soc-link.h>
 #include <sound/initval.h>
 
+#include "soc-osborn.h"
+
+static const struct snd_pcm_hardware no_host_hardware = {
+	.info			= SNDRV_PCM_INFO_MMAP |
+					SNDRV_PCM_INFO_MMAP_VALID |
+					SNDRV_PCM_INFO_INTERLEAVED |
+					SNDRV_PCM_INFO_PAUSE |
+					SNDRV_PCM_INFO_RESUME,
+	.formats		= SNDRV_PCM_FMTBIT_S16_LE |
+					SNDRV_PCM_FMTBIT_S32_LE,
+	.period_bytes_min	= PAGE_SIZE >> 2,
+	.period_bytes_max	= PAGE_SIZE >> 1,
+	.periods_min		= 2,
+	.periods_max		= 4,
+	/*
+	 * Increase the max buffer bytes as PAGE_SIZE bytes is
+	 * not enough to encompass all the scenarios sent by
+	 * userspapce.
+	 */
+	.buffer_bytes_max	= PAGE_SIZE * 4,
+};
+
 #define soc_pcm_ret(rtd, ret) _soc_pcm_ret(rtd, __func__, ret)
 static inline int _soc_pcm_ret(struct snd_soc_pcm_runtime *rtd,
 			       const char *func, int ret)
@@ -766,6 +788,11 @@ static int soc_pcm_clean(struct snd_soc_pcm_runtime *rtd,
 
 	soc_pcm_components_close(substream, rollback);
 
+	/* Keep capture powered through DAI shutdown and component close. */
+	if (!rollback && substream->stream == SNDRV_PCM_STREAM_CAPTURE &&
+	    soc_card_is_osborn(rtd->card))
+		snd_soc_dapm_stream_stop(rtd, substream->stream);
+
 	snd_soc_pcm_component_pm_runtime_put(rtd, substream, rollback);
 
 	for_each_rtd_components(rtd, i, component)
@@ -870,6 +897,9 @@ static int __soc_pcm_open(struct snd_soc_pcm_runtime *rtd,
 			goto err;
 	}
 
+	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST)
+		snd_soc_set_runtime_hwparams(substream, &no_host_hardware);
+
 	/* Dynamic PCM DAI links compat checks use dynamic capabilities */
 	if (rtd->dai_link->dynamic || rtd->dai_link->no_pcm)
 		goto dynamic;
@@ -922,9 +952,21 @@ static int __soc_pcm_prepare(struct snd_soc_pcm_runtime *rtd,
 			     struct snd_pcm_substream *substream)
 {
 	struct snd_soc_dai *dai;
+	bool osborn = soc_card_is_osborn(rtd->card);
+	bool early = osborn && substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
+	bool start = !early;
 	int i, ret = 0;
 
 	snd_soc_dpcm_mutex_assert_held(rtd);
+
+	/* On Osborn the playback path must be powered before DAI prepare. */
+	if (early) {
+		if (rtd->pop_wait) {
+			rtd->pop_wait = 0;
+			cancel_delayed_work(&rtd->delayed_work);
+		}
+		snd_soc_dapm_stream_event(rtd, substream->stream, SND_SOC_DAPM_STREAM_START);
+	}
 
 	ret = snd_soc_link_prepare(substream);
 	if (ret < 0)
@@ -933,6 +975,10 @@ static int __soc_pcm_prepare(struct snd_soc_pcm_runtime *rtd,
 	ret = snd_soc_pcm_component_prepare(substream);
 	if (ret < 0)
 		goto out;
+
+	if (substream->hw_no_buffer &&
+	    cpu_latency_qos_request_active(&substream->latency_pm_qos_req))
+		cpu_latency_qos_remove_request(&substream->latency_pm_qos_req);
 
 	ret = snd_soc_pcm_dai_prepare(substream);
 	if (ret < 0)
@@ -945,8 +991,22 @@ static int __soc_pcm_prepare(struct snd_soc_pcm_runtime *rtd,
 		cancel_delayed_work(&rtd->delayed_work);
 	}
 
-	snd_soc_dapm_stream_event(rtd, substream->stream,
-			SND_SOC_DAPM_STREAM_START);
+	/* A shared capture codec is already powered for subsequent users.
+	 * The dummy codec is shared by unrelated front ends, not a real path.
+	 */
+	if (osborn && substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		start = false;
+		for_each_rtd_codec_dais(rtd, i, dai) {
+			if (snd_soc_dai_is_dummy(dai) ||
+			    snd_soc_dai_stream_active(dai, substream->stream) == 1) {
+				start = true;
+				break;
+			}
+		}
+	}
+	if (start)
+		snd_soc_dapm_stream_event(rtd, substream->stream,
+					 SND_SOC_DAPM_STREAM_START);
 
 	for_each_rtd_dais(rtd, i, dai) {
 		if (!snd_soc_dai_mute_is_ctrled_at_trigger(dai))
@@ -954,6 +1014,9 @@ static int __soc_pcm_prepare(struct snd_soc_pcm_runtime *rtd,
 	}
 
 out:
+	if (early && ret < 0)
+		snd_soc_dapm_stream_event(rtd, substream->stream, SND_SOC_DAPM_STREAM_STOP);
+
 	/*
 	 * Don't use soc_pcm_ret() on .prepare callback to lower error log severity
 	 *
@@ -1012,8 +1075,10 @@ static int soc_pcm_hw_clean(struct snd_soc_pcm_runtime *rtd,
 		}
 	}
 
-	/* run the stream event */
-	snd_soc_dapm_stream_stop(rtd, substream->stream);
+	/* Osborn defers capture STOP until close, except on failed hw_params. */
+	if (rollback || substream->stream != SNDRV_PCM_STREAM_CAPTURE ||
+	    !soc_card_is_osborn(rtd->card))
+		snd_soc_dapm_stream_stop(rtd, substream->stream);
 
 	/* free any machine hw params */
 	snd_soc_link_hw_free(substream, rollback);
@@ -1069,6 +1134,12 @@ static int __soc_pcm_hw_params(struct snd_pcm_substream *substream,
 	ret = soc_pcm_params_symmetry(substream, params);
 	if (ret)
 		goto out;
+
+	if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST) {
+		ret = snd_soc_link_be_hw_params_fixup(rtd, params);
+		if (ret < 0)
+			goto out;
+	}
 
 	ret = snd_soc_link_hw_params(substream, params);
 	if (ret < 0)
@@ -1981,13 +2052,15 @@ static int dpcm_fe_dai_shutdown(struct snd_pcm_substream *substream)
 
 	dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_FE);
 
-	/* shutdown the BEs */
-	dpcm_be_dai_shutdown(fe, stream);
-
-	dev_dbg(fe->dev, "ASoC: close FE %s\n", fe->dai_link->name);
-
-	/* now shutdown the frontend */
-	__soc_pcm_close(fe, substream);
+	/* Osborn must close the DSP stream before removing its MI2S clocks. */
+	if (soc_card_is_osborn(fe->card)) {
+		__soc_pcm_close(fe, substream);
+		dpcm_be_dai_shutdown(fe, stream);
+	} else {
+		dpcm_be_dai_shutdown(fe, stream);
+		__soc_pcm_close(fe, substream);
+	}
+	dev_dbg(fe->dev, "ASoC: closed FE %s\n", fe->dai_link->name);
 
 	/* run the stream stop event */
 	dpcm_dapm_stream_event(fe, stream, SND_SOC_DAPM_STREAM_STOP);
@@ -2934,6 +3007,20 @@ int soc_new_pcm(struct snd_soc_pcm_runtime *rtd)
 		if (capture)
 			pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream->private_data = rtd;
 		goto out;
+	}
+
+	if (rtd->dai_link->no_host_mode) {
+		/* The FE has no DMA engine. ALSA still needs an mmap buffer. */
+		if (rtd->dai_link->no_host_mode == SND_SOC_DAI_LINK_NO_HOST) {
+			ret = snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC,
+							     NULL, 0, no_host_hardware.buffer_bytes_max);
+			if (ret < 0)
+				return ret;
+		}
+		if (playback)
+			pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream->hw_no_buffer = 1;
+		if (capture)
+			pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream->hw_no_buffer = 1;
 	}
 
 	/* ASoC PCM operations */

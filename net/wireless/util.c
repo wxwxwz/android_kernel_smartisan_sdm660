@@ -13,6 +13,9 @@
 #include <linux/slab.h>
 #include <linux/ieee80211.h>
 #include <net/cfg80211.h>
+#include <net/osborn_cfg80211.h>
+#include <linux/if_arp.h>
+#include <net/ndisc.h>
 #include <net/ip.h>
 #include <net/dsfield.h>
 #include <linux/if_vlan.h>
@@ -1448,7 +1451,7 @@ static u32 cfg80211_calculate_bitrate_vht(struct rate_info *rate)
 		   65000000,
 		   78000000,
 		/* not in the spec, but some devices use this: */
-		   86700000,
+		   IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) ? 86500000 : 86700000,
 		   97500000,
 		  108300000,
 		},
@@ -3087,3 +3090,40 @@ bool cfg80211_wdev_channel_allowed(struct wireless_dev *wdev,
 	return false;
 }
 EXPORT_SYMBOL(cfg80211_wdev_channel_allowed);
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+/* Match the factory proxy filter's exact address tests. Use separate skb
+ * reads so a short or non-linear Ethernet frame never leaves stale pointers.
+ */
+bool cfg80211_is_gratuitous_arp_unsolicited_na(struct sk_buff *skb)
+{
+	struct ethhdr eth;
+	struct {
+		struct arphdr hdr;
+		u8 sha[ETH_ALEN], sip[4], tha[ETH_ALEN], tip[4];
+	} arp;
+	struct {
+		struct ipv6hdr ip;
+		struct icmp6hdr icmp;
+	} v6;
+
+	if (skb_copy_bits(skb, 0, &eth, sizeof(eth)))
+		return false;
+	switch (eth.h_proto) {
+	case htons(ETH_P_ARP):
+		if (skb_copy_bits(skb, ETH_HLEN, &arp, sizeof(arp)))
+			return false;
+		return (arp.hdr.ar_op == htons(ARPOP_REQUEST) ||
+			arp.hdr.ar_op == htons(ARPOP_REPLY)) &&
+		       !memcmp(arp.sip, arp.tip, sizeof(arp.sip));
+	case htons(ETH_P_IPV6):
+		if (skb_copy_bits(skb, ETH_HLEN, &v6, sizeof(v6)))
+			return false;
+		return v6.icmp.icmp6_type == NDISC_NEIGHBOUR_ADVERTISEMENT &&
+		       !memcmp(&v6.ip.saddr, &v6.ip.daddr, sizeof(v6.ip.saddr));
+	default:
+		return false;
+	}
+}
+EXPORT_SYMBOL(cfg80211_is_gratuitous_arp_unsolicited_na);
+#endif

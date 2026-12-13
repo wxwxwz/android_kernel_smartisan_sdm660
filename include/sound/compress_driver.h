@@ -122,7 +122,8 @@ struct snd_compr_stream {
 	void *private_data;
 	struct snd_dma_buffer dma_buffer;
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, int (*osborn_next_options)(struct snd_compr_stream *stream,
+						       struct snd_codec *codec));
 };
 
 /**
@@ -185,6 +186,15 @@ struct snd_compr_ops {
 	ANDROID_KABI_RESERVE(1);
 };
 
+/* Per-device Osborn controls survive a stream close, under snd_compr.lock. */
+struct snd_compr_osborn {
+	struct snd_compr_stream *playback;
+	bool closing;
+	bool mapped;
+	u8 map[8];
+	u32 gain[2];
+};
+
 /**
  * struct snd_compr: Compressed device
  * @name: DSP device name
@@ -213,7 +223,8 @@ struct snd_compr {
 	struct snd_info_entry *proc_root;
 	struct snd_info_entry *proc_info_entry;
 #endif
-	ANDROID_KABI_RESERVE(1);
+	/* Osborn decoder mixer access, protected by lock. */
+	ANDROID_KABI_USE(1, struct snd_compr_osborn *osborn);
 };
 
 /* compress device register APIs */

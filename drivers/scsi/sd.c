@@ -33,7 +33,9 @@
  *	than the level indicated above to trigger output.	
  */
 
+#include <linux/osborn_hwinfo.h>
 #include <linux/bio-integrity.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
@@ -2933,10 +2935,11 @@ sd_print_capacity(struct scsi_disk *sdkp,
 	string_get_size(sdkp->capacity, sector_size,
 			STRING_UNITS_10, cap_str_10, sizeof(cap_str_10));
 
-	sd_printk(KERN_NOTICE, sdkp,
-		  "%llu %d-byte logical blocks: (%s/%s)\n",
-		  (unsigned long long)sdkp->capacity,
-		  sector_size, cap_str_10, cap_str_2);
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		sd_printk(KERN_NOTICE, sdkp,
+			  "%llu %d-byte logical blocks: (%s/%s)\n",
+			  (unsigned long long)sdkp->capacity,
+			  sector_size, cap_str_10, cap_str_2);
 
 	if (sdkp->physical_block_size != sector_size)
 		sd_printk(KERN_NOTICE, sdkp,
@@ -3012,7 +3015,8 @@ sd_read_write_protect_flag(struct scsi_disk *sdkp, unsigned char *buffer)
 	} else {
 		sdkp->write_prot = ((data.device_specific & 0x80) != 0);
 		set_disk_ro(sdkp->disk, sdkp->write_prot);
-		if (sdkp->first_scan || old_wp != sdkp->write_prot) {
+		if ((sdkp->first_scan || old_wp != sdkp->write_prot) &&
+		    !of_machine_is_compatible("smartisan,osborn")) {
 			sd_printk(KERN_NOTICE, sdkp, "Write Protect is %s\n",
 				  sdkp->write_prot ? "on" : "off");
 			sd_printk(KERN_DEBUG, sdkp, "Mode Sense: %4ph\n", buffer);
@@ -3162,8 +3166,9 @@ sd_read_cache_type(struct scsi_disk *sdkp, unsigned char *buffer)
 		if (sdkp->WCE && sdkp->write_prot)
 			sdkp->WCE = 0;
 
-		if (sdkp->first_scan || old_wce != sdkp->WCE ||
-		    old_rcd != sdkp->RCD || old_dpofua != sdkp->DPOFUA)
+		if ((sdkp->first_scan || old_wce != sdkp->WCE ||
+		     old_rcd != sdkp->RCD || old_dpofua != sdkp->DPOFUA) &&
+		    !of_machine_is_compatible("smartisan,osborn"))
 			sd_printk(KERN_NOTICE, sdkp,
 				  "Write cache: %s, read cache: %s, %s\n",
 				  sdkp->WCE ? "enabled" : "disabled",
@@ -4030,14 +4035,21 @@ static int sd_probe(struct device *dev)
 		goto out;
 	}
 
+	/* Factory reads UFS data LUN 0, not removable USB/SCSI disks. */
+	if (!sdp->removable && sdp->lun == 0 &&
+	    sdp->host->hostt->proc_name &&
+	    !strcmp(sdp->host->hostt->proc_name, "ufshcd"))
+		osborn_hwinfo_set_ufs_disk(sdp->vendor, get_capacity(gd));
+
 	if (sdkp->security) {
 		sdkp->opal_dev = init_opal_dev(sdkp, &sd_sec_submit);
 		if (sdkp->opal_dev)
 			sd_printk(KERN_NOTICE, sdkp, "supports TCG Opal\n");
 	}
 
-	sd_printk(KERN_NOTICE, sdkp, "Attached SCSI %sdisk\n",
-		  sdp->removable ? "removable " : "");
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		sd_printk(KERN_NOTICE, sdkp, "Attached SCSI %sdisk\n",
+			  sdp->removable ? "removable " : "");
 	scsi_autopm_put_device(sdp);
 
 	return 0;
@@ -4212,7 +4224,8 @@ static int sd_suspend_common(struct device *dev, bool runtime)
 		return 0;
 
 	if (sdkp->WCE && sdkp->media_present) {
-		if (!sdkp->device->silence_suspend)
+		if (!sdkp->device->silence_suspend &&
+		    !of_machine_is_compatible("smartisan,osborn"))
 			sd_printk(KERN_NOTICE, sdkp, "Synchronizing SCSI cache\n");
 		ret = sd_sync_cache(sdkp);
 		/* ignore OFFLINE device */
@@ -4225,7 +4238,8 @@ static int sd_suspend_common(struct device *dev, bool runtime)
 
 	if (sd_do_start_stop(sdkp->device, runtime)) {
 		if (!sdkp->device->silence_suspend)
-			sd_printk(KERN_NOTICE, sdkp, "Stopping disk\n");
+			sd_printk((of_machine_is_compatible("smartisan,osborn") ?
+			   KERN_DEBUG : KERN_NOTICE), sdkp, "Stopping disk\n");
 		/* an error is not worth aborting a system sleep */
 		ret = sd_start_stop_device(sdkp, 0);
 		if (!runtime)
@@ -4255,7 +4269,8 @@ static int sd_resume(struct device *dev)
 {
 	struct scsi_disk *sdkp = dev_get_drvdata(dev);
 
-	sd_printk(KERN_NOTICE, sdkp, "Starting disk\n");
+	sd_printk((of_machine_is_compatible("smartisan,osborn") ?
+			   KERN_DEBUG : KERN_NOTICE), sdkp, "Starting disk\n");
 
 	if (opal_unlock_from_suspend(sdkp->opal_dev)) {
 		sd_printk(KERN_NOTICE, sdkp, "OPAL unlock failed\n");
@@ -4278,7 +4293,8 @@ static int sd_resume_common(struct device *dev, bool runtime)
 		return 0;
 	}
 
-	sd_printk(KERN_NOTICE, sdkp, "Starting disk\n");
+	sd_printk((of_machine_is_compatible("smartisan,osborn") ?
+			   KERN_DEBUG : KERN_NOTICE), sdkp, "Starting disk\n");
 	ret = sd_start_stop_device(sdkp, 1);
 	if (!ret) {
 		sd_resume(dev);

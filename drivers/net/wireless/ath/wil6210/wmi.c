@@ -1036,6 +1036,7 @@ static void wmi_evt_connect(struct wil6210_vif *vif, int id, void *d, int len)
 
 	ether_addr_copy(wil->sta[evt->cid].addr, evt->bssid);
 	wil->sta[evt->cid].mid = vif->mid;
+	wil->sta[evt->cid].fst_link_loss = false;
 	wil->sta[evt->cid].status = wil_sta_conn_pending;
 
 	rc = wil_ring_init_tx(vif, evt->cid);
@@ -1877,6 +1878,16 @@ static const struct {
 	void (*handler)(struct wil6210_vif *vif,
 			int eventid, void *data, int data_len);
 } wmi_evt_handlers[] = {
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	{WMI_AOA_MEAS_EVENTID,			wil_ftm_event},
+	{WMI_TOF_SESSION_END_EVENTID,		wil_ftm_event},
+	{WMI_TOF_FTM_PER_DEST_RES_EVENTID,	wil_ftm_event},
+	{WMI_TOF_GET_CAPABILITIES_EVENTID,	wmi_evt_ignore},
+	{WMI_TOF_SET_LCR_EVENTID,		wmi_evt_ignore},
+	{WMI_TOF_SET_LCI_EVENTID,		wmi_evt_ignore},
+	/* 0x1996 is now CFG_RESPONDER. Use the current channel event ID. */
+	{WMI_TOF_CHANNEL_INFO_EVENTID,		wmi_evt_ignore},
+#endif
 	{WMI_READY_EVENTID,		wmi_evt_ready},
 	{WMI_FW_READY_EVENTID,			wmi_evt_ignore},
 	{WMI_RX_MGMT_PACKET_EVENTID,	wmi_evt_rx_mgmt},

@@ -860,6 +860,9 @@ static int venc_set_properties(struct venus_inst *inst)
 
 		if (!ctr->bitrate_peak)
 			bitrate *= 2;
+		else if (inst->core->is_osborn)
+			/* The application may have raised only the average. */
+			bitrate = max(bitrate, ctr->bitrate_peak);
 		else
 			bitrate = ctr->bitrate_peak;
 
@@ -1082,7 +1085,6 @@ static int venc_queue_setup(struct vb2_queue *q,
 			    unsigned int sizes[], struct device *alloc_devs[])
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
-	struct venus_core *core = inst->core;
 	unsigned int num, min = 4;
 	int ret;
 
@@ -1106,15 +1108,9 @@ static int venc_queue_setup(struct vb2_queue *q,
 		return 0;
 	}
 
-	if (test_bit(0, &core->sys_error)) {
-		if (inst->nonblock)
-			return -EAGAIN;
-
-		ret = wait_event_interruptible(core->sys_err_done,
-					       !test_bit(0, &core->sys_error));
-		if (ret)
-			return ret;
-	}
+	ret = venus_wait_for_recovery(inst);
+	if (ret)
+		return ret;
 
 	ret = venc_pm_get(inst);
 	if (ret)
@@ -1126,10 +1122,6 @@ static int venc_queue_setup(struct vb2_queue *q,
 
 	if (ret)
 		goto put_power;
-
-	ret = venc_pm_put(inst, false);
-	if (ret)
-		return ret;
 
 	switch (q->type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
@@ -1163,7 +1155,8 @@ static int venc_queue_setup(struct vb2_queue *q,
 		break;
 	}
 
-	return ret;
+	if (!ret)
+		return venc_pm_put(inst, false);
 put_power:
 	venc_pm_put(inst, false);
 	return ret;
@@ -1448,10 +1441,10 @@ static void venc_inst_init(struct venus_inst *inst)
 {
 	inst->fmt_cap = &venc_formats[VENUS_FMT_H264];
 	inst->fmt_out = &venc_formats[VENUS_FMT_NV12];
-	inst->width = 1280;
-	inst->height = ALIGN(720, 32);
-	inst->out_width = 1280;
-	inst->out_height = 720;
+	inst->out_width = inst->core->is_osborn ? 1920 : 1280;
+	inst->out_height = inst->core->is_osborn ? 1088 : 720;
+	inst->width = inst->out_width;
+	inst->height = ALIGN(inst->out_height, 32);
 	inst->fps = 15;
 	inst->timeperframe.numerator = 1;
 	inst->timeperframe.denominator = 15;
@@ -1595,7 +1588,7 @@ static int venc_probe(struct platform_device *pdev)
 	core->dev_enc = dev;
 
 	video_set_drvdata(vdev, core);
-	pm_runtime_set_autosuspend_delay(dev, 2000);
+	pm_runtime_set_autosuspend_delay(dev, core->is_osborn ? 3000 : 2000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #define pr_fmt(fmt)	"OF: " fmt
 
+#include <linux/osborn_platform.h>
 #include <linux/device.h>
 #include <linux/fwnode.h>
 #include <linux/io.h>
@@ -1130,6 +1131,32 @@ void __iomem *of_iomap(struct device_node *np, int index)
 		return ioremap(res.start, resource_size(&res));
 }
 EXPORT_SYMBOL(of_iomap);
+
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+static int osborn_reg_index(struct device_node *np, const char *name)
+{
+	if (!np || !name)
+		return -EINVAL;
+	return of_property_match_string(np, "reg-names", name);
+}
+
+const __be32 *of_get_address_by_name(struct device_node *np, const char *name,
+				     u64 *size, unsigned int *flags)
+{
+	int index = osborn_reg_index(np, name);
+
+	return index < 0 ? NULL : of_get_address(np, index, size, flags);
+}
+EXPORT_SYMBOL(of_get_address_by_name);
+
+void __iomem *of_iomap_by_name(struct device_node *np, const char *name)
+{
+	int index = osborn_reg_index(np, name);
+
+	return index < 0 ? NULL : of_iomap(np, index);
+}
+EXPORT_SYMBOL(of_iomap_by_name);
+#endif
 
 /*
  * of_io_request_and_map - Requests a resource and maps the memory mapped IO

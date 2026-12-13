@@ -33,6 +33,7 @@
 #include <asm/virt.h>
 
 #include <clocksource/arm_arch_timer.h>
+#include <clocksource/arm_arch_timer_read.h>
 
 /*
  * The minimum amount of time a generic counter is guaranteed to not roll over
@@ -111,21 +112,21 @@ static noinstr u64 arch_counter_get_cntpct(void)
 
 static noinstr u64 raw_counter_get_cntvct_stable(void)
 {
-	return __arch_counter_get_cntvct_stable();
+	return arch_timer_read_virtual_stable();
 }
 
 static notrace u64 arch_counter_get_cntvct_stable(void)
 {
 	u64 val;
 	preempt_disable_notrace();
-	val = __arch_counter_get_cntvct_stable();
+	val = arch_timer_read_virtual_stable();
 	preempt_enable_notrace();
 	return val;
 }
 
 static noinstr u64 arch_counter_get_cntvct(void)
 {
-	return __arch_counter_get_cntvct();
+	return arch_timer_read_virtual();
 }
 
 /*
@@ -626,7 +627,7 @@ static __always_inline void set_next_event(const int access, unsigned long evt,
 	if (access == ARCH_TIMER_PHYS_ACCESS)
 		cnt = __arch_counter_get_cntpct();
 	else
-		cnt = __arch_counter_get_cntvct();
+		cnt = arch_timer_read_virtual();
 
 	arch_timer_reg_write_cp15(access, ARCH_TIMER_REG_CVAL, evt + cnt);
 	arch_timer_reg_write_cp15(access, ARCH_TIMER_REG_CTRL, ctrl);

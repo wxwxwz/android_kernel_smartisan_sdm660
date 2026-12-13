@@ -23,7 +23,10 @@
 #include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/magic.h>
+#include <linux/of.h>
 #include "ecryptfs_kernel.h"
+
+bool ecryptfs_osborn __ro_after_init;
 
 /*
  * Module parameter that defines the ecryptfs_verbosity level.
@@ -268,8 +271,11 @@ static int ecryptfs_parse_param(
 		break;
 	case Opt_cipher:
 	case Opt_ecryptfs_cipher:
-		strscpy(mount_crypt_stat->global_default_cipher_name,
-			param->string);
+		rc = ecryptfs_parse_full_cipher(param->string,
+				mount_crypt_stat->global_default_cipher_name,
+				mount_crypt_stat->global_default_cipher_mode);
+		if (rc)
+			return rc;
 		ctx->cipher_name_set = 1;
 		break;
 	case Opt_ecryptfs_key_bytes:
@@ -335,6 +341,7 @@ static int ecryptfs_validate_options(struct fs_context *fc)
 {
 	int rc = 0;
 	u8 cipher_code;
+	char full[ECRYPTFS_FULL_CIPHER_SIZE];
 	struct ecryptfs_fs_context *ctx = fc->fs_private;
 	struct ecryptfs_sb_info *sbi = fc->s_fs_info;
 	struct ecryptfs_mount_crypt_stat *mount_crypt_stat;
@@ -367,13 +374,20 @@ static int ecryptfs_validate_options(struct fs_context *fc)
 		mount_crypt_stat->global_default_fn_cipher_key_bytes =
 			mount_crypt_stat->global_default_cipher_key_size;
 
-	cipher_code = ecryptfs_code_for_cipher_string(
-		mount_crypt_stat->global_default_cipher_name,
+	ecryptfs_get_full_cipher(mount_crypt_stat->global_default_cipher_name,
+				 mount_crypt_stat->global_default_cipher_mode, full);
+	/* The legacy XTS name needs PFK/ICE, never the software ECB wrapper. */
+	if (ecryptfs_osborn &&
+	    (!strcmp(full, "aes_xts") ||
+	     !strcmp(mount_crypt_stat->global_default_fn_cipher_name, "aes_xts")))
+		return -EOPNOTSUPP;
+
+	cipher_code = ecryptfs_code_for_cipher_string(full,
 		mount_crypt_stat->global_default_cipher_key_size);
 	if (!cipher_code) {
 		ecryptfs_printk(KERN_ERR,
-				"eCryptfs doesn't support cipher: %s\n",
-				mount_crypt_stat->global_default_cipher_name);
+				"Unsupported cipher %s, key size %zu\n", full,
+				mount_crypt_stat->global_default_cipher_key_size);
 		rc = -EINVAL;
 		goto out;
 	}
@@ -796,6 +810,8 @@ static void do_sysfs_unregistration(void)
 static int __init ecryptfs_init(void)
 {
 	int rc;
+
+	ecryptfs_osborn = of_machine_is_compatible("smartisan,osborn");
 
 	if (ECRYPTFS_DEFAULT_EXTENT_SIZE > PAGE_SIZE) {
 		rc = -EINVAL;

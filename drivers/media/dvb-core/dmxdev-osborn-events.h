@@ -1,0 +1,204 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Software demux events for Osborn. All queue operations hold dev->lock. */
+#define OSBORN_DMX_EVENT_QUEUE_SIZE 500
+static_assert(OSBORN_DMX_GET_EVENT != DMX_REQBUFS);
+
+struct osborn_event_queue {
+	struct osborn_dmx_events_mask mask;
+	/* GET_EVENT advances notified. Data slots stay until read/release. */
+	u16 head, count, notified;
+	bool timed_out, received;
+	u16 pending_crc, pending_status;
+	struct {
+		union {
+			u32 offset;
+			struct osborn_dmx_scrambling_status_event_info status;
+		};
+		u16 type, length;
+	} entries[OSBORN_DMX_EVENT_QUEUE_SIZE];
+};
+
+static void osborn_events_reset(struct osborn_event_queue *q)
+{
+	q->head = 0;
+	q->count = 0;
+	q->notified = 0;
+	q->timed_out = false;
+	q->pending_crc = 0;
+	q->pending_status = 0;
+}
+
+static void osborn_events_consume(struct osborn_event_queue *q,
+				  u32 bytes, size_t ring_size)
+{
+	while (q->count && bytes) {
+		u32 len = q->entries[q->head].length;
+		u16 type = q->entries[q->head].type;
+
+		if (bytes < len) {
+			q->entries[q->head].length -= bytes;
+			q->entries[q->head].offset =
+				((size_t)q->entries[q->head].offset + bytes) % ring_size;
+			break;
+		}
+		bytes -= len;
+		q->head = (q->head + 1) % OSBORN_DMX_EVENT_QUEUE_SIZE;
+		q->count--;
+		if (q->notified)
+			q->notified--;
+		else if (type == OSBORN_DMX_EVENT_SECTION_CRC_ERROR)
+			q->pending_crc--;
+		else if (type == OSBORN_DMX_EVENT_SCRAMBLING_STATUS_CHANGE)
+			q->pending_status--;
+	}
+}
+
+static bool osborn_events_ready(struct osborn_event_queue *q)
+{
+	unsigned int n = 0;
+
+	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_SECTION))
+		n = q->count - q->notified - q->pending_crc - q->pending_status;
+	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_SCRAMBLING_STATUS_CHANGE))
+		n += q->pending_status;
+	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_SECTION_CRC_ERROR))
+		n += q->pending_crc;
+	if (q->timed_out && !(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_SECTION_TIMEOUT))
+		n++;
+	return n >= q->mask.wakeup_threshold;
+}
+
+static int osborn_event_ioctl(struct dmxdev_filter *f, unsigned int cmd, void *arg)
+{
+	struct osborn_event_queue *q = f->osborn_events;
+	struct osborn_dmx_filter_event *event = arg;
+	struct osborn_dmx_events_mask *mask = arg;
+	struct dvb_ringbuffer *ring = &f->buffer;
+	unsigned int idx;
+
+	if (cmd == OSBORN_DMX_GET_EVENTS_MASK) {
+		*mask = q->mask;
+		return 0;
+	}
+	if (cmd == OSBORN_DMX_SET_EVENTS_MASK) {
+		if (mask->wakeup_threshold >= OSBORN_DMX_EVENT_QUEUE_SIZE)
+			return -EINVAL;
+		if (f->state == DMXDEV_STATE_GO)
+			return -EBUSY;
+		q->mask = *mask;
+		q->mask.disable_mask &= ~OSBORN_DMX_EVENT_BUFFER_OVERFLOW;
+		q->mask.no_wakeup_mask &= ~OSBORN_DMX_EVENT_BUFFER_OVERFLOW;
+		return 0;
+	}
+
+	memset(event, 0, sizeof(*event));
+	if (ring->error == -EOVERFLOW) {
+		event->type = OSBORN_DMX_EVENT_BUFFER_OVERFLOW;
+		dvb_ringbuffer_flush(ring);
+		osborn_events_reset(q);
+		f->todo = 0;
+	} else if (q->notified < q->count) {
+		struct osborn_dmx_section_event_info *sec = &event->params.section;
+
+		idx = (q->head + q->notified++) % OSBORN_DMX_EVENT_QUEUE_SIZE;
+		if (!q->entries[idx].length) {
+			event->type = q->entries[idx].type;
+			if (event->type == OSBORN_DMX_EVENT_SECTION_CRC_ERROR) {
+				q->pending_crc--;
+			} else {
+				q->pending_status--;
+				event->params.scrambling_status = q->entries[idx].status;
+			}
+			if (q->notified == 1) {
+				q->head = (q->head + 1) % OSBORN_DMX_EVENT_QUEUE_SIZE;
+				q->notified--;
+				q->count--;
+			}
+			return 0;
+		}
+		event->type = OSBORN_DMX_EVENT_NEW_SECTION;
+		sec->base_offset = sec->start_offset = q->entries[idx].offset;
+		sec->total_length = sec->actual_length = q->entries[idx].length;
+	} else if (q->timed_out) {
+		event->type = OSBORN_DMX_EVENT_SECTION_TIMEOUT;
+		q->timed_out = false;
+		ring->error = 0;
+	} else {
+		return -ENODATA;
+	}
+	return 0;
+}
+
+static int osborn_section_write(struct dmxdev_filter *f, const u8 *a, size_t na,
+				const u8 *b, size_t nb)
+{
+	struct osborn_event_queue *q = f->osborn_events;
+	struct dvb_ringbuffer *ring = &f->buffer;
+	bool notify = !(q->mask.disable_mask & OSBORN_DMX_EVENT_NEW_SECTION);
+	size_t free = dvb_ringbuffer_free(ring);
+	unsigned int idx;
+
+	if ((!na && !nb) || ring->error ||
+	    (notify && q->count == OSBORN_DMX_EVENT_QUEUE_SIZE - 1))
+		return 0;
+	q->received = true;
+	timer_delete(&f->timer);
+	if (na > free || nb > free - na || na + nb > U16_MAX) {
+		ring->error = -EOVERFLOW;
+		return -EOVERFLOW;
+	}
+	if (notify) {
+		idx = (q->head + q->count++) % OSBORN_DMX_EVENT_QUEUE_SIZE;
+		q->entries[idx].type = OSBORN_DMX_EVENT_NEW_SECTION;
+		q->entries[idx].offset = ring->pwrite;
+		q->entries[idx].length = na + nb;
+	}
+	if (na)
+		dvb_ringbuffer_write(ring, a, na);
+	if (nb)
+		dvb_ringbuffer_write(ring, b, nb);
+	if (f->params.sec.flags & DMX_ONESHOT)
+		smp_store_release(&f->state, DMXDEV_STATE_DONE);
+	return 1;
+}
+
+static void osborn_status_event(struct dmxdev_filter *f, u16 type, u16 pid,
+				u8 old, u8 new)
+{
+	struct osborn_event_queue *q;
+	unsigned int idx;
+
+	if (!f)
+		return;
+	spin_lock(&f->dev->lock);
+	q = f->osborn_events;
+	if (!q || f->state != DMXDEV_STATE_GO || f->buffer.error ||
+	    (q->mask.disable_mask & type) ||
+	    q->count == OSBORN_DMX_EVENT_QUEUE_SIZE - 1) {
+		spin_unlock(&f->dev->lock);
+		return;
+	}
+	idx = (q->head + q->count++) % OSBORN_DMX_EVENT_QUEUE_SIZE;
+	q->entries[idx].length = 0;
+	q->entries[idx].type = type;
+	if (type == OSBORN_DMX_EVENT_SECTION_CRC_ERROR) {
+		q->pending_crc++;
+	} else {
+		q->entries[idx].status.pid = pid;
+		q->entries[idx].status.old_value = old;
+		q->entries[idx].status.new_value = new;
+		q->pending_status++;
+	}
+	spin_unlock(&f->dev->lock);
+	wake_up_all(&f->buffer.queue);
+}
+
+static void osborn_section_crc_error(struct dmx_section_filter *filter)
+{
+	osborn_status_event(filter->priv, OSBORN_DMX_EVENT_SECTION_CRC_ERROR, 0, 0, 0);
+}
+
+static void osborn_status_change(void *priv, u16 pid, u8 old, u8 new)
+{
+	osborn_status_event(priv, OSBORN_DMX_EVENT_SCRAMBLING_STATUS_CHANGE, pid, old, new);
+}

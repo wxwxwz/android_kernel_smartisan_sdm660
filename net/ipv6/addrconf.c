@@ -214,6 +214,9 @@ static struct ipv6_devconf ipv6_devconf __read_mostly = {
 #endif
 #endif
 	.accept_ra_rt_table	= 0,
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	.accept_ra_prefix_route	= 1,
+#endif
 	.proxy_ndp		= 0,
 	.accept_source_route	= 0,	/* we do not accept RH0 by default. */
 	.disable_ipv6		= 0,
@@ -280,6 +283,9 @@ static struct ipv6_devconf ipv6_devconf_dflt __read_mostly = {
 #endif
 #endif
 	.accept_ra_rt_table	= 0,
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	.accept_ra_prefix_route	= 1,
+#endif
 	.proxy_ndp		= 0,
 	.accept_source_route	= 0,	/* we do not accept RH0 by default. */
 	.disable_ipv6		= 0,
@@ -2377,8 +2383,24 @@ static int addrconf_ifid_ip6tnl(u8 *eui, struct net_device *dev)
 	return 0;
 }
 
+static bool addrconf_osborn_rawip(const struct net_device *dev)
+{
+	return IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && dev->type == ARPHRD_RAWIP;
+}
+
 static int ipv6_generate_eui64(u8 *eui, struct net_device *dev)
 {
+	if (addrconf_osborn_rawip(dev)) {
+		struct in6_addr lladdr;
+
+		/* Reuse the link-local IID for SLAAC on the modem link. */
+		if (ipv6_get_lladdr(dev, &lladdr, IFA_F_TENTATIVE))
+			get_random_bytes(eui, 8);
+		else
+			memcpy(eui, lladdr.s6_addr + 8, 8);
+		return 0;
+	}
+
 	switch (dev->type) {
 	case ARPHRD_ETHER:
 	case ARPHRD_FDDI:
@@ -2465,13 +2487,14 @@ u32 addrconf_rt_table(const struct net_device *dev, u32 default_table)
 
 	if (!idev)
 		return default_table;
-	sysctl = idev->cnf.accept_ra_rt_table;
+	sysctl = READ_ONCE(idev->cnf.accept_ra_rt_table);
 	if (sysctl == 0) {
 		table = default_table;
 	} else if (sysctl > 0) {
 		table = (u32) sysctl;
 	} else {
-		table = (unsigned) dev->ifindex + (-sysctl);
+		/* Unsigned subtraction also handles an offset of INT_MIN. */
+		table = (u32)dev->ifindex - (u32)sysctl;
 	}
 	in6_dev_put(idev);
 	return table;
@@ -2901,9 +2924,13 @@ void addrconf_prefix_rcv(struct net_device *dev, u8 *opt, int len, bool sllao)
 				flags |= RTF_EXPIRES;
 				expires = jiffies_to_clock_t(rt_expires);
 			}
-			addrconf_prefix_route(&pinfo->prefix, pinfo->prefix_len,
-					      0, dev, expires, flags,
-					      GFP_ATOMIC);
+			/* Gate only creation, not withdrawal, renewal or SLAAC. */
+#ifdef CONFIG_IP_OSBORN_COMPAT
+			if (READ_ONCE(in6_dev->cnf.accept_ra_prefix_route))
+#endif
+				addrconf_prefix_route(&pinfo->prefix, pinfo->prefix_len,
+						      0, dev, expires, flags,
+						      GFP_ATOMIC);
 		}
 		fib6_info_release(rt);
 	}
@@ -4226,9 +4253,13 @@ static void addrconf_dad_work(struct work_struct *w)
 		action = DAD_ABORT;
 		ifp->state = INET6_IFADDR_STATE_POSTDAD;
 
+		/* Osborn RAWIP has no MAC-derived IID. Avoid taking idev->lock
+		 * in ipv6_get_lladdr() while holding ifp->lock here.
+		 */
 		if ((READ_ONCE(net->ipv6.devconf_all->accept_dad) > 1 ||
 		     READ_ONCE(idev->cnf.accept_dad) > 1) &&
 		    !idev->cnf.disable_ipv6 &&
+		    !addrconf_osborn_rawip(idev->dev) &&
 		    !(ifp->flags & IFA_F_STABLE_PRIVACY)) {
 			struct in6_addr addr;
 
@@ -7080,6 +7111,15 @@ static const struct ctl_table addrconf_sysctl[] = {
 		.proc_handler	= proc_dointvec,
 	},
 #endif
+#endif
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	{
+		.procname	= "accept_ra_prefix_route",
+		.data		= &ipv6_devconf.accept_ra_prefix_route,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
 #endif
 	{
 		.procname	= "accept_ra_rt_table",

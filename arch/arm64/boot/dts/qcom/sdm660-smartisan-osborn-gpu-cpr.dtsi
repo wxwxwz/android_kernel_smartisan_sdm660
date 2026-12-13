@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lab-only SMArtisan factory GPU clock/CPR4 integration.
+ * Source: U3ProKernel sdm660-gpu.dtsi + sdm660-regulator.dtsi.
+ * Do not select this DTB until the CX alias and supply sequencing are verified.
+ */
+&gfx_stub_vreg { status = "okay"; };
+&gfx_mem_acc_vreg { status = "okay"; };
+&gfx_ldo_vreg { status = "okay"; };
+&osborn_cx_level { status = "okay"; };
+&gfx_cpr { status = "okay"; };
+
+&gpucc {
+	vdd-gfx-supply = <&gfx_vreg_corner>;
+	smartisan,gx-late-cpr-supply;
+};
+
+&kgsl_smmu {
+	/* Bind CPR4 before the GX consumer's genpd attach. */
+	vdd-gfx-supply = <&gfx_vreg_corner>;
+};
+
+&adreno_gpu {
+	vdd-gfx-supply = <&gfx_vreg_corner>;
+	smartisan,speed-bin-values = <0 157 146 135 78>;
+	operating-points-v2 = <&osborn_gpu_factory_opps>;
+
+	osborn_gpu_factory_opps: opp-table-osborn-factory {
+		compatible = "operating-points-v2";
+
+		opp-160000000-bin0 {
+			opp-hz = /bits/ 64 <160000000>;
+			opp-level = <48>;
+			opp-supported-hw = <0x1>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <1>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <1648000>;
+		};
+
+		opp-266000000-bin0 {
+			opp-hz = /bits/ 64 <266000000>;
+			opp-level = <64>;
+			opp-supported-hw = <0x1>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <2>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <2188000>;
+			smartisan,initial-opp;
+		};
+
+		opp-370000000-bin0 {
+			opp-hz = /bits/ 64 <370000000>;
+			opp-level = <128>;
+			opp-supported-hw = <0x1>;
+			opp-peak-kBps = <3072000>;
+			smartisan,cpr-corner = <3>;
+			smartisan,bus-min-kBps = <2188000>;
+			smartisan,bus-max-kBps = <4068000>;
+		};
+
+		opp-465000000-bin0 {
+			opp-hz = /bits/ 64 <465000000>;
+			opp-level = <192>;
+			opp-supported-hw = <0x1>;
+			opp-peak-kBps = <4068000>;
+			smartisan,cpr-corner = <4>;
+			smartisan,bus-min-kBps = <3072000>;
+			smartisan,bus-max-kBps = <5412000>;
+		};
+
+		opp-588000000-bin0 {
+			opp-hz = /bits/ 64 <588000000>;
+			opp-level = <256>;
+			opp-supported-hw = <0x1>;
+			opp-peak-kBps = <5184000>;
+			smartisan,cpr-corner = <5>;
+			smartisan,bus-min-kBps = <4068000>;
+			smartisan,bus-max-kBps = <6220000>;
+		};
+
+		opp-647000000-bin0 {
+			opp-hz = /bits/ 64 <647000000>;
+			opp-level = <320>;
+			opp-supported-hw = <0x1>;
+			opp-peak-kBps = <5412000>;
+			smartisan,cpr-corner = <6>;
+			smartisan,bus-min-kBps = <5184000>;
+			smartisan,bus-max-kBps = <6220000>;
+		};
+
+		opp-700000000-bin0 {
+			opp-hz = /bits/ 64 <700000000>;
+			opp-level = <384>;
+			opp-supported-hw = <0x1>;
+			opp-peak-kBps = <5412000>;
+			smartisan,cpr-corner = <7>;
+			smartisan,bus-min-kBps = <5412000>;
+			smartisan,bus-max-kBps = <7216000>;
+		};
+
+		opp-750000000-bin0 {
+			opp-hz = /bits/ 64 <750000000>;
+			opp-level = <384>;
+			opp-supported-hw = <0x1>;
+			opp-peak-kBps = <7216000>;
+			smartisan,cpr-corner = <7>;
+			smartisan,bus-min-kBps = <6220000>;
+			smartisan,bus-max-kBps = <7216000>;
+		};
+
+		opp-160000000-bin157 {
+			opp-hz = /bits/ 64 <160000000>;
+			opp-level = <48>;
+			opp-supported-hw = <0x2>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <1>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <1648000>;
+		};
+
+		opp-266000000-bin157 {
+			opp-hz = /bits/ 64 <266000000>;
+			opp-level = <64>;
+			opp-supported-hw = <0x2>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <2>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <2188000>;
+			smartisan,initial-opp;
+		};
+
+		opp-370000000-bin157 {
+			opp-hz = /bits/ 64 <370000000>;
+			opp-level = <128>;
+			opp-supported-hw = <0x2>;
+			opp-peak-kBps = <3072000>;
+			smartisan,cpr-corner = <3>;
+			smartisan,bus-min-kBps = <2188000>;
+			smartisan,bus-max-kBps = <4068000>;
+		};
+
+		opp-465000000-bin157 {
+			opp-hz = /bits/ 64 <465000000>;
+			opp-level = <192>;
+			opp-supported-hw = <0x2>;
+			opp-peak-kBps = <4068000>;
+			smartisan,cpr-corner = <4>;
+			smartisan,bus-min-kBps = <3072000>;
+			smartisan,bus-max-kBps = <5412000>;
+		};
+
+		opp-588000000-bin157 {
+			opp-hz = /bits/ 64 <588000000>;
+			opp-level = <256>;
+			opp-supported-hw = <0x2>;
+			opp-peak-kBps = <5184000>;
+			smartisan,cpr-corner = <5>;
+			smartisan,bus-min-kBps = <4068000>;
+			smartisan,bus-max-kBps = <6220000>;
+		};
+
+		opp-647000000-bin157 {
+			opp-hz = /bits/ 64 <647000000>;
+			opp-level = <320>;
+			opp-supported-hw = <0x2>;
+			opp-peak-kBps = <5412000>;
+			smartisan,cpr-corner = <6>;
+			smartisan,bus-min-kBps = <5184000>;
+			smartisan,bus-max-kBps = <6220000>;
+		};
+
+		opp-700000000-bin157 {
+			opp-hz = /bits/ 64 <700000000>;
+			opp-level = <384>;
+			opp-supported-hw = <0x2>;
+			opp-peak-kBps = <5412000>;
+			smartisan,cpr-corner = <7>;
+			smartisan,bus-min-kBps = <5412000>;
+			smartisan,bus-max-kBps = <7216000>;
+		};
+
+		opp-750000000-bin157 {
+			opp-hz = /bits/ 64 <750000000>;
+			opp-level = <384>;
+			opp-supported-hw = <0x2>;
+			opp-peak-kBps = <7216000>;
+			smartisan,cpr-corner = <7>;
+			smartisan,bus-min-kBps = <6220000>;
+			smartisan,bus-max-kBps = <7216000>;
+		};
+
+		opp-160000000-bin146 {
+			opp-hz = /bits/ 64 <160000000>;
+			opp-level = <48>;
+			opp-supported-hw = <0x4>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <1>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <1648000>;
+		};
+
+		opp-266000000-bin146 {
+			opp-hz = /bits/ 64 <266000000>;
+			opp-level = <64>;
+			opp-supported-hw = <0x4>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <2>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <2188000>;
+			smartisan,initial-opp;
+		};
+
+		opp-370000000-bin146 {
+			opp-hz = /bits/ 64 <370000000>;
+			opp-level = <128>;
+			opp-supported-hw = <0x4>;
+			opp-peak-kBps = <3072000>;
+			smartisan,cpr-corner = <3>;
+			smartisan,bus-min-kBps = <2188000>;
+			smartisan,bus-max-kBps = <4068000>;
+		};
+
+		opp-465000000-bin146 {
+			opp-hz = /bits/ 64 <465000000>;
+			opp-level = <192>;
+			opp-supported-hw = <0x4>;
+			opp-peak-kBps = <4068000>;
+			smartisan,cpr-corner = <4>;
+			smartisan,bus-min-kBps = <3072000>;
+			smartisan,bus-max-kBps = <5412000>;
+		};
+
+		opp-588000000-bin146 {
+			opp-hz = /bits/ 64 <588000000>;
+			opp-level = <256>;
+			opp-supported-hw = <0x4>;
+			opp-peak-kBps = <5184000>;
+			smartisan,cpr-corner = <5>;
+			smartisan,bus-min-kBps = <4068000>;
+			smartisan,bus-max-kBps = <6220000>;
+		};
+
+		opp-647000000-bin146 {
+			opp-hz = /bits/ 64 <647000000>;
+			opp-level = <320>;
+			opp-supported-hw = <0x4>;
+			opp-peak-kBps = <5412000>;
+			smartisan,cpr-corner = <6>;
+			smartisan,bus-min-kBps = <5184000>;
+			smartisan,bus-max-kBps = <6220000>;
+		};
+
+		opp-700000000-bin146 {
+			opp-hz = /bits/ 64 <700000000>;
+			opp-level = <384>;
+			opp-supported-hw = <0x4>;
+			opp-peak-kBps = <7216000>;
+			smartisan,cpr-corner = <7>;
+			smartisan,bus-min-kBps = <6220000>;
+			smartisan,bus-max-kBps = <7216000>;
+		};
+
+		opp-160000000-bin135 {
+			opp-hz = /bits/ 64 <160000000>;
+			opp-level = <48>;
+			opp-supported-hw = <0x8>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <1>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <1648000>;
+		};
+
+		opp-266000000-bin135 {
+			opp-hz = /bits/ 64 <266000000>;
+			opp-level = <64>;
+			opp-supported-hw = <0x8>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <2>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <2188000>;
+			smartisan,initial-opp;
+		};
+
+		opp-370000000-bin135 {
+			opp-hz = /bits/ 64 <370000000>;
+			opp-level = <128>;
+			opp-supported-hw = <0x8>;
+			opp-peak-kBps = <3072000>;
+			smartisan,cpr-corner = <3>;
+			smartisan,bus-min-kBps = <2188000>;
+			smartisan,bus-max-kBps = <4068000>;
+		};
+
+		opp-465000000-bin135 {
+			opp-hz = /bits/ 64 <465000000>;
+			opp-level = <192>;
+			opp-supported-hw = <0x8>;
+			opp-peak-kBps = <4068000>;
+			smartisan,cpr-corner = <4>;
+			smartisan,bus-min-kBps = <3072000>;
+			smartisan,bus-max-kBps = <5412000>;
+		};
+
+		opp-588000000-bin135 {
+			opp-hz = /bits/ 64 <588000000>;
+			opp-level = <256>;
+			opp-supported-hw = <0x8>;
+			opp-peak-kBps = <5184000>;
+			smartisan,cpr-corner = <5>;
+			smartisan,bus-min-kBps = <4068000>;
+			smartisan,bus-max-kBps = <6220000>;
+		};
+
+		opp-647000000-bin135 {
+			opp-hz = /bits/ 64 <647000000>;
+			opp-level = <320>;
+			opp-supported-hw = <0x8>;
+			opp-peak-kBps = <7216000>;
+			smartisan,cpr-corner = <6>;
+			smartisan,bus-min-kBps = <6220000>;
+			smartisan,bus-max-kBps = <7216000>;
+		};
+
+		opp-160000000-bin78 {
+			opp-hz = /bits/ 64 <160000000>;
+			opp-level = <48>;
+			opp-supported-hw = <0x10>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <1>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <1648000>;
+		};
+
+		opp-266000000-bin78 {
+			opp-hz = /bits/ 64 <266000000>;
+			opp-level = <64>;
+			opp-supported-hw = <0x10>;
+			opp-peak-kBps = <800000>;
+			smartisan,cpr-corner = <2>;
+			smartisan,bus-min-kBps = <800000>;
+			smartisan,bus-max-kBps = <2188000>;
+			smartisan,initial-opp;
+		};
+
+		opp-370000000-bin78 {
+			opp-hz = /bits/ 64 <370000000>;
+			opp-level = <128>;
+			opp-supported-hw = <0x10>;
+			opp-peak-kBps = <3072000>;
+			smartisan,cpr-corner = <3>;
+			smartisan,bus-min-kBps = <2188000>;
+			smartisan,bus-max-kBps = <5412000>;
+		};
+	};
+};

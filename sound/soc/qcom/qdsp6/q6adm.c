@@ -16,6 +16,7 @@
 #include <linux/wait.h>
 #include <sound/asound.h>
 #include "q6adm.h"
+#include "q6asm.h"
 #include "q6afe.h"
 #include "q6core.h"
 #include "q6dsp-common.h"
@@ -31,6 +32,8 @@
 #define INVALID_COPP_ID 0xFF
 /* Definition for a legacy device session. */
 #define ADM_LEGACY_DEVICE_SESSION	0
+#define ADM_LOW_LATENCY_DEVICE_SESSION		0x2000
+#define ADM_ULTRA_LOW_LATENCY_DEVICE_SESSION	0x4000
 #define ADM_MATRIX_ID_AUDIO_RX		0
 #define ADM_MATRIX_ID_AUDIO_TX		1
 
@@ -141,9 +144,7 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
 		dev_err(dev, "ADM copp cmd timedout\n");
 		ret = -ETIMEDOUT;
 	} else if (copp->result.status > 0) {
-		dev_err(dev, "DSP returned error[%d]\n",
-			copp->result.status);
-		ret = -EINVAL;
+		ret = q6dsp_status_error(dev, copp->result.status);
 	}
 
 err:
@@ -250,6 +251,16 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		if (!copp)
 			return 0;
 
+		if (IS_ENABLED(CONFIG_SND_SOC_OSBORN) &&
+		    of_machine_is_compatible("smartisan,osborn") &&
+		    (open->status || open->copp_id == INVALID_COPP_ID)) {
+			/* A failed open must satisfy the opcode wait as well. */
+			copp->result.status = open->status ?: ADSP_EBADPARAM;
+			copp->result.opcode = hdr->opcode;
+			wake_up(&copp->wait);
+			kref_put(&copp->refcount, q6adm_free_copp);
+			break;
+		}
 		if (open->copp_id == INVALID_COPP_ID) {
 			dev_err(&adev->dev, "Invalid coppid rxed %d\n",
 				open->copp_id);
@@ -348,7 +359,12 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	pkt->hdr.dest_port = afe_port;
 	pkt->hdr.token = port_id << 16 | copp->copp_idx;
 	pkt->hdr.opcode = ADM_CMD_DEVICE_OPEN_V5;
-	open->flags = ADM_LEGACY_DEVICE_SESSION;
+	if (copp->mode == ULTRA_LOW_LATENCY_PCM_MODE)
+		open->flags = ADM_ULTRA_LOW_LATENCY_DEVICE_SESSION;
+	else if (copp->mode == LOW_LATENCY_PCM_MODE)
+		open->flags = ADM_LOW_LATENCY_DEVICE_SESSION;
+	else
+		open->flags = ADM_LEGACY_DEVICE_SESSION;
 	open->mode_of_operation = path;
 	open->endpoint_id_1 = afe_port;
 	open->topology_id = topology;
@@ -397,6 +413,12 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	if (port_id < 0) {
 		dev_err(dev, "Invalid port_id %d\n", port_id);
 		return ERR_PTR(-EINVAL);
+	}
+
+	if (perf_mode == ULTRA_LOW_LATENCY_PCM_MODE) {
+		topology = NULL_COPP_TOPOLOGY;
+		rate = 48000;
+		bit_width = 16;
 	}
 
 	copp = q6adm_find_matching_copp(adm, port_id, topology, perf_mode,
@@ -549,9 +571,7 @@ int q6adm_matrix_map(struct device *dev, int path,
 		ret = -ETIMEDOUT;
 		goto fail_cmd;
 	} else if (adm->result.status > 0) {
-		dev_err(dev, "DSP returned error[%d]\n",
-			adm->result.status);
-		ret = -EINVAL;
+		ret = q6dsp_status_error(dev, adm->result.status);
 		goto fail_cmd;
 	}
 

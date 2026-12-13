@@ -17,12 +17,16 @@
 #include <linux/elf.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/personality.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
 #include <linux/seq_file.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
+#include <linux/soc/qcom/smem.h>
+#include <linux/soc/qcom/socinfo.h>
+#include <dt-bindings/arm/qcom,ids.h>
 #include <linux/delay.h>
 
 #include <trace/hooks/cpuinfo.h>
@@ -212,6 +216,50 @@ static const char *const compat_hwcap2_str[] = {
 };
 #endif /* CONFIG_COMPAT */
 
+/*
+ * The original socinfo callback maps OS105 SMEM IDs 317/318 to SDM660
+ * and SDM630. The matching DTB already supplies the board variant, even
+ * before the modular Qualcomm socinfo driver loads.
+ */
+static const char *osborn_cpuinfo_soc __ro_after_init;
+
+static int __init osborn_cpuinfo_init(void)
+{
+	if (!IS_ENABLED(CONFIG_OSBORN_HWINFO))
+		return 0;
+
+	if (of_machine_is_compatible("smartisan,osborn-sdm660"))
+		osborn_cpuinfo_soc = "SDM660";
+	else if (of_machine_is_compatible("smartisan,osborn-sdm630"))
+		osborn_cpuinfo_soc = "SDM630";
+
+	return 0;
+}
+arch_initcall(osborn_cpuinfo_init);
+
+/*
+ * Read the same SMEM item as socinfo without assuming that its platform
+ * driver has probed. Do not cache a deferred or truncated SMEM read.
+ */
+static const char *osborn_hardware_id(void)
+{
+#if IS_BUILTIN(CONFIG_QCOM_SMEM)
+	const struct socinfo *info;
+	size_t size;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (!IS_ERR_OR_NULL(info) && size >= offsetofend(struct socinfo, id)) {
+		switch (le32_to_cpu(info->id)) {
+		case QCOM_ID_SDM660:
+			return "SDM660";
+		case QCOM_ID_SDM630:
+			return "SDM630";
+		}
+	}
+#endif
+	return osborn_cpuinfo_soc;
+}
+
 static int c_show(struct seq_file *m, void *v)
 {
 	int j;
@@ -219,6 +267,10 @@ static int c_show(struct seq_file *m, void *v)
 	bool compat = personality(current->personality) == PER_LINUX32;
 	struct cpuinfo_arm64 *cpuinfo = v;
 	u32 midr = cpuinfo->reg_midr;
+
+	if (osborn_cpuinfo_soc && cpu == cpumask_first(cpu_present_mask))
+		seq_printf(m, "Processor\t: AArch64 Processor rev %d (%s)\n",
+			   MIDR_REVISION(read_cpuid_id()), ELF_PLATFORM);
 
 	/*
 	 * glibc reads /proc/cpuinfo to determine the number of
@@ -276,12 +328,19 @@ static int c_show(struct seq_file *m, void *v)
 
 	trace_android_rvh_cpuinfo_c_show(m);
 
+	if (osborn_cpuinfo_soc && cpu == cpumask_last(cpu_present_mask))
+		seq_printf(m, "Hardware\t: Qualcomm Technologies, Inc %s\n",
+			   osborn_hardware_id());
+
 	return 0;
 }
 
 static void *c_start(struct seq_file *m, loff_t *pos)
 {
-	*pos = cpumask_next(*pos - 1, cpu_online_mask);
+	const struct cpumask *mask = osborn_cpuinfo_soc ?
+				     cpu_present_mask : cpu_online_mask;
+
+	*pos = cpumask_next(*pos - 1, mask);
 	return *pos < nr_cpu_ids ? &per_cpu(cpu_data, *pos) : NULL;
 }
 

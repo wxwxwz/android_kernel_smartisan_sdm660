@@ -12,6 +12,22 @@
 #include <asm/byteorder.h>
 #include <asm/word-at-a-time.h>
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+#include <linux/init.h>
+#include <linux/jump_label.h>
+#include <linux/of.h>
+
+static DEFINE_STATIC_KEY_FALSE(osborn_align_user_strings);
+
+static int __init osborn_user_strings_init(void)
+{
+	if (of_machine_is_compatible("smartisan,osborn"))
+		static_branch_enable(&osborn_align_user_strings);
+	return 0;
+}
+early_initcall(osborn_user_strings_init);
+#endif
+
 #ifdef CONFIG_HAVE_EFFICIENT_UNALIGNED_ACCESS
 #define IS_UNALIGNED(src, dst)	0
 #else
@@ -34,6 +50,29 @@ static __always_inline long do_strncpy_from_user(char *dst, const char __user *s
 	if (IS_UNALIGNED(src, dst))
 		goto byte_at_a_time;
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	/* Align the source before the first word load, inside the same
+	 * user access region. Keep the first word's post-NUL bytes zero.
+	 */
+	if (static_branch_unlikely(&osborn_align_user_strings)) {
+		while (max && !IS_ALIGNED((unsigned long)src + res, 8)) {
+			char c;
+
+			unsafe_get_user(c, src + res, efault);
+			dst[res] = c;
+			if (!c) {
+				unsigned long i;
+
+				if (max + res >= sizeof(unsigned long))
+					for (i = res + 1; i < sizeof(unsigned long); i++)
+						dst[i] = 0;
+				return res;
+			}
+			res++;
+			max--;
+		}
+	}
+#endif
 	while (max >= sizeof(unsigned long)) {
 		unsigned long c, data, mask;
 

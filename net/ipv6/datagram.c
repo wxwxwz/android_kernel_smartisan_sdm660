@@ -22,6 +22,7 @@
 #include <linux/icmp.h>
 
 #include <net/ipv6.h>
+#include <net/osborn_proc.h>
 #include <net/ndisc.h>
 #include <net/addrconf.h>
 #include <net/transp_v6.h>
@@ -1108,7 +1109,7 @@ void __ip6_dgram_sock_seq_show(struct seq_file *seq, struct sock *sp,
 		   src->s6_addr32[2], src->s6_addr32[3], srcp,
 		   dest->s6_addr32[0], dest->s6_addr32[1],
 		   dest->s6_addr32[2], dest->s6_addr32[3], destp,
-		   sp->sk_state,
+		   osborn_proc_state(sp, READ_ONCE(sp->sk_state)),
 		   sk_wmem_alloc_get(sp),
 		   rqueue,
 		   0, 0L, 0,

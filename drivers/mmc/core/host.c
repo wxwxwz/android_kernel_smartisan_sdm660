@@ -13,6 +13,7 @@
 #include <linux/err.h>
 #include <linux/idr.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/pagemap.h>
 #include <linux/export.h>
 #include <linux/leds.h>
@@ -75,6 +76,10 @@ static void mmc_host_classdev_release(struct device *dev)
 	wakeup_source_unregister(host->ws);
 	if (of_alias_get_id(host->parent->of_node, "mmc") < 0)
 		ida_free(&mmc_host_ida, host->index);
+#ifdef CONFIG_MMC_RING_BUFFER
+	kvfree(host->osborn_log);
+#endif
+	kfree(host->latency_hist);
 	kfree(host);
 }
 
@@ -86,9 +91,184 @@ static int mmc_host_classdev_shutdown(struct device *dev)
 	return 0;
 }
 
+#ifdef CONFIG_MMC_PERF_PROFILING
+/* ABI and units match U3ProKernel's mmc_host/mmcN/perf. */
+static ssize_t perf_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct mmc_host *host = cls_dev_to_mmc_host(dev);
+	unsigned long flags;
+	u64 rb, wb, rt, wt;
+
+	spin_lock_irqsave(&host->factory_perf_lock, flags);
+	rb = host->factory_perf_read_bytes;
+	wb = host->factory_perf_write_bytes;
+	rt = host->factory_perf_read_ns;
+	wt = host->factory_perf_write_ns;
+	spin_unlock_irqrestore(&host->factory_perf_lock, flags);
+
+	return sysfs_emit(buf,
+		"Write performance at driver Level:%llu bytes in %llu microseconds\n"
+		"Read performance at driver Level:%llu bytes in %llu microseconds\n",
+		wb, div_u64(wt, 1000), rb, div_u64(rt, 1000));
+}
+
+static ssize_t perf_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct mmc_host *host = cls_dev_to_mmc_host(dev);
+	unsigned long flags;
+	u64 value;
+	int ret = kstrtou64(buf, 10, &value);
+
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&host->factory_perf_lock, flags);
+	if (!value) {
+		host->factory_perf_read_bytes = 0;
+		host->factory_perf_write_bytes = 0;
+		host->factory_perf_read_ns = 0;
+		host->factory_perf_write_ns = 0;
+	}
+	if (!value || !host->factory_perf_enabled) {
+		if (!(u32)++host->factory_perf_epoch)
+			host->factory_perf_epoch++;
+	}
+	WRITE_ONCE(host->factory_perf_enabled, !!value);
+	spin_unlock_irqrestore(&host->factory_perf_lock, flags);
+	return count;
+}
+static DEVICE_ATTR_RW(perf);
+
+static ssize_t latency_hist_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct mmc_host *host = cls_dev_to_mmc_host(dev);
+	struct mmc_latency_hist snap;
+	unsigned long flags;
+	int dir, i, n = 0;
+
+	if (!host->latency_hist)
+		return -ENOMEM;
+	spin_lock_irqsave(&host->factory_perf_lock, flags);
+	snap = *host->latency_hist;
+	spin_unlock_irqrestore(&host->factory_perf_lock, flags);
+
+	for (dir = 0; dir < 2; dir++) {
+		u64 total = 0, *bins = snap.bins[dir];
+
+		for (i = 0; i < ARRAY_SIZE(snap.bins[dir]); i++)
+			total += bins[i];
+		if (!total)
+			continue;
+		n += sysfs_emit_at(buf, n, "IO svc_time %s Latency Histogram (n = %llu):\n",
+				   dir ? "Write" : "Read", total);
+		for (i = 0; i < ARRAY_SIZE(mmc_latency_limits); i++)
+			n += sysfs_emit_at(buf, n, "\t< %5uus%15llu%15d%%\n",
+					   mmc_latency_limits[i], bins[i],
+					   (int)div64_u64(bins[i] * 100, total));
+		n += sysfs_emit_at(buf, n, "\t> %5dms%15llu%15d%%\n", 10, bins[i],
+				   (int)div64_u64(bins[i] * 100, total));
+	}
+	return n;
+}
+
+static ssize_t latency_hist_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct mmc_host *host = cls_dev_to_mmc_host(dev);
+	struct mmc_latency_hist *hist = host->latency_hist;
+	unsigned long flags;
+	long value;
+
+	if (!hist)
+		return -ENOMEM;
+	if (kstrtol(buf, 0, &value))
+		return -EINVAL;
+	if (value < 0 || value > 2)
+		return count;
+	spin_lock_irqsave(&host->factory_perf_lock, flags);
+	if (value == 2 || hist->enabled != value) {
+		if (!++hist->epoch)
+			hist->epoch++;
+	}
+	if (value == 2)
+		memset(hist->bins, 0, sizeof(hist->bins));
+	else
+		WRITE_ONCE(hist->enabled, !!value);
+	spin_unlock_irqrestore(&host->factory_perf_lock, flags);
+	return count;
+}
+static DEVICE_ATTR_RW(latency_hist);
+
+static struct attribute *mmc_perf_attrs[] = {
+	&dev_attr_latency_hist.attr,
+	&dev_attr_perf.attr,
+	NULL,
+};
+static const struct attribute_group mmc_perf_group = {
+	.attrs = mmc_perf_attrs,
+};
+#endif
+
+#ifdef CONFIG_PM
+/* Host claim/release already hold the parent PM reference across I/O. */
+static ssize_t clkgate_delay_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct device *parent = mmc_dev(cls_dev_to_mmc_host(dev));
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(parent->power.autosuspend_delay));
+}
+
+static ssize_t clkgate_delay_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct device *parent = mmc_dev(cls_dev_to_mmc_host(dev));
+	unsigned int delay;
+
+	if (kstrtouint(buf, 0, &delay) || delay > INT_MAX)
+		return -EINVAL;
+	pm_runtime_set_autosuspend_delay(parent, delay);
+	return count;
+}
+static DEVICE_ATTR_RW(clkgate_delay);
+
+static umode_t mmc_gate_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	struct mmc_host *host = cls_dev_to_mmc_host(kobj_to_dev(kobj));
+
+	if (!of_machine_is_compatible("smartisan,osborn") || !mmc_dev(host) ||
+	    !of_device_is_compatible(mmc_dev(host)->of_node, "qcom,sdhci-msm-v5"))
+		return 0;
+	return attr->mode;
+}
+
+static struct attribute *mmc_gate_attrs[] = {
+	&dev_attr_clkgate_delay.attr,
+	NULL,
+};
+
+static const struct attribute_group mmc_gate_group = {
+	.attrs = mmc_gate_attrs,
+	.is_visible = mmc_gate_visible,
+};
+#endif
+
+static const struct attribute_group *mmc_host_groups[] = {
+#ifdef CONFIG_MMC_PERF_PROFILING
+	&mmc_perf_group,
+#endif
+#ifdef CONFIG_PM
+	&mmc_gate_group,
+#endif
+	NULL,
+};
+
 static const struct class mmc_host_class = {
 	.name		= "mmc_host",
 	.dev_release	= mmc_host_classdev_release,
+	.dev_groups	= mmc_host_groups,
 	.shutdown_pre	= mmc_host_classdev_shutdown,
 	.pm		= MMC_HOST_CLASS_DEV_PM_OPS,
 };
@@ -561,6 +741,13 @@ struct mmc_host *mmc_alloc_host(int extra, struct device *dev)
 	}
 
 	spin_lock_init(&host->lock);
+#ifdef CONFIG_MMC_RING_BUFFER
+	mmc_osborn_log_init(host);
+#endif
+#ifdef CONFIG_MMC_PERF_PROFILING
+	spin_lock_init(&host->factory_perf_lock);
+	host->latency_hist = kzalloc(sizeof(*host->latency_hist), GFP_KERNEL);
+#endif
 	init_waitqueue_head(&host->wq);
 	INIT_DELAYED_WORK(&host->detect, mmc_rescan);
 	INIT_WORK(&host->sdio_irq_work, sdio_irq_work);

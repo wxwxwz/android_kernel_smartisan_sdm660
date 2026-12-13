@@ -6,6 +6,7 @@
 #include <linux/bitfield.h>
 #include <linux/unaligned.h>
 #include <linux/string_choices.h>
+#include <linux/of.h>
 
 #include <ufs/ufs.h>
 #include <ufs/unipro.h>
@@ -2007,7 +2008,63 @@ static const struct attribute_group ufs_sysfs_hid_group = {
 	.is_visible = ufs_sysfs_hid_is_visible,
 };
 
+/* Original Smartisan UFS controller sysfs ABI, only on Osborn. */
+static ssize_t ufs_version_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u16 version = READ_ONCE(hba->dev_info.wspecversion);
+
+	return sysfs_emit(buf, "%s\n", version == 0x200 ? "UFS2.0" :
+			  version == 0x210 ? "UFS2.1" : "unknown");
+}
+static DEVICE_ATTR_RO(ufs_version);
+
+static ssize_t ufs_provision_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u8 high_pr_lun;
+	int ret;
+
+	down(&hba->host_sem);
+	if (!hba->ufs_device_wlun || !ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = pm_runtime_resume_and_get(&hba->ufs_device_wlun->sdev_gendev);
+	if (ret < 0)
+		goto out;
+	ret = ufshcd_read_desc_param(hba, QUERY_DESC_IDN_DEVICE, 0,
+				     DEVICE_DESC_PARAM_HIGH_PR_LUN, &high_pr_lun, 1);
+	ufshcd_rpm_put_sync(hba);
+	if (!ret)
+		ret = sysfs_emit(buf, "%d\n", high_pr_lun == 0x02);
+out:
+	up(&hba->host_sem);
+	return ret;
+}
+static DEVICE_ATTR_RO(ufs_provision);
+
+static umode_t ufs_osborn_attr_visible(struct kobject *kobj,
+				      struct attribute *attr, int n)
+{
+	return of_machine_is_compatible("smartisan,osborn") ? attr->mode : 0;
+}
+
+static struct attribute *ufs_osborn_attrs[] = {
+	&dev_attr_ufs_version.attr,
+	&dev_attr_ufs_provision.attr,
+	NULL,
+};
+
+static const struct attribute_group ufs_osborn_group = {
+	.attrs = ufs_osborn_attrs,
+	.is_visible = ufs_osborn_attr_visible,
+};
+
 static const struct attribute_group *ufs_sysfs_groups[] = {
+	&ufs_osborn_group,
 	&ufs_sysfs_default_group,
 	&ufs_sysfs_capabilities_group,
 	&ufs_sysfs_ufshci_group,

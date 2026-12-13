@@ -28,6 +28,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/of.h>
 #include <linux/init.h>
 #include <linux/list.h>
 #include <linux/log2.h>
@@ -1238,7 +1239,7 @@ static void init_cur_mix_raw(struct usb_mixer_elem_info *cval, int ch, int idx)
 static int get_min_max_with_quirks(struct usb_mixer_elem_info *cval,
 				   int default_min, struct snd_kcontrol *kctl)
 {
-	int i, idx;
+	int i, idx, db_divisor = 256;
 
 	/* for failsafe */
 	cval->min = default_min;
@@ -1324,11 +1325,13 @@ no_res_check:
 	if (kctl)
 		volume_control_quirks(cval, kctl);
 
-	/* USB descriptions contain the dB scale in 1/256 dB unit
-	 * while ALSA TLV contains in 1/100 dB unit
+	/* Osborn reported ALSA TLV values relative to the final mixer
+	 * resolution, after quirks. Fall back to UAC units if it is invalid.
 	 */
-	cval->dBmin = (convert_signed_value(cval, cval->min) * 100) / 256;
-	cval->dBmax = (convert_signed_value(cval, cval->max) * 100) / 256;
+	if (of_machine_is_compatible("smartisan,osborn") && cval->res > 0)
+		db_divisor = cval->res;
+	cval->dBmin = (convert_signed_value(cval, cval->min) * 100) / db_divisor;
+	cval->dBmax = (convert_signed_value(cval, cval->max) * 100) / db_divisor;
 	if (cval->dBmin > cval->dBmax) {
 		/* something is wrong; assume it's either from/to 0dB */
 		if (cval->dBmin < 0)

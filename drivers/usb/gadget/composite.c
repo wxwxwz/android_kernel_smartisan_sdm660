@@ -15,6 +15,7 @@
 #include <linux/utsname.h>
 #include <linux/bitfield.h>
 #include <linux/uuid.h>
+#include <linux/of.h>
 
 #include <linux/usb/composite.h>
 #include <linux/usb/android_accessory.h>
@@ -24,6 +25,28 @@
 
 #include "u_os_desc.h"
 #include "android_configfs_uevent.h"
+
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+static bool disable_l1_for_hs = true;
+module_param(disable_l1_for_hs, bool, 0644);
+MODULE_PARM_DESC(disable_l1_for_hs, "Suppress USB 2.0 L1 advertisement on Osborn");
+#endif
+
+static bool osborn_usb_compat(void)
+{
+	return IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) &&
+	       of_machine_is_compatible("smartisan,osborn");
+}
+
+static bool osborn_usb2_legacy(struct usb_gadget *gadget)
+{
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	return osborn_usb_compat() && gadget->speed < USB_SPEED_SUPER &&
+	       READ_ONCE(disable_l1_for_hs);
+#else
+	return false;
+#endif
+}
 
 /**
  * struct usb_os_string - represents OS String to be reported by a gadget
@@ -489,6 +512,27 @@ int usb_interface_id(struct usb_configuration *config,
 EXPORT_SYMBOL_GPL(usb_interface_id);
 
 /**
+ * usb_get_func_interface_id - find the first interface of a bound function
+ * @func: USB function whose configuration remains bound during the lookup
+ *
+ * Return: The first assigned interface number, or -EINVAL if not assigned.
+ */
+int usb_get_func_interface_id(struct usb_function *func)
+{
+	int id;
+
+	if (!func || !func->config)
+		return -EINVAL;
+
+	for (id = 0; id < func->config->next_interface_id; id++)
+		if (func->config->interface[id] == func)
+			return id;
+
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(usb_get_func_interface_id);
+
+/**
  * usb_func_wakeup - sends function wake notification to the host.
  * @func: function that sends the remote wakeup notification.
  *
@@ -515,11 +559,8 @@ int usb_func_wakeup(struct usb_function *func)
 		return -EINVAL;
 	}
 
-	for (id = 0; id < MAX_CONFIG_INTERFACES; id++)
-		if (func->config->interface[id] == func)
-			break;
-
-	if (id == MAX_CONFIG_INTERFACES) {
+	id = usb_get_func_interface_id(func);
+	if (id < 0) {
 		ERROR(func->config->cdev, "Invalid function\n");
 		return -EINVAL;
 	}
@@ -764,7 +805,7 @@ static int bos_desc(struct usb_composite_dev *cdev)
 	 * A SuperSpeed device shall include the USB2.0 extension descriptor
 	 * and shall support LPM when operating in USB2.0 HS mode.
 	 */
-	if (cdev->gadget->lpm_capable) {
+	if (cdev->gadget->lpm_capable && !osborn_usb2_legacy(cdev->gadget)) {
 		usb_ext = cdev->req->buf + le16_to_cpu(bos->wTotalLength);
 		bos->bNumDeviceCaps++;
 		le16_add_cpu(&bos->wTotalLength, USB_DT_USB_EXT_CAP_SIZE);
@@ -933,18 +974,47 @@ static void reset_config(struct usb_composite_dev *cdev)
 
 	DBG(cdev, "reset config\n");
 
+	/* Retire the controller's pending wake notifications before a new
+	 * configuration can reuse any of these interface numbers.
+	 */
+	if (osborn_usb_compat())
+		usb_gadget_set_remote_wakeup(cdev->gadget, 0);
+
 	list_for_each_entry(f, &cdev->config->functions, list) {
 		if (f->disable)
 			f->disable(f);
 
 		/* Section 9.1.1.6, disable remote wakeup when device is reset */
 		f->func_wakeup_armed = false;
+		if (osborn_usb_compat())
+			f->func_suspended = false;
 
 		bitmap_zero(f->endpoints, 32);
 	}
 	cdev->config = NULL;
 	android_set_unconfigured(&cdev->android_opts);
 	cdev->delayed_status = 0;
+}
+
+static bool osborn_config_supported(struct usb_configuration *config,
+				    enum usb_device_speed speed)
+{
+	unsigned int i;
+
+	if (speed < USB_SPEED_SUPER)
+		return true;
+
+	for (i = 0; i < MAX_CONFIG_INTERFACES; i++) {
+		struct usb_function *f = config->interface[i];
+
+		if (!f)
+			break;
+		if (speed == USB_SPEED_SUPER_PLUS && f->ssp_descriptors)
+			continue;
+		if (!f->ss_descriptors)
+			return false;
+	}
+	return true;
 }
 
 static int set_config(struct usb_composite_dev *cdev,
@@ -960,6 +1030,13 @@ static int set_config(struct usb_composite_dev *cdev,
 		list_for_each_entry(iter, &cdev->configs, list) {
 			if (iter->bConfigurationValue != number)
 				continue;
+			if (osborn_usb_compat()) {
+				if (cdev->config == iter && !cdev->delayed_status)
+					return 0;
+				/* Validate before tearing down the active functions. */
+				if (!osborn_config_supported(iter, gadget->speed))
+					return -EINVAL;
+			}
 			/*
 			 * We disable the FDs of the previous
 			 * configuration only if the new configuration
@@ -1767,6 +1844,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 	struct usb_function		*f = NULL;
 	struct usb_function		*iter;
 	u8				endp;
+	bool				osborn = osborn_usb_compat();
 
 	android_set_connected(&cdev->android_opts);
 
@@ -1810,11 +1888,19 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 		case USB_DT_DEVICE:
 			cdev->desc.bNumConfigurations =
 				count_configs(cdev, USB_DT_DEVICE);
+			if (osborn &&
+			    !cdev->desc.bNumConfigurations)
+				break;
 			cdev->desc.bMaxPacketSize0 =
 				cdev->gadget->ep0->maxpacket;
-			if (gadget_is_superspeed(gadget)) {
+			if (osborn_usb2_legacy(gadget)) {
+				/* WebUSB discovery still requires a BOS descriptor. */
+				cdev->desc.bcdUSB = cpu_to_le16(cdev->use_webusb ?
+							       0x0201 : 0x0200);
+			} else if (gadget_is_superspeed(gadget)) {
 				if (gadget->speed >= USB_SPEED_SUPER) {
-					cdev->desc.bcdUSB = cpu_to_le16(0x0320);
+					cdev->desc.bcdUSB = cpu_to_le16(osborn ?
+								       0x0310 : 0x0320);
 					cdev->desc.bMaxPacketSize0 = 9;
 				} else {
 					cdev->desc.bcdUSB = cpu_to_le16(0x0210);
@@ -1833,7 +1919,11 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 			if (!gadget_is_dualspeed(gadget) ||
 			    gadget->speed >= USB_SPEED_SUPER)
 				break;
+			if (osborn)
+				spin_lock(&cdev->lock);
 			device_qual(cdev);
+			if (osborn)
+				spin_unlock(&cdev->lock);
 			value = min_t(int, w_length,
 				sizeof(struct usb_qualifier_descriptor));
 			break;
@@ -1843,19 +1933,28 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 				break;
 			fallthrough;
 		case USB_DT_CONFIG:
+			if (osborn)
+				spin_lock(&cdev->lock);
 			value = config_desc(cdev, w_value);
+			if (osborn)
+				spin_unlock(&cdev->lock);
 			if (value >= 0)
 				value = min_t(u16, w_length, value);
 			break;
 		case USB_DT_STRING:
+			if (osborn)
+				spin_lock(&cdev->lock);
 			value = get_string(cdev, req->buf,
 					w_index, w_value & 0xff);
+			if (osborn)
+				spin_unlock(&cdev->lock);
 			if (value >= 0)
 				value = min_t(u16, w_length, value);
 			break;
 		case USB_DT_BOS:
-			if (gadget_is_superspeed(gadget) ||
-			    gadget->lpm_capable || cdev->use_webusb) {
+			if (cdev->use_webusb ||
+			    (!osborn_usb2_legacy(gadget) &&
+			     (gadget_is_superspeed(gadget) || gadget->lpm_capable))) {
 				value = bos_desc(cdev);
 				value = min_t(u16, w_length, value);
 			}
@@ -2026,6 +2125,9 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 			value = 0;
 			if (f->func_suspend) {
 				value = f->func_suspend(f, w_index >> 8);
+				if (osborn)
+					DBG(cdev, "%s FUNCTION_SUSPEND(%u) --> %d\n",
+					    f->name ?: "", w_index >> 8, value);
 			/* SetFeature(FUNCTION_SUSPEND) */
 			} else if (ctrl->bRequest == USB_REQ_SET_FEATURE) {
 				if (!(f->config->bmAttributes &
@@ -2145,6 +2247,10 @@ unknown:
 				break;
 			}
 
+			if (osborn && value < 0)
+				DBG(cdev, "unsupported OS descriptor %02x.%02x v%04x i%04x l%u\n",
+				    ctrl->bRequestType, ctrl->bRequest,
+				    w_value, w_index, w_length);
 			goto check_value;
 		}
 
@@ -2295,7 +2401,8 @@ check_value:
 		if (value < 0) {
 			DBG(cdev, "ep_queue --> %d\n", value);
 			req->status = 0;
-			composite_setup_complete(gadget->ep0, req);
+			if (!osborn || value != -ESHUTDOWN)
+				composite_setup_complete(gadget->ep0, req);
 		}
 	} else if (value == USB_GADGET_DELAYED_STATUS && w_length != 0) {
 		WARN(cdev,
@@ -2312,6 +2419,9 @@ static void __composite_disconnect(struct usb_gadget *gadget)
 {
 	struct usb_composite_dev	*cdev = get_gadget_data(gadget);
 	unsigned long			flags;
+
+	if (osborn_usb_compat() && WARN_ON_ONCE(!cdev))
+		return;
 
 	/*
 	 * Android: f_accessory can handle HID packets without being bound to a
@@ -2330,6 +2440,10 @@ static void __composite_disconnect(struct usb_gadget *gadget)
 		reset_config(cdev);
 	if (cdev->driver->disconnect)
 		cdev->driver->disconnect(cdev);
+	if (osborn_usb_compat() && cdev->delayed_status) {
+		DBG(cdev, "discarding stale delayed status on disconnect\n");
+		cdev->delayed_status = 0;
+	}
 	spin_unlock_irqrestore(&cdev->lock, flags);
 }
 
@@ -2771,7 +2885,9 @@ void usb_composite_setup_continue(struct usb_composite_dev *cdev)
 	spin_lock_irqsave(&cdev->lock, flags);
 
 	if (cdev->delayed_status == 0) {
-		WARN(cdev, "%s: Unexpected call\n", __func__);
+		/* A late completion after disconnect has no active transfer. */
+		if (!osborn_usb_compat() || cdev->config)
+			WARN(cdev, "%s: Unexpected call\n", __func__);
 
 	} else if (--cdev->delayed_status == 0) {
 		DBG(cdev, "%s: Completing delayed status\n", __func__);

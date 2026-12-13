@@ -128,6 +128,7 @@
 #define MSM_UART_ISR			0x0014
 #define MSM_UART_ISR_TX_READY		BIT(7)
 
+#define UARTDM_TXFS			0x4c
 #define UARTDM_RXFS			0x50
 #define UARTDM_RXFS_BUF_SHIFT		0x7
 #define UARTDM_RXFS_BUF_MASK		0x7
@@ -183,6 +184,11 @@ struct msm_port {
 	int			is_uartdm;
 	unsigned int		old_snap_state;
 	bool			break_detected;
+	bool			break_at_irq;
+	bool			pm_clocks;
+	bool			osborn;
+	unsigned int		tx_timeout_us;
+	u32			tx_stall[7];
 	struct msm_dma		tx_dma;
 	struct msm_dma		rx_dma;
 };
@@ -311,15 +317,17 @@ static void msm_request_tx_dma(struct msm_port *msm_port, resource_size_t base)
 	struct dma_slave_config conf;
 	struct qcom_adm_peripheral_config periph_conf = {};
 	struct msm_dma *dma;
+	struct dma_chan *chan;
 	u32 crci = 0;
 	int ret;
 
 	dma = &msm_port->tx_dma;
 
 	/* allocate DMA resources, if available */
-	dma->chan = dma_request_chan(dev, "tx");
-	if (IS_ERR(dma->chan))
+	chan = dma_request_chan(dev, "tx");
+	if (IS_ERR(chan))
 		goto no_tx;
+	dma->chan = chan;
 
 	of_property_read_u32(dev->of_node, "qcom,tx-crci", &crci);
 
@@ -359,15 +367,17 @@ static void msm_request_rx_dma(struct msm_port *msm_port, resource_size_t base)
 	struct dma_slave_config conf;
 	struct qcom_adm_peripheral_config periph_conf = {};
 	struct msm_dma *dma;
+	struct dma_chan *chan;
 	u32 crci = 0;
 	int ret;
 
 	dma = &msm_port->rx_dma;
 
 	/* allocate DMA resources, if available */
-	dma->chan = dma_request_chan(dev, "rx");
-	if (IS_ERR(dma->chan))
+	chan = dma_request_chan(dev, "rx");
+	if (IS_ERR(chan))
 		goto no_rx;
+	dma->chan = chan;
 
 	of_property_read_u32(dev->of_node, "qcom,rx-crci", &crci);
 
@@ -406,16 +416,57 @@ no_rx:
 	memset(dma, 0, sizeof(*dma));
 }
 
+static const struct uart_ops msm_uart_pops;
+
+static unsigned int msm_tx_timeout_us(unsigned int baud)
+{
+	/* Allow approximately 600 ten-bit characters to drain. */
+	return baud ? (1000000000U / baud) * 6 : 500000;
+}
+
+static void msm_recover_tx(struct uart_port *port, unsigned int timeout)
+{
+	u32 *state = to_msm_port(port)->tx_stall;
+
+	msm_write(port, MSM_UART_CR_CMD_RESET_TX, MSM_UART_CR);
+	mb();
+	/* Retain the latest per-port snapshot even after the one-time warning. */
+	state[0] = msm_read(port, MSM_UART_SR);
+	state[1] = msm_read(port, MSM_UART_ISR);
+	state[2] = msm_read(port, MSM_UART_MR1);
+	state[3] = msm_read(port, MSM_UART_MR2);
+	state[4] = msm_read(port, UARTDM_NCF_TX);
+	state[5] = msm_read(port, UARTDM_TXFS);
+	state[6] = msm_read(port, UARTDM_RXFS);
+	/* Do not enter the console again while holding its port lock. */
+	printk_deferred_once(KERN_WARNING
+		"ttyMSM%u: reset stalled TX after %u us, SR=%x ISR=%x MR1=%x MR2=%x NCF=%x TXFS=%x RXFS=%x\n",
+		port->line, timeout, state[0], state[1], state[2], state[3],
+		state[4], state[5], state[6]);
+	msm_write(port, MSM_UART_CR_TX_ENABLE, MSM_UART_CR);
+}
+
 static inline void msm_wait_for_xmitr(struct uart_port *port)
 {
-	unsigned int timeout = 500000;
+	unsigned int timeout = 500000, limit;
+	bool recover = false;
+
+	/* earlycon embeds a bare uart_port, not a struct msm_port. */
+	if (port->ops == &msm_uart_pops && to_msm_port(port)->osborn) {
+		timeout = to_msm_port(port)->tx_timeout_us ?: timeout;
+		recover = true;
+	}
+	limit = timeout;
 
 	while (!(msm_read(port, MSM_UART_SR) & MSM_UART_SR_TX_EMPTY)) {
 		if (msm_read(port, MSM_UART_ISR) & MSM_UART_ISR_TX_READY)
 			break;
 		udelay(1);
-		if (!timeout--)
+		if (!--timeout) {
+			if (recover)
+				msm_recover_tx(port, limit);
 			break;
+		}
 	}
 	msm_write(port, MSM_UART_CR_CMD_RESET_TX_READY, MSM_UART_CR);
 }
@@ -766,11 +817,11 @@ static void msm_handle_rx_dm(struct uart_port *port, unsigned int misr)
 		for (i = 0; i < r_count; i++) {
 			char flag = TTY_NORMAL;
 
-			if (msm_port->break_detected && buf[i] == 0) {
+			if (msm_port->break_detected && (msm_port->break_at_irq || !buf[i])) {
 				port->icount.brk++;
 				flag = TTY_BREAK;
 				msm_port->break_detected = false;
-				if (uart_handle_break(port))
+				if (!msm_port->break_at_irq && uart_handle_break(port))
 					continue;
 			}
 
@@ -964,6 +1015,11 @@ static irqreturn_t msm_uart_irq(int irq, void *dev_id)
 	if (misr & MSM_UART_IMR_RXBREAK_START) {
 		msm_port->break_detected = true;
 		msm_write(port, MSM_UART_CR_CMD_RESET_RXBREAK_START, MSM_UART_CR);
+		/* Osborn UARTDM PIO can present the first character without a NUL. */
+		msm_port->break_at_irq = msm_port->osborn && msm_port->is_uartdm &&
+					 !dma->rx.count;
+		if (msm_port->break_at_irq)
+			uart_handle_break(port);
 	}
 
 	if (misr & (MSM_UART_IMR_RXLEV | MSM_UART_IMR_RXSTALE)) {
@@ -1143,6 +1199,7 @@ static int msm_set_baud_rate(struct uart_port *port, unsigned int baud,
 	uart_port_lock_irqsave(port, &flags);
 	*saved_flags = flags;
 	port->uartclk = rate;
+	msm_port->tx_timeout_us = msm_tx_timeout_us(baud);
 
 	msm_write(port, entry->code, MSM_UART_CSR);
 
@@ -1188,14 +1245,37 @@ static int msm_set_baud_rate(struct uart_port *port, unsigned int baud,
 	return baud;
 }
 
-static void msm_init_clock(struct uart_port *port)
+static int msm_enable_clocks(struct uart_port *port)
+{
+	struct msm_port *msm_port = to_msm_port(port);
+	int ret;
+
+	ret = dev_pm_opp_set_rate(port->dev, port->uartclk);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(msm_port->clk);
+	if (ret)
+		goto err_rate;
+	ret = clk_prepare_enable(msm_port->pclk);
+	if (!ret)
+		return 0;
+
+	clk_disable_unprepare(msm_port->clk);
+err_rate:
+	if (!msm_port->pm_clocks)
+		dev_pm_opp_set_rate(port->dev, 0);
+	return ret;
+}
+
+static void msm_disable_clocks(struct uart_port *port)
 {
 	struct msm_port *msm_port = to_msm_port(port);
 
-	dev_pm_opp_set_rate(port->dev, port->uartclk);
-	clk_prepare_enable(msm_port->clk);
-	clk_prepare_enable(msm_port->pclk);
-	msm_serial_set_mnd_regs(port);
+	clk_disable_unprepare(msm_port->pclk);
+	clk_disable_unprepare(msm_port->clk);
+	if (!msm_port->pm_clocks)
+		dev_pm_opp_set_rate(port->dev, 0);
 }
 
 static int msm_startup(struct uart_port *port)
@@ -1207,7 +1287,10 @@ static int msm_startup(struct uart_port *port)
 	snprintf(msm_port->name, sizeof(msm_port->name),
 		 "msm_serial%d", port->line);
 
-	msm_init_clock(port);
+	ret = msm_enable_clocks(port);
+	if (ret)
+		return ret;
+	msm_serial_set_mnd_regs(port);
 
 	if (likely(port->fifosize > 12))
 		rfr_level = port->fifosize - 12;
@@ -1244,9 +1327,7 @@ err_irq:
 	if (msm_port->is_uartdm)
 		msm_release_dma(msm_port);
 
-	clk_disable_unprepare(msm_port->pclk);
-	clk_disable_unprepare(msm_port->clk);
-	dev_pm_opp_set_rate(port->dev, 0);
+	msm_disable_clocks(port);
 
 	return ret;
 }
@@ -1261,10 +1342,8 @@ static void msm_shutdown(struct uart_port *port)
 	if (msm_port->is_uartdm)
 		msm_release_dma(msm_port);
 
-	clk_disable_unprepare(msm_port->clk);
-	dev_pm_opp_set_rate(port->dev, 0);
-
 	free_irq(port->irq, port);
+	msm_disable_clocks(port);
 }
 
 static void msm_set_termios(struct uart_port *port, struct ktermios *termios,
@@ -1427,15 +1506,15 @@ static void msm_power(struct uart_port *port, unsigned int state,
 	struct msm_port *msm_port = to_msm_port(port);
 
 	switch (state) {
-	case 0:
-		dev_pm_opp_set_rate(port->dev, port->uartclk);
-		clk_prepare_enable(msm_port->clk);
-		clk_prepare_enable(msm_port->pclk);
+	case UART_PM_STATE_ON:
+		if (!msm_port->pm_clocks && !msm_enable_clocks(port))
+			msm_port->pm_clocks = true;
 		break;
-	case 3:
-		clk_disable_unprepare(msm_port->clk);
-		dev_pm_opp_set_rate(port->dev, 0);
-		clk_disable_unprepare(msm_port->pclk);
+	case UART_PM_STATE_OFF:
+		if (msm_port->pm_clocks) {
+			msm_port->pm_clocks = false;
+			msm_disable_clocks(port);
+		}
 		break;
 	default:
 		pr_err("msm_serial: Unknown PM state %d\n", state);
@@ -1614,6 +1693,7 @@ static void __msm_console_write(struct uart_port *port, const char *s,
 	bool replaced = false;
 	void __iomem *tf;
 	int locked = 1;
+	bool osborn = port->ops == &msm_uart_pops && to_msm_port(port)->osborn;
 
 	if (is_uartdm)
 		tf = port->membase + UARTDM_TF;
@@ -1663,7 +1743,15 @@ static void __msm_console_write(struct uart_port *port, const char *s,
 		while (!(msm_read(port, MSM_UART_SR) & MSM_UART_SR_TX_READY))
 			cpu_relax();
 
-		iowrite32_rep(tf, buf, 1);
+		if (osborn) {
+			u32 word;
+
+			/* Preserve byte order without casting an unaligned byte array. */
+			memcpy(&word, buf, sizeof(word));
+			__raw_writel(word, tf);
+		} else {
+			iowrite32_rep(tf, buf, 1);
+		}
 		i += num_chars;
 	}
 
@@ -1701,7 +1789,11 @@ static int msm_console_setup(struct console *co, char *options)
 	if (unlikely(!port->membase))
 		return -ENXIO;
 
-	msm_init_clock(port);
+	/* uart_configure_port() takes the PM reference before registration. */
+	if (!to_msm_port(port)->pm_clocks)
+		return -EIO;
+	to_msm_port(port)->tx_timeout_us = msm_tx_timeout_us(baud);
+	msm_serial_set_mnd_regs(port);
 
 	if (options)
 		uart_parse_options(options, &baud, &parity, &bits, &flow);
@@ -1818,6 +1910,8 @@ static int msm_serial_probe(struct platform_device *pdev)
 	port = msm_get_port_from_line(line);
 	port->dev = &pdev->dev;
 	msm_port = to_msm_port(port);
+
+	msm_port->osborn = of_machine_is_compatible("smartisan,osborn");
 
 	id = of_match_device(msm_uartdm_table, &pdev->dev);
 	if (id)

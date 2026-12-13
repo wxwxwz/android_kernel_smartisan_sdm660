@@ -29,6 +29,13 @@ struct qcom_glink_pipe {
 
 struct device;
 struct qcom_glink;
+#ifdef CONFIG_RPMSG_OSBORN_PKT
+struct rpmsg_device;
+struct rpmsg_endpoint;
+void osborn_pkt_signals(struct rpmsg_device *rpdev, u32 signals);
+int osborn_glink_set(struct rpmsg_endpoint *ept, u32 signals);
+int osborn_glink_intent(struct rpmsg_endpoint *ept, u32 size);
+#endif
 
 struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 					   unsigned long features,

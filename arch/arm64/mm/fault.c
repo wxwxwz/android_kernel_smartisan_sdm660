@@ -46,8 +46,9 @@
 #include <asm/traps.h>
 #include <asm/virt.h>
 #include <trace/hooks/fault.h>
-
-#include <trace/hooks/fault.h>
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+#include <trace/events/exception.h>
+#endif
 
 struct fault_info {
 	int	(*fn)(unsigned long far, unsigned long esr,
@@ -495,6 +496,9 @@ static void do_bad_area(unsigned long far, unsigned long esr,
 		const struct fault_info *inf = esr_to_fault_info(esr);
 
 		set_thread_esr(addr, esr);
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+		trace_user_fault(current, addr, (unsigned int)esr);
+#endif
 		arm64_force_sig_fault(inf->sig, inf->code, far, inf->name);
 	} else {
 		__do_kernel_fault(addr, esr, regs);
@@ -774,6 +778,9 @@ bad_area:
 
 	inf = esr_to_fault_info(esr);
 	set_thread_esr(addr, esr);
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	trace_user_fault(current, addr, (unsigned int)esr);
+#endif
 	if (fault & VM_FAULT_SIGBUS) {
 		/*
 		 * We had some memory, but were unable to successfully fix up

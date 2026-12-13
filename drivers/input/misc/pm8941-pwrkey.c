@@ -13,6 +13,7 @@
 #include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/osborn_boot.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
@@ -83,6 +84,35 @@ struct pm8941_pwrkey {
 	bool last_status;
 	const struct pm8941_data *data;
 };
+
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+#define OSBORN_GEN2_PON_REASON1		0xc0
+#define OSBORN_GEN2_WARM_REASON1	0xc2
+
+static void osborn_read_boot_status(struct pm8941_pwrkey *key)
+{
+	unsigned int pon, warm;
+	int ret;
+
+	if (key->subtype != PON_SUBTYPE_GEN2_PRIMARY ||
+	    key->data->status_bit != PON_KPDPWR_N_SET ||
+	    !of_machine_is_compatible("smartisan,osborn"))
+		return;
+
+	ret = regmap_read(key->regmap, key->baseaddr + OSBORN_GEN2_WARM_REASON1,
+			  &warm);
+	if (!ret)
+		ret = regmap_read(key->regmap, key->baseaddr + OSBORN_GEN2_PON_REASON1,
+				  &pon);
+	if (ret) {
+		dev_warn(key->dev, "cannot read PM660 boot status: %d\n", ret);
+		return;
+	}
+
+	WRITE_ONCE(boot_reason, ffs(pon));
+	WRITE_ONCE(cold_boot, !(u8)warm);
+}
+#endif
 
 static int pm8941_reboot_notify(struct notifier_block *nb,
 				unsigned long code, void *unused)
@@ -408,6 +438,9 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pwrkey);
 	device_init_wakeup(&pdev->dev, wakeup);
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	osborn_read_boot_status(pwrkey);
+#endif
 
 	return 0;
 }

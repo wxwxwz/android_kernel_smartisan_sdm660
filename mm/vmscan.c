@@ -22,6 +22,8 @@
 #include <linux/init.h>
 #include <linux/highmem.h>
 #include <linux/vmpressure.h>
+#include <linux/lowmemorykiller.h>
+#include <linux/vmpressure_notifier.h>
 #include <linux/vmstat.h>
 #include <linux/file.h>
 #include <linux/writeback.h>
@@ -68,6 +70,9 @@
 #include <linux/android_kabi.h>
 
 #include "internal.h"
+#include "osborn_reclaim.h"
+#include <linux/osborn_zram.h>
+#include <linux/of.h>
 #include "swap.h"
 
 #define CREATE_TRACE_POINTS
@@ -191,7 +196,11 @@ struct scan_control {
 	struct reclaim_state reclaim_state;
 	ANDROID_VENDOR_DATA(1);
 
+#ifdef CONFIG_PROCESS_RECLAIM
+	ANDROID_KABI_USE(1, struct vm_area_struct *target_vma);
+#else
 	ANDROID_KABI_RESERVE(1);
+#endif
 	ANDROID_KABI_RESERVE(2);
 };
 
@@ -1486,7 +1495,12 @@ retry:
 			if (folio_test_large(folio))
 				flags |= TTU_SYNC;
 
-			try_to_unmap(folio, flags);
+#ifdef CONFIG_PROCESS_RECLAIM
+			if (sc->target_vma)
+				osborn_unmap_vma(folio, flags, sc->target_vma);
+			else
+#endif
+				try_to_unmap(folio, flags);
 			if (folio_mapped(folio)) {
 				stat->nr_unmap_fail += nr_pages;
 				if (!was_swapbacked &&
@@ -1685,7 +1699,8 @@ activate_locked_split:
 activate_locked:
 		/* Not a candidate for swapping, so reclaim swap space. */
 		if (folio_test_swapcache(folio) &&
-		    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
+		    (osborn_zram_swap(__swap_entry_to_info(folio->swap)) ||
+		     mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
 			folio_free_swap(folio);
 		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
 		if (!folio_test_mlocked(folio)) {
@@ -1988,6 +2003,32 @@ bool folio_isolate_lru(struct folio *folio)
 }
 EXPORT_SYMBOL_GPL(folio_isolate_lru);
 
+bool osborn_reclaim __ro_after_init;
+
+static int __init osborn_reclaim_init(void)
+{
+	osborn_reclaim = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+early_initcall(osborn_reclaim_init);
+
+/* Equivalent to the old zone snapshot for counters now kept per node. */
+static unsigned long osborn_node_snapshot(pg_data_t *pgdat, enum node_stat_item item)
+{
+	long count = atomic_long_read(&pgdat->vm_stat[item]);
+#ifdef CONFIG_SMP
+	int cpu;
+
+	for_each_online_cpu(cpu) {
+		struct per_cpu_nodestat *pcp;
+
+		pcp = per_cpu_ptr(pgdat->per_cpu_nodestats, cpu);
+		count += READ_ONCE(pcp->vm_node_stat_diff[item]);
+	}
+#endif
+	return max(count, 0L);
+}
+
 /*
  * A direct reclaimer may isolate SWAP_CLUSTER_MAX pages from the LRU list and
  * then get rescheduled. When there are massive number of tasks doing page
@@ -1996,7 +2037,7 @@ EXPORT_SYMBOL_GPL(folio_isolate_lru);
  * unnecessary swapping, thrashing and OOM.
  */
 static bool too_many_isolated(struct pglist_data *pgdat, int file,
-		struct scan_control *sc)
+		struct scan_control *sc, bool stalled)
 {
 	unsigned long inactive, isolated;
 	bool too_many;
@@ -2024,6 +2065,14 @@ static bool too_many_isolated(struct pglist_data *pgdat, int file,
 		inactive >>= 3;
 
 	too_many = isolated > inactive;
+	/* Only sample the pending per-CPU deltas after a throttled retry. */
+	if (unlikely(too_many && stalled && osborn_reclaim)) {
+		inactive = osborn_node_snapshot(pgdat, file ? NR_INACTIVE_FILE : NR_INACTIVE_ANON);
+		isolated = osborn_node_snapshot(pgdat, NR_ISOLATED_ANON + file);
+		if (gfp_has_io_fs(sc->gfp_mask))
+			inactive >>= 3;
+		too_many = isolated > inactive;
+	}
 
 	/* Wake up tasks throttled due to too_many_isolated. */
 	if (!too_many)
@@ -2146,7 +2195,7 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	bool stalled = false;
 
-	while (unlikely(too_many_isolated(pgdat, file, sc))) {
+	while (unlikely(too_many_isolated(pgdat, file, sc, stalled))) {
 		if (stalled)
 			return 0;
 
@@ -2368,7 +2417,7 @@ skip_folio_referenced:
 
 static unsigned int reclaim_folio_list(struct list_head *folio_list,
 				      struct pglist_data *pgdat,
-				      void *private)
+				      void *private, struct vm_area_struct *target)
 {
 	struct reclaim_stat stat;
 	unsigned int nr_reclaimed;
@@ -2379,6 +2428,9 @@ static unsigned int reclaim_folio_list(struct list_head *folio_list,
 		.may_unmap = 1,
 		.may_swap = 1,
 		.no_demotion = 1,
+#ifdef CONFIG_PROCESS_RECLAIM
+		.target_vma = target,
+#endif
 	};
 
 	nr_reclaimed = shrink_folio_list(folio_list, pgdat, &sc, &stat, true, NULL);
@@ -2396,7 +2448,8 @@ static unsigned int reclaim_folio_list(struct list_head *folio_list,
 	return nr_reclaimed;
 }
 
-unsigned long __reclaim_pages(struct list_head *folio_list, void *private)
+static unsigned long reclaim_pages_target(struct list_head *folio_list,
+					  void *private, struct vm_area_struct *target)
 {
 	int nid;
 	unsigned int nr_reclaimed = 0;
@@ -2418,15 +2471,29 @@ unsigned long __reclaim_pages(struct list_head *folio_list, void *private)
 			continue;
 		}
 
-		nr_reclaimed += reclaim_folio_list(&node_folio_list, NODE_DATA(nid),  private);
+		nr_reclaimed += reclaim_folio_list(&node_folio_list, NODE_DATA(nid),
+						   private, target);
 		nid = folio_nid(lru_to_folio(folio_list));
 	} while (!list_empty(folio_list));
 
-	nr_reclaimed += reclaim_folio_list(&node_folio_list, NODE_DATA(nid), private);
+	nr_reclaimed += reclaim_folio_list(&node_folio_list, NODE_DATA(nid), private, target);
 
 	memalloc_noreclaim_restore(noreclaim_flag);
 
 	return nr_reclaimed;
+}
+
+#ifdef CONFIG_PROCESS_RECLAIM
+unsigned long osborn_reclaim_pages(struct list_head *folios, struct vm_area_struct *vma)
+{
+	mmap_assert_locked(vma->vm_mm);
+	return reclaim_pages_target(folios, NULL, vma);
+}
+#endif
+
+unsigned long __reclaim_pages(struct list_head *folio_list, void *private)
+{
+	return reclaim_pages_target(folio_list, private, NULL);
 }
 
 unsigned long reclaim_pages(struct list_head *folio_list)
@@ -2737,7 +2804,7 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	u64 denominator = 0;	/* gcc */
 	enum scan_balance scan_balance;
 	enum lru_list lru;
-	bool balance_anon_file_reclaim = false;
+	bool balance_anon_file_reclaim = IS_ENABLED(CONFIG_BALANCE_ANON_FILE_RECLAIM);
 
 	/*
 	 * Proactive reclaim initiated by userspace for anonymous memory only.
@@ -6372,6 +6439,7 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 {
 	unsigned long nr_reclaimed, nr_scanned, nr_node_reclaimed;
+	unsigned long lru_reclaimed;
 	struct lruvec *target_lruvec;
 	bool reclaimable = false;
 
@@ -6394,6 +6462,12 @@ again:
 
 	shrink_node_memcgs(pgdat, sc);
 
+	/* Count the LRU delta before folding in reclaimed slab pages. */
+	lru_reclaimed = sc->nr_reclaimed - nr_reclaimed;
+	if (!sc->proactive && !sc->target_mem_cgroup)
+		vmpressure_global(sc->gfp_mask, sc->nr_scanned - nr_scanned,
+				  lru_reclaimed);
+
 	flush_reclaim_state(sc);
 
 	nr_node_reclaimed = sc->nr_reclaimed - nr_reclaimed;
@@ -6401,7 +6475,8 @@ again:
 	/* Record the subtree's reclaim efficiency */
 	if (!sc->proactive)
 		vmpressure(sc->gfp_mask, sc->target_mem_cgroup, true,
-			   sc->nr_scanned - nr_scanned, nr_node_reclaimed);
+			   sc->nr_scanned - nr_scanned,
+			   osborn_reclaim ? lru_reclaimed : nr_node_reclaimed);
 
 	if (nr_node_reclaimed)
 		reclaimable = true;
@@ -6564,6 +6639,7 @@ static void shrink_zones(struct zonelist *zonelist, struct scan_control *sc)
 	unsigned long nr_soft_reclaimed;
 	unsigned long nr_soft_scanned;
 	gfp_t orig_mask;
+	unsigned long eligible = 0;
 	pg_data_t *last_pgdat = NULL;
 	pg_data_t *first_pgdat = NULL;
 
@@ -6591,6 +6667,9 @@ static void shrink_zones(struct zonelist *zonelist, struct scan_control *sc)
 			if (!cpuset_zone_allowed(zone,
 						 GFP_KERNEL | __GFP_HARDWALL))
 				continue;
+
+			if (IS_ENABLED(CONFIG_ANDROID_LOW_MEMORY_KILLER))
+				eligible += zone_reclaimable_pages(zone);
 
 			/*
 			 * If we already have plenty of memory free for
@@ -6641,6 +6720,9 @@ static void shrink_zones(struct zonelist *zonelist, struct scan_control *sc)
 		last_pgdat = zone->zone_pgdat;
 		shrink_node(zone->zone_pgdat, sc);
 	}
+
+	if (!cgroup_reclaim(sc) && !sc->proactive && eligible)
+		android_lmk_reclaim(sc->gfp_mask, sc->nr_scanned, eligible);
 
 	if (first_pgdat)
 		consider_reclaim_throttle(first_pgdat, sc);
@@ -6697,6 +6779,8 @@ retry:
 		__count_zid_vm_events(ALLOCSTALL, sc->reclaim_idx, 1);
 
 	do {
+		if (!sc->proactive && !sc->target_mem_cgroup)
+			vmpressure_global_prio(sc->gfp_mask, sc->priority);
 		if (!sc->proactive)
 			vmpressure_prio(sc->gfp_mask, sc->target_mem_cgroup,
 					sc->priority);
@@ -7253,11 +7337,14 @@ static bool kswapd_shrink_node(pg_data_t *pgdat,
 	struct zone *zone;
 	int z;
 	unsigned long nr_reclaimed = sc->nr_reclaimed;
+	unsigned long eligible = 0;
 	bool bypass = false;
 
 	/* Reclaim a number of pages proportional to the number of zones */
 	sc->nr_to_reclaim = 0;
 	for_each_managed_zone_pgdat(zone, pgdat, z, sc->reclaim_idx) {
+		if (IS_ENABLED(CONFIG_ANDROID_LOW_MEMORY_KILLER))
+			eligible += zone_reclaimable_pages(zone);
 		sc->nr_to_reclaim += max(high_wmark_pages(zone), SWAP_CLUSTER_MAX);
 	}
 	trace_android_rvh_kswapd_shrink_node(&sc->nr_to_reclaim);
@@ -7269,8 +7356,11 @@ static bool kswapd_shrink_node(pg_data_t *pgdat,
 	 * Historically care was taken to put equal pressure on all zones but
 	 * now pressure is applied based on node LRU order.
 	 */
-	if (!bypass)
+	if (!bypass) {
 		shrink_node(pgdat, sc);
+		if (eligible)
+			android_lmk_reclaim(sc->gfp_mask, sc->nr_scanned, eligible);
+	}
 
 	/*
 	 * Fragmentation may mean that the system cannot be rebalanced for
@@ -7833,6 +7923,31 @@ unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
 }
 #endif /* CONFIG_HIBERNATION */
 
+static void __meminit kswapd_set_affinity(struct task_struct *task)
+{
+#ifdef CONFIG_KSWAPD_CPU_AFFINITY_MASK
+	const char *mask = CONFIG_KSWAPD_CPU_AFFINITY_MASK;
+	cpumask_var_t cpus;
+	int ret;
+
+	if (!*mask)
+		return;
+	if (!zalloc_cpumask_var(&cpus, GFP_KERNEL)) {
+		pr_warn("kswapd: cannot allocate CPU mask\n");
+		return;
+	}
+
+	ret = cpumask_parse(mask, cpus);
+	if (!ret && !cpumask_intersects(cpus, cpu_possible_mask))
+		ret = -EINVAL;
+	if (!ret)
+		ret = kthread_affine_preferred(task, cpus);
+	if (ret)
+		pr_warn("kswapd: cannot apply CPU mask %s (%d)\n", mask, ret);
+	free_cpumask_var(cpus);
+#endif
+}
+
 /*
  * This kswapd start function will be called by init and node-hot-add.
  */
@@ -7850,6 +7965,7 @@ void __meminit kswapd_run(int nid)
 			BUG_ON(system_state < SYSTEM_RUNNING);
 			pgdat->kswapd = NULL;
 		} else {
+			kswapd_set_affinity(pgdat->kswapd);
 			wake_up_process(pgdat->kswapd);
 		}
 	}

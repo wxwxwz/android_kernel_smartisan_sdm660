@@ -7,6 +7,9 @@
 
 #include <linux/blkdev.h>
 #include <linux/cma.h>
+#include <linux/debugfs.h>
+#include <linux/dma-buf.h>
+#include <linux/of.h>
 #include <linux/cpuset.h>
 #include <linux/highmem.h>
 #include <linux/hugetlb.h>
@@ -20,6 +23,71 @@
 
 #include "internal.h"
 #include "swap.h"
+#include "osborn_show_mem.h"
+
+#ifdef OSBORN_SHOW_MEM
+static ATOMIC_NOTIFIER_HEAD(show_mem_notifier);
+
+int show_mem_notifier_register(struct notifier_block *nb)
+{
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return -ENODEV;
+
+	return atomic_notifier_chain_register(&show_mem_notifier, nb);
+}
+
+int show_mem_notifier_unregister(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_unregister(&show_mem_notifier, nb);
+}
+
+void show_mem_call_notifiers(void)
+{
+	atomic_notifier_call_chain(&show_mem_notifier, 0, NULL);
+}
+
+/*
+ * The compatibility ION allocator uses these DMA-BUF heaps. Iterating the
+ * buffer list takes a mutex, so report their totals outside the atomic chain.
+ */
+static void osborn_show_heap_usage(void)
+{
+#if IS_BUILTIN(CONFIG_DMA_SHARED_BUFFER)
+	struct dma_buf *buf;
+	u64 cached = 0, uncached = 0;
+
+	for (buf = dma_buf_iter_begin(); buf; buf = dma_buf_iter_next(buf)) {
+		if (!buf->exp_name)
+			continue;
+		if (!strcmp(buf->exp_name, "system"))
+			cached += buf->size;
+		else if (!strcmp(buf->exp_name, "system-uncached"))
+			uncached += buf->size;
+	}
+	pr_info("DMA-BUF heap bytes: system=%llu system-uncached=%llu\n",
+		cached, uncached);
+#endif
+}
+
+static int osborn_show_mem_get(void *data, u64 *val)
+{
+	show_mem_call_notifiers();
+	osborn_show_heap_usage();
+	*val = 0;
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osborn_show_mem_ops, osborn_show_mem_get, NULL, "%llu\n");
+
+static int __init osborn_show_mem_init(void)
+{
+	if (of_machine_is_compatible("smartisan,osborn"))
+		debugfs_create_file("show_mem_notifier", 0444, NULL, NULL,
+				    &osborn_show_mem_ops);
+
+	return 0;
+}
+late_initcall(osborn_show_mem_init);
+#endif
 
 atomic_long_t _totalram_pages __read_mostly;
 EXPORT_SYMBOL(_totalram_pages);

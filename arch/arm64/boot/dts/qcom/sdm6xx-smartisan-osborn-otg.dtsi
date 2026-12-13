@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Lab-only USB2 OTG + analog accessory wiring from factory oscar-audio.dtsi.
+ * The default board retains peripheral ADB and does not source VBUS.
+ * Do not use together with an uncoordinated charging controller.
+ */
+&tlmm {
+	osborn_usb_audio_pins: usb-audio-state {
+		select-pins {
+			pins = "gpio77";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		detect-pins {
+			pins = "gpio12";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};
+
+&osborn_typec {
+	pinctrl-names = "default";
+	pinctrl-0 = <&osborn_usb_audio_pins>;
+	/* Stock en1 high selects analog; en2_n low triggers MBHC. */
+	audio-select-gpios = <&tlmm 77 GPIO_ACTIVE_HIGH>;
+	audio-detect-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>;
+	status = "okay";
+};
+
+&usb3_dwc3 {
+	dr_mode = "otg";
+	extcon = <&osborn_typec>;
+};

@@ -357,6 +357,9 @@ enum {
 
 /* Interrupt disable masks */
 enum {
+	/* Interrupt disable mask for UFSHCI v1.0 */
+	INTERRUPT_MASK_ALL_VER_10	= 0x30FFF,
+
 	/* Interrupt disable mask for UFSHCI v1.1 */
 	INTERRUPT_MASK_ALL_VER_11       = 0x31FFF,
 

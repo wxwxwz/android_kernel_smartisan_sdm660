@@ -6,6 +6,7 @@
 
 #include <linux/bitops.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/rmi.h>
 #include <linux/slab.h>
 #include "rmi_driver.h"
@@ -31,6 +32,8 @@ struct f55_data {
 	u8 cfg_num_rx_electrodes;
 	u8 num_tx_electrodes;
 	u8 cfg_num_tx_electrodes;
+	u8 *rx_mapping;
+	u8 *tx_mapping;
 };
 
 static int rmi_f55_detect(struct rmi_function *fn)
@@ -81,6 +84,9 @@ static int rmi_f55_detect(struct rmi_function *fn)
 			}
 			f55->cfg_num_rx_electrodes = total;
 			drv_data->num_rx_electrodes = total;
+			if (of_machine_is_compatible("smartisan,osborn"))
+				f55->rx_mapping = devm_kmemdup(&fn->dev, buf,
+						f55->num_rx_electrodes, GFP_KERNEL);
 		}
 
 		error = rmi_read_block(fn->rmi_dev,
@@ -94,6 +100,9 @@ static int rmi_f55_detect(struct rmi_function *fn)
 			}
 			f55->cfg_num_tx_electrodes = total;
 			drv_data->num_tx_electrodes = total;
+			if (of_machine_is_compatible("smartisan,osborn"))
+				f55->tx_mapping = devm_kmemdup(&fn->dev, buf,
+						f55->num_tx_electrodes, GFP_KERNEL);
 		}
 	}
 
@@ -104,6 +113,80 @@ static int rmi_f55_detect(struct rmi_function *fn)
 
 	return 0;
 }
+
+#ifdef CONFIG_RMI4_F54
+/* DSX exports physical F55 assignments in the input device's f54 folder.
+ * Keep these separate from F54 logical dimensions (mux and force pads).
+ */
+static ssize_t osborn_format_mapping(const u8 *map, u8 count, char *buf)
+{
+	int i, n = 0;
+
+	if (!map)
+		return -ENODATA;
+
+	for (i = 0; i < count; i++) {
+		if (map[i] == 0xff)
+			n += sysfs_emit_at(buf, n, "xx ");
+		else
+			n += sysfs_emit_at(buf, n, "%02u ", map[i]);
+	}
+	return n + sysfs_emit_at(buf, n, "\n");
+}
+
+static ssize_t osborn_mapping_show(struct device *dev,
+				   struct device_attribute *attr, char *buf);
+
+static DEVICE_ATTR(tx_mapping, 0444, osborn_mapping_show, NULL);
+static DEVICE_ATTR(rx_mapping, 0444, osborn_mapping_show, NULL);
+
+static ssize_t osborn_mapping_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct device *parent = dev->parent;
+	struct rmi_function *fn;
+	struct f55_data *f55;
+	ssize_t ret = -ENODEV;
+
+	/* F34 updates replace the function list under the parent lock. */
+	if (!device_trylock(parent))
+		return -EBUSY;
+	if (!dev_get_drvdata(parent))
+		goto out;
+	fn = rmi_find_function(to_rmi_device(parent), 0x55);
+	if (!fn)
+		goto out;
+	if (!device_trylock(&fn->dev)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	f55 = dev_get_drvdata(&fn->dev);
+	if (device_is_bound(&fn->dev) && f55) {
+		if (attr == &dev_attr_tx_mapping)
+			ret = osborn_format_mapping(f55->tx_mapping,
+						    f55->num_tx_electrodes, buf);
+		else
+			ret = osborn_format_mapping(f55->rx_mapping,
+						    f55->num_rx_electrodes, buf);
+	}
+	device_unlock(&fn->dev);
+out:
+	device_unlock(parent);
+	return ret;
+}
+
+static struct attribute *osborn_f54_attrs[] = {
+	&dev_attr_tx_mapping.attr,
+	&dev_attr_rx_mapping.attr,
+	NULL
+};
+
+const struct attribute_group osborn_f54_group = {
+	.name = "f54",
+	.attrs = osborn_f54_attrs,
+};
+#endif
 
 static int rmi_f55_probe(struct rmi_function *fn)
 {

@@ -38,6 +38,7 @@
 #include <linux/hash.h>
 #include <linux/suspend.h>
 #include <linux/buffer_head.h>
+#include <linux/of.h>
 #include <linux/task_io_accounting_ops.h>
 #include <linux/bio.h>
 #include <linux/cpu.h>
@@ -1295,6 +1296,7 @@ struct bh_lru {
 	struct buffer_head *bhs[BH_LRU_SIZE];
 };
 
+static bool osborn_bh_lru __ro_after_init;
 static DEFINE_PER_CPU(struct bh_lru, bh_lrus) = {{ NULL }};
 
 #ifdef CONFIG_SMP
@@ -1550,6 +1552,35 @@ bool has_bh_in_lru(int cpu, void *dummy)
 	}
 
 	return false;
+}
+
+/*
+ * A remote lookup is a hint only. The owning CPU rechecks the entry
+ * with the same IRQ exclusion as bh_lru_install() before dropping its ref.
+ */
+static bool osborn_bh_cached(int cpu, void *arg)
+{
+	struct bh_lru *b = per_cpu_ptr(&bh_lrus, cpu);
+	int i;
+
+	for (i = 0; i < BH_LRU_SIZE; i++)
+		if (READ_ONCE(b->bhs[i]) == arg)
+			return true;
+	return false;
+}
+
+static void osborn_evict_bh(void *arg)
+{
+	struct bh_lru *b = this_cpu_ptr(&bh_lrus);
+	int i;
+
+	for (i = 0; i < BH_LRU_SIZE; i++) {
+		if (b->bhs[i] == arg) {
+			WRITE_ONCE(b->bhs[i], NULL);
+			brelse(arg);
+			break;
+		}
+	}
 }
 
 void invalidate_bh_lrus(void)
@@ -2949,6 +2980,23 @@ bool try_to_free_buffers(struct folio *folio)
 	if (WARN_ON_ONCE(!folio_buffers(folio)))
 		return true;
 
+	/*
+	 * The locked folio pins its buffer list. Do not wait for remote CPUs
+	 * under i_private_lock. drop_buffers() rechecks every busy bit and
+	 * reference count under the normal mapping protection afterwards.
+	 */
+	if (osborn_bh_lru && in_task() && !irqs_disabled()) {
+		struct buffer_head *head = folio_buffers(folio), *bh = head;
+
+		do {
+			if (atomic_read(&bh->b_count) && !buffer_dirty(bh) &&
+			    !buffer_locked(bh))
+				on_each_cpu_cond(osborn_bh_cached, osborn_evict_bh,
+						 bh, true);
+			bh = bh->b_this_page;
+		} while (bh != head);
+	}
+
 	if (mapping == NULL) {		/* can this still happen? */
 		ret = drop_buffers(folio, &buffers_to_free);
 		goto out;
@@ -3150,6 +3198,7 @@ void __init buffer_init(void)
 	unsigned long nrpages;
 	int ret;
 
+	osborn_bh_lru = of_machine_is_compatible("smartisan,osborn");
 	bh_cachep = KMEM_CACHE(buffer_head,
 				SLAB_RECLAIM_ACCOUNT|SLAB_PANIC);
 	/*

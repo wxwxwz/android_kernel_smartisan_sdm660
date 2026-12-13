@@ -171,6 +171,20 @@ void log_irq_wakeup_reason(int irq)
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 }
 
+/* The original IRQ remains a wake source when a child supersedes it. */
+int check_wakeup_reason(int irq)
+{
+	unsigned long flags;
+	bool found;
+
+	spin_lock_irqsave(&wakeup_reason_lock, flags);
+	found = find_node_in_list(&leaf_irqs, irq) ||
+		find_node_in_list(&parent_irqs, irq);
+	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
+
+	return found;
+}
+
 void log_threaded_irq_wakeup_reason(int irq, int parent_irq)
 {
 	struct wakeup_irq_node *parent;

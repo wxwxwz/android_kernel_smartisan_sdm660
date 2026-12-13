@@ -5,6 +5,7 @@
 
 #include <linux/sched/isolation.h>
 #include <linux/bsearch.h>
+#include <linux/of.h>
 #include <trace/hooks/sched.h>
 #include "sched.h"
 
@@ -724,6 +725,27 @@ static void update_top_cache_domain(int cpu)
 }
 
 /*
+ * A new domain can have an earlier deadline than the one left by the
+ * previous hierarchy. Never postpone a concurrent earlier balance.
+ */
+static void osborn_attach_balance(struct rq *rq, struct sched_domain *sd)
+{
+	unsigned long next = READ_ONCE(rq->next_balance);
+	unsigned long old = next;
+
+	for (; sd; sd = sd->parent) {
+		unsigned long due = sd->last_balance +
+				    msecs_to_jiffies(sd->balance_interval);
+
+		if (time_after(next, due))
+			next = due;
+	}
+
+	while (time_after(old, next) && !try_cmpxchg(&rq->next_balance, &old, next))
+		cpu_relax();
+}
+
+/*
  * Attach the domain 'sd' to 'cpu' as its base domain. Callers must
  * hold the hotplug lock.
  */
@@ -778,6 +800,9 @@ cpu_attach_domain(struct sched_domain *sd, struct root_domain *rd, int cpu)
 			sd->child = NULL;
 		}
 	}
+
+	if (sd && of_machine_is_compatible("smartisan,osborn"))
+		osborn_attach_balance(rq, sd);
 
 	sched_domain_debug(sd, cpu);
 
@@ -2423,6 +2448,8 @@ static struct sched_domain *build_sched_domain(struct sched_domain_topology_leve
 			pr_err("BUG: arch topology borken\n");
 			pr_err("     the %s domain not a subset of the %s domain\n",
 					child->name, sd->name);
+			if (IS_ENABLED(CONFIG_PANIC_ON_SCHED_BUG))
+				BUG();
 			/* Fixup, ensure @sd has at least @child CPUs. */
 			cpumask_or(sched_domain_span(sd),
 				   sched_domain_span(sd),

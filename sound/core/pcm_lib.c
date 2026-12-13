@@ -9,6 +9,7 @@
 #include <linux/sched/signal.h>
 #include <linux/time.h>
 #include <linux/math64.h>
+#include <linux/overflow.h>
 #include <linux/export.h>
 #include <sound/core.h>
 #include <sound/control.h>
@@ -380,7 +381,8 @@ static int snd_pcm_update_hw_ptr0(struct snd_pcm_substream *substream,
 		 * the elapsed time to detect xruns.
 		 */
 		jdelta = curr_jiffies - runtime->hw_ptr_jiffies;
-		if (jdelta < runtime->hw_ptr_buffer_jiffies / 2)
+		if (!runtime->hw_ptr_buffer_jiffies ||
+		    jdelta < runtime->hw_ptr_buffer_jiffies / 2)
 			goto no_delta_check;
 		hdelta = jdelta - delta * HZ / runtime->rate;
 		xrun_threshold = runtime->hw_ptr_buffer_jiffies / 2 + 1;
@@ -1793,14 +1795,21 @@ static int snd_pcm_lib_ioctl_channel_info(struct snd_pcm_substream *substream,
 	switch (runtime->access) {
 	case SNDRV_PCM_ACCESS_MMAP_INTERLEAVED:
 	case SNDRV_PCM_ACCESS_RW_INTERLEAVED:
-		info->first = info->channel * width;
-		info->step = runtime->channels * width;
+		if (check_mul_overflow(info->channel, (unsigned int)width, &info->first) ||
+		    check_mul_overflow(runtime->channels, (unsigned int)width, &info->step))
+			return -EINVAL;
 		break;
 	case SNDRV_PCM_ACCESS_MMAP_NONINTERLEAVED:
 	case SNDRV_PCM_ACCESS_RW_NONINTERLEAVED:
 	{
-		size_t size = runtime->dma_bytes / runtime->channels;
-		info->first = info->channel * size * 8;
+		size_t size;
+
+		if (!runtime->channels)
+			return -EINVAL;
+		size = runtime->dma_bytes / runtime->channels;
+		if (check_mul_overflow(info->channel, size, &info->first) ||
+		    check_mul_overflow(info->first, 8U, &info->first))
+			return -EINVAL;
 		info->step = width;
 		break;
 	}
@@ -2633,3 +2642,155 @@ int snd_pcm_add_chmap_ctls(struct snd_pcm *pcm, int stream,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(snd_pcm_add_chmap_ctls);
+
+#if IS_ENABLED(CONFIG_SND_SOC_OSBORN)
+/* Install only at PCM construction, before ALSA publishes the card. */
+static int pcm_volume_ctl_info(struct snd_kcontrol *kctl,
+			       struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = 1;
+	info->value.integer.min = 0;
+	info->value.integer.max = 0x2000;
+	return 0;
+}
+
+static int pcm_usr_ctl_info(struct snd_kcontrol *kctl,
+			    struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	info->count = ARRAY_SIZE(((struct snd_pcm_usr_elem *)0)->val);
+	info->value.integer.min = 0;
+	info->value.integer.max = INT_MAX;
+	return 0;
+}
+
+static void pcm_volume_ctl_private_free(struct snd_kcontrol *kctl)
+{
+	struct snd_pcm_volume *v = snd_kcontrol_chip(kctl);
+	struct snd_pcm_str *str = &v->pcm->streams[v->stream];
+
+	if (str->osborn_ctls->vol_kctl == kctl)
+		str->osborn_ctls->vol_kctl = NULL;
+	kfree(v);
+}
+
+static void pcm_usr_ctl_private_free(struct snd_kcontrol *kctl)
+{
+	struct snd_pcm_usr *u = snd_kcontrol_chip(kctl);
+	struct snd_pcm_str *str = &u->pcm->streams[u->stream];
+
+	if (str->osborn_ctls->usr_kctl == kctl)
+		str->osborn_ctls->usr_kctl = NULL;
+	kfree(u);
+}
+
+static int pcm_osborn_add_ctl(struct snd_pcm *pcm, int stream, int name_len,
+			      unsigned long private_value, bool volume,
+			      void *data, struct snd_kcontrol **out)
+{
+	struct snd_kcontrol_new template = {
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE,
+		.info = volume ? pcm_volume_ctl_info : pcm_usr_ctl_info,
+		.private_value = private_value,
+	};
+	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	struct snd_pcm_str *str;
+	struct snd_kcontrol **slot, *kctl;
+	int len, ret = -EINVAL;
+
+	if (!pcm || (unsigned int)stream > SNDRV_PCM_STREAM_CAPTURE || name_len < 1)
+		goto free;
+	str = &pcm->streams[stream];
+	if (!str->substream_count)
+		goto free;
+	if (!str->osborn_ctls) {
+		str->osborn_ctls = kzalloc(sizeof(*str->osborn_ctls), GFP_KERNEL);
+		if (!str->osborn_ctls) {
+			ret = -ENOMEM;
+			goto free;
+		}
+	}
+	slot = volume ? &str->osborn_ctls->vol_kctl : &str->osborn_ctls->usr_kctl;
+	if (*slot) {
+		ret = -EBUSY;
+		goto free;
+	}
+	len = snprintf(name, sizeof(name), "%s %d %s",
+		       stream == SNDRV_PCM_STREAM_PLAYBACK ? "Playback" : "Capture",
+		       pcm->device, volume ? "Volume" : "User kcontrol");
+	if (len < 0 || len >= sizeof(name) || len >= name_len)
+		goto free;
+	template.name = name;
+	template.count = str->substream_count;
+	template.device = pcm->device;
+	if (volume)
+		template.access |= SNDRV_CTL_ELEM_ACCESS_TLV_READ;
+	kctl = snd_ctl_new1(&template, data);
+	if (!kctl) {
+		ret = -ENOMEM;
+		goto free;
+	}
+	kctl->private_free = volume ? pcm_volume_ctl_private_free : pcm_usr_ctl_private_free;
+	/* snd_ctl_add owns kctl and its private data even on failure. */
+	ret = snd_ctl_add(pcm->card, kctl);
+	if (ret < 0)
+		return ret;
+	*slot = kctl;
+	*out = kctl;
+	return 0;
+free:
+	kfree(data);
+	return ret;
+}
+
+int snd_pcm_add_volume_ctls(struct snd_pcm *pcm, int stream,
+			    const struct snd_pcm_volume_elem *volume, int max_length,
+			    unsigned long private_value, struct snd_pcm_volume **info_ret)
+{
+	struct snd_pcm_volume *info;
+	int ret;
+
+	if (max_length < 1)
+		return -EINVAL;
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+	info->pcm = pcm;
+	info->stream = stream;
+	info->volume = volume;
+	info->max_length = max_length;
+	ret = pcm_osborn_add_ctl(pcm, stream, SNDRV_CTL_ELEM_ID_NAME_MAXLEN,
+				 private_value, true, info, &info->kctl);
+	if (!ret && info_ret)
+		*info_ret = info;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(snd_pcm_add_volume_ctls);
+
+int snd_pcm_add_usr_ctls(struct snd_pcm *pcm, int stream,
+			 const struct snd_pcm_usr_elem *usr, int max_length,
+			 int max_control_str_len, unsigned long private_value,
+			 struct snd_pcm_usr **info_ret)
+{
+	struct snd_pcm_usr *info;
+	int ret;
+
+	if (max_length < 1)
+		return -EINVAL;
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+	info->pcm = pcm;
+	info->stream = stream;
+	info->usr = usr;
+	info->max_length = max_length;
+	ret = pcm_osborn_add_ctl(pcm, stream, max_control_str_len,
+				 private_value, false, info, &info->kctl);
+	if (!ret && info_ret)
+		*info_ret = info;
+	return ret;
+}
+EXPORT_SYMBOL(snd_pcm_add_usr_ctls);
+#endif

@@ -54,6 +54,7 @@
 #include <linux/nmi.h>
 #include <linux/kvm_para.h>
 #include <linux/delay.h>
+#include <linux/of.h>
 #include <linux/irq_work.h>
 
 #include "workqueue_internal.h"
@@ -2058,6 +2059,8 @@ out_put:
 	put_pwq(pwq);
 }
 
+static bool osborn_retry_delay __ro_after_init;
+
 /**
  * try_to_grab_pending - steal work item from worklist and disable irq
  * @work: work item to steal
@@ -2200,6 +2203,9 @@ static bool work_grab_pending(struct work_struct *work, u32 cflags,
 		if (ret >= 0)
 			return ret;
 		cpu_relax();
+		/* Yield the pool lock to the queuer, after IRQ restoration. */
+		if (unlikely(osborn_retry_delay))
+			udelay(1);
 	}
 }
 
@@ -8001,6 +8007,7 @@ void __init workqueue_init(void)
 	struct worker_pool *pool;
 	int cpu, bkt;
 
+	osborn_retry_delay = of_machine_is_compatible("smartisan,osborn");
 	wq_cpu_intensive_thresh_init();
 
 	mutex_lock(&wq_pool_mutex);

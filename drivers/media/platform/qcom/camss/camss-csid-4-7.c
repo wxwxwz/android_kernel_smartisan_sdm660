@@ -100,7 +100,8 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			writel_relaxed(val, csid->base + CAMSS_CSID_CORE_CTRL_0);
 
 			val = phy->csiphy_id << 17;
-			val |= 0x9;
+			/* SDM660 CSID v5 uses the v3.5 two-phase receiver settings. */
+			val |= csid->camss->res->version == CAMSS_660 ? 0xf : 0x9;
 
 			writel_relaxed(val, csid->base + CAMSS_CSID_CORE_CTRL_1);
 		}

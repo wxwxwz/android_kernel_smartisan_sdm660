@@ -49,6 +49,7 @@
 #include <linux/swap_cgroup.h>
 #include "swap_table.h"
 #include "internal.h"
+#include <linux/osborn_zram.h>
 #include "swap.h"
 #include <trace/hooks/mm.h>
 #include <trace/hooks/bl_hib.h>
@@ -109,6 +110,8 @@ static PLIST_HEAD(swap_active_head);
  */
 static struct plist_head *swap_avail_heads;
 static DEFINE_SPINLOCK(swap_avail_lock);
+
+#include "osborn_swap_ratio.h"
 
 struct swap_info_struct *swap_info[MAX_SWAPFILES];
 EXPORT_SYMBOL_GPL(swap_info);
@@ -263,7 +266,8 @@ again:
 
 	need_reclaim = ((flags & TTRS_ANYWAY) ||
 			((flags & TTRS_UNMAPPED) && !folio_mapped(folio)) ||
-			((flags & TTRS_FULL) && mem_cgroup_swap_full(folio)));
+			((flags & TTRS_FULL) &&
+			 (osborn_zram_swap(si) || mem_cgroup_swap_full(folio))));
 	if (!need_reclaim || !folio_swapcache_freeable(folio))
 		goto out_unlock;
 
@@ -837,7 +841,7 @@ static bool cluster_scan_range(struct swap_info_struct *si,
 		case 0:
 			continue;
 		case SWAP_HAS_CACHE:
-			if (!vm_swap_full())
+			if (!osborn_zram_swap(si) && !vm_swap_full())
 				return false;
 			*need_reclaim = true;
 			continue;
@@ -1094,7 +1098,7 @@ new_cluster:
 	}
 
 	/* Try reclaim full clusters if free and nonfull lists are drained */
-	if (vm_swap_full())
+	if (osborn_zram_swap(si) || vm_swap_full())
 		swap_reclaim_full_clusters(si, false);
 
 	if (order < PMD_ORDER) {
@@ -1188,6 +1192,7 @@ static void add_to_avail_list(struct swap_info_struct *si, bool swapon)
 	if (swapon) {
 		lockdep_assert_held(&si->lock);
 		si->flags |= SWP_WRITEOK;
+		osborn_reset_quota(si->prio);
 	} else {
 		if (!(READ_ONCE(si->flags) & SWP_WRITEOK))
 			goto skip;
@@ -1255,7 +1260,7 @@ static void swap_range_alloc(struct swap_info_struct *si,
 			     unsigned int nr_entries)
 {
 	if (swap_usage_add(si, nr_entries)) {
-		if (vm_swap_full())
+		if (osborn_zram_swap(si) || vm_swap_full())
 			schedule_work(&si->reclaim_work);
 	}
 	atomic_long_sub(nr_entries, &nr_swap_pages);
@@ -1361,6 +1366,7 @@ static bool swap_alloc_slow(swp_entry_t *entry,
 
 	node = numa_node_id();
 	spin_lock(&swap_avail_lock);
+	osborn_pick_swap(node, order);
 start_over:
 	plist_for_each_entry_safe(si, next, &swap_avail_heads[node], avail_lists[node]) {
 		bool bypass = false;
@@ -1470,7 +1476,7 @@ int folio_alloc_swap(struct folio *folio, gfp_t gfp)
 again:
 	local_lock(&percpu_swap_cluster.lock);
 	trace_android_vh_swap_alloc_fast_bypass(folio, &entry, &bypass_fast);
-	if (bypass_fast || !swap_alloc_fast(&entry, order))
+	if (bypass_fast || osborn_ratio_active() || !swap_alloc_fast(&entry, order))
 		swap_alloc_slow(&entry, order);
 	local_unlock(&percpu_swap_cluster.lock);
 
@@ -4170,6 +4176,9 @@ static int __init swapfile_init(void)
 		plist_head_init(&swap_avail_heads[nid]);
 
 	swapfile_maximum_size = arch_max_swapfile_size();
+#ifdef CONFIG_ZRAM_OSBORN
+	register_sysctl_init("vm", osborn_swap_table);
+#endif
 
 	/*
 	 * Once a cluster is freed, it's swap table content is read

@@ -238,6 +238,11 @@ int rmi_2d_sensor_of_probe(struct device *dev,
 	pdata->axis_align.flip_y = of_property_read_bool(dev->of_node,
 						"touchscreen-inverted-y");
 
+	if (rmi_get_platform_data(to_rmi_function(dev)->rmi_dev)->panel_native_axes) {
+		pdata->axis_align.flip_x = false;
+		pdata->axis_align.flip_y = false;
+	}
+
 	retval = rmi_of_property_read_u32(dev, &val, "syna,clip-x-low", 1);
 	if (retval)
 		return retval;

@@ -17,10 +17,12 @@
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <uapi/sound/osborn_compress_params.h>
 #include "q6asm.h"
 #include "q6core.h"
 #include "q6dsp-errno.h"
 #include "q6dsp-common.h"
+#include <linux/completion.h>
 
 #define ASM_STREAM_CMD_CLOSE			0x00010BCD
 #define ASM_STREAM_CMD_FLUSH			0x00010BCE
@@ -30,6 +32,9 @@
 #define ASM_NULL_POPP_TOPOLOGY			0x00010C68
 #define ASM_STREAM_CMD_FLUSH_READBUFS		0x00010C09
 #define ASM_STREAM_CMD_SET_ENCDEC_PARAM		0x00010C10
+#define ASM_STREAM_CMD_SET_PP_PARAMS_V2		0x00010da1
+#define ASM_MODULE_ID_VOL_CTRL			0x00010bfe
+#define ASM_PARAM_ID_VOL_CTRL_MASTER_GAIN	0x00010bff
 #define ASM_STREAM_POSTPROC_TOPO_ID_NONE	0x00010C68
 #define ASM_CMD_SHARED_MEM_MAP_REGIONS		0x00010D92
 #define ASM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010D93
@@ -57,6 +62,11 @@
 
 
 #define ASM_LEGACY_STREAM_SESSION	0
+#define ASM_LOW_LATENCY_STREAM_SESSION		0x10000000
+#define ASM_ULTRA_LOW_LATENCY_STREAM_SESSION	0x20000000
+#define ASM_LOW_LATENCY_TX_STREAM_SESSION	1
+#define ASM_SESSION_CMD_GET_PATH_DELAY_V2	0x00010daf
+#define ASM_SESSION_CMDRSP_GET_PATH_DELAY_V2	0x00010db0
 /* Bit shift for the stream_perf_mode subfield. */
 #define ASM_SHIFT_STREAM_PERF_MODE_FLAG_IN_OPEN_READ              29
 #define ASM_END_POINT_DEVICE_MATRIX	0
@@ -259,6 +269,27 @@ struct q6asm {
 	struct audio_client *session[MAX_SESSIONS + 1];
 };
 
+/* In-band playback time query from the SDM660 AVSYNC matrix module. */
+#define ASM_SESSION_CMD_GET_MTMX_STRTR_PARAMS_V2	0x00010dcf
+#define ASM_SESSION_CMDRSP_GET_MTMX_STRTR_PARAMS_V2	0x00010dd0
+#define ASM_SESSION_MTMX_STRTR_MODULE_ID_AVSYNC		0x00010dc6
+#define ASM_SESSION_MTMX_STRTR_PARAM_SESSION_TIME_V3	0x00012f0b
+
+struct asm_time_request {
+	struct apr_hdr hdr;
+	u32 addr_lsw, addr_msw, map_handle, direction;
+	u32 module_id, param_id, param_max_size;
+} __packed;
+
+struct asm_time_response {
+	u32 status, module_id, param_id;
+	u16 param_size, reserved;
+	u32 session_lsw, session_msw;
+	u32 absolute_lsw, absolute_msw;
+	u32 timestamp_lsw, timestamp_msw;
+	u32 flags;
+} __packed;
+
 struct audio_client {
 	int session;
 	q6asm_cb cb;
@@ -266,6 +297,14 @@ struct audio_client {
 	uint32_t io_mode;
 	struct apr_device *adev;
 	struct mutex cmd_lock;
+	struct completion time_done;
+	u32 time_token;
+	u64 session_usec;
+	int time_error;
+	u32 path_delay_usec;
+	u32 delay_token;
+	bool delay_pending;
+	unsigned long delay_next;
 	spinlock_t lock;
 	struct kref refcount;
 	/* idx:1 out port, 0: in port */
@@ -316,9 +355,7 @@ static int q6asm_apr_send_session_pkt(struct q6asm *a, struct audio_client *ac,
 		dev_err(a->dev, "CMD %x timeout\n", hdr->opcode);
 		rc = -ETIMEDOUT;
 	} else if (ac->result.status > 0) {
-		dev_err(a->dev, "DSP returned error[%x]\n",
-			ac->result.status);
-		rc = -EINVAL;
+		rc = q6dsp_status_error(a->dev, ac->result.status);
 	}
 
 err:
@@ -598,6 +635,99 @@ err:
 	return ac;
 }
 
+static int q6asm_parse_session_time(const struct asm_time_response *rsp,
+				    int bytes, u64 *usec)
+{
+	if (!rsp || bytes < (int)sizeof(*rsp) || rsp->status ||
+	    rsp->module_id != ASM_SESSION_MTMX_STRTR_MODULE_ID_AVSYNC ||
+	    rsp->param_id != ASM_SESSION_MTMX_STRTR_PARAM_SESSION_TIME_V3 ||
+	    rsp->param_size != sizeof(*rsp) - offsetof(struct asm_time_response, session_lsw))
+		return -EPROTO;
+
+	/* Bit 31 describes the buffer timestamp, not the session clock. */
+	*usec = ((u64)rsp->session_msw << 32) | rsp->session_lsw;
+	return 0;
+}
+
+static void q6asm_time_reply(struct audio_client *ac, struct apr_resp_pkt *data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac->lock, flags);
+	if (ac->time_token == data->hdr.token && ac->time_error == -EINPROGRESS) {
+		if (data->hdr.opcode == APR_BASIC_RSP_RESULT)
+			ac->time_error = -EIO;
+		else
+			ac->time_error = q6asm_parse_session_time(data->payload,
+								  data->payload_size,
+								  &ac->session_usec);
+		complete(&ac->time_done);
+	}
+	spin_unlock_irqrestore(&ac->lock, flags);
+}
+
+static u32 q6asm_decode_path_delay(const u32 *words, int size)
+{
+	/* SDM660 returns DSP status followed by delay in microseconds, LSW first. */
+	if (!words || size < 12 || words[0] || words[2])
+		return U32_MAX;
+	return words[1];
+}
+
+static void q6asm_delay_reply(struct audio_client *ac, struct apr_resp_pkt *data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ac->lock, flags);
+	if (ac->delay_pending && ac->delay_token == data->hdr.token) {
+		ac->delay_pending = false;
+		if (data->hdr.opcode == APR_BASIC_RSP_RESULT)
+			ac->path_delay_usec = U32_MAX;
+		else
+			ac->path_delay_usec = q6asm_decode_path_delay(data->payload,
+								     data->payload_size);
+	}
+	spin_unlock_irqrestore(&ac->lock, flags);
+}
+
+/* ALSA calls .delay from its PCM pointer path, including period interrupts.
+ * Never block there. Prime the cache in prepare, then refresh at most four
+ * times per second. No response for a full interval invalidates the value.
+ */
+u32 q6asm_path_delay(struct audio_client *ac, u32 stream_id, bool reset)
+{
+	struct apr_pkt req = {};
+	unsigned long flags;
+	bool send = false;
+	u32 usec;
+
+	spin_lock_irqsave(&ac->lock, flags);
+	if (reset || time_after_eq(jiffies, ac->delay_next)) {
+		if (reset || ac->delay_pending)
+			ac->path_delay_usec = U32_MAX;
+		ac->delay_next = jiffies + msecs_to_jiffies(250);
+		ac->delay_pending = true;
+		q6asm_add_hdr(ac, &req.hdr, APR_HDR_SIZE, false, stream_id);
+		req.hdr.opcode = ASM_SESSION_CMD_GET_PATH_DELAY_V2;
+		req.hdr.token = ++ac->delay_token;
+		send = true;
+	}
+	usec = ac->path_delay_usec;
+	spin_unlock_irqrestore(&ac->lock, flags);
+
+	if (send && apr_send_pkt(ac->adev, &req) < 0) {
+		spin_lock_irqsave(&ac->lock, flags);
+		if (ac->delay_token == req.hdr.token) {
+			ac->delay_pending = false;
+			ac->path_delay_usec = U32_MAX;
+		}
+		spin_unlock_irqrestore(&ac->lock, flags);
+		return U32_MAX;
+	}
+	return usec;
+}
+EXPORT_SYMBOL_GPL(q6asm_path_delay);
+
 static int32_t q6asm_stream_callback(struct apr_device *adev,
 				     struct apr_resp_pkt *data,
 				     int session_id)
@@ -617,8 +747,26 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 	result = data->payload;
 
 	switch (hdr->opcode) {
+	case ASM_SESSION_CMDRSP_GET_PATH_DELAY_V2:
+		q6asm_delay_reply(ac, data);
+		goto done;
+	case ASM_SESSION_CMDRSP_GET_MTMX_STRTR_PARAMS_V2:
+		q6asm_time_reply(ac, data);
+		goto done;
 	case APR_BASIC_RSP_RESULT:
+		if (data->payload_size < (int)sizeof(*result)) {
+			ret = -EPROTO;
+			goto done;
+		}
 		switch (result->opcode) {
+		case ASM_SESSION_CMD_GET_PATH_DELAY_V2:
+			if (result->status)
+				q6asm_delay_reply(ac, data);
+			goto done;
+		case ASM_SESSION_CMD_GET_MTMX_STRTR_PARAMS_V2:
+			if (result->status)
+				q6asm_time_reply(ac, data);
+			goto done;
 		case ASM_SESSION_CMD_PAUSE:
 			client_event = ASM_CLIENT_EVENT_CMD_PAUSE_DONE;
 			break;
@@ -640,6 +788,7 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 		case ASM_STREAM_CMD_OPEN_WRITE_V3:
 		case ASM_STREAM_CMD_OPEN_READ_V3:
 		case ASM_STREAM_CMD_OPEN_READWRITE_V2:
+		case ASM_STREAM_CMD_SET_PP_PARAMS_V2:
 		case ASM_STREAM_CMD_SET_ENCDEC_PARAM:
 		case ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2:
 		case ASM_DATA_CMD_REMOVE_INITIAL_SILENCE:
@@ -687,6 +836,13 @@ static int32_t q6asm_stream_callback(struct apr_device *adev,
 				goto done;
 			}
 
+			if (token >= port->num_periods ||
+			    data->payload_size < (int)sizeof(*result) ||
+			    (hdr->token >> ASM_WRITE_TOKEN_LEN_SHIFT) > port->buf[token].size) {
+				spin_unlock_irqrestore(&ac->lock, flags);
+				ret = -EPROTO;
+				goto done;
+			}
 			phys = port->buf[token].phys;
 
 			if (lower_32_bits(phys) != result->opcode ||
@@ -871,12 +1027,48 @@ struct audio_client *q6asm_audio_client_alloc(struct device *dev, q6asm_cb cb,
 	kref_init(&ac->refcount);
 
 	init_waitqueue_head(&ac->cmd_wait);
+	init_completion(&ac->time_done);
 	mutex_init(&ac->cmd_lock);
 	spin_lock_init(&ac->lock);
 
 	return ac;
 }
 EXPORT_SYMBOL_GPL(q6asm_audio_client_alloc);
+
+int q6asm_get_session_time(struct audio_client *ac, u32 stream_id, u64 *usec)
+{
+	struct asm_time_request req = {
+		.module_id = ASM_SESSION_MTMX_STRTR_MODULE_ID_AVSYNC,
+		.param_id = ASM_SESSION_MTMX_STRTR_PARAM_SESSION_TIME_V3,
+		.param_max_size = sizeof(struct asm_time_response) - sizeof(u32),
+	};
+	unsigned long flags;
+	int ret;
+
+	q6asm_add_hdr(ac, &req.hdr, sizeof(req), false, stream_id);
+	req.hdr.opcode = ASM_SESSION_CMD_GET_MTMX_STRTR_PARAMS_V2;
+
+	guard(mutex)(&ac->cmd_lock);
+	spin_lock_irqsave(&ac->lock, flags);
+	reinit_completion(&ac->time_done);
+	req.hdr.token = ++ac->time_token;
+	ac->time_error = -EINPROGRESS;
+	spin_unlock_irqrestore(&ac->lock, flags);
+
+	ret = apr_send_pkt(ac->adev, (struct apr_pkt *)&req);
+	if (ret >= 0 && !wait_for_completion_timeout(&ac->time_done, msecs_to_jiffies(100)))
+		ret = -ETIMEDOUT;
+
+	spin_lock_irqsave(&ac->lock, flags);
+	if (ret < 0)
+		ac->time_error = ret;
+	ret = ac->time_error;
+	if (!ret)
+		*usec = ac->session_usec;
+	spin_unlock_irqrestore(&ac->lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6asm_get_session_time);
 
 static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 {
@@ -900,9 +1092,7 @@ static int q6asm_ac_send_cmd_sync(struct audio_client *ac, struct apr_pkt *pkt)
 	}
 
 	if (ac->result.status > 0) {
-		dev_err(ac->dev, "DSP returned error[%x]\n",
-			ac->result.status);
-		rc = -EINVAL;
+		rc = q6dsp_status_error(ac->dev, ac->result.status);
 	} else {
 		rc = 0;
 	}
@@ -912,6 +1102,107 @@ err:
 	mutex_unlock(&ac->cmd_lock);
 	return rc;
 }
+
+#define OSBORN_ASM_PARAM_ID_MULTICHANNEL_GAIN	0x00010713
+
+int q6asm_osborn_compr_gain(struct audio_client *ac, u32 stream_id,
+			   u32 channels, u32 left, u32 right, const u8 *map)
+{
+	struct {
+		struct apr_hdr hdr;
+		u32 address_lsw, address_msw, mem_map_handle, payload_size;
+		u32 module_id, param_id;
+		u16 param_size, reserved;
+		u32 count;
+		struct {
+			u8 channel, pad[3];
+			u32 gain;
+		} __packed pair[8];
+	} __packed pkt = {};
+	unsigned int i;
+
+	static_assert(sizeof(pkt) == APR_HDR_SIZE + 96);
+	if (!ac || !stream_id || stream_id > 2 || !channels || channels > 8 ||
+	    left > 0x2000 || right > 0x2000)
+		return -EINVAL;
+	if (channels > 2)
+		return q6asm_osborn_set_volume(ac, stream_id, (left + right) / 2);
+
+	q6asm_add_hdr(ac, &pkt.hdr, sizeof(pkt), true, stream_id);
+	pkt.hdr.opcode = ASM_STREAM_CMD_SET_PP_PARAMS_V2;
+	pkt.payload_size = sizeof(pkt) - offsetof(typeof(pkt), module_id);
+	pkt.module_id = ASM_MODULE_ID_VOL_CTRL;
+	pkt.param_id = OSBORN_ASM_PARAM_ID_MULTICHANNEL_GAIN;
+	pkt.param_size = sizeof(pkt) - offsetof(typeof(pkt), count);
+	/* FL, FR and (for mono) FC. Convert Q13 to Q28. */
+	pkt.count = channels == 1 ? 3 : 2;
+	for (i = 0; i < pkt.count; i++) {
+		pkt.pair[i].channel = channels == 2 && map ? map[i] : i + 1;
+		pkt.pair[i].gain = (i == 1 ? right : left) << 15;
+	}
+	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_osborn_compr_gain);
+
+int q6asm_osborn_ddp(struct audio_client *ac, u32 stream_id, u32 id, u32 value)
+{
+	struct {
+		struct apr_hdr hdr;
+		struct asm_stream_cmd_set_encdec_param encdec;
+		u32 value;
+	} __packed pkt = {};
+
+	static_assert(sizeof(pkt) == APR_HDR_SIZE + 12);
+	if (!ac || !stream_id || stream_id > 2)
+		return -EINVAL;
+	q6asm_add_hdr(ac, &pkt.hdr, sizeof(pkt), true, stream_id);
+	pkt.hdr.opcode = ASM_STREAM_CMD_SET_ENCDEC_PARAM;
+	pkt.encdec.param_id = id;
+	pkt.encdec.param_size = sizeof(pkt.value);
+	pkt.value = value;
+	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_osborn_ddp);
+
+/* Osborn uses in-band ASM v2 postprocessing parameters and Q13 gain. */
+struct osborn_asm_gain {
+	struct apr_hdr hdr;
+	u32 address_lsw;
+	u32 address_msw;
+	u32 mem_map_handle;
+	u32 payload_size;
+	u32 module_id;
+	u32 param_id;
+	u16 param_size;
+	u16 reserved;
+	u16 master_gain;
+	u16 padding;
+} __packed;
+
+static_assert(sizeof(struct osborn_asm_gain) == APR_HDR_SIZE + 32);
+
+int q6asm_osborn_set_volume(struct audio_client *ac, u32 stream_id, unsigned int gain)
+{
+	struct osborn_asm_gain *pkt;
+	int ret;
+
+	if (!ac || !stream_id || gain > 0x2000)
+		return -EINVAL;
+	pkt = kzalloc(sizeof(*pkt), GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+	q6asm_add_hdr(ac, &pkt->hdr, sizeof(*pkt), true, stream_id);
+	pkt->hdr.opcode = ASM_STREAM_CMD_SET_PP_PARAMS_V2;
+	pkt->payload_size = sizeof(*pkt) - offsetof(struct osborn_asm_gain, module_id);
+	pkt->module_id = ASM_MODULE_ID_VOL_CTRL;
+	pkt->param_id = ASM_PARAM_ID_VOL_CTRL_MASTER_GAIN;
+	pkt->param_size = sizeof(*pkt) - offsetof(struct osborn_asm_gain, master_gain);
+	pkt->master_gain = gain;
+	ret = q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)pkt);
+	kfree(pkt);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6asm_osborn_set_volume);
 
 /**
  * q6asm_open_write() - Open audio client for writing
@@ -944,8 +1235,12 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, true, stream_id);
 
 	pkt->hdr.opcode = ASM_STREAM_CMD_OPEN_WRITE_V3;
-	open->mode_flags = 0x00;
-	open->mode_flags |= ASM_LEGACY_STREAM_SESSION;
+	if (ac->perf_mode == ULTRA_LOW_LATENCY_PCM_MODE)
+		open->mode_flags = ASM_ULTRA_LOW_LATENCY_STREAM_SESSION;
+	else if (ac->perf_mode == LOW_LATENCY_PCM_MODE)
+		open->mode_flags = ASM_LOW_LATENCY_STREAM_SESSION;
+	else
+		open->mode_flags = ASM_LEGACY_STREAM_SESSION;
 	if (is_gapless)
 		open->mode_flags |= BIT(ASM_SHIFT_GAPLESS_MODE_FLAG);
 
@@ -955,6 +1250,30 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 	open->postprocopo_id = ASM_NULL_POPP_TOPOLOGY;
 
 	switch (format) {
+	case OSBORN44_SND_AUDIOCODEC_DSD:
+		open->dec_fmt_id = 0x00012f3e;
+		break;
+	case OSBORN44_SND_AUDIOCODEC_APTX:
+		open->dec_fmt_id = 0x000131ff;
+		break;
+	case OSBORN44_SND_AUDIOCODEC_MP2:
+		open->dec_fmt_id = 0x00010de9;
+		break;
+	case OSBORN44_SND_AUDIOCODEC_AC3:
+		open->dec_fmt_id = 0x00010dee;
+		break;
+	case OSBORN44_SND_AUDIOCODEC_DTS:
+		open->dec_fmt_id = OSBORN44_Q6_DTS;
+		break;
+	case OSBORN44_SND_AUDIOCODEC_EAC3:
+		open->dec_fmt_id = 0x00010def;
+		break;
+	case SND_AUDIOCODEC_AAC:
+		open->dec_fmt_id = 0x00010da6;
+		break;
+	case SND_AUDIOCODEC_VORBIS:
+		open->dec_fmt_id = 0x00010c15;
+		break;
 	case SND_AUDIOCODEC_MP3:
 		open->dec_fmt_id = ASM_MEDIA_FMT_MP3;
 		break;
@@ -1137,6 +1456,109 @@ err:
 	return rc;
 }
 EXPORT_SYMBOL_GPL(q6asm_media_format_block_multi_ch_pcm);
+
+/* U3ProKernel asm_dsd_fmt_blk_v2 leaves the eight channel map entries zero. */
+int q6asm_osborn_dsd(struct audio_client *ac, u32 stream_id, u32 channels, u32 rate)
+{
+	struct {
+		struct apr_hdr hdr;
+		u32 size;
+		u16 version, big_endian, block_size, channels;
+		u8 channel_mapping[8];
+		u32 data_rate;
+	} pkt = {};
+
+	static_assert(sizeof(pkt) == APR_HDR_SIZE + 24);
+	if (!ac || !stream_id || !channels || channels > 8 ||
+	    (rate != 2822400 && rate != 5644800))
+		return -EINVAL;
+
+	q6asm_add_hdr(ac, &pkt.hdr, sizeof(pkt), true, stream_id);
+	pkt.hdr.opcode = ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2;
+	pkt.size = sizeof(pkt) - APR_HDR_SIZE - sizeof(pkt.size);
+	pkt.big_endian = 1;
+	pkt.block_size = 1;
+	pkt.channels = channels;
+	pkt.data_rate = rate;
+	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_osborn_dsd);
+
+int q6asm_osborn_aptx(struct audio_client *ac, u32 stream_id, u32 rate,
+		      const void *bt_addr)
+{
+	struct {
+		struct apr_hdr hdr;
+		u32 size, sample_rate;
+	} fmt = {};
+	struct {
+		struct apr_hdr hdr;
+		struct asm_stream_cmd_set_encdec_param encdec;
+		struct osborn44_snd_dec_aptx addr;
+	} param = {};
+	int ret;
+
+	static_assert(sizeof(fmt) == APR_HDR_SIZE + 8);
+	static_assert(sizeof(param) == APR_HDR_SIZE + 20);
+	if (!ac || !stream_id || !bt_addr || (rate != 44100 && rate != 48000))
+		return -EINVAL;
+
+	q6asm_add_hdr(ac, &fmt.hdr, sizeof(fmt), true, stream_id);
+	fmt.hdr.opcode = ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2;
+	fmt.size = sizeof(fmt.sample_rate);
+	fmt.sample_rate = rate;
+	ret = q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&fmt);
+	if (ret)
+		return ret;
+
+	q6asm_add_hdr(ac, &param.hdr, sizeof(param), true, stream_id);
+	param.hdr.opcode = ASM_STREAM_CMD_SET_ENCDEC_PARAM;
+	param.encdec.param_id = 0x00013201; /* APTX_DECODER_BT_ADDRESS */
+	param.encdec.param_size = sizeof(param.addr);
+	memcpy(&param.addr, bt_addr, sizeof(param.addr));
+	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&param);
+}
+EXPORT_SYMBOL_GPL(q6asm_osborn_aptx);
+
+/* U3ProKernel asm_aac_fmt_blk_v2 and asm_vorbis_fmt_blk_v2. */
+int q6asm_osborn_format(struct audio_client *ac, u32 stream_id, u32 codec,
+			u32 format, u32 channels, u32 rate)
+{
+	struct {
+		struct apr_hdr hdr;
+		u32 size;
+		union {
+			struct {
+				u16 flag, aot, channels, pce_bits;
+				u32 rate;
+			} aac;
+			u32 vorbis;
+		};
+	} pkt = {};
+
+	static_assert(sizeof(pkt) == APR_HDR_SIZE + 16);
+	if (codec == SND_AUDIOCODEC_AAC) {
+		if (channels != 1 && channels != 2 && channels != 6)
+			return -EINVAL;
+		pkt.size = sizeof(pkt.aac);
+		pkt.aac.flag = format == SND_AUDIOSTREAMFORMAT_MP4ADTS ? 0 :
+			       format == SND_AUDIOSTREAMFORMAT_MP4LATM ? 4 : 3;
+		pkt.aac.aot = 29;
+		pkt.aac.channels = channels;
+		pkt.aac.rate = rate;
+	} else if (codec == SND_AUDIOCODEC_VORBIS && format <= 1) {
+		pkt.size = sizeof(pkt.vorbis);
+		pkt.vorbis = format;
+	} else {
+		return -EINVAL;
+	}
+
+	q6asm_add_hdr(ac, &pkt.hdr, APR_HDR_SIZE + sizeof(pkt.size) + pkt.size,
+		      true, stream_id);
+	pkt.hdr.opcode = ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2;
+	return q6asm_ac_send_cmd_sync(ac, (struct apr_pkt *)&pkt);
+}
+EXPORT_SYMBOL_GPL(q6asm_osborn_format);
 
 int q6asm_stream_media_format_block_flac(struct audio_client *ac,
 					 uint32_t stream_id,
@@ -1521,10 +1943,9 @@ static int __q6asm_open_read(struct audio_client *ac, uint32_t stream_id,
 
 	open->preprocopo_id = ASM_STREAM_POSTPROC_TOPO_ID_NONE;
 	open->bits_per_sample = bits_per_sample;
-	open->mode_flags = 0x0;
-
-	open->mode_flags |= ASM_LEGACY_STREAM_SESSION <<
-				ASM_SHIFT_STREAM_PERF_MODE_FLAG_IN_OPEN_READ;
+	open->mode_flags = ac->perf_mode == LOW_LATENCY_PCM_MODE ?
+		ASM_LOW_LATENCY_TX_STREAM_SESSION << ASM_SHIFT_STREAM_PERF_MODE_FLAG_IN_OPEN_READ :
+		ASM_LEGACY_STREAM_SESSION;
 
 	switch (format) {
 	case FORMAT_LINEAR_PCM:
@@ -1594,6 +2015,14 @@ int q6asm_write_async(struct audio_client *ac, uint32_t stream_id, uint32_t len,
 	port = &ac->port[SNDRV_PCM_STREAM_PLAYBACK];
 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, false, stream_id);
 
+	if (!port->buf || port->dsp_buf >= port->num_periods ||
+	    port->dsp_buf > ASM_WRITE_TOKEN_MASK ||
+	    len > (ASM_WRITE_TOKEN_LEN_MASK >> ASM_WRITE_TOKEN_LEN_SHIFT) ||
+	    len > port->buf[port->dsp_buf].size) {
+		spin_unlock_irqrestore(&ac->lock, flags);
+		kfree(pkt);
+		return -EINVAL;
+	}
 	ab = &port->buf[port->dsp_buf];
 	pkt->hdr.token = port->dsp_buf | (len << ASM_WRITE_TOKEN_LEN_SHIFT);
 	pkt->hdr.opcode = ASM_DATA_CMD_WRITE_V2;

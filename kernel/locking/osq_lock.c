@@ -2,6 +2,8 @@
 #include <linux/percpu.h>
 #include <linux/sched.h>
 #include <linux/osq_lock.h>
+#include <linux/osborn_idle.h>
+#include <linux/sched/rt.h>
 
 /*
  * An MCS like lock especially tailored for optimistic spinning for sleeping
@@ -90,6 +92,15 @@ osq_wait_next(struct optimistic_spin_queue *lock,
 	}
 }
 
+static inline bool osborn_rt_waiter(void)
+{
+#ifdef CONFIG_OSBORN_CPU_QOS
+	return osborn_track_idle && rt_or_dl_task(current);
+#else
+	return false;
+#endif
+}
+
 bool osq_lock(struct optimistic_spin_queue *lock)
 {
 	struct optimistic_spin_node *node = this_cpu_ptr(&osq_node);
@@ -143,7 +154,9 @@ bool osq_lock(struct optimistic_spin_queue *lock)
 	 * is implemented with a monitor-wait. vcpu_is_preempted() relies on
 	 * polling, be careful.
 	 */
+	/* An RT waiter can starve an owner queued on its CPU. */
 	if (smp_cond_load_relaxed(&node->locked, VAL || need_resched() ||
+				  osborn_rt_waiter() ||
 				  vcpu_is_preempted(node_cpu(node->prev))))
 		return true;
 

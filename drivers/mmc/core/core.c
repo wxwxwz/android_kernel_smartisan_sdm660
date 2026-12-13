@@ -33,6 +33,21 @@
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/mmc.h>
+#include "osborn-trace.h"
+
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_blk_erase_start);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_blk_erase_end);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_blk_rw_start);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_blk_rw_end);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_adma_table_pre);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_adma_table_post);
+EXPORT_TRACEPOINT_SYMBOL_GPL(sdhci_msm_suspend);
+EXPORT_TRACEPOINT_SYMBOL_GPL(sdhci_msm_resume);
+EXPORT_TRACEPOINT_SYMBOL_GPL(sdhci_msm_runtime_suspend);
+EXPORT_TRACEPOINT_SYMBOL_GPL(sdhci_msm_runtime_resume);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_cmd_rw_start);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_cmd_rw_end);
+EXPORT_TRACEPOINT_SYMBOL_GPL(mmc_data_rw_end);
 
 #include "core.h"
 #include "card.h"
@@ -45,6 +60,8 @@
 #include "mmc_ops.h"
 #include "sd_ops.h"
 #include "sdio_ops.h"
+
+bool mmc_is_osborn __ro_after_init;
 
 /* The max erase timeout, used when host->max_busy_timeout isn't specified */
 #define MMC_ERASE_TIMEOUT_MS	(60 * 1000) /* 60 s */
@@ -127,6 +144,78 @@ void mmc_command_done(struct mmc_host *host, struct mmc_request *mrq)
 }
 EXPORT_SYMBOL(mmc_command_done);
 
+#ifdef CONFIG_MMC_PERF_PROFILING
+const u16 mmc_latency_limits[23] = {
+	100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1200, 1400,
+	1600, 1800, 2000, 2500, 3000, 4000, 5000, 6000, 7000, 9000, 10000,
+};
+
+static void mmc_factory_perf_clear(struct mmc_request *mrq)
+{
+	mrq->factory_perf_epoch = 0;
+	mrq->latency_epoch = 0;
+}
+
+static void mmc_factory_perf_start(struct mmc_host *host,
+				   struct mmc_request *mrq)
+{
+	struct mmc_latency_hist *hist = host->latency_hist;
+	unsigned long flags;
+
+	if (!mrq->data || mrq->factory_perf_epoch || mrq->latency_epoch)
+		return;
+	if (!READ_ONCE(host->factory_perf_enabled) &&
+	    (!hist || !READ_ONCE(hist->enabled)))
+		return;
+	spin_lock_irqsave(&host->factory_perf_lock, flags);
+	if (host->factory_perf_enabled)
+		mrq->factory_perf_epoch = host->factory_perf_epoch;
+	if (hist && hist->enabled && mrq->data->blocks &&
+	    (mrq->data->flags & (MMC_DATA_READ | MMC_DATA_WRITE)))
+		mrq->latency_epoch = hist->epoch;
+	mrq->factory_perf_start_ns = ktime_get_ns();
+	spin_unlock_irqrestore(&host->factory_perf_lock, flags);
+}
+
+static void mmc_factory_perf_done(struct mmc_host *host,
+				  struct mmc_request *mrq)
+{
+	struct mmc_latency_hist *hist = host->latency_hist;
+	unsigned long flags;
+	u64 elapsed;
+
+	if (!mrq->data || (!mrq->factory_perf_epoch && !mrq->latency_epoch))
+		return;
+	elapsed = ktime_get_ns() - mrq->factory_perf_start_ns;
+	spin_lock_irqsave(&host->factory_perf_lock, flags);
+	if (hist && hist->enabled && mrq->latency_epoch == hist->epoch) {
+		u64 us = div_u64(elapsed, 1000);
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(mmc_latency_limits); i++)
+			if (us < mmc_latency_limits[i])
+				break;
+		hist->bins[!!(mrq->data->flags & MMC_DATA_WRITE)][i]++;
+	}
+	if (host->factory_perf_enabled &&
+	    mrq->factory_perf_epoch == (u32)host->factory_perf_epoch) {
+		if (mrq->data->flags & MMC_DATA_READ) {
+			host->factory_perf_read_bytes += mrq->data->bytes_xfered;
+			host->factory_perf_read_ns += elapsed;
+		} else if (mrq->data->flags & MMC_DATA_WRITE) {
+			host->factory_perf_write_bytes += mrq->data->bytes_xfered;
+			host->factory_perf_write_ns += elapsed;
+		}
+	}
+	spin_unlock_irqrestore(&host->factory_perf_lock, flags);
+	mmc_factory_perf_clear(mrq);
+}
+#else
+static void mmc_factory_perf_clear(struct mmc_request *mrq) { }
+static void mmc_factory_perf_start(struct mmc_host *host, struct mmc_request *mrq) { }
+static void mmc_factory_perf_done(struct mmc_host *host, struct mmc_request *mrq) { }
+#endif
+
 /**
  *	mmc_request_done - finish processing an MMC request
  *	@host: MMC host which completed request
@@ -159,6 +248,9 @@ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
 	mmc_complete_cmd(mrq);
 
 	trace_mmc_request_done(host, mrq);
+#ifdef CONFIG_MMC_RING_BUFFER
+	mmc_osborn_record(host, mrq, true);
+#endif
 
 	/*
 	 * We list various conditions for the command to be considered
@@ -171,6 +263,8 @@ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
 	 */
 	if (!err || !cmd->retries || mmc_card_removed(host->card)) {
 		mmc_should_fail_request(host, mrq);
+		mmc_factory_perf_done(host, mrq);
+		trace_mmc_blk_rw_end(cmd->opcode, cmd->arg, mrq->data);
 
 		if (!host->ongoing_mrq)
 			led_trigger_event(host->led, LED_OFF);
@@ -253,10 +347,14 @@ static void __mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 	}
 
 	trace_mmc_request_start(host, mrq);
+#ifdef CONFIG_MMC_RING_BUFFER
+	mmc_osborn_record(host, mrq, false);
+#endif
 
 	if (host->cqe_on)
 		host->cqe_ops->cqe_off(host);
 
+	mmc_factory_perf_start(host, mrq);
 	host->ops->request(host, mrq);
 }
 
@@ -335,6 +433,8 @@ int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 {
 	int err;
 
+	mmc_factory_perf_clear(mrq);
+
 	if (mrq->cmd->has_ext_addr)
 		mmc_send_ext_addr(host, mrq->cmd->ext_addr);
 
@@ -356,6 +456,11 @@ int mmc_start_request(struct mmc_host *host, struct mmc_request *mrq)
 	if (host->uhs2_sd_tran)
 		mmc_uhs2_prepare_cmd(host, mrq);
 
+	/*
+	 * Retries bypass mmc_start_request(), just as they bypass the final
+	 * completion branch in mmc_request_done().
+	 */
+	trace_mmc_blk_rw_start(mrq->cmd->opcode, mrq->cmd->arg, mrq->data);
 	led_trigger_event(host->led, LED_FULL);
 	__mmc_start_request(host, mrq);
 
@@ -404,7 +509,10 @@ void mmc_wait_for_req_done(struct mmc_host *host, struct mmc_request *mrq)
 	struct mmc_command *cmd;
 
 	while (1) {
-		wait_for_completion(&mrq->completion);
+		if (mmc_is_osborn)
+			wait_for_completion_io(&mrq->completion);
+		else
+			wait_for_completion(&mrq->completion);
 
 		cmd = mrq->cmd;
 
@@ -437,6 +545,8 @@ int mmc_cqe_start_req(struct mmc_host *host, struct mmc_request *mrq)
 {
 	int err;
 
+	mmc_factory_perf_clear(mrq);
+
 	/*
 	 * CQE cannot process re-tuning commands. Caller must hold retuning
 	 * while CQE is in use.  Re-tuning can happen here only when CQE has no
@@ -458,9 +568,15 @@ int mmc_cqe_start_req(struct mmc_host *host, struct mmc_request *mrq)
 	if (host->uhs2_sd_tran)
 		mmc_uhs2_prepare_cmd(host, mrq);
 
+	mmc_factory_perf_start(host, mrq);
+#ifdef CONFIG_MMC_RING_BUFFER
+	mmc_osborn_record(host, mrq, false);
+#endif
 	err = host->cqe_ops->cqe_request(host, mrq);
-	if (err)
+	if (err) {
+		mmc_factory_perf_clear(mrq);
 		goto out_err;
+	}
 
 	trace_mmc_request_start(host, mrq);
 
@@ -489,6 +605,7 @@ EXPORT_SYMBOL(mmc_cqe_start_req);
 void mmc_cqe_request_done(struct mmc_host *host, struct mmc_request *mrq)
 {
 	mmc_should_fail_request(host, mrq);
+	mmc_factory_perf_done(host, mrq);
 
 	/* Flag re-tuning needed on CRC errors */
 	if ((mrq->cmd && mrq->cmd->error == -EILSEQ) ||
@@ -496,6 +613,9 @@ void mmc_cqe_request_done(struct mmc_host *host, struct mmc_request *mrq)
 		mmc_retune_needed(host);
 
 	trace_mmc_request_done(host, mrq);
+#ifdef CONFIG_MMC_RING_BUFFER
+	mmc_osborn_record(host, mrq, true);
+#endif
 
 	if (mrq->cmd) {
 		pr_debug("%s: CQE req done (direct CMD%u): %d\n",
@@ -648,6 +768,17 @@ int mmc_wait_for_cmd(struct mmc_host *host, struct mmc_command *cmd, int retries
 
 EXPORT_SYMBOL(mmc_wait_for_cmd);
 
+static unsigned int mmc_timeout_clock_khz(struct mmc_host *host)
+{
+	unsigned int rate = READ_ONCE(host->ios.clock);
+
+#ifdef CONFIG_MMC_RING_BUFFER
+	if (!rate && mmc_is_osborn)
+		rate = mmc_osborn_last_clock(host);
+#endif
+	return rate / 1000;
+}
+
 /**
  *	mmc_set_data_timeout - set the timeout for a data command
  *	@data: data phase for command
@@ -659,6 +790,12 @@ EXPORT_SYMBOL(mmc_wait_for_cmd);
 void mmc_set_data_timeout(struct mmc_data *data, const struct mmc_card *card)
 {
 	unsigned int mult;
+
+	if (WARN_ON_ONCE(!card)) {
+		data->timeout_ns = 1000000000;
+		data->timeout_clks = 0;
+		return;
+	}
 
 	/*
 	 * SDIO cards only define an upper 1 s limit on access.
@@ -689,11 +826,12 @@ void mmc_set_data_timeout(struct mmc_data *data, const struct mmc_card *card)
 	 */
 	if (mmc_card_sd(card)) {
 		unsigned int timeout_us, limit_us;
+		unsigned int clock_khz = mmc_timeout_clock_khz(card->host);
 
 		timeout_us = data->timeout_ns / 1000;
-		if (card->host->ios.clock)
-			timeout_us += data->timeout_clks * 1000 /
-				(card->host->ios.clock / 1000);
+		if (clock_khz)
+			timeout_us += div_u64((u64)data->timeout_clks * 1000,
+					      clock_khz);
 
 		if (data->flags & MMC_DATA_WRITE)
 			/*
@@ -728,7 +866,8 @@ void mmc_set_data_timeout(struct mmc_data *data, const struct mmc_card *card)
 	 * this value can be increased if other problematic cards require this.
 	 */
 	if (mmc_card_long_read_time(card) && data->flags & MMC_DATA_READ) {
-		data->timeout_ns = 600000000;
+		data->timeout_ns = of_machine_is_compatible("smartisan,osborn") ?
+				   4000000000U : 600000000;
 		data->timeout_clks = 0;
 	}
 
@@ -746,6 +885,12 @@ void mmc_set_data_timeout(struct mmc_data *data, const struct mmc_card *card)
 			if (data->timeout_ns < 100000000)
 				data->timeout_ns =  100000000;	/* 100ms */
 		}
+	}
+	/* Only the factory CID-matched iNAND MCP uses the full 4s timeout. */
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    card->quirks & MMC_QUIRK_INAND_DATA_TIMEOUT) {
+		data->timeout_ns = 4000000000U;
+		data->timeout_clks = 0;
 	}
 }
 EXPORT_SYMBOL(mmc_set_data_timeout);
@@ -901,6 +1046,10 @@ static inline void mmc_set_ios(struct mmc_host *host)
 		 1 << ios->bus_width, ios->timing);
 
 	host->ops->set_ios(host, ios);
+#ifdef CONFIG_MMC_RING_BUFFER
+	if (mmc_is_osborn)
+		mmc_osborn_clock_change(host);
+#endif
 }
 
 /*
@@ -993,7 +1142,10 @@ void mmc_set_initial_state(struct mmc_host *host)
 		host->ios.chip_select = MMC_CS_HIGH;
 	else
 		host->ios.chip_select = MMC_CS_DONTCARE;
-	host->ios.bus_mode = MMC_BUSMODE_PUSHPULL;
+	if (!mmc_host_is_spi(host) && of_machine_is_compatible("smartisan,osborn"))
+		host->ios.bus_mode = MMC_BUSMODE_OPENDRAIN;
+	else
+		host->ios.bus_mode = MMC_BUSMODE_PUSHPULL;
 	host->ios.bus_width = MMC_BUS_WIDTH_1;
 	host->ios.timing = MMC_TIMING_LEGACY;
 	host->ios.drv_type = 0;
@@ -1196,8 +1348,14 @@ int mmc_host_set_uhs_voltage(struct mmc_host *host)
 	host->ios.clock = 0;
 	mmc_set_ios(host);
 
-	if (mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_180))
+	if (mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_180)) {
+		/* Restore the saved clock before the caller power cycles the card. */
+		if (of_machine_is_compatible("smartisan,osborn")) {
+			host->ios.clock = clock;
+			mmc_set_ios(host);
+		}
 		return -EAGAIN;
+	}
 
 	/* Keep clock gated for at least 10 ms, though spec only says 5 ms */
 	mmc_delay(10);
@@ -1539,6 +1697,7 @@ static unsigned int mmc_mmc_erase_timeout(struct mmc_card *card,
 		/* CSD Erase Group Size uses write timeout */
 		unsigned int mult = (10 << card->csd.r2w_factor);
 		unsigned int timeout_clks = card->csd.taac_clks * mult;
+		unsigned int clock_khz = mmc_timeout_clock_khz(card->host);
 		unsigned int timeout_us;
 
 		/* Avoid overflow: e.g. taac_ns=80000000 mult=1280 */
@@ -1552,8 +1711,8 @@ static unsigned int mmc_mmc_erase_timeout(struct mmc_card *card,
 		 * less but not that much less, so fudge it by multiplying by 2.
 		 */
 		timeout_clks <<= 1;
-		timeout_us += (timeout_clks * 1000) /
-			      (card->host->ios.clock / 1000);
+		if (clock_khz)
+			timeout_us += div_u64((u64)timeout_clks * 1000, clock_khz);
 
 		erase_timeout = timeout_us / 1000;
 
@@ -1631,10 +1790,13 @@ static int mmc_do_erase(struct mmc_card *card, sector_t from,
 {
 	struct mmc_command cmd = {};
 	unsigned int qty = 0, busy_timeout = 0;
+	/* Keep the factory sector units even on byte-addressed cards. */
+	unsigned int fr = from, nr = to - from + 1;
 	bool use_r1b_resp;
 	int err;
 
 	mmc_retune_hold(card->host);
+	trace_mmc_blk_erase_start(arg, fr, nr);
 
 	/*
 	 * qty is used to calculate the erase timeout which depends on how many
@@ -1735,6 +1897,7 @@ static int mmc_do_erase(struct mmc_card *card, sector_t from,
 	err = mmc_poll_for_busy(card, busy_timeout, false, MMC_BUSY_ERASE);
 
 out:
+	trace_mmc_blk_erase_end(arg, fr, nr);
 	mmc_retune_release(card->host);
 	return err;
 }
@@ -2248,13 +2411,34 @@ int mmc_card_alternative_gpt_sector(struct mmc_card *card, sector_t *gpt_sector)
 }
 EXPORT_SYMBOL(mmc_card_alternative_gpt_sector);
 
+/* Publish the scan state under the same lock as host ownership. */
+static bool mmc_rescan_disabled(struct mmc_host *host)
+{
+	unsigned long flags;
+	bool disabled;
+
+	spin_lock_irqsave(&host->lock, flags);
+	disabled = host->rescan_disable;
+	spin_unlock_irqrestore(&host->lock, flags);
+	return disabled;
+}
+
+static void mmc_set_rescan_disabled(struct mmc_host *host, bool disabled)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&host->lock, flags);
+	host->rescan_disable = disabled;
+	spin_unlock_irqrestore(&host->lock, flags);
+}
+
 void mmc_rescan(struct work_struct *work)
 {
 	struct mmc_host *host =
 		container_of(work, struct mmc_host, detect.work);
 	int i;
 
-	if (host->rescan_disable)
+	if (mmc_rescan_disabled(host))
 		return;
 
 	/* If there is a non-removable card registered, only scan once */
@@ -2339,23 +2523,32 @@ void mmc_start_host(struct mmc_host *host)
 {
 	bool power_up = !(host->caps2 &
 			 (MMC_CAP2_NO_PRESCAN_POWERUP | MMC_CAP2_SD_UHS2));
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
+
+	/* Keep the Osborn host claimed until the card-detect IRQ is ready. */
+	if (osborn)
+		mmc_claim_host(host);
 
 	host->f_init = max(min(freqs[0], host->f_max), host->f_min);
-	host->rescan_disable = 0;
+	mmc_set_rescan_disabled(host, false);
 
 	if (power_up) {
-		mmc_claim_host(host);
+		if (!osborn)
+			mmc_claim_host(host);
 		mmc_power_up(host, host->ocr_avail);
-		mmc_release_host(host);
+		if (!osborn)
+			mmc_release_host(host);
 	}
 
 	mmc_gpiod_request_cd_irq(host);
+	if (osborn)
+		mmc_release_host(host);
 	_mmc_detect_change(host, 0, false);
 }
 
 void __mmc_stop_host(struct mmc_host *host)
 {
-	if (host->rescan_disable)
+	if (mmc_rescan_disabled(host))
 		return;
 
 	if (host->slot.cd_irq >= 0) {
@@ -2363,7 +2556,7 @@ void __mmc_stop_host(struct mmc_host *host)
 		disable_irq(host->slot.cd_irq);
 	}
 
-	host->rescan_disable = 1;
+	mmc_set_rescan_disabled(host, true);
 	cancel_delayed_work_sync(&host->detect);
 }
 
@@ -2393,6 +2586,7 @@ static int __init mmc_init(void)
 {
 	int ret;
 
+	mmc_is_osborn = of_machine_is_compatible("smartisan,osborn");
 	ret = mmc_register_bus();
 	if (ret)
 		return ret;

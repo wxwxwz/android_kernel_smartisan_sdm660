@@ -8,6 +8,8 @@
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
 #include <linux/if_rmnet.h>
+#include <uapi/linux/net_map.h>
+#include <linux/of.h>
 #include <linux/netdevice.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
@@ -40,12 +42,14 @@ enum ipa_modem_state {
  * @tx:		Transmit endpoint pointer
  * @rx:		Receive endpoint pointer
  * @work:	Work structure used to wake the modem netdev TX queue
+ * @map_proto:	MAP protocol expected by the modem network stack
  */
 struct ipa_priv {
 	struct ipa *ipa;
 	struct ipa_endpoint *tx;
 	struct ipa_endpoint *rx;
 	struct work_struct work;
+	__be16 map_proto;
 };
 
 /** ipa_open() - Opens the modem network interface */
@@ -134,7 +138,8 @@ ipa_start_xmit(struct sk_buff *skb, struct net_device *netdev)
 		goto err_drop_skb;
 
 	endpoint = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX];
-	if (endpoint->config.qmap && skb->protocol != htons(ETH_P_MAP))
+	if (endpoint->config.qmap && skb->protocol != htons(ETH_P_MAP) &&
+	    skb->protocol != priv->map_proto)
 		goto err_drop_skb;
 
 	/* The hardware must be powered for us to transmit, so if we're not
@@ -201,8 +206,10 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 	struct net_device_stats *stats = &netdev->stats;
 
 	if (skb) {
+		struct ipa_priv *priv = netdev_priv(netdev);
+
 		skb->dev = netdev;
-		skb->protocol = htons(ETH_P_MAP);
+		skb->protocol = priv->map_proto;
 		stats->rx_packets++;
 		stats->rx_bytes += skb->len;
 
@@ -211,6 +218,18 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 		stats->rx_dropped++;
 	}
 }
+
+static void osborn_ipa_tx_timeout(struct net_device *netdev, unsigned int txqueue)
+{
+	netdev_err(netdev, "data stall in UL on queue %u\n", txqueue);
+}
+
+static const struct net_device_ops osborn_ipa_modem_ops = {
+	.ndo_open	= ipa_open,
+	.ndo_stop	= ipa_stop,
+	.ndo_start_xmit	= ipa_start_xmit,
+	.ndo_tx_timeout	= osborn_ipa_tx_timeout,
+};
 
 static const struct net_device_ops ipa_modem_ops = {
 	.ndo_open	= ipa_open,
@@ -228,7 +247,7 @@ static void ipa_modem_netdev_setup(struct net_device *netdev)
 	netdev->hard_header_len = 0;
 	netdev->min_header_len = ETH_HLEN;
 	netdev->min_mtu = ETH_MIN_MTU;
-	netdev->max_mtu = IPA_MTU;
+	netdev->max_mtu = ipa_modem_mtu();
 	netdev->mtu = netdev->max_mtu;
 	netdev->addr_len = 0;
 	netdev->tx_queue_len = DEFAULT_TX_QUEUE_LEN;
@@ -323,6 +342,17 @@ int ipa_modem_start(struct ipa *ipa)
 	SET_NETDEV_DEV(netdev, ipa->dev);
 	priv = netdev_priv(netdev);
 	priv->ipa = ipa;
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		/* Match the factory rmnet_ipa QMAP reserve and TX watchdog. */
+		static_assert(OSBORN44_ETH_P_MAP == RMNET_OSBORN_MAP_PROTO);
+		static_assert(sizeof(struct rmnet_map_header_s) == sizeof(struct rmnet_map_header));
+		priv->map_proto = htons(OSBORN44_ETH_P_MAP);
+		netdev->netdev_ops = &osborn_ipa_modem_ops;
+		netdev->needed_headroom = 8;
+		netdev->watchdog_timeo = 1000;
+	} else {
+		priv->map_proto = htons(ETH_P_MAP);
+	}
 	priv->tx = ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX];
 	priv->rx = ipa->name_map[IPA_ENDPOINT_AP_MODEM_RX];
 	INIT_WORK(&priv->work, ipa_modem_wake_queue_work);

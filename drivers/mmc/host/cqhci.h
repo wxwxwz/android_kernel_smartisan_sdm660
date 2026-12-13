@@ -294,6 +294,9 @@ struct cqhci_host_ops {
 #ifdef CONFIG_MMC_CRYPTO
 	bool uses_custom_crypto_profile;
 #endif
+#ifdef CONFIG_OSBORN_CPU_QOS
+	void (*qos)(struct mmc_host *mmc, struct mmc_request *mrq, bool start);
+#endif
 };
 
 static inline void cqhci_writel(struct cqhci_host *host, u32 val, int reg)

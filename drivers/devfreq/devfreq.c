@@ -36,6 +36,7 @@
 #define IS_SUPPORTED_FLAG(f, name) ((f & DEVFREQ_GOV_FLAG_##name) ? true : false)
 #define IS_SUPPORTED_ATTR(f, name) ((f & DEVFREQ_GOV_ATTR_##name) ? true : false)
 
+static bool osborn_devfreq __ro_after_init;
 static struct class *devfreq_class;
 static struct dentry *devfreq_debugfs;
 
@@ -111,6 +112,34 @@ static unsigned long find_available_max_freq(struct devfreq *devfreq)
 	return max_freq;
 }
 
+/* Vendor profiles can list frequencies in hardware index order. */
+static void osborn_profile_range(const struct devfreq *df,
+				 unsigned long *low, unsigned long *high)
+{
+	unsigned int i;
+
+	*low = *high = df->freq_table[0];
+	for (i = 1; i < df->max_state; i++) {
+		*low = min(*low, df->freq_table[i]);
+		*high = max(*high, df->freq_table[i]);
+	}
+}
+
+/* An existing but disabled OPP table must never be bypassed. */
+static bool osborn_profile_only(struct devfreq *df)
+{
+	struct opp_table *table;
+
+	if (!osborn_devfreq || !df->profile->freq_table || !df->profile->max_state)
+		return false;
+
+	table = dev_pm_opp_get_opp_table(df->dev.parent);
+	if (IS_ERR(table))
+		return PTR_ERR(table) == -ENODEV;
+	dev_pm_opp_put_opp_table(table);
+	return false;
+}
+
 /**
  * devfreq_get_freq_range() - Get the current freq range
  * @devfreq:	the devfreq instance
@@ -133,7 +162,9 @@ void devfreq_get_freq_range(struct devfreq *devfreq,
 	 * The devfreq drivers can initialize this in either ascending or
 	 * descending order and devfreq core supports both.
 	 */
-	if (freq_table[0] < freq_table[devfreq->max_state - 1]) {
+	if (osborn_devfreq) {
+		osborn_profile_range(devfreq, min_freq, max_freq);
+	} else if (freq_table[0] < freq_table[devfreq->max_state - 1]) {
 		*min_freq = freq_table[0];
 		*max_freq = freq_table[devfreq->max_state - 1];
 	} else {
@@ -162,7 +193,7 @@ EXPORT_SYMBOL(devfreq_get_freq_range);
  * @devfreq:	the devfreq instance
  * @freq:	the target frequency
  */
-static int devfreq_get_freq_level(struct devfreq *devfreq, unsigned long freq)
+int devfreq_get_freq_level(struct devfreq *devfreq, unsigned long freq)
 {
 	int lev;
 
@@ -172,6 +203,7 @@ static int devfreq_get_freq_level(struct devfreq *devfreq, unsigned long freq)
 
 	return -EINVAL;
 }
+EXPORT_SYMBOL(devfreq_get_freq_level);
 
 static int set_freq_table(struct devfreq *devfreq)
 {
@@ -409,7 +441,12 @@ int devfreq_update_target(struct devfreq *devfreq, unsigned long freq)
 		return -EINVAL;
 
 	/* Reevaluate the proper frequency */
-	err = devfreq->governor->get_target_freq(devfreq, &freq);
+	if (devfreq->governor->get_target_freq_flags)
+		err = devfreq->governor->get_target_freq_flags(devfreq, &freq, &flags);
+	else if (devfreq->governor->get_target_freq)
+		err = devfreq->governor->get_target_freq(devfreq, &freq);
+	else
+		return -EINVAL;
 	if (err)
 		return err;
 	devfreq_get_freq_range(devfreq, &min_freq, &max_freq);
@@ -858,18 +895,28 @@ struct devfreq *devfreq_add_device(struct device *dev,
 		devfreq->max_state = devfreq->profile->max_state;
 	}
 
-	devfreq->scaling_min_freq = find_available_min_freq(devfreq);
-	if (!devfreq->scaling_min_freq) {
-		mutex_unlock(&devfreq->lock);
-		err = -EINVAL;
-		goto err_dev;
-	}
+	if (osborn_profile_only(devfreq)) {
+		osborn_profile_range(devfreq, &devfreq->scaling_min_freq,
+				     &devfreq->scaling_max_freq);
+		if (!devfreq->scaling_max_freq) {
+			mutex_unlock(&devfreq->lock);
+			err = -EINVAL;
+			goto err_dev;
+		}
+	} else {
+		devfreq->scaling_min_freq = find_available_min_freq(devfreq);
+		if (!devfreq->scaling_min_freq) {
+			mutex_unlock(&devfreq->lock);
+			err = -EINVAL;
+			goto err_dev;
+		}
 
-	devfreq->scaling_max_freq = find_available_max_freq(devfreq);
-	if (!devfreq->scaling_max_freq) {
-		mutex_unlock(&devfreq->lock);
-		err = -EINVAL;
-		goto err_dev;
+		devfreq->scaling_max_freq = find_available_max_freq(devfreq);
+		if (!devfreq->scaling_max_freq) {
+			mutex_unlock(&devfreq->lock);
+			err = -EINVAL;
+			goto err_dev;
+		}
 	}
 
 	devfreq->suspend_freq = dev_pm_opp_get_suspend_opp_freq(dev);
@@ -1680,9 +1727,25 @@ static ssize_t available_frequencies_show(struct device *d,
 
 	mutex_lock(&df->lock);
 
-	for (i = 0; i < df->max_state; i++)
-		count += scnprintf(&buf[count], (PAGE_SIZE - count - 2),
-				"%lu ", df->freq_table[i]);
+	if (osborn_devfreq && df->opp_table) {
+		struct dev_pm_opp *opp;
+		unsigned long freq = 0;
+
+		while (count < PAGE_SIZE - 2) {
+			opp = dev_pm_opp_find_freq_ceil_indexed(df->dev.parent, &freq, 0);
+			if (IS_ERR(opp))
+				break;
+			dev_pm_opp_put(opp);
+			count += scnprintf(buf + count, PAGE_SIZE - count - 2, "%lu ", freq);
+			if (freq == ULONG_MAX)
+				break;
+			freq++;
+		}
+	} else {
+		for (i = 0; i < df->max_state; i++)
+			count += scnprintf(&buf[count], (PAGE_SIZE - count - 2),
+					   "%lu ", df->freq_table[i]);
+	}
 
 	mutex_unlock(&df->lock);
 	/* Truncate the trailing space */
@@ -2019,6 +2082,7 @@ DEFINE_SHOW_ATTRIBUTE(devfreq_summary);
 
 static int __init devfreq_init(void)
 {
+	osborn_devfreq = of_machine_is_compatible("smartisan,osborn");
 	devfreq_class = class_create("devfreq");
 	if (IS_ERR(devfreq_class)) {
 		pr_err("%s: couldn't create class\n", __FILE__);

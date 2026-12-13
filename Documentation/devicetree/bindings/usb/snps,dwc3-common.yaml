@@ -88,6 +88,12 @@ properties:
       builds.
     type: boolean
 
+  snps,disable-clk-gating:
+    type: boolean
+    description:
+      Disable internal clock gating on controllers whose RAM clock can
+      stall when entering a low-power state.
+
   snps,has-lpm-erratum:
     description: True when DWC3 was configured with LPM Erratum enabled
     type: boolean
@@ -385,6 +391,10 @@ properties:
     uniqueItems: true
     items:
       enum: [1, 4, 8, 16, 32, 64, 128, 256]
+
+  usb-soc-be:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: ASoC USB backend explicitly associated with the controller.
 
   num-hc-interrupters:
     maximum: 8

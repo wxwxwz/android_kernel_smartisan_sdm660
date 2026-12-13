@@ -43,6 +43,14 @@ config ARM_GIC_V3
 config ARM_GIC_ITS_PARENT
 	bool
 
+config QCOM_SHOW_RESUME_IRQ
+	bool "Log pending wake interrupts on Osborn"
+	depends on ARM_GIC_V3 && ARCH_QCOM && PM_SLEEP
+	help
+	  Report pending and enabled distributor interrupts on resume.
+	  The msm_show_resume_irq.debug_mask parameter controls reporting.
+	  Interrupt enables, routing and wake configuration are unchanged.
+
 config ARM_GIC_V3_ITS
 	bool
 	select GENERIC_MSI_IRQ

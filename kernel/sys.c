@@ -2529,6 +2529,38 @@ static int prctl_set_thp_disable(bool thp_disable, unsigned long flags,
 	return 0;
 }
 
+#ifdef CONFIG_ANDROID_OSBORN_TIMERSLACK
+static int osborn_set_timerslack(pid_t tid, unsigned long slack)
+{
+	struct task_struct *task;
+	int ret = 0;
+
+	if (tid != task_pid_vnr(current) && !capable(CAP_SYS_NICE))
+		return -EPERM;
+
+	task = find_get_task_by_vpid(tid);
+	if (!task)
+		return -EINVAL;
+
+	if (task != current) {
+		ret = security_task_setscheduler(task);
+		if (ret)
+			goto out;
+	}
+
+	/* Follow the 6.18 procfs policy for realtime and deadline tasks. */
+	task_lock(task);
+	if (rt_or_dl_task_policy(task))
+		task->timer_slack_ns = 0;
+	else
+		task->timer_slack_ns = slack ?: task->default_timer_slack_ns;
+	task_unlock(task);
+out:
+	put_task_struct(task);
+	return ret;
+}
+#endif
+
 SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 		unsigned long, arg4, unsigned long, arg5)
 {
@@ -2641,6 +2673,11 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 		else
 			error = current->timer_slack_ns;
 		break;
+#ifdef CONFIG_ANDROID_OSBORN_TIMERSLACK
+	case PR_SET_TIMERSLACK_PID:
+		error = osborn_set_timerslack((pid_t)arg3, arg2);
+		break;
+#endif
 	case PR_SET_TIMERSLACK:
 		if (rt_or_dl_task_policy(current))
 			break;

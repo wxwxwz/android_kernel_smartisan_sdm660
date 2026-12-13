@@ -178,6 +178,8 @@ struct adreno_gpu {
 	const struct adreno_info *info;
 	uint32_t chip_id;
 	uint16_t speedbin;
+	bool osborn_attrs_added;
+	u32 osborn_reset_count;
 	const struct adreno_gpu_funcs *funcs;
 
 	/* interesting register offsets to dump: */

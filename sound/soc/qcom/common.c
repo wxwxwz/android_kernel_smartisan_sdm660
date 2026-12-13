@@ -6,6 +6,9 @@
 #include <linux/module.h>
 #include <sound/jack.h>
 #include <linux/input-event-codes.h>
+#include <linux/input.h>
+#include <uapi/linux/osborn_input.h>
+#include "../soc-osborn.h"
 #include "common.h"
 
 #define NAME_SIZE	32
@@ -218,6 +221,22 @@ int qcom_snd_wcd_jack_setup(struct snd_soc_pcm_runtime *rtd,
 			return rval;
 		}
 
+#ifdef CONFIG_SND_JACK_INPUT_DEV
+		/* Only this analog jack has the factory switch layout. */
+		if (soc_card_is_osborn(card) && jack->jack && jack->jack->input_dev) {
+			input_set_capability(jack->jack->input_dev, EV_SW,
+					     OSBORN44_SW_HPHL_OVERCURRENT);
+			input_set_capability(jack->jack->input_dev, EV_SW,
+					     OSBORN44_SW_HPHR_OVERCURRENT);
+#if BITS_PER_LONG == 64
+			/* The old unsupported-plug bit fits in swbit[0] on arm64. */
+			input_set_capability(jack->jack->input_dev, EV_SW,
+					     OSBORN44_SW_MICROPHONE2_INSERT);
+			__set_bit(OSBORN44_SW_UNSUPPORT_INSERT,
+				  jack->jack->input_dev->swbit);
+#endif
+		}
+#endif
 		snd_jack_set_key(jack->jack, SND_JACK_BTN_0, KEY_MEDIA);
 		snd_jack_set_key(jack->jack, SND_JACK_BTN_1, KEY_VOICECOMMAND);
 		snd_jack_set_key(jack->jack, SND_JACK_BTN_2, KEY_VOLUMEUP);
@@ -226,6 +245,7 @@ int qcom_snd_wcd_jack_setup(struct snd_soc_pcm_runtime *rtd,
 	}
 
 	switch (cpu_dai->id) {
+	case LPI_MI2S_RX_0:
 	case TX_CODEC_DMA_TX_0:
 	case TX_CODEC_DMA_TX_1:
 	case TX_CODEC_DMA_TX_2:

@@ -7,6 +7,7 @@
 #include <linux/debugfs.h>
 #include <linux/err.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/slab.h>
@@ -25,8 +26,10 @@
 #define qcom_board_id(id) QCOM_ID_ ## id, __stringify(id)
 #define qcom_board_id_named(id, name) QCOM_ID_ ## id, (name)
 
-#ifdef CONFIG_DEBUG_FS
 #define SMEM_IMAGE_VERSION_BLOCKS_COUNT        32
+#define SMEM_IMAGE_VERSION_TABLE               469
+
+#ifdef CONFIG_DEBUG_FS
 #define SMEM_IMAGE_VERSION_SIZE                4096
 #define SMEM_IMAGE_VERSION_NAME_SIZE           75
 #define SMEM_IMAGE_VERSION_VARIANT_SIZE        20
@@ -50,7 +53,6 @@
 #define SMEM_IMAGE_TABLE_GPDSP_INDEX    20
 #define SMEM_IMAGE_TABLE_GPDSP1_INDEX   21
 #define SMEM_IMAGE_TABLE_TME_INDEX	28
-#define SMEM_IMAGE_VERSION_TABLE       469
 
 /*
  * SMEM Image table names
@@ -506,7 +508,7 @@ static int qcom_show_build_id(struct seq_file *seq, void *p)
 {
 	struct socinfo *socinfo = seq->private;
 
-	seq_printf(seq, "%s\n", socinfo->build_id);
+	seq_printf(seq, "%.32s\n", socinfo->build_id);
 
 	return 0;
 }
@@ -568,7 +570,7 @@ static int qcom_show_chip_id(struct seq_file *seq, void *p)
 {
 	struct socinfo *socinfo = seq->private;
 
-	seq_printf(seq, "%s\n", socinfo->chip_id);
+	seq_printf(seq, "%.32s\n", socinfo->chip_id);
 
 	return 0;
 }
@@ -584,7 +586,8 @@ static int show_image_##type(struct seq_file *seq, void *p)		  \
 {								  \
 	struct smem_image_version *image_version = seq->private;  \
 	if (image_version->type[0] != '\0')			  \
-		seq_printf(seq, "%s\n", image_version->type);	  \
+		seq_printf(seq, "%.*s\n", (int)sizeof(image_version->type), \
+			   image_version->type);			  \
 	return 0;						  \
 }								  \
 static int open_image_##type(struct inode *inode, struct file *file)	  \
@@ -606,6 +609,27 @@ DEFINE_IMAGE_OPS(oem);
 static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 				 struct socinfo *info, size_t info_size)
 {
+	static const u16 min_size[] = {
+		[1] = offsetofend(struct socinfo, build_id),
+		[2] = offsetofend(struct socinfo, raw_ver),
+		[3] = offsetofend(struct socinfo, hw_plat),
+		[4] = offsetofend(struct socinfo, plat_ver),
+		[5] = offsetofend(struct socinfo, accessory_chip),
+		[6] = offsetofend(struct socinfo, hw_plat_subtype),
+		[7] = offsetofend(struct socinfo, pmic_die_rev),
+		[8] = offsetofend(struct socinfo, pmic_die_rev_2),
+		[9] = offsetofend(struct socinfo, foundry_id),
+		[10] = offsetofend(struct socinfo, serial_num),
+		[11] = offsetofend(struct socinfo, pmic_array_offset),
+		[12] = offsetofend(struct socinfo, raw_device_num),
+		[13] = offsetofend(struct socinfo, chip_id),
+		[14] = offsetofend(struct socinfo, nsubset_parts_array_offset),
+		[15] = offsetofend(struct socinfo, nmodem_supported),
+		[16] = offsetofend(struct socinfo, nnum_partname_mapping),
+		[17] = offsetofend(struct socinfo, oem_variant),
+		[18] = offsetofend(struct socinfo, kvps_offset),
+		[19] = offsetofend(struct socinfo, boot_core),
+	};
 	struct smem_image_version *versions;
 	struct dentry *dentry;
 	size_t size;
@@ -619,6 +643,11 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 
 	debugfs_create_x32("info_fmt", 0444, qcom_socinfo->dbg_root,
 			   &qcom_socinfo->info.fmt);
+
+	/* No field from a newer layout may be read from a short SMEM item. */
+	if (qcom_socinfo->info.fmt < ARRAY_SIZE(min_size) &&
+	    info_size < min_size[qcom_socinfo->info.fmt])
+		return;
 
 	switch (qcom_socinfo->info.fmt) {
 	case SOCINFO_VERSION(0, 19):
@@ -755,6 +784,8 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 
 	versions = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_IMAGE_VERSION_TABLE,
 				 &size);
+	if (IS_ERR_OR_NULL(versions) || size < sizeof(*versions) * ARRAY_SIZE(socinfo_image_names))
+		return;
 
 	for (i = 0; i < ARRAY_SIZE(socinfo_image_names); i++) {
 		if (!socinfo_image_names[i])
@@ -783,11 +814,191 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
 #endif /* CONFIG_DEBUG_FS */
 
+/* Osborn's userspace consumes the original SMEM v0.x names on soc0. */
+static const char *osborn_platform(u32 id)
+{
+	static const char * const names[] = {
+		[0] = "Unknown", [1] = "Surf", [2] = "FFA", [3] = "Fluid",
+		[4] = "SVLTE_FFA", [5] = "SLVTE_SURF", [7] = "MDM_MTP_NO_DISPLAY",
+		[8] = "MTP", [9] = "Liquid", [10] = "Dragon", [11] = "QRD",
+		[13] = "HRD", [14] = "DTV", [21] = "RCM", [23] = "STP", [24] = "SBC",
+	};
+
+	return id < ARRAY_SIZE(names) && names[id] ? names[id] : "Unknown";
+}
+
+static const char *osborn_subtype(u32 platform, u32 id)
+{
+	static const char * const qrd[] = {
+		"QRD", "SKUAA", "SKUF", "SKUAB", "INVALID", "SKUG",
+	};
+	static const char * const other[] = {
+		"Unknown", "charm", "strange", "strange_2a",
+	};
+
+	if (platform == 11)
+		return id < ARRAY_SIZE(qrd) ? qrd[id] : "INVALID";
+	return id < ARRAY_SIZE(other) ? other[id] : "Invalid";
+}
+
+/* The old SMEM ABI starts the 33-byte OEM string at byte 95. */
+struct osborn_image_version {
+	char name[75];
+	char variant[20];
+	char oem[33];
+};
+
+struct osborn_soc_field {
+	struct device_attribute attr;
+	unsigned int *selection;
+	char value[SMEM_SOCINFO_BUILD_ID_LENGTH + 1];
+};
+
+static ssize_t osborn_image_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct osborn_soc_field *field = container_of(attr, struct osborn_soc_field, attr);
+	int index, ret;
+
+	ret = kstrtoint(buf, 10, &index);
+	if (ret)
+		return ret;
+	if (index < 0 || index >= SMEM_IMAGE_VERSION_BLOCKS_COUNT)
+		index = 0;
+	WRITE_ONCE(*field->selection, index);
+	return count;
+}
+
+static ssize_t osborn_soc_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct osborn_soc_field *field = container_of(attr, struct osborn_soc_field, attr);
+	const struct osborn_image_version *table, *image;
+	bool all = !strcmp(attr->attr.name, "images");
+	unsigned int index;
+	int i, pos = 0;
+	size_t size;
+
+	if (!field->selection)
+		return sysfs_emit(buf, "%s\n", field->value);
+
+	index = READ_ONCE(*field->selection);
+	if (!strcmp(attr->attr.name, "select_image"))
+		return sysfs_emit(buf, "%u\n", index);
+
+	table = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_IMAGE_VERSION_TABLE, &size);
+	if (IS_ERR_OR_NULL(table) || size < sizeof(*table) * SMEM_IMAGE_VERSION_BLOCKS_COUNT)
+		return sysfs_emit(buf, "%s", all ? "Unavailable\n" : "Unknown");
+
+	image = &table[index];
+	if (!strcmp(attr->attr.name, "image_version"))
+		return sysfs_emit(buf, "%.75s\n", image->name);
+	if (!strcmp(attr->attr.name, "image_variant"))
+		return sysfs_emit(buf, "%.20s\n", image->variant);
+	if (!strcmp(attr->attr.name, "image_crm_version"))
+		return sysfs_emit(buf, "%.33s\n", image->oem);
+
+	for (i = 0; i < SMEM_IMAGE_VERSION_BLOCKS_COUNT && pos < PAGE_SIZE - 1; i++) {
+		image = &table[i];
+		if (image->name[0])
+			pos += sysfs_emit_at(buf, pos, "%d:\n\tCRM:\t\t%.75s\n"
+					     "\tVariant:\t%.20s\n\tVersion:\t%.33s\n",
+					     i, image->name, image->variant, image->oem);
+	}
+	return pos;
+}
+
+static int osborn_soc_group(struct device *dev, struct qcom_socinfo *qs,
+			    const struct socinfo *info, size_t size)
+{
+	static const char * const image_attrs[] = {
+		"images", "image_version", "image_variant", "image_crm_version", "select_image",
+	};
+	enum { max_fields = 15 + ARRAY_SIZE(image_attrs) };
+	struct osborn_soc_attrs {
+		struct attribute_group group;
+		unsigned int selection;
+		struct osborn_soc_field fields[max_fields];
+		struct attribute *attrs[max_fields + 1];
+	} *s;
+	u32 fmt = le32_to_cpu(info->fmt);
+	int i, n = 0;
+
+	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+
+#define OSBORN_FIELD(_name, _format, ...) do {				\
+	s->fields[n].attr.attr.name = #_name;				\
+	scnprintf(s->fields[n].value, sizeof(s->fields[n].value),	\
+		  _format, __VA_ARGS__);				\
+	n++;								\
+} while (0)
+#define OSBORN_HAS(_version, _member)					\
+	(!SOCINFO_MAJOR(fmt) && SOCINFO_MINOR(fmt) >= (_version) &&	\
+	 size >= offsetofend(struct socinfo, _member))
+#define OSBORN_VALUE(_member) le32_to_cpu(info->_member)
+	OSBORN_FIELD(vendor, "%s", "Qualcomm");
+	if (OSBORN_HAS(1, build_id))
+		OSBORN_FIELD(build_id, "%.32s", info->build_id);
+	if (OSBORN_HAS(2, raw_ver)) {
+		OSBORN_FIELD(raw_id, "%u", OSBORN_VALUE(raw_id));
+		OSBORN_FIELD(raw_version, "%u", OSBORN_VALUE(raw_ver));
+	}
+	if (OSBORN_HAS(3, hw_plat))
+		OSBORN_FIELD(hw_platform, "%s", osborn_platform(OSBORN_VALUE(hw_plat)));
+	if (OSBORN_HAS(4, plat_ver))
+		OSBORN_FIELD(platform_version, "%u", OSBORN_VALUE(plat_ver));
+	if (OSBORN_HAS(5, accessory_chip))
+		OSBORN_FIELD(accessory_chip, "%u", OSBORN_VALUE(accessory_chip));
+	if (OSBORN_HAS(6, hw_plat_subtype)) {
+		u32 id = OSBORN_VALUE(hw_plat_subtype);
+
+		OSBORN_FIELD(platform_subtype, "%s", osborn_subtype(OSBORN_VALUE(hw_plat), id));
+		OSBORN_FIELD(platform_subtype_id, "%u", id);
+	}
+	if (OSBORN_HAS(7, pmic_die_rev)) {
+		OSBORN_FIELD(pmic_model, "%u", OSBORN_VALUE(pmic_model));
+		OSBORN_FIELD(pmic_die_revision, "%u", OSBORN_VALUE(pmic_die_rev));
+	}
+	if (OSBORN_HAS(9, foundry_id))
+		OSBORN_FIELD(foundry_id, "%u", OSBORN_VALUE(foundry_id));
+	if (OSBORN_HAS(12, raw_device_num)) {
+		OSBORN_FIELD(chip_family, "0x%x", OSBORN_VALUE(chip_family));
+		OSBORN_FIELD(raw_device_family, "0x%x", OSBORN_VALUE(raw_device_family));
+		OSBORN_FIELD(raw_device_number, "0x%x", OSBORN_VALUE(raw_device_num));
+	}
+#undef OSBORN_VALUE
+#undef OSBORN_HAS
+#undef OSBORN_FIELD
+
+	for (i = 0; i < ARRAY_SIZE(image_attrs); i++, n++) {
+		s->fields[n].attr.attr.name = image_attrs[i];
+		s->fields[n].selection = &s->selection;
+	}
+	for (i = 0; i < n; i++) {
+		struct device_attribute *attr = &s->fields[i].attr;
+
+		sysfs_attr_init(&attr->attr);
+		s->attrs[i] = &attr->attr;
+		attr->show = osborn_soc_show;
+		attr->attr.mode = 0444;
+		if (!strcmp(attr->attr.name, "select_image")) {
+			attr->attr.mode = 0644;
+			attr->store = osborn_image_store;
+		}
+	}
+	s->group.attrs = s->attrs;
+	qs->attr.custom_attr_group = &s->group;
+	return 0;
+}
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
 	struct socinfo *info;
 	size_t item_size;
+	int ret;
 
 	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID,
 			      &item_size);
@@ -795,6 +1006,9 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Couldn't find socinfo\n");
 		return PTR_ERR(info);
 	}
+
+	if (item_size < offsetofend(struct socinfo, ver))
+		return -EINVAL;
 
 	qs = devm_kzalloc(&pdev->dev, sizeof(*qs), GFP_KERNEL);
 	if (!qs)
@@ -811,12 +1025,20 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 	if (!qs->attr.soc_id || !qs->attr.revision)
 		return -ENOMEM;
 
-	if (offsetofend(struct socinfo, serial_num) <= item_size) {
+	if (offsetofend(struct socinfo, serial_num) <= item_size &&
+	    (!of_machine_is_compatible("smartisan,osborn") ||
+	     le32_to_cpu(info->fmt) >= SOCINFO_VERSION(0, 10))) {
 		qs->attr.serial_number = devm_kasprintf(&pdev->dev, GFP_KERNEL,
 							"%u",
 							le32_to_cpu(info->serial_num));
 		if (!qs->attr.serial_number)
 			return -ENOMEM;
+	}
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		ret = osborn_soc_group(&pdev->dev, qs, info, item_size);
+		if (ret)
+			return ret;
 	}
 
 	qs->soc_dev = soc_device_register(&qs->attr);

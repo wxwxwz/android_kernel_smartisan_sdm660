@@ -26,6 +26,7 @@
 #include <linux/pagemap.h>
 #include <linux/dax.h>
 #include <linux/quotaops.h>
+#include <linux/of.h>
 #include <linux/string.h>
 #include <linux/buffer_head.h>
 #include <linux/writeback.h>
@@ -4366,6 +4367,10 @@ int ext4_punch_hole(struct file *file, loff_t offset, loff_t length)
 	handle_t *handle;
 	unsigned int credits;
 	int ret;
+
+	if (IS_ENABLED(CONFIG_EXT4_OSBORN_NO_PUNCH_HOLE) &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		return -EOPNOTSUPP;
 
 	trace_ext4_punch_hole(inode, offset, length, 0);
 	WARN_ON_ONCE(!inode_is_locked(inode));

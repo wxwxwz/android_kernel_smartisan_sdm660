@@ -238,7 +238,7 @@ struct regulator_ops {
 
 	int (*set_pull_down) (struct regulator_dev *);
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, int (*list_corner_voltage)(struct regulator_dev *, int corner));
 };
 
 /*

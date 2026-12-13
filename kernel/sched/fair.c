@@ -40,6 +40,7 @@
 #include <linux/sched/prio.h>
 
 #include <linux/cpuidle.h>
+#include "osborn.h"
 #include <linux/interrupt.h>
 #include <linux/memory-tiers.h>
 #include <linux/mempolicy.h>
@@ -55,10 +56,20 @@
 #include <uapi/linux/sched/types.h>
 
 #include "sched.h"
+#include "osborn_tune.h"
 #include "stats.h"
 #include "autogroup.h"
 
 #include <trace/hooks/sched.h>
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+#define CREATE_TRACE_POINTS
+#include "osborn_fair_trace.h"
+#undef CREATE_TRACE_POINTS
+#undef TRACE_INCLUDE_PATH
+#undef TRACE_INCLUDE_FILE
+#undef TRACE_SYSTEM_VAR
+#endif
 
 EXPORT_TRACEPOINT_SYMBOL_GPL(sched_stat_runtime);
 
@@ -5020,6 +5031,14 @@ static inline void update_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *s
 		if (flags & UPDATE_TG)
 			update_tg_load_avg(cfs_rq);
 	}
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (trace_sched_load_avg_task_enabled() && osborn_sched_active() &&
+	    entity_is_task(se))
+		trace_sched_load_avg_task(task_of(se), &se->avg);
+	if (trace_sched_load_avg_cpu_enabled() && osborn_sched_active())
+		trace_sched_load_avg_cpu(cpu_of(rq_of(cfs_rq)), cfs_rq);
+#endif
 }
 
 /*
@@ -5346,6 +5365,21 @@ static inline int util_fits_cpu(unsigned long util,
 	return fits;
 }
 
+/*
+ * The factory HMP fit test treats background and very nice tasks as
+ * fitting a smaller CPU. Keep explicit performance floors and boost ahead
+ * of that hint. Do not change aggregate utilization or CPU affinity.
+ */
+static inline bool osborn_waive_misfit(struct task_struct *p, unsigned long floor)
+{
+#ifdef OSBORN_GROUP_UPMIGRATE
+	if (osborn_sched_active() && !floor && p->sched_class == &fair_sched_class &&
+	    (task_nice(p) > 15 || READ_ONCE(task_group(p)->upmigrate_discouraged)))
+		return !osborn_st_capacity_boost(p);
+#endif
+	return false;
+}
+
 static inline int task_fits_cpu(struct task_struct *p, int cpu)
 {
 	unsigned long uclamp_min = uclamp_eff_value(p, UCLAMP_MIN);
@@ -5362,7 +5396,8 @@ static inline int task_fits_cpu(struct task_struct *p, int cpu)
 	 * Return true only if the cpu fully fits the task requirements, which
 	 * include the utilization but also the performance hints.
 	 */
-	return (util_fits_cpu(util, uclamp_min, uclamp_max, cpu) > 0);
+	return util_fits_cpu(util, uclamp_min, uclamp_max, cpu) > 0 ||
+	       osborn_waive_misfit(p, uclamp_min);
 }
 
 inline void update_misfit_status(struct task_struct *p, struct rq *rq)
@@ -5393,6 +5428,36 @@ inline void update_misfit_status(struct task_struct *p, struct rq *rq)
 	rq->misfit_task_load = max_t(unsigned long, task_h_load(p), 1);
 }
 EXPORT_SYMBOL_GPL(update_misfit_status);
+
+#ifdef OSBORN_GROUP_UPMIGRATE
+/*
+ * ACK caches the running task's misfit, not the HMP per-group big count.
+ * Re-evaluate that cache synchronously on writes. Queued tasks are tested
+ * directly by the balancer when examined for migration.
+ */
+void osborn_refresh_group_misfit(struct task_group *tg)
+{
+	int cpu;
+
+	if (!sched_asym_cpucap_active())
+		return;
+
+	for_each_possible_cpu(cpu) {
+		struct rq *rq = cpu_rq(cpu);
+		struct rq_flags rf;
+		struct task_struct *p;
+
+		rq_lock_irqsave(rq, &rf);
+		p = rq->donor;
+		if (rq->online && p->sched_class == &fair_sched_class &&
+		    task_group(p) == tg) {
+			update_rq_clock(rq);
+			update_misfit_status(p, rq);
+		}
+		rq_unlock_irqrestore(rq, &rf);
+	}
+}
+#endif
 
 void __setparam_fair(struct task_struct *p, const struct sched_attr *attr)
 {
@@ -7719,8 +7784,8 @@ sched_balance_find_dst_group_cpu(struct sched_group *group, struct task_struct *
 	int shallowest_idle_cpu = -1;
 	int i;
 
-	/* Check if we have any choice: */
-	if (group->group_weight == 1)
+	/* Recheck isolation even for singleton groups on Osborn. */
+	if (!osborn_sched_active() && group->group_weight == 1)
 		return cpumask_first(sched_group_span(group));
 
 	/* Traverse only the allowed CPUs */
@@ -7728,6 +7793,8 @@ sched_balance_find_dst_group_cpu(struct sched_group *group, struct task_struct *
 		struct rq *rq = cpu_rq(i);
 
 		if (!sched_core_cookie_match(rq, p))
+			continue;
+		if (osborn_sched_active() && (!cpu_active(i) || osborn_sched_isolated(i)))
 			continue;
 
 		if (sched_idle_cpu(i))
@@ -8040,6 +8107,8 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	unsigned long task_util, util_min, util_max, best_cap = 0;
 	int fits, best_fits = 0;
 	int cpu, best_cpu = -1;
+	int shallow_cpu = -1, shallow_depth = INT_MAX;
+	bool cstate_aware = osborn_idle_aware();
 	struct cpumask *cpus;
 
 	cpus = this_cpu_cpumask_var_ptr(select_rq_mask);
@@ -8057,14 +8126,26 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 
 		fits = util_fits_cpu(task_util, util_min, util_max, cpu);
 
-		/* This CPU fits with all requirements */
-		if (fits > 0)
-			return cpu;
+		/* Only rank idle states among CPUs satisfying all constraints. */
+		if (fits > 0) {
+			int depth;
+
+			if (!cstate_aware || cpu == target)
+				return cpu;
+			depth = osborn_idle_depth(cpu);
+			if (depth <= 0)
+				return cpu;
+			if (depth < shallow_depth) {
+				shallow_depth = depth;
+				shallow_cpu = cpu;
+			}
+			continue;
+		}
 		/*
 		 * Only the min performance hint (i.e. uclamp_min) doesn't fit.
 		 * Look for the CPU with best capacity.
 		 */
-		else if (fits < 0)
+		if (fits < 0)
 			cpu_cap = get_actual_cpu_capacity(cpu);
 
 		/*
@@ -8079,7 +8160,7 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 		}
 	}
 
-	return best_cpu;
+	return shallow_cpu >= 0 ? shallow_cpu : best_cpu;
 }
 
 static inline bool asym_fits_cpu(unsigned long util,
@@ -8398,6 +8479,7 @@ unsigned long effective_cpu_util(int cpu, unsigned long util_cfs,
 	unsigned long util, irq, scale;
 	struct rq *rq = cpu_rq(cpu);
 
+	util_cfs = osborn_st_util(cpu, util_cfs);
 	scale = arch_scale_cpu_capacity(cpu);
 
 	/*
@@ -8891,6 +8973,11 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 		if ((wake_flags & WF_CURRENT_CPU) &&
 		    cpumask_test_cpu(cpu, p->cpus_ptr))
 			return cpu;
+
+		new_cpu = osborn_st_idle(p, prev_cpu);
+		if (new_cpu >= 0)
+			return new_cpu;
+		new_cpu = prev_cpu;
 
 		if (!is_rd_overutilized(this_rq()->rd)) {
 			new_cpu = find_energy_efficient_cpu(p, prev_cpu, sync);
@@ -9660,6 +9747,11 @@ struct lb_env {
 	enum migration_type	migration_type;
 	struct list_head	tasks;
 	struct rq_flags		*src_rq_rf;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	unsigned int		src_grp_nr_running;
+	unsigned int		src_grp_cpus;
+	bool			boost_on_big;
+#endif
 };
 
 /*
@@ -9791,6 +9883,30 @@ static inline int task_is_ineligible_on_dst_cpu(struct task_struct *p, int dest_
 }
 
 /*
+ * Do not pull a task onto a CPU it cannot fit if the source group has
+ * room to balance internally. Active balance has no group sample (0/0),
+ * so it too requires a fit. Always allow the highest capacity tier unless
+ * a boost is reserving upward migrations for participating groups.
+ */
+static inline bool osborn_lb_can_pull(struct task_struct *p, struct lb_env *env)
+{
+#ifdef CONFIG_OSBORN_CPU_QOS
+	unsigned long dst = arch_scale_cpu_capacity(env->dst_cpu);
+
+	if (env->boost_on_big && dst > arch_scale_cpu_capacity(env->src_cpu) &&
+	    !osborn_st_capacity_boost(p))
+		return false;
+
+	if (dst < SCHED_CAPACITY_SCALE && env->src_grp_nr_running <= env->src_grp_cpus) {
+		if (env->boost_on_big && osborn_st_capacity_boost(p))
+			return false;
+		return task_fits_cpu(p, env->dst_cpu);
+	}
+#endif
+	return true;
+}
+
+/*
  * can_migrate_task - may task p from runqueue rq be migrated to this_cpu?
  */
 static
@@ -9874,6 +9990,9 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	/* Record that we found at least one task that could run on dst_cpu */
 	env->flags &= ~LBF_ALL_PINNED;
 
+	if (osborn_sched_active() && !osborn_lb_can_pull(p, env))
+		return 0;
+
 	if (task_on_cpu(env->src_rq, p) ||
 	    task_current_donor(env->src_rq, p)) {
 		schedstat_inc(p->stats.nr_failed_migrations_running);
@@ -9896,7 +10015,10 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	else
 		hot = degrades > 0;
 
-	if (!hot || env->sd->nr_balance_failed > env->sd->cache_nice_tries) {
+	/* Permit a warm task to move to an idle CPU, but keep cookie isolation. */
+	if (!hot || env->sd->nr_balance_failed > env->sd->cache_nice_tries ||
+	    (osborn_sched_active() && env->idle &&
+	     sched_core_cookie_match(env->dst_rq, p))) {
 		if (hot)
 			p->sched_task_hot = 1;
 		return 1;
@@ -9981,6 +10103,8 @@ static int detach_tasks(struct lb_env *env)
 	unsigned long util, load;
 	struct task_struct *p;
 	int detached = 0;
+	unsigned int orig_loop = env->loop;
+	bool prefer_fit, skipped = false;
 
 	lockdep_assert_rq_held(env->src_rq);
 
@@ -9996,6 +10120,10 @@ static int detach_tasks(struct lb_env *env)
 	if (env->imbalance <= 0)
 		return 0;
 
+	/* On a down-migration, give smaller tasks the first chance to move. */
+	prefer_fit = osborn_sched_active() &&
+		     capacity_of(env->dst_cpu) < capacity_of(env->src_cpu);
+retry_fit:
 	while (!list_empty(tasks)) {
 		/*
 		 * We don't want to steal all, otherwise we may be treated likewise,
@@ -10020,6 +10148,10 @@ static int detach_tasks(struct lb_env *env)
 
 		if (!can_migrate_task(p, env))
 			goto next;
+		if (prefer_fit && !task_fits_cpu(p, env->dst_cpu)) {
+			skipped = true;
+			goto next;
+		}
 
 		switch (env->migration_type) {
 		case migrate_load:
@@ -10098,6 +10230,13 @@ next:
 			schedstat_inc(p->stats.nr_failed_migrations_hot);
 
 		list_move(&p->se.group_node, tasks);
+	}
+
+	/* Don't strand work when no small task can actually be detached. */
+	if (prefer_fit && skipped && !detached && !(env->flags & LBF_NEED_BREAK)) {
+		prefer_fit = false;
+		env->loop = orig_loop;
+		goto retry_fit;
 	}
 
 	/*
@@ -10740,6 +10879,30 @@ sched_reduced_capacity(struct rq *rq, struct sched_domain *sd)
 	return check_cpu_capacity(rq, sd);
 }
 
+/*
+ * Keep capacity and weight in the same mask as this balance pass's load.
+ * Do not change the shared topology: hotplug and pinned retries can change
+ * the candidate set while another CPU walks the same groups.
+ */
+static void osborn_lb_capacity(struct sg_lb_stats *sgs, struct sched_group *group,
+			       const struct cpumask *cpus)
+{
+	int cpu;
+
+	if (!osborn_sched_active() || cpumask_subset(sched_group_span(group), cpus)) {
+		sgs->group_capacity = group->sgc->capacity;
+		sgs->group_weight = group->group_weight;
+		return;
+	}
+
+	sgs->group_capacity = 0;
+	sgs->group_weight = 0;
+	for_each_cpu_and(cpu, sched_group_span(group), cpus) {
+		sgs->group_weight++;
+		sgs->group_capacity += max(capacity_of(cpu), 1UL);
+	}
+}
+
 /**
  * update_sg_lb_stats - Update sched_group's statistics for load balancing.
  * @env: The load balancing environment.
@@ -10814,9 +10977,9 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 		}
 	}
 
-	sgs->group_capacity = group->sgc->capacity;
-
-	sgs->group_weight = group->group_weight;
+	osborn_lb_capacity(sgs, group, env->cpus);
+	if (osborn_sched_active() && !sgs->group_weight)
+		return;
 
 	/* Check if dst CPU is idle and preferred to this group */
 	if (!local_group && env->idle && sgs->sum_h_nr_running &&
@@ -11074,6 +11237,7 @@ static inline void update_sg_wakeup_stats(struct sched_domain *sd,
 					  struct sg_lb_stats *sgs,
 					  struct task_struct *p)
 {
+	bool osborn = osborn_sched_active();
 	int i, nr_running;
 
 	memset(sgs, 0, sizeof(*sgs));
@@ -11085,6 +11249,14 @@ static inline void update_sg_wakeup_stats(struct sched_domain *sd,
 	for_each_cpu_and(i, sched_group_span(group), p->cpus_ptr) {
 		struct rq *rq = cpu_rq(i);
 		unsigned int local;
+
+		/* Match the HMP search mask without altering shared topology. */
+		if (osborn) {
+			if (!cpu_active(i) || osborn_sched_isolated(i))
+				continue;
+			sgs->group_weight++;
+			sgs->group_capacity += max(capacity_of(i), 1UL);
+		}
 
 		sgs->group_load += cpu_load_without(rq, p);
 		sgs->group_util += cpu_util_without(i, p);
@@ -11109,9 +11281,12 @@ static inline void update_sg_wakeup_stats(struct sched_domain *sd,
 
 	}
 
-	sgs->group_capacity = group->sgc->capacity;
-
-	sgs->group_weight = group->group_weight;
+	if (!osborn) {
+		sgs->group_capacity = group->sgc->capacity;
+		sgs->group_weight = group->group_weight;
+	} else if (!sgs->group_weight) {
+		return;
+	}
 
 	sgs->group_type = group_classify(sd->imbalance_pct, group, sgs);
 
@@ -11210,14 +11385,12 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
 		local_group = cpumask_test_cpu(this_cpu,
 					       sched_group_span(group));
 
-		if (local_group) {
-			sgs = &local_sgs;
-			local = group;
-		} else {
-			sgs = &tmp_sgs;
-		}
-
+		sgs = local_group ? &local_sgs : &tmp_sgs;
 		update_sg_wakeup_stats(sd, group, sgs, p);
+		if (osborn_sched_active() && !sgs->group_weight)
+			continue;
+		if (local_group)
+			local = group;
 
 		if (!local_group && update_pick_idlest(idlest, &idlest_sgs, group, sgs)) {
 			idlest = group;
@@ -11475,6 +11648,15 @@ static inline void update_sd_lb_stats(struct lb_env *env, struct sd_lb_stats *sd
 	if (env->sd->flags & SD_NUMA)
 		env->fbq_type = fbq_classify_group(&sds->busiest_stat);
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (osborn_sched_active()) {
+		/* Resample on every retry, including after excluding pinned CPUs. */
+		env->src_grp_nr_running = sds->busiest_stat.sum_nr_running;
+		env->src_grp_cpus = DIV_ROUND_UP(sds->busiest_stat.group_capacity,
+						 SCHED_CAPACITY_SCALE);
+	}
+#endif
+
 	if (!env->sd->parent) {
 		/* update overload indicator if we are at root domain */
 		set_rd_overloaded(env->dst_rq->rd, sg_overloaded);
@@ -11686,6 +11868,89 @@ static inline void calculate_imbalance(struct lb_env *env, struct sd_lb_stats *s
  *            different in groups.
  */
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+static int __read_mostly osborn_restrict_spill;
+static int __read_mostly osborn_spill_load = 100;
+static int __read_mostly osborn_spill_nr = 10;
+
+#ifdef CONFIG_SYSCTL
+static const struct ctl_table osborn_spill_sysctls[] = {
+	{
+		.procname = "sched_restrict_cluster_spill",
+		.data = &osborn_restrict_spill,
+		.maxlen = sizeof(osborn_restrict_spill),
+		.mode = 0644,
+		.proc_handler = proc_dointvec_minmax,
+		.extra1 = SYSCTL_ZERO,
+		.extra2 = SYSCTL_ONE,
+	},
+	{
+		.procname = "sched_spill_load",
+		.data = &osborn_spill_load,
+		.maxlen = sizeof(osborn_spill_load),
+		.mode = 0644,
+		.proc_handler = proc_dointvec_minmax,
+		.extra1 = SYSCTL_ZERO,
+		.extra2 = SYSCTL_ONE_HUNDRED,
+	},
+	{
+		.procname = "sched_spill_nr_run",
+		.data = &osborn_spill_nr,
+		.maxlen = sizeof(osborn_spill_nr),
+		.mode = 0644,
+		.proc_handler = proc_dointvec_minmax,
+		.extra1 = SYSCTL_ZERO,
+	},
+};
+
+static int __init osborn_spill_init(void)
+{
+	if (osborn_sched_active())
+		register_sysctl_init("kernel", osborn_spill_sysctls);
+	return 0;
+}
+late_initcall(osborn_spill_init);
+#endif
+
+/* Compare peak power under RCU. Before EM registration use the CPU tiers. */
+static bool osborn_higher_power(int dst, int src)
+{
+	struct em_perf_domain *a = em_cpu_get(dst), *b = em_cpu_get(src);
+
+	if (a && b && !((a->flags ^ b->flags) &
+		       (EM_PERF_DOMAIN_MICROWATTS | EM_PERF_DOMAIN_ARTIFICIAL))) {
+		if (a == b)
+			return false;
+		return em_perf_state_from_pd(a)[em_pd_nr_perf_states(a) - 1].power >
+		       em_perf_state_from_pd(b)[em_pd_nr_perf_states(b) - 1].power;
+	}
+	return arch_scale_cpu_capacity(dst) > arch_scale_cpu_capacity(src);
+}
+
+/* PELT and available capacity share a scale. Keep both thresholds strict. */
+static bool osborn_below_spill(unsigned long util, unsigned long capacity,
+			       unsigned int nr, unsigned int cpus)
+{
+	return (u64)util * 100 < (u64)capacity * READ_ONCE(osborn_spill_load) &&
+	       nr < (u64)cpus * READ_ONCE(osborn_spill_nr);
+}
+
+static bool osborn_restrict_pull(struct lb_env *env, struct sd_lb_stats *sds)
+{
+	struct sg_lb_stats *sgs = &sds->busiest_stat;
+	int src;
+
+	if (!READ_ONCE(osborn_restrict_spill) || env->boost_on_big ||
+	    sgs->group_misfit_task_load)
+		return false;
+
+	src = cpumask_first_and(sched_group_span(sds->busiest), env->cpus);
+	return src < nr_cpu_ids && osborn_higher_power(env->dst_cpu, src) &&
+	       osborn_below_spill(sgs->group_util, sgs->group_capacity,
+				  sgs->sum_nr_running, sgs->group_weight);
+}
+#endif
+
 /**
  * sched_balance_find_src_group - Returns the busiest group within the sched_domain
  * if there is an imbalance.
@@ -11719,6 +11984,11 @@ static struct sched_group *sched_balance_find_src_group(struct lb_env *env)
 	/* Misfit tasks should be dealt with regardless of the avg load */
 	if (busiest->group_type == group_misfit_task)
 		goto force_balance;
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (osborn_sched_active() && osborn_restrict_pull(env, &sds))
+		goto out_balanced;
+#endif
 
 	trace_android_rvh_sched_balance_find_src_group(sds.busiest, env->dst_rq, &out_balance);
 	if (!is_rd_overutilized(env->dst_rq->rd) &&
@@ -11985,6 +12255,7 @@ static struct rq *sched_balance_find_src_rq(struct lb_env *env,
  * so long as it is large enough.
  */
 #define MAX_PINNED_INTERVAL	512
+#define OSBORN_ACTIVE_BALANCE_THRESHOLD	10
 
 static inline bool
 asym_active_balance(struct lb_env *env)
@@ -12014,8 +12285,12 @@ imbalanced_active_balance(struct lb_env *env)
 	 * distribution of the load on the system but also the even distribution of the
 	 * threads on a system with spare capacity
 	 */
+	if (osborn_sched_active())
+		return sd->nr_balance_failed >
+		       sd->cache_nice_tries + OSBORN_ACTIVE_BALANCE_THRESHOLD;
+
 	if ((env->migration_type == migrate_task) &&
-	    (sd->nr_balance_failed > sd->cache_nice_tries+2))
+	    (sd->nr_balance_failed > sd->cache_nice_tries + 2))
 		return 1;
 
 	return 0;
@@ -12045,6 +12320,12 @@ static int need_active_balance(struct lb_env *env)
 	}
 
 	if (env->migration_type == migrate_misfit)
+		return 1;
+
+	if (osborn_sched_active() && sched_energy_enabled() &&
+	    capacity_of(env->src_cpu) < capacity_of(env->dst_cpu) &&
+	    env->src_rq->cfs.h_nr_runnable == 1 &&
+	    cpu_overutilized(env->src_cpu) && !cpu_overutilized(env->dst_cpu))
 		return 1;
 
 	return 0;
@@ -12081,7 +12362,7 @@ static int should_we_balance(struct lb_env *env)
 	cpumask_copy(swb_cpus, group_balance_mask(sg));
 	/* Try to find first idle CPU */
 	for_each_cpu_and(cpu, swb_cpus, env->cpus) {
-		if (!idle_cpu(cpu))
+		if (!idle_cpu(cpu) || osborn_sched_isolated(cpu))
 			continue;
 
 		/*
@@ -12115,6 +12396,13 @@ static int should_we_balance(struct lb_env *env)
 		return idle_smt == env->dst_cpu;
 
 	/* Are we the first CPU of this group ? */
+	if (osborn_sched_active()) {
+		for_each_cpu_and(cpu, group_balance_mask(sg), env->cpus) {
+			if (!osborn_sched_isolated(cpu))
+				return cpu == env->dst_cpu;
+		}
+		return 0;
+	}
 	return group_balance_cpu(sg) == env->dst_cpu;
 }
 
@@ -12165,8 +12453,8 @@ static int sched_balance_rq(int this_cpu, struct rq *this_rq,
 {
 	int ld_moved, cur_ld_moved, active_balance = 0;
 	struct sched_domain *sd_parent = sd->parent;
-	struct sched_group *group;
-	struct rq *busiest;
+	struct sched_group *group = NULL;
+	struct rq *busiest = NULL;
 	struct rq_flags rf;
 	struct cpumask *cpus = this_cpu_cpumask_var_ptr(load_balance_mask);
 	struct lb_env env = {
@@ -12183,6 +12471,18 @@ static int sched_balance_rq(int this_cpu, struct rq *this_rq,
 	bool need_unlock = false;
 
 	cpumask_and(cpus, sched_domain_span(sd), cpu_active_mask);
+	if (osborn_sched_active()) {
+		int cpu;
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+		env.boost_on_big = osborn_st_boost_on_big();
+#endif
+		for_each_cpu(cpu, cpus)
+			if (osborn_sched_isolated(cpu))
+				cpumask_clear_cpu(cpu, cpus);
+		if (!cpumask_test_cpu(this_cpu, cpus))
+			return 0;
+	}
 
 	schedstat_inc(sd->lb_count[idle]);
 
@@ -12200,6 +12500,7 @@ redo:
 		need_unlock = true;
 	}
 
+	busiest = NULL;
 	group = sched_balance_find_src_group(&env);
 	if (!group) {
 		schedstat_inc(sd->lb_nobusyg[idle]);
@@ -12332,7 +12633,8 @@ more_balance:
 	}
 
 	if (!ld_moved) {
-		schedstat_inc(sd->lb_failed[idle]);
+		if (!osborn_sched_active() || env.migration_type != migrate_misfit)
+			schedstat_inc(sd->lb_failed[idle]);
 		/*
 		 * Increment the failure counter only on periodic balance.
 		 * We do not want newidle balance, which can be very
@@ -12343,6 +12645,9 @@ more_balance:
 		 * load/util migration, don't pollute nr_balance_failed.
 		 */
 		if (idle != CPU_NEWLY_IDLE &&
+#ifdef CONFIG_OSBORN_CPU_QOS
+		    (!osborn_sched_active() || env.src_grp_nr_running > 1) &&
+#endif
 		    env.migration_type != migrate_misfit)
 			sd->nr_balance_failed++;
 
@@ -12369,10 +12674,17 @@ more_balance:
 			 * ->active_balance_work.  Once set, it's cleared
 			 * only after active load balance is finished.
 			 */
-			if (!busiest->active_balance) {
+			if (!busiest->active_balance &&
+			    !osborn_sched_isolated(cpu_of(busiest))) {
 				busiest->active_balance = 1;
 				busiest->push_cpu = this_cpu;
 				active_balance = 1;
+				if (osborn_sched_active()) {
+					/* Do not schedule a second push in a parent domain. */
+					*continue_balancing = 0;
+					sd->nr_balance_failed = sd->cache_nice_tries +
+						OSBORN_ACTIVE_BALANCE_THRESHOLD - 1;
+				}
 			}
 
 			preempt_disable();
@@ -12437,13 +12749,20 @@ out_one_pinned:
 
 	/* tune up the balancing interval */
 	if ((env.flags & LBF_ALL_PINNED &&
-	     sd->balance_interval < MAX_PINNED_INTERVAL) ||
+	     sd->balance_interval < (osborn_sched_active() ? 16 : MAX_PINNED_INTERVAL)) ||
 	    sd->balance_interval < sd->max_interval)
 		sd->balance_interval *= 2;
 out:
 	if (need_unlock)
 		atomic_set_release(&sched_balance_running, 0);
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (trace_sched_load_balance_enabled() && osborn_sched_active())
+		trace_sched_load_balance(this_cpu, idle, *continue_balancing,
+			group ? cpumask_bits(sched_group_span(group))[0] : 0,
+			busiest ? READ_ONCE(busiest->nr_running) : 0,
+			env.imbalance, env.flags, ld_moved, sd->balance_interval);
+#endif
 	return ld_moved;
 }
 
@@ -12506,7 +12825,8 @@ int active_load_balance_cpu_stop(void *data)
 	 * CPUs can become inactive. We should not move tasks from or to
 	 * inactive CPUs.
 	 */
-	if (!cpu_active(busiest_cpu) || !cpu_active(target_cpu))
+	if (!cpu_active(busiest_cpu) || !cpu_active(target_cpu) ||
+	    osborn_sched_isolated(busiest_cpu) || osborn_sched_isolated(target_cpu))
 		goto out_unlock;
 
 	/* Make sure the requested CPU hasn't gone down in the meantime: */
@@ -12542,6 +12862,9 @@ int active_load_balance_cpu_stop(void *data)
 			.idle		= CPU_IDLE,
 			.flags		= LBF_ACTIVE_LB,
 			.src_rq_rf	= &rf,
+#ifdef CONFIG_OSBORN_CPU_QOS
+			.boost_on_big	= osborn_sched_active() && osborn_st_boost_on_big(),
+#endif
 		};
 
 		schedstat_inc(sd->alb_count);
@@ -12576,7 +12899,20 @@ EXPORT_SYMBOL_GPL(active_load_balance_cpu_stop);
  */
 void update_max_interval(void)
 {
-	max_load_balance_interval = HZ*num_online_cpus()/10;
+	unsigned int available = num_online_cpus();
+
+	if (osborn_sched_active()) {
+		int cpu;
+
+		available = 0;
+		for_each_online_cpu(cpu)
+			if (!osborn_sched_isolated(cpu))
+				available++;
+
+		/* The interval is the upper bound for a minimum of one tick. */
+		available = max(available, 1U);
+	}
+	max_load_balance_interval = HZ * available / 10;
 }
 
 static inline void update_newidle_stats(struct sched_domain *sd, unsigned int success)
@@ -12717,7 +13053,57 @@ static inline int on_null_domain(struct rq *rq)
  *   needed, they will kick the idle load balancer, which then does idle
  *   load balancing for all the idle CPUs.
  */
-static inline int find_new_ilb(void)
+#ifdef CONFIG_OSBORN_CPU_QOS
+/* Only constrain a regular HMP kick, never ACK's single-task correction. */
+static bool osborn_restrict_ilb(int cpu)
+{
+	struct sched_domain *sd;
+	int i;
+
+	if (!READ_ONCE(osborn_restrict_spill) || READ_ONCE(cpu_rq(cpu)->nr_running) < 2)
+		return false;
+	sd = rcu_dereference(cpu_rq(cpu)->sd);
+	if (!sd)
+		return false;
+	for_each_cpu(i, sched_domain_span(sd)) {
+		if (cpu_active(i) && !osborn_sched_isolated(i) &&
+		    osborn_below_spill(cpu_util_cfs(i), capacity_of(i),
+				       READ_ONCE(cpu_rq(i)->nr_running), 1))
+			return true;
+	}
+	return false;
+}
+#endif
+
+/* Search the caller's nearest domain first, preserving housekeeping. */
+static int osborn_find_ilb(int cpu, const struct cpumask *hk_mask)
+{
+	struct sched_domain *sd;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	bool limited;
+#endif
+	int i;
+
+	guard(rcu)();
+#ifdef CONFIG_OSBORN_CPU_QOS
+	limited = osborn_restrict_ilb(cpu);
+#endif
+	for_each_domain(cpu, sd) {
+		for_each_cpu_and(i, nohz.idle_cpus_mask, sched_domain_span(sd)) {
+			if (i != cpu && cpumask_test_cpu(i, hk_mask) && cpu_active(i) &&
+			    !osborn_sched_isolated(i) && idle_cpu(i)) {
+#ifdef CONFIG_OSBORN_CPU_QOS
+				if (limited && osborn_higher_power(i, cpu))
+					continue;
+#endif
+				return i;
+			}
+		}
+	}
+	return -1;
+}
+
+static inline int find_new_ilb(unsigned int flags)
 {
 	const struct cpumask *hk_mask;
 	int ilb_cpu;
@@ -12728,10 +13114,12 @@ static inline int find_new_ilb(void)
 		return new_ilb;
 
 	hk_mask = housekeeping_cpumask(HK_TYPE_KERNEL_NOISE);
+	if (osborn_sched_active() && (flags & NOHZ_BALANCE_KICK))
+		return osborn_find_ilb(smp_processor_id(), hk_mask);
 
 	for_each_cpu_and(ilb_cpu, nohz.idle_cpus_mask, hk_mask) {
 
-		if (ilb_cpu == smp_processor_id())
+		if (ilb_cpu == smp_processor_id() || osborn_sched_isolated(ilb_cpu))
 			continue;
 
 		if (idle_cpu(ilb_cpu))
@@ -12759,7 +13147,7 @@ static void kick_ilb(unsigned int flags)
 	if (flags & NOHZ_BALANCE_KICK)
 		nohz.next_balance = jiffies+1;
 
-	ilb_cpu = find_new_ilb();
+	ilb_cpu = find_new_ilb(flags);
 	if (ilb_cpu < 0)
 		return;
 
@@ -12819,7 +13207,9 @@ static void nohz_balancer_kick(struct rq *rq)
 	    time_after(now, READ_ONCE(nohz.next_blocked)))
 		flags = NOHZ_STATS_KICK;
 
-	if (time_before(now, nohz.next_balance))
+	/* The factory HMP kick for multiple runnable tasks precedes the timer. */
+	if (time_before(now, nohz.next_balance) &&
+	    !(osborn_sched_active() && rq->nr_running >= 2))
 		goto out;
 
 	trace_android_rvh_sched_nohz_balancer_kick(rq, &flags, &done);
@@ -12830,6 +13220,10 @@ static void nohz_balancer_kick(struct rq *rq)
 		flags = NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
 		goto out;
 	}
+
+	/* Keep ACK's misfit correction, even for a single runnable task. */
+	if (osborn_sched_active() && !check_misfit_status(rq))
+		goto out;
 
 	rcu_read_lock();
 
@@ -12988,7 +13382,7 @@ void nohz_balance_enter_idle(int cpu)
 		goto out;
 
 	/* If we're a completely isolated CPU, we don't play: */
-	if (on_null_domain(rq))
+	if (on_null_domain(rq) || osborn_sched_isolated(cpu))
 		return;
 
 	rq->nohz_tick_stopped = 1;
@@ -13050,6 +13444,15 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 
 	WARN_ON_ONCE((flags & NOHZ_KICK_MASK) == NOHZ_BALANCE_KICK);
 
+	/* Reset on the selected CPU. ACK doubles on backoff, so avoid zero. */
+	if (osborn_sched_active() && (flags & NOHZ_BALANCE_KICK)) {
+		struct sched_domain *sd;
+
+		guard(rcu)();
+		for_each_domain(this_cpu, sd)
+			sd->balance_interval = max_t(unsigned int, sd->min_interval, 1);
+	}
+
 	/*
 	 * We assume there will be no idle load after this update and clear
 	 * the has_blocked flag. If a cpu enters idle in the mean time, it will
@@ -13076,7 +13479,7 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 	 * chance for other idle cpu to pull load.
 	 */
 	for_each_cpu_wrap(balance_cpu,  nohz.idle_cpus_mask, this_cpu+1) {
-		if (!idle_cpu(balance_cpu))
+		if (!idle_cpu(balance_cpu) || osborn_sched_isolated(balance_cpu))
 			continue;
 
 		/*
@@ -13217,6 +13620,18 @@ static inline bool nohz_idle_balance(struct rq *this_rq, enum cpu_idle_type idle
 static inline void nohz_newidle_balance(struct rq *this_rq) { }
 #endif /* !CONFIG_NO_HZ_COMMON */
 
+/* In the factory policy an energy-aware domain can scan before overload.
+ * The per-domain idle budget check in sched_balance_newidle still applies.
+ */
+static bool osborn_skip_newidle(struct rq *rq, struct sched_domain *sd)
+{
+	if (osborn_sched_active())
+		return !sched_energy_enabled() &&
+		       (!get_rd_overloaded(rq->rd) ||
+			rq->avg_idle < sysctl_sched_migration_cost);
+	return !get_rd_overloaded(rq->rd) || rq->avg_idle < sd->max_newidle_lb_cost;
+}
+
 /*
  * sched_balance_newidle is called by schedule() if this_cpu is about to become
  * idle. Attempts to pull tasks from other CPUs.
@@ -13259,7 +13674,7 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 	/*
 	 * Do not pull tasks towards !active CPUs...
 	 */
-	if (!cpu_active(this_cpu))
+	if (!cpu_active(this_cpu) || osborn_sched_isolated(this_cpu))
 		return 0;
 
 	/*
@@ -13277,8 +13692,7 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 		goto out;
 	}
 
-	if (!get_rd_overloaded(this_rq->rd) ||
-	    this_rq->avg_idle < sd->max_newidle_lb_cost) {
+	if (osborn_skip_newidle(this_rq, sd)) {
 
 		update_next_balance(sd, &next_balance);
 		rcu_read_unlock();
@@ -13339,7 +13753,8 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 		 * Stop searching for tasks to pull if there are
 		 * now runnable tasks on this rq.
 		 */
-		if (pulled_task || !continue_balancing)
+		if (pulled_task || !continue_balancing ||
+		    (osborn_sched_active() && READ_ONCE(this_rq->nr_running)))
 			break;
 	}
 	rcu_read_unlock();
@@ -13413,7 +13828,8 @@ void sched_balance_trigger(struct rq *rq)
 	 * Don't need to rebalance while attached to NULL domain or
 	 * runqueue CPU is not active
 	 */
-	if (unlikely(on_null_domain(rq) || !cpu_active(cpu_of(rq))))
+	if (unlikely(on_null_domain(rq) || !cpu_active(cpu_of(rq))) ||
+	    osborn_sched_isolated(cpu_of(rq)))
 		return;
 
 	if (time_after_eq(jiffies, rq->next_balance))

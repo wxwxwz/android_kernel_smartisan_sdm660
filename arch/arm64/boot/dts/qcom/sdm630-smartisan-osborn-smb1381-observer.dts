@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Compatibility target. SDM630 now includes the read-only observer. */
+#include "sdm630-smartisan-osborn.dts"

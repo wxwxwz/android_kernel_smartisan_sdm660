@@ -32,6 +32,7 @@
 #include <net/sock.h>
 #include <net/netlink.h>
 #include <net/pkt_sched.h>
+#include <net/osborn_pkt_sched.h>
 #include <net/pkt_cls.h>
 #include <net/tc_wrapper.h>
 
@@ -316,6 +317,43 @@ struct Qdisc *qdisc_lookup(struct net_device *dev, u32 handle)
 out:
 	return q;
 }
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+/* The factory RMNET QMI commands supply a PRIO handle and the stock
+ * three-band map. Never pass their private attribute to another scheduler.
+ */
+int tc_qdisc_flow_control(struct net_device *dev, u32 tcm_handle, int enable_flow)
+{
+	struct {
+		struct nlattr attr;
+		struct tc_prio_qopt standard;
+		u8 enable;
+		u8 pad[3];
+	} req = {
+		.attr = { .nla_len = sizeof(req), .nla_type = TCA_OPTIONS },
+		.standard = {
+			.bands = 3,
+			.priomap = { 1, 2, 2, 2, 1, 2, 0, 0,
+				     1, 1, 1, 1, 1, 1, 1, 1 },
+		},
+		.enable = !!enable_flow,
+	};
+	struct Qdisc *q;
+	int qlen, ret;
+
+	ASSERT_RTNL();
+	BUILD_BUG_ON(sizeof(req) != NLA_HDRLEN + 24);
+	q = qdisc_lookup(dev, tcm_handle);
+	if (!q)
+		return -ENOENT;
+	if (!q->ops->change || strcmp(q->ops->id, "prio"))
+		return -EOPNOTSUPP;
+	qlen = READ_ONCE(q->q.qlen);
+	ret = q->ops->change(q, &req.attr, NULL);
+	return ret ?: qlen;
+}
+EXPORT_SYMBOL(tc_qdisc_flow_control);
+#endif
 
 struct Qdisc *qdisc_lookup_rcu(struct net_device *dev, u32 handle)
 {

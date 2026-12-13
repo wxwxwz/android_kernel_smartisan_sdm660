@@ -90,6 +90,32 @@ enum {
 		.intr_detection_width = -1,		\
 	}
 
+#define UFS_RESET(pg_name, offset)				\
+	{						\
+		.grp = PINCTRL_PINGROUP(#pg_name, 	\
+			pg_name##_pins, 		\
+			ARRAY_SIZE(pg_name##_pins)),	\
+		.tile = NORTH, \
+		.ctl_reg = offset,			\
+		.io_reg = offset + 0x4,			\
+		.intr_cfg_reg = 0,			\
+		.intr_status_reg = 0,			\
+		.intr_target_reg = 0,			\
+		.mux_bit = -1,				\
+		.pull_bit = 3,				\
+		.drv_bit = 0,				\
+		.oe_bit = -1,				\
+		.in_bit = -1,				\
+		.out_bit = 0,				\
+		.intr_enable_bit = -1,			\
+		.intr_status_bit = -1,			\
+		.intr_target_bit = -1,			\
+		.intr_raw_status_bit = -1,		\
+		.intr_polarity_bit = -1,		\
+		.intr_detection_bit = -1,		\
+		.intr_detection_width = -1,		\
+	}
+
 static const struct pinctrl_pin_desc sdm660_pins[] = {
 	PINCTRL_PIN(0, "GPIO_0"),
 	PINCTRL_PIN(1, "GPIO_1"),
@@ -212,6 +238,7 @@ static const struct pinctrl_pin_desc sdm660_pins[] = {
 	PINCTRL_PIN(118, "SDC2_CMD"),
 	PINCTRL_PIN(119, "SDC2_DATA"),
 	PINCTRL_PIN(120, "SDC1_RCLK"),
+	PINCTRL_PIN(121, "UFS_RESET"),
 };
 
 #define DECLARE_MSM_GPIO_PINS(pin) \
@@ -338,6 +365,7 @@ static const unsigned int sdc1_rclk_pins[] = { 120 };
 static const unsigned int sdc2_clk_pins[] = { 117 };
 static const unsigned int sdc2_cmd_pins[] = { 118 };
 static const unsigned int sdc2_data_pins[] = { 119 };
+static const unsigned int ufs_reset_pins[] = { 121 };
 
 enum sdm660_functions {
 	msm_mux_adsp_ext,
@@ -522,6 +550,15 @@ enum sdm660_functions {
 	msm_mux_wlan1_adc1,
 	msm_mux_wlan2_adc0,
 	msm_mux_wlan2_adc1,
+	msm_mux_CCI_ASYNC,
+	msm_mux_CCI_TIMER0,
+	msm_mux_CCI_TIMER1,
+	msm_mux_CCI_TIMER2,
+	msm_mux_CCI_TIMER3,
+	msm_mux_CCI_TIMER4,
+	msm_mux_DP_HOT,
+	msm_mux_MDP_VSYNC,
+	msm_mux_USB_PHY,
 	msm_mux__,
 };
 
@@ -1090,6 +1127,35 @@ static const char * const wlan2_adc1_groups[] = {
 	"gpio10",
 };
 
+/* Keep the case-sensitive mux names used by the SDM660 firmware. */
+static const char * const CCI_ASYNC_groups[] = {
+	"gpio43", "gpio44",
+};
+static const char * const CCI_TIMER0_groups[] = {
+	"gpio40",
+};
+static const char * const CCI_TIMER1_groups[] = {
+	"gpio41",
+};
+static const char * const CCI_TIMER2_groups[] = {
+	"gpio52",
+};
+static const char * const CCI_TIMER3_groups[] = {
+	"gpio43",
+};
+static const char * const CCI_TIMER4_groups[] = {
+	"gpio44",
+};
+static const char * const DP_HOT_groups[] = {
+	"gpio13",
+};
+static const char * const MDP_VSYNC_groups[] = {
+	"gpio62",
+};
+static const char * const USB_PHY_groups[] = {
+	"gpio58",
+};
+
 static const struct pinfunction sdm660_functions[] = {
 	MSM_PIN_FUNCTION(adsp_ext),
 	MSM_PIN_FUNCTION(agera_pll),
@@ -1273,6 +1339,15 @@ static const struct pinfunction sdm660_functions[] = {
 	MSM_PIN_FUNCTION(wlan1_adc1),
 	MSM_PIN_FUNCTION(wlan2_adc0),
 	MSM_PIN_FUNCTION(wlan2_adc1),
+	MSM_PIN_FUNCTION(CCI_ASYNC),
+	MSM_PIN_FUNCTION(CCI_TIMER0),
+	MSM_PIN_FUNCTION(CCI_TIMER1),
+	MSM_PIN_FUNCTION(CCI_TIMER2),
+	MSM_PIN_FUNCTION(CCI_TIMER3),
+	MSM_PIN_FUNCTION(CCI_TIMER4),
+	MSM_PIN_FUNCTION(DP_HOT),
+	MSM_PIN_FUNCTION(MDP_VSYNC),
+	MSM_PIN_FUNCTION(USB_PHY),
 };
 
 static const struct msm_pingroup sdm660_groups[] = {
@@ -1289,7 +1364,7 @@ static const struct msm_pingroup sdm660_groups[] = {
 	PINGROUP(10, NORTH, blsp_spi3, blsp_i2c3, ddr_bist, _, _, wlan2_adc1, atest_usb11, bimc_dte1, _),
 	PINGROUP(11, NORTH, blsp_spi3, blsp_i2c3, _, dbg_out, wlan2_adc0, atest_usb10, bimc_dte0, _, _),
 	PINGROUP(12, NORTH, blsp_spi4, pri_mi2s, _, phase_flag26, qdss_cti1_b, _, _, _, _),
-	PINGROUP(13, NORTH, blsp_spi4, _, pri_mi2s_ws, _, _, phase_flag27, qdss_cti0_b, _, _),
+	PINGROUP(13, NORTH, blsp_spi4, DP_HOT, pri_mi2s_ws, _, _, phase_flag27, qdss_cti0_b, _, _),
 	PINGROUP(14, NORTH, blsp_spi4, blsp_i2c4, pri_mi2s, _, phase_flag28, _, _, _, _),
 	PINGROUP(15, NORTH, blsp_spi4, blsp_i2c4, pri_mi2s, _, _, _, _, _, _),
 	PINGROUP(16, CENTER, blsp_uart5, blsp_spi5, blsp_uim5, _, _, _, _, _, _),
@@ -1316,11 +1391,11 @@ static const struct msm_pingroup sdm660_groups[] = {
 	PINGROUP(37, SOUTH, cci_i2c, pll_reset, _, _, qdss_gpio5, atest_usb23, _, _, _),
 	PINGROUP(38, SOUTH, cci_i2c, _, _, qdss_gpio6, _, _, _, _, _),
 	PINGROUP(39, SOUTH, cci_i2c, _, _, qdss_gpio7, _, _, _, _, _),
-	PINGROUP(40, SOUTH, _, _, blsp_spi8_b, _, _, _, _, _, _),
-	PINGROUP(41, SOUTH, _, _, blsp_spi8_b, _, _, _, _, _, _),
+	PINGROUP(40, SOUTH, CCI_TIMER0, _, blsp_spi8_b, _, _, _, _, _, _),
+	PINGROUP(41, SOUTH, CCI_TIMER1, _, blsp_spi8_b, _, _, _, _, _, _),
 	PINGROUP(42, SOUTH, mdss_vsync0, mdss_vsync1, mdss_vsync2, mdss_vsync3, _, _, qdss_gpio9, _, _),
-	PINGROUP(43, SOUTH, _, _, qspi_cs, _, _, qdss_gpio10, _, _, _),
-	PINGROUP(44, SOUTH, _, _, blsp_spi8_b, blsp_i2c8_b, _, _, qdss_gpio11, _, _),
+	PINGROUP(43, SOUTH, CCI_TIMER3, CCI_ASYNC, qspi_cs, _, _, qdss_gpio10, _, _, _),
+	PINGROUP(44, SOUTH, CCI_TIMER4, CCI_ASYNC, blsp_spi8_b, blsp_i2c8_b, _, _, qdss_gpio11, _, _),
 	PINGROUP(45, SOUTH, cci_async, _, _, qdss_gpio12, _, _, _, _, _),
 	PINGROUP(46, SOUTH, blsp_spi1, _, _, qdss_gpio13, _, _, _, _, _),
 	PINGROUP(47, SOUTH, qspi_clk, _, phase_flag30, qdss_gpio14, _, _, _, _, _),
@@ -1328,17 +1403,17 @@ static const struct msm_pingroup sdm660_groups[] = {
 	PINGROUP(49, SOUTH, blsp_spi6, phase_flag2, qdss_cti0_a, _, _, _, _, _, _),
 	PINGROUP(50, SOUTH, qspi_cs, _, phase_flag9, qdss_cti0_a, _, _, _, _, _),
 	PINGROUP(51, SOUTH, qspi_data3, _, phase_flag15, qdss_gpio8, _, _, _, _, _),
-	PINGROUP(52, SOUTH, _, blsp_spi8_b, blsp_i2c8_b, blsp_spi6, phase_flag16, qdss_gpio, _, _, _),
+	PINGROUP(52, SOUTH, CCI_TIMER2, blsp_spi8_b, blsp_i2c8_b, blsp_spi6, phase_flag16, qdss_gpio, _, _, _),
 	PINGROUP(53, NORTH, _, phase_flag6, qdss_cti1_a, _, _, _, _, _, _),
 	PINGROUP(54, NORTH, _, _, phase_flag29, _, _, _, _, _, _),
 	PINGROUP(55, SOUTH, _, phase_flag25, qdss_cti1_a, _, _, _, _, _, _),
 	PINGROUP(56, SOUTH, _, phase_flag10, qdss_gpio3, _, atest_usb20, _, _, _, _),
 	PINGROUP(57, SOUTH, gcc_gp1, _, phase_flag4, atest_usb22, _, _, _, _, _),
-	PINGROUP(58, SOUTH, _, gcc_gp2, _, _, atest_char, _, _, _, _),
+	PINGROUP(58, SOUTH, USB_PHY, gcc_gp2, _, _, atest_char, _, _, _, _),
 	PINGROUP(59, NORTH, mdp_vsync, gcc_gp3, _, _, atest_char3, _, _, _, _),
 	PINGROUP(60, NORTH, cri_trng0, _, _, atest_char2, _, _, _, _, _),
 	PINGROUP(61, NORTH, pri_mi2s, cri_trng1, _, _, atest_char1, _, _, _, _),
-	PINGROUP(62, NORTH, sec_mi2s, audio_ref, _, cri_trng, _, _, atest_char0, _, _),
+	PINGROUP(62, NORTH, sec_mi2s, audio_ref, MDP_VSYNC, cri_trng, _, _, atest_char0, _, _),
 	PINGROUP(63, NORTH, _, _, _, qdss_gpio1, _, _, _, _, _),
 	PINGROUP(64, SOUTH, blsp_spi8_cs1, sp_cmu, _, _, qdss_gpio2, _, _, _, _),
 	PINGROUP(65, SOUTH, _, nav_pps_a, nav_pps_a, gps_tx_a, blsp_spi3_cs2, adsp_ext, _, _, _),
@@ -1397,6 +1472,7 @@ static const struct msm_pingroup sdm660_groups[] = {
 	SDC_QDSD_PINGROUP(sdc2_cmd, 0x9b000, 11, 3),
 	SDC_QDSD_PINGROUP(sdc2_data, 0x9b000, 9, 0),
 	SDC_QDSD_PINGROUP(sdc1_rclk, 0x9a000, 15, 0),
+	UFS_RESET(ufs_reset, 0xa3000),
 };
 
 static const struct msm_gpio_wakeirq_map sdm660_mpm_map[] = {

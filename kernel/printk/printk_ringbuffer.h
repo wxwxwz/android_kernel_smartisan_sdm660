@@ -25,6 +25,10 @@ struct printk_info {
 	u32	caller_id;	/* thread id or processor id */
 
 	struct dev_printk_info	dev_info;
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	pid_t	writer_pid;
+	char	writer_comm[16];
+#endif
 };
 
 /*

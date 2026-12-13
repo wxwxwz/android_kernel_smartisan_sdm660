@@ -47,6 +47,9 @@
 #include <linux/namei.h>
 #include <linux/parser.h>
 #include <linux/page_size_compat.h>
+#include <linux/of.h>
+#include <linux/osborn_idle.h>
+#include <linux/sched/isolation.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/mm.h>
 #include <linux/proc_ns.h>
@@ -464,8 +467,10 @@ static struct kmem_cache *perf_event_cache;
  *   0 - disallow raw tracepoint access for unpriv
  *   1 - disallow cpu events for unpriv
  *   2 - disallow kernel profiling for unpriv
+ *   3 - Osborn: additionally require CAP_SYS_ADMIN for perf_event_open
  */
 int sysctl_perf_event_paranoid __read_mostly = 2;
+static bool perf_osborn __ro_after_init;
 
 /* Minimum for 512 kiB + 1 user control page. 'free' kiB per user. */
 int sysctl_perf_event_mlock __read_mostly = 512 + (PAGE_SIZE / 1024);
@@ -4820,6 +4825,30 @@ out:
 }
 EXPORT_SYMBOL_GPL(perf_event_read_local);
 
+/*
+ * The factory read path avoids waking idle CPUs for exclude_idle events.
+ * Read the cached count in this case. Keep ACK's local and PMU scope
+ * handling: a local read doesn't send an IPI.
+ */
+static bool perf_osborn_skip_ipi(struct perf_event *event, int cpu)
+{
+	if (!perf_osborn || (unsigned int)cpu >= nr_cpu_ids ||
+	    cpu == smp_processor_id())
+		return false;
+
+	if (cpu_is_isolated(cpu))
+		return true;
+	if (!event->attr.exclude_idle)
+		return false;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	/* The Osborn cpuidle entry and exit hooks already track this. */
+	if (osborn_track_idle && osborn_idle_depth(cpu) >= 0)
+		return true;
+#endif
+	/* Cover the polling and default-idle paths outside cpuidle. */
+	return idle_cpu(cpu);
+}
+
 static int perf_event_read(struct perf_event *event, bool group)
 {
 	enum perf_event_state state = READ_ONCE(event->state);
@@ -4864,7 +4893,8 @@ again:
 		 * Therefore, either way, we'll have an up-to-date event count
 		 * after this.
 		 */
-		(void)smp_call_function_single(event_cpu, __perf_event_read, &data, 1);
+		if (!perf_osborn_skip_ipi(event, event_cpu))
+			(void)smp_call_function_single(event_cpu, __perf_event_read, &data, 1);
 		preempt_enable();
 		ret = data.ret;
 
@@ -6328,6 +6358,13 @@ static int __perf_event_set_bpf_prog(struct perf_event *event,
 				     struct bpf_prog *prog,
 				     u64 bpf_cookie);
 
+/*
+ * Osborn used write-only command 10 for the optional PMU configuration
+ * callback. QUERY_BPF uses the same number but is bidirectional. The
+ * existing compat translation for number 10 preserves the direction.
+ */
+#define OSBORN_PERF_SET_DRV_CONFIGS	_IOW('$', 10, char *)
+
 static long _perf_ioctl(struct perf_event *event, unsigned int cmd, unsigned long arg)
 {
 	void (*func)(struct perf_event *);
@@ -6414,6 +6451,10 @@ static long _perf_ioctl(struct perf_event *event, unsigned int cmd, unsigned lon
 		rcu_read_unlock();
 		return 0;
 	}
+
+	case OSBORN_PERF_SET_DRV_CONFIGS:
+		/* No PMU in the factory tree provided get_drv_configs. */
+		return perf_osborn ? -EINVAL : -ENOTTY;
 
 	case PERF_EVENT_IOC_QUERY_BPF:
 		return perf_event_query_prog_array(event, (void __user *)arg);
@@ -13466,6 +13507,10 @@ SYSCALL_DEFINE5(perf_event_open,
 	if (flags & ~PERF_FLAG_ALL)
 		return -EINVAL;
 
+	if (perf_osborn && READ_ONCE(sysctl_perf_event_paranoid) > 2 &&
+	    !capable(CAP_SYS_ADMIN))
+		return -EACCES;
+
 	err = perf_copy_attr(attr_uptr, &attr);
 	if (err)
 		return err;
@@ -14875,6 +14920,8 @@ void __init perf_event_init(void)
 {
 	int ret;
 
+	perf_osborn = IS_ENABLED(CONFIG_OSBORN_CORE_COMPAT) &&
+		      of_machine_is_compatible("smartisan,osborn");
 	idr_init(&pmu_idr);
 
 	perf_event_init_all_cpus();

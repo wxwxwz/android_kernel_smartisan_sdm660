@@ -356,3 +356,259 @@ void unregister_stat_tracer(struct tracer_stat *trace)
 	}
 	mutex_unlock(&all_stat_sessions_mutex);
 }
+
+#ifdef CONFIG_ARM_OSBORN_CPUFREQ
+#include <linux/cpufreq.h>
+#include <linux/of.h>
+
+/*
+ * The stock profiler brackets qcom-cpufreq. OSM uses target_index instead,
+ * so observe the matching PRECHANGE/POSTCHANGE pair for the policy CPU.
+ * An opened report owns its snapshot, including across disable and reopen.
+ */
+struct osborn_switch_key {
+	unsigned int cpu;
+	unsigned int from;
+	unsigned int to;
+};
+
+struct osborn_switch_row {
+	struct rb_node node;
+	struct osborn_switch_key key;
+	u64 total_ns;
+	u64 count;
+	u64 min_us;
+	u64 max_us;
+};
+
+struct osborn_switch_pending {
+	unsigned int from;
+	unsigned int to;
+	u64 start;
+	bool valid;
+};
+
+static DEFINE_PER_CPU(struct osborn_switch_pending, osborn_pending);
+static DEFINE_RAW_SPINLOCK(osborn_switch_lock);
+static DEFINE_MUTEX(osborn_switch_control);
+static struct rb_root osborn_switch_tree = RB_ROOT;
+static struct dentry *osborn_switch_file;
+
+static bool osborn_switch_less(struct osborn_switch_key a, struct osborn_switch_key b)
+{
+	if (a.cpu != b.cpu)
+		return a.cpu < b.cpu;
+	if (a.from != b.from)
+		return a.from < b.from;
+	return a.to < b.to;
+}
+
+static struct osborn_switch_row *osborn_switch_find(struct osborn_switch_key key)
+{
+	struct rb_node **link = &osborn_switch_tree.rb_node, *parent = NULL;
+	struct osborn_switch_row *row;
+
+	while (*link) {
+		parent = *link;
+		row = rb_entry(parent, struct osborn_switch_row, node);
+		if (osborn_switch_less(key, row->key))
+			link = &parent->rb_left;
+		else if (osborn_switch_less(row->key, key))
+			link = &parent->rb_right;
+		else
+			return row;
+	}
+
+	row = kzalloc(sizeof(*row), GFP_ATOMIC);
+	if (!row)
+		return NULL;
+	row->key = key;
+	row->min_us = U64_MAX;
+	rb_link_node(&row->node, parent, link);
+	rb_insert_color(&row->node, &osborn_switch_tree);
+	return row;
+}
+
+static void osborn_switch_record(struct osborn_switch_row *row, u64 ns)
+{
+	u64 us = div_u64(ns, NSEC_PER_USEC);
+
+	row->count++;
+	row->total_ns += ns;
+	row->min_us = min(row->min_us, us);
+	row->max_us = max(row->max_us, us);
+}
+
+static int osborn_switch_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct cpufreq_freqs *f = data;
+	unsigned int cpu = f->policy->cpu;
+	struct osborn_switch_pending *p = &per_cpu(osborn_pending, cpu);
+	struct osborn_switch_row *row;
+	u64 now = ktime_get_ns();
+
+	guard(raw_spinlock_irqsave)(&osborn_switch_lock);
+	if (action == CPUFREQ_PRECHANGE) {
+		p->from = f->old;
+		p->to = f->new;
+		p->start = now;
+		p->valid = true;
+	} else if (action == CPUFREQ_POSTCHANGE && p->valid) {
+		p->valid = false;
+		if (p->from != f->old || p->to != f->new || now < p->start)
+			return NOTIFY_DONE;
+		row = osborn_switch_find((struct osborn_switch_key){ cpu, p->from, p->to });
+		if (row)
+			osborn_switch_record(row, now - p->start);
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block osborn_switch_nb = {
+	.notifier_call = osborn_switch_notify,
+};
+
+static void osborn_switch_free(struct rb_root *tree)
+{
+	struct osborn_switch_row *row, *tmp;
+
+	rbtree_postorder_for_each_entry_safe(row, tmp, tree, node)
+		kfree(row);
+}
+
+static int osborn_switch_show(struct seq_file *m, void *unused)
+{
+	struct rb_root *tree = m->private;
+	struct rb_node *node;
+
+	seq_puts(m, "CPU START_KHZ  END_KHZ COUNT AVG_US MIN_US MAX_US\n");
+	seq_puts(m, "  |         |        |     |      |      |      |\n");
+	for (node = rb_first(tree); node; node = rb_next(node)) {
+		struct osborn_switch_row *row = rb_entry(node, struct osborn_switch_row, node);
+		u64 avg = div64_u64(row->total_ns, row->count);
+
+		seq_printf(m, "%3u %9u %8u %5llu %6llu %6llu %6llu\n",
+			   row->key.cpu, row->key.from, row->key.to, row->count,
+			   div_u64(avg, NSEC_PER_USEC), row->min_us, row->max_us);
+	}
+	return 0;
+}
+
+static int osborn_switch_open(struct inode *inode, struct file *file)
+{
+	struct rb_root *tree;
+	int ret;
+
+	ret = security_locked_down(LOCKDOWN_TRACEFS);
+	if (ret)
+		return ret;
+	tree = kzalloc(sizeof(*tree), GFP_KERNEL);
+	if (!tree)
+		return -ENOMEM;
+	ret = single_open(file, osborn_switch_show, tree);
+	if (ret) {
+		kfree(tree);
+		return ret;
+	}
+	guard(raw_spinlock_irqsave)(&osborn_switch_lock);
+	*tree = osborn_switch_tree;
+	osborn_switch_tree = RB_ROOT;
+	return 0;
+}
+
+static int osborn_switch_close(struct inode *inode, struct file *file)
+{
+	struct seq_file *seq = file->private_data;
+
+	osborn_switch_free(seq->private);
+	kfree(seq->private);
+	return single_release(inode, file);
+}
+
+static const struct file_operations osborn_switch_fops = {
+	.open = osborn_switch_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = osborn_switch_close,
+};
+
+static void osborn_switch_stop(void)
+{
+	struct rb_root tree;
+	unsigned int cpu;
+
+	cpufreq_unregister_notifier(&osborn_switch_nb, CPUFREQ_TRANSITION_NOTIFIER);
+	scoped_guard(raw_spinlock_irqsave, &osborn_switch_lock) {
+		tree = osborn_switch_tree;
+		osborn_switch_tree = RB_ROOT;
+		for_each_possible_cpu(cpu)
+			per_cpu(osborn_pending, cpu).valid = false;
+	}
+	osborn_switch_free(&tree);
+}
+
+static int osborn_switch_set(void *data, u64 val)
+{
+	int ret;
+
+	if (val > 1)
+		return -EINVAL;
+	guard(mutex)(&osborn_switch_control);
+	if (!!osborn_switch_file == val)
+		return 0;
+	if (!val) {
+		tracefs_remove(osborn_switch_file);
+		osborn_switch_file = NULL;
+		osborn_switch_stop();
+		return 0;
+	}
+
+	ret = cpufreq_register_notifier(&osborn_switch_nb, CPUFREQ_TRANSITION_NOTIFIER);
+	if (ret)
+		return ret;
+	osborn_switch_file = tracefs_create_file("cpu_freq_switch", TRACE_MODE_READ,
+						 stat_dir, NULL, &osborn_switch_fops);
+	if (!osborn_switch_file) {
+		osborn_switch_stop();
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+static int osborn_switch_get(void *data, u64 *val)
+{
+	guard(mutex)(&osborn_switch_control);
+	*val = !!osborn_switch_file;
+	return 0;
+}
+
+static int osborn_control_open(struct inode *inode, struct file *file)
+{
+	int ret = security_locked_down(LOCKDOWN_TRACEFS);
+
+	if (ret)
+		return ret;
+	return simple_attr_open(inode, file, osborn_switch_get, osborn_switch_set, "%llu\n");
+}
+
+static const struct file_operations osborn_switch_control_fops = {
+	.open = osborn_control_open,
+	.read = simple_attr_read,
+	.write = simple_attr_write,
+	.release = simple_attr_release,
+};
+
+static int __init osborn_switch_init(void)
+{
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+	guard(mutex)(&all_stat_sessions_mutex);
+	if (!stat_dir && tracing_stat_init())
+		return -ENODEV;
+	if (!tracefs_create_file("cpu_freq_switch_profile_enabled", 0644, NULL,
+				 NULL, &osborn_switch_control_fops))
+		return -ENOMEM;
+	return 0;
+}
+late_initcall(osborn_switch_init);
+#endif

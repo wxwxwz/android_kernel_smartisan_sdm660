@@ -19,6 +19,9 @@ struct f_ncm_opts {
 	struct usb_function_instance	func_inst;
 	struct net_device		*net;
 	int				bind_count;
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	struct net_device		*config_net;
+#endif
 
 	struct config_group		*ncm_interf_group;
 	struct usb_os_desc		ncm_os_desc;

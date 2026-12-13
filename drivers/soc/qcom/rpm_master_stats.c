@@ -65,6 +65,63 @@ static int master_stats_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(master_stats);
 
+struct osborn_master_group {
+	struct master_stats_data *data;
+	int count;
+};
+
+static int osborn_master_show(struct seq_file *s, void *unused)
+{
+	struct osborn_master_group *group = s->private;
+	struct rpm_master_stats st;
+	int i, bit;
+
+	for (i = 0; i < group->count; i++) {
+		memcpy_fromio(&st, group->data[i].base, sizeof(st));
+		seq_printf(s, "%s\n", group->data[i].label);
+		seq_printf(s, "\tshutdown_req:0x%llX\n", st.shutdown_req);
+		seq_printf(s, "\twakeup_ind:0x%llX\n", st.wakeup_idx);
+		seq_printf(s, "\tbringup_req:0x%llX\n", st.bringup_req);
+		seq_printf(s, "\tbringup_ack:0x%llX\n", st.bringup_ack);
+		seq_printf(s, "\txo_last_entered_at:0x%llX\n", st.xo_last_enter);
+		seq_printf(s, "\txo_last_exited_at:0x%llX\n", st.last_exit);
+		seq_printf(s, "\txo_accumulated_duration:0x%llX\n", st.xo_total_dur);
+		seq_printf(s, "\tlast_sleep_transition_duration:0x%x\n", st.last_sleep_trans_dur);
+		seq_printf(s, "\tlast_wake_transition_duration:0x%x\n", st.last_wake_trans_dur);
+		seq_printf(s, "\txo_count:0x%x\n", st.xo_count);
+		seq_printf(s, "\twakeup_reason:0x%x\n", st.wakeup_reason);
+		seq_printf(s, "\tnumshutdowns:0x%x\n", st.num_shutdowns);
+		seq_printf(s, "\tactive_cores:0x%x\n", st.active_cores);
+		for (bit = 0; bit < 32; bit++)
+			if (st.active_cores & BIT(bit))
+				seq_printf(s, "\t\tcore%d\n", bit);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_master);
+
+static void osborn_master_remove(void *data)
+{
+	debugfs_remove(data);
+}
+
+static void osborn_master_add(struct device *dev, struct master_stats_data *data, int count)
+{
+	struct osborn_master_group *group;
+	struct dentry *file;
+
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return;
+	group = devm_kzalloc(dev, sizeof(*group), GFP_KERNEL);
+	if (!group)
+		return;
+	group->data = data;
+	group->count = count;
+	file = debugfs_create_file("rpm_master_stats", 0444, NULL, group, &osborn_master_fops);
+	if (!IS_ERR_OR_NULL(file) && devm_add_action_or_reset(dev, osborn_master_remove, file))
+		dev_warn(dev, "failed to retain RPM master report\n");
+}
+
 static int master_stats_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -104,6 +161,11 @@ static int master_stats_probe(struct platform_device *pdev)
 			return ret;
 		}
 
+		if (resource_size(&res) < sizeof(struct rpm_master_stats)) {
+			debugfs_remove_recursive(root);
+			return dev_err_probe(dev, -EINVAL, "short RPM master record %d\n", i);
+		}
+
 		data[i].base = devm_ioremap(dev, res.start, resource_size(&res));
 		if (!data[i].base) {
 			debugfs_remove_recursive(root);
@@ -132,6 +194,7 @@ static int master_stats_probe(struct platform_device *pdev)
 		}
 	}
 
+	osborn_master_add(dev, data, count);
 	device_set_pm_not_required(dev);
 
 	return 0;

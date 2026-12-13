@@ -26,6 +26,34 @@
 #include <sound/soc.h>
 #include <sound/initval.h>
 
+/* Smartisan SDM660 codec controls expose a vector of mixer values, e.g.
+ * the five coefficients of one IIR band.
+ */
+int snd_soc_info_multi_ext(struct snd_kcontrol *kcontrol,
+			   struct snd_ctl_elem_info *uinfo)
+{
+	const struct soc_multi_mixer_control *mc =
+		(const struct soc_multi_mixer_control *)kcontrol->private_value;
+	int max_value;
+
+	if (!mc || mc->count < 1 ||
+	    mc->count > ARRAY_SIZE(((struct snd_ctl_elem_value *)0)->value.integer.value))
+		return -EINVAL;
+	max_value = mc->platform_max ? mc->platform_max : mc->max;
+	if (max_value < 0)
+		return -EINVAL;
+
+	if (max_value == 1 && !strnstr(kcontrol->id.name, " Volume", 30))
+		uinfo->type = SNDRV_CTL_ELEM_TYPE_BOOLEAN;
+	else
+		uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = mc->count;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = max_value;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(snd_soc_info_multi_ext);
+
 /**
  * snd_soc_info_enum_double - enumerated double mixer info callback
  * @kcontrol: mixer control

@@ -28,6 +28,8 @@
 #include <linux/platform_device.h>
 #include <linux/workqueue.h>
 #include <linux/pm_runtime.h>
+#include <linux/of.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/genalloc.h>
 #include <linux/io.h>
@@ -2509,13 +2511,15 @@ static void hcd_died_work(struct work_struct *work)
  */
 void usb_hc_died (struct usb_hcd *hcd)
 {
+	struct usb_bus *bus = &hcd->self;
 	unsigned long flags;
+	bool first_death;
 
 	dev_err (hcd->self.controller, "HC died; cleaning up\n");
 
 	spin_lock_irqsave (&hcd_root_hub_lock, flags);
 	clear_bit(HCD_FLAG_RH_RUNNING, &hcd->flags);
-	set_bit(HCD_FLAG_DEAD, &hcd->flags);
+	first_death = !test_and_set_bit(HCD_FLAG_DEAD, &hcd->flags);
 	if (hcd->rh_registered) {
 		clear_bit(HCD_FLAG_POLL_RH, &hcd->flags);
 
@@ -2545,7 +2549,9 @@ void usb_hc_died (struct usb_hcd *hcd)
 		schedule_work(&hcd->primary_hcd->died_work);
 
 	spin_unlock_irqrestore (&hcd_root_hub_lock, flags);
-	/* Make sure that the other roothub is also deallocated. */
+	/* One notification after releasing the root-hub lock; callbacks cannot sleep. */
+	if (first_death)
+		usb_atomic_notify_dead_bus(bus);
 }
 EXPORT_SYMBOL_GPL (usb_hc_died);
 
@@ -3020,6 +3026,15 @@ err_usb_phy_roothub_power_on:
 }
 EXPORT_SYMBOL_GPL(usb_add_hcd);
 
+/* Both xHCI buses have the platform device as their controller. */
+bool usb_osborn_dwc3_bus(struct usb_bus *bus)
+{
+	struct device *parent = bus->controller->parent;
+
+	return parent && of_machine_is_compatible("smartisan,osborn") &&
+	       of_device_is_compatible(parent->of_node, "snps,dwc3");
+}
+
 /**
  * usb_remove_hcd - shutdown processing for generic HCDs
  * @hcd: the usb_hcd structure to remove
@@ -3057,6 +3072,15 @@ void usb_remove_hcd(struct usb_hcd *hcd)
 	cancel_work_sync(&hcd->wakeup_work);
 #endif
 	cancel_work_sync(&hcd->died_work);
+
+	/*
+	 * Drain the root hub and external hubs on this bus before disconnect
+	 * takes the bus lock. Other controllers share the freezable queue,
+	 * so avoid a global flush and never wait while it is frozen.
+	 */
+	if (rh_registered && usb_osborn_dwc3_bus(&hcd->self) &&
+	    !pm_suspend_in_progress())
+		usb_for_each_dev(rhdev, usb_flush_root_hub_events);
 
 	mutex_lock(&usb_bus_idr_lock);
 	if (rh_registered)

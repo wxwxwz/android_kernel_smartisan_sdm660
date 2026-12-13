@@ -30,6 +30,7 @@ properties:
               - qcom,pma8084-mpp
               - qcom,pmi8994-mpp
           - const: qcom,spmi-mpp
+      - const: qcom,spmi-mpp
       - items:
           - enum:
               - qcom,pm8018-mpp
@@ -43,6 +44,11 @@ properties:
 
   reg:
     maxItems: 1
+
+  interrupts:
+    minItems: 1
+    maxItems: 8
+    description: Legacy standalone SPMI MPP pin list.
 
   interrupt-controller: true
 
@@ -137,6 +143,15 @@ $defs:
           Selects DTEST rail to route to GPIO when it's
           configured as digital input.
         enum: [1, 2, 3, 4]
+
+      drive-strength:
+        description: Current sink strength in milliamperes.
+        enum: [5, 10, 15, 20, 25, 30, 35, 40]
+
+      qcom,dtest-buffer:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Four-bit digital test input buffer enable mask.
+        maximum: 15
 
       qcom,amux-route:
         $ref: /schemas/types.yaml#/definitions/uint32

@@ -9,6 +9,8 @@
  *	Vinayak Holikatti <h.vinayak@samsung.com>
  */
 
+#include <linux/osborn_hwinfo.h>
+#include <linux/osborn_fs.h>
 #include <linux/async.h>
 #include <linux/devfreq.h>
 #include <linux/nls.h>
@@ -16,6 +18,9 @@
 #include <linux/bitfield.h>
 #include <linux/blk-pm.h>
 #include <linux/blkdev.h>
+#include <linux/capability.h>
+#include <linux/uaccess.h>
+#include <uapi/scsi/ufs/ioctl.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -342,12 +347,19 @@ static void ufshcd_suspend_clkscaling(struct ufs_hba *hba);
 static irqreturn_t ufshcd_intr(int irq, void *__hba);
 static int ufshcd_setup_hba_vreg(struct ufs_hba *hba, bool on);
 static int ufshcd_setup_vreg(struct ufs_hba *hba, bool on);
+static int ufshcd_disable_vreg(struct device *dev, struct ufs_vreg *vreg);
 static inline int ufshcd_config_vreg_hpm(struct ufs_hba *hba,
 					 struct ufs_vreg *vreg);
 static void ufshcd_wb_toggle_buf_flush_during_h8(struct ufs_hba *hba,
 						 bool enable);
 static void ufshcd_hba_vreg_set_lpm(struct ufs_hba *hba);
 static void ufshcd_hba_vreg_set_hpm(struct ufs_hba *hba);
+
+/* Keep the rail descriptor for ICC calculation even when it is unused. */
+static struct ufs_vreg *ufshcd_active_vccq(struct ufs_hba *hba)
+{
+	return to_hba_priv(hba)->osborn_no_vccq ? NULL : hba->vreg_info.vccq;
+}
 
 void ufshcd_enable_irq(struct ufs_hba *hba)
 {
@@ -538,12 +550,23 @@ static void ufshcd_add_command_trace(struct ufs_hba *hba, unsigned int tag,
 			     transfer_len, intr, lba, opcode, group_id);
 }
 
+static inline bool ufshcd_dump_enabled(struct ufs_hba *hba, u32 mask)
+{
+#ifdef CONFIG_DEBUG_FS
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+
+	if (priv->osborn)
+		return READ_ONCE(priv->osborn_dbg_mask) & mask;
+#endif
+	return true;
+}
+
 static void ufshcd_print_clk_freqs(struct ufs_hba *hba)
 {
 	struct ufs_clk_info *clki;
 	struct list_head *head = &hba->clk_list_head;
 
-	if (list_empty(head))
+	if (!ufshcd_dump_enabled(hba, OSB_DBG_CLOCKS) || list_empty(head))
 		return;
 
 	list_for_each_entry(clki, head, list) {
@@ -561,6 +584,8 @@ static void ufshcd_print_evt(struct ufs_hba *hba, u32 id,
 	bool found = false;
 	const struct ufs_event_hist *e;
 
+	if (id <= UFS_EVT_DME_ERR && !ufshcd_dump_enabled(hba, OSB_DBG_UIC))
+		return;
 	if (id >= UFS_EVT_CNT)
 		return;
 
@@ -584,6 +609,8 @@ static void ufshcd_print_evt(struct ufs_hba *hba, u32 id,
 
 static void ufshcd_print_evt_hist(struct ufs_hba *hba)
 {
+	if (!ufshcd_dump_enabled(hba, OSB_DBG_REGS))
+		return;
 	ufshcd_dump_regs(hba, 0, UFSHCI_REG_SPACE_SIZE, "host_regs: ");
 
 	ufshcd_print_evt(hba, UFS_EVT_PA_ERR, "pa_err");
@@ -615,9 +642,11 @@ void ufshcd_print_tr(struct ufs_hba *hba, int tag, bool pr_prdt)
 	const struct ufshcd_lrb *lrbp;
 	int prdt_length;
 
+	if (!ufshcd_dump_enabled(hba, OSB_DBG_XFER))
+		return;
 	lrbp = &hba->lrb[tag];
 
-	if (hba->monitor.enabled) {
+	if (hba->monitor.enabled || to_hba_priv(hba)->osborn) {
 		dev_err(hba->dev, "UPIU[%d] - issue time %lld us\n", tag,
 			div_u64(lrbp->issue_time_stamp_local_clock, 1000));
 		dev_err(hba->dev, "UPIU[%d] - complete time %lld us\n", tag,
@@ -678,6 +707,8 @@ static void ufshcd_print_tmrs(struct ufs_hba *hba, unsigned long bitmap)
 {
 	int tag;
 
+	if (!ufshcd_dump_enabled(hba, OSB_DBG_TM))
+		return;
 	for_each_set_bit(tag, &bitmap, hba->nutmrs) {
 		struct utp_task_req_desc *tmrdp = &hba->utmrdl_base_addr[tag];
 
@@ -686,10 +717,26 @@ static void ufshcd_print_tmrs(struct ufs_hba *hba, unsigned long bitmap)
 	}
 }
 
+/* OSB_ERR_COUNT latches err_state without charging a particular bucket. */
+static inline void osborn_ufs_error(struct ufs_hba *hba, enum osborn_ufs_error id)
+{
+#ifdef CONFIG_DEBUG_FS
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+
+	if (!priv->osborn)
+		return;
+	WRITE_ONCE(priv->osborn_err_state, true);
+	if ((unsigned int)id < OSB_ERR_COUNT)
+		atomic_inc(&priv->osborn_err_stats[id]);
+#endif
+}
+
 static void ufshcd_print_host_state(struct ufs_hba *hba)
 {
 	const struct scsi_device *sdev_ufs = hba->ufs_device_wlun;
 
+	if (!ufshcd_dump_enabled(hba, OSB_DBG_HOST))
+		return;
 	dev_err(hba->dev, "UFS Host state=%d\n", hba->ufshcd_state);
 	dev_err(hba->dev, "%d outstanding reqs, tasks=0x%lx\n",
 		hba->scsi_host_added ? scsi_host_busy(hba->host) : 0,
@@ -703,6 +750,25 @@ static void ufshcd_print_host_state(struct ufs_hba *hba)
 	dev_err(hba->dev, "Auto BKOPS=%d, Host self-block=%d\n",
 		hba->auto_bkops_enabled, hba->host->host_self_blocked);
 	dev_err(hba->dev, "Clk gate=%d\n", hba->clk_gating.state);
+	if (to_hba_priv(hba)->osborn) {
+		struct ufs_hba_priv *priv = to_hba_priv(hba);
+		unsigned long flags;
+		ktime_t ts;
+		u32 status;
+
+		spin_lock_irqsave(&priv->osborn_irq_lock, flags);
+		ts = priv->osborn_irq_ts;
+		status = priv->osborn_irq_status;
+		spin_unlock_irqrestore(&priv->osborn_irq_lock, flags);
+		dev_err(hba->dev, "last interrupt 0x%08x at %lld us\n", status,
+			ktime_to_us(ts));
+		/* Error reporting may already hold host_lock. Do not nest gate.lock. */
+		dev_err(hba->dev, "last clock hold %lld us (%pS), gate request %lld us (%pS)\n",
+			ktime_to_us(READ_ONCE(priv->osborn_hold_ts)),
+			(void *)READ_ONCE(priv->osborn_hold_ip),
+			ktime_to_us(READ_ONCE(priv->osborn_release_ts)),
+			(void *)READ_ONCE(priv->osborn_release_ip));
+	}
 	dev_err(hba->dev,
 		"last_hibern8_exit_tstamp at %lld us, hibern8_exit_cnt=%d\n",
 		div_u64(hba->ufs_stats.last_hibern8_exit_tstamp, 1000),
@@ -737,6 +803,8 @@ static void ufshcd_print_pwr_info(struct ufs_hba *hba)
 		"INVALID MODE",
 	};
 
+	if (!ufshcd_dump_enabled(hba, OSB_DBG_POWER))
+		return;
 	/*
 	 * Using dev_dbg to avoid messages during runtime PM to avoid
 	 * never-ending cycles of messages written back to storage by user space
@@ -790,16 +858,22 @@ EXPORT_SYMBOL_GPL(ufshcd_delay_us);
  * @val: value to wait for
  * @interval_us: polling interval in microseconds
  * @timeout_ms: timeout in milliseconds
+ * @can_sleep: allow sleep between reads, false for short reset polling
  *
  * Return: -ETIMEDOUT on error, zero on success.
  */
 static int ufshcd_wait_for_register(struct ufs_hba *hba, u32 reg, u32 mask,
 				    u32 val, unsigned long interval_us,
-				    unsigned long timeout_ms)
+				    unsigned long timeout_ms, bool can_sleep)
 {
 	u32 v;
 
 	val &= mask; /* ignore bits that we don't intend to wait on */
+
+	if (!can_sleep)
+		return read_poll_timeout_atomic(ufshcd_readl, v, (v & mask) == val,
+						interval_us, timeout_ms * 1000, false,
+						hba, reg);
 
 	return read_poll_timeout(ufshcd_readl, v, (v & mask) == val,
 				 interval_us, timeout_ms * 1000, false, hba, reg);
@@ -813,9 +887,13 @@ static int ufshcd_wait_for_register(struct ufs_hba *hba, u32 reg, u32 mask,
  */
 static inline u32 ufshcd_get_intr_mask(struct ufs_hba *hba)
 {
+	if (to_hba_priv(hba)->osborn && hba->ufs_version == ufshci_version(1, 0))
+		return INTERRUPT_MASK_ALL_VER_10;
 	if (hba->ufs_version <= ufshci_version(2, 0))
 		return INTERRUPT_MASK_ALL_VER_11;
 
+	if (to_hba_priv(hba)->osborn && !(hba->caps & UFSHCD_CAP_CRYPTO))
+		return INTERRUPT_MASK_ALL_VER_21 & ~CRYPTO_ENGINE_FATAL_ERROR;
 	return INTERRUPT_MASK_ALL_VER_21;
 }
 
@@ -1037,6 +1115,12 @@ void ufshcd_pm_qos_init(struct ufs_hba *hba)
 	if (hba->pm_qos_enabled)
 		return;
 
+	if (ufs_osborn_qos_present(hba)) {
+		ufs_osborn_qos_enable(hba, true);
+		hba->pm_qos_enabled = true;
+		return;
+	}
+
 	cpu_latency_qos_add_request(&hba->pm_qos_req, PM_QOS_DEFAULT_VALUE);
 
 	if (cpu_latency_qos_request_active(&hba->pm_qos_req))
@@ -1054,7 +1138,10 @@ void ufshcd_pm_qos_exit(struct ufs_hba *hba)
 	if (!hba->pm_qos_enabled)
 		return;
 
-	cpu_latency_qos_remove_request(&hba->pm_qos_req);
+	if (ufs_osborn_qos_present(hba))
+		ufs_osborn_qos_enable(hba, false);
+	else
+		cpu_latency_qos_remove_request(&hba->pm_qos_req);
 	hba->pm_qos_enabled = false;
 }
 
@@ -1067,7 +1154,8 @@ static void ufshcd_pm_qos_update(struct ufs_hba *hba, bool on)
 {
 	guard(mutex)(&hba->pm_qos_mutex);
 
-	if (!hba->pm_qos_enabled)
+	/* A global zero-latency vote would override per-group requests. */
+	if (!hba->pm_qos_enabled || ufs_osborn_qos_present(hba))
 		return;
 
 	cpu_latency_qos_update_request(&hba->pm_qos_req, on ? 0 : PM_QOS_DEFAULT_VALUE);
@@ -1544,6 +1632,15 @@ static int ufshcd_devfreq_scale(struct ufs_hba *hba, unsigned long freq,
 		}
 	}
 
+	/* Commit the profile only after both frequency and gear succeeded. */
+	if (to_hba_priv(hba)->osborn && ufshcd_is_clkgating_allowed(hba)) {
+		struct ufs_hba_priv *priv = to_hba_priv(hba);
+
+		guard(spinlock_irqsave)(&hba->clk_gating.lock);
+		priv->osborn_scaled_up = scale_up;
+		hba->clk_gating.delay_ms = priv->osborn_gate_ms[scale_up];
+	}
+
 out_unprepare:
 	ufshcd_clock_scaling_unprepare(hba, ret);
 	return ret;
@@ -1931,6 +2028,8 @@ static void ufshcd_ungate_work(struct work_struct *work)
 	struct ufs_hba *hba = container_of(work, struct ufs_hba,
 			clk_gating.ungate_work);
 
+	if (to_hba_priv(hba)->osborn)
+		hrtimer_cancel(&to_hba_priv(hba)->osborn_gate_timer);
 	cancel_delayed_work_sync(&hba->clk_gating.gate_work);
 
 	scoped_guard(spinlock_irqsave, &hba->clk_gating.lock) {
@@ -1974,6 +2073,10 @@ void ufshcd_hold(struct ufs_hba *hba)
 		return;
 	spin_lock_irqsave(&hba->clk_gating.lock, flags);
 	hba->clk_gating.active_reqs++;
+	if (to_hba_priv(hba)->osborn) {
+		WRITE_ONCE(to_hba_priv(hba)->osborn_hold_ip, _RET_IP_);
+		WRITE_ONCE(to_hba_priv(hba)->osborn_hold_ts, ktime_get());
+	}
 
 start:
 	switch (hba->clk_gating.state) {
@@ -1997,7 +2100,9 @@ start:
 		}
 		break;
 	case REQ_CLKS_OFF:
-		if (cancel_delayed_work(&hba->clk_gating.gate_work)) {
+		if ((to_hba_priv(hba)->osborn &&
+		     hrtimer_try_to_cancel(&to_hba_priv(hba)->osborn_gate_timer) > 0) ||
+		    cancel_delayed_work(&hba->clk_gating.gate_work)) {
 			hba->clk_gating.state = CLKS_ON;
 			trace_ufshcd_clk_gating(hba,
 						hba->clk_gating.state);
@@ -2066,8 +2171,13 @@ static void ufshcd_gate_work(struct work_struct *work)
 			return;
 	}
 
-	/* put the link into hibern8 mode before turning off clocks */
-	if (ufshcd_can_hibern8_during_gating(hba)) {
+	/*
+	 * Osborn UFS 2.0 fixups may disable AHIT after probe. Decide here
+	 * instead of permanently dropping manual Hibern8 at initialization.
+	 */
+	if (ufshcd_can_hibern8_during_gating(hba) &&
+	    !(to_hba_priv(hba)->osborn && ufshcd_is_auto_hibern8_supported(hba) &&
+	      ufshcd_is_auto_hibern8_enabled(hba))) {
 		ret = ufshcd_uic_hibern8_enter(hba);
 		if (ret) {
 			hba->clk_gating.state = CLKS_ON;
@@ -2103,7 +2213,21 @@ static void ufshcd_gate_work(struct work_struct *work)
 	}
 }
 
-static void __ufshcd_release(struct ufs_hba *hba)
+/*
+ * Never take clk_gating.lock in the callback. Ungate drains the timer
+ * before cancelling the queued work if expiry races a new request.
+ */
+static enum hrtimer_restart osborn_gate_expired(struct hrtimer *timer)
+{
+	struct ufs_hba_priv *priv = container_of(timer, struct ufs_hba_priv,
+						osborn_gate_timer);
+	struct ufs_clk_gating *gating = &priv->hba.clk_gating;
+
+	queue_delayed_work(gating->clk_gating_workq, &gating->gate_work, 0);
+	return HRTIMER_NORESTART;
+}
+
+static void __ufshcd_release(struct ufs_hba *hba, unsigned long caller)
 {
 	lockdep_assert_held(&hba->clk_gating.lock);
 
@@ -2125,6 +2249,13 @@ static void __ufshcd_release(struct ufs_hba *hba)
 
 	hba->clk_gating.state = REQ_CLKS_OFF;
 	trace_ufshcd_clk_gating(hba, hba->clk_gating.state);
+	if (to_hba_priv(hba)->osborn) {
+		WRITE_ONCE(to_hba_priv(hba)->osborn_release_ip, caller);
+		WRITE_ONCE(to_hba_priv(hba)->osborn_release_ts, ktime_get());
+		hrtimer_start(&to_hba_priv(hba)->osborn_gate_timer,
+			      ms_to_ktime(hba->clk_gating.delay_ms), HRTIMER_MODE_REL);
+		return;
+	}
 	queue_delayed_work(hba->clk_gating.clk_gating_workq,
 			   &hba->clk_gating.gate_work,
 			   msecs_to_jiffies(hba->clk_gating.delay_ms));
@@ -2133,7 +2264,7 @@ static void __ufshcd_release(struct ufs_hba *hba)
 void ufshcd_release(struct ufs_hba *hba)
 {
 	guard(spinlock_irqsave)(&hba->clk_gating.lock);
-	__ufshcd_release(hba);
+	__ufshcd_release(hba, _RET_IP_);
 }
 EXPORT_SYMBOL_GPL(ufshcd_release);
 
@@ -2191,7 +2322,7 @@ static ssize_t ufshcd_clkgate_enable_store(struct device *dev,
 		return count;
 
 	if (value)
-		__ufshcd_release(hba);
+		__ufshcd_release(hba, _RET_IP_);
 	else
 		hba->clk_gating.active_reqs++;
 
@@ -2200,8 +2331,52 @@ static ssize_t ufshcd_clkgate_enable_store(struct device *dev,
 	return count;
 }
 
+static ssize_t osborn_gate_show(struct device *dev,
+				struct device_attribute *attr, char *buf);
+static ssize_t osborn_gate_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count);
+
+static DEVICE_ATTR(clkgate_delay_ms_perf, 0644, osborn_gate_show, osborn_gate_store);
+static DEVICE_ATTR(clkgate_delay_ms_pwr_save, 0644, osborn_gate_show, osborn_gate_store);
+
+static ssize_t osborn_gate_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	bool perf = attr == &dev_attr_clkgate_delay_ms_perf;
+
+	guard(spinlock_irqsave)(&hba->clk_gating.lock);
+	return sysfs_emit(buf, "%u\n", to_hba_priv(hba)->osborn_gate_ms[perf]);
+}
+
+static ssize_t osborn_gate_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+	bool perf = attr == &dev_attr_clkgate_delay_ms_perf;
+	unsigned int value;
+
+	if (kstrtouint(buf, 0, &value))
+		return -EINVAL;
+
+	guard(spinlock_irqsave)(&hba->clk_gating.lock);
+	priv->osborn_gate_ms[perf] = value;
+	if (priv->osborn_scaled_up == perf)
+		hba->clk_gating.delay_ms = value;
+	return count;
+}
+
 static void ufshcd_init_clk_gating_sysfs(struct ufs_hba *hba)
 {
+	if (to_hba_priv(hba)->osborn && ufshcd_is_clkscaling_supported(hba)) {
+		if (device_create_file(hba->dev, &dev_attr_clkgate_delay_ms_perf))
+			dev_err(hba->dev, "Failed to create performance delay attribute\n");
+		if (device_create_file(hba->dev, &dev_attr_clkgate_delay_ms_pwr_save))
+			dev_err(hba->dev, "Failed to create power save delay attribute\n");
+		goto add_enable;
+	}
+
 	hba->clk_gating.delay_attr.show = ufshcd_clkgate_delay_show;
 	hba->clk_gating.delay_attr.store = ufshcd_clkgate_delay_store;
 	sysfs_attr_init(&hba->clk_gating.delay_attr.attr);
@@ -2210,6 +2385,7 @@ static void ufshcd_init_clk_gating_sysfs(struct ufs_hba *hba)
 	if (device_create_file(hba->dev, &hba->clk_gating.delay_attr))
 		dev_err(hba->dev, "Failed to create sysfs for clkgate_delay\n");
 
+add_enable:
 	hba->clk_gating.enable_attr.show = ufshcd_clkgate_enable_show;
 	hba->clk_gating.enable_attr.store = ufshcd_clkgate_enable_store;
 	sysfs_attr_init(&hba->clk_gating.enable_attr.attr);
@@ -2221,6 +2397,10 @@ static void ufshcd_init_clk_gating_sysfs(struct ufs_hba *hba)
 
 static void ufshcd_remove_clk_gating_sysfs(struct ufs_hba *hba)
 {
+	if (to_hba_priv(hba)->osborn && !hba->clk_gating.delay_attr.attr.name) {
+		device_remove_file(hba->dev, &dev_attr_clkgate_delay_ms_perf);
+		device_remove_file(hba->dev, &dev_attr_clkgate_delay_ms_pwr_save);
+	}
 	if (hba->clk_gating.delay_attr.attr.name)
 		device_remove_file(hba->dev, &hba->clk_gating.delay_attr);
 	if (hba->clk_gating.enable_attr.attr.name)
@@ -2234,7 +2414,18 @@ static void ufshcd_init_clk_gating(struct ufs_hba *hba)
 
 	hba->clk_gating.state = CLKS_ON;
 
-	hba->clk_gating.delay_ms = 150;
+	if (to_hba_priv(hba)->osborn) {
+		struct ufs_hba_priv *priv = to_hba_priv(hba);
+
+		hrtimer_setup(&priv->osborn_gate_timer, osborn_gate_expired,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+		priv->osborn_gate_ms[false] = 10;
+		priv->osborn_gate_ms[true] = 50;
+		priv->osborn_scaled_up = true;
+		hba->clk_gating.delay_ms = priv->osborn_gate_ms[true];
+	} else {
+		hba->clk_gating.delay_ms = 150;
+	}
 	INIT_DELAYED_WORK(&hba->clk_gating.gate_work, ufshcd_gate_work);
 	INIT_WORK(&hba->clk_gating.ungate_work, ufshcd_ungate_work);
 
@@ -2260,6 +2451,10 @@ static void ufshcd_exit_clk_gating(struct ufs_hba *hba)
 	hba->clk_gating.is_initialized = false;
 	ufshcd_release(hba);
 
+	if (to_hba_priv(hba)->osborn) {
+		hrtimer_cancel(&to_hba_priv(hba)->osborn_gate_timer);
+		cancel_delayed_work_sync(&hba->clk_gating.gate_work);
+	}
 	destroy_workqueue(hba->clk_gating.clk_gating_workq);
 }
 
@@ -2379,6 +2574,52 @@ static void ufshcd_update_monitor(struct ufs_hba *hba, const struct ufshcd_lrb *
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 }
 
+static ssize_t latency_hist_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct ufs_hba_priv *priv = to_hba_priv(dev_get_drvdata(dev));
+	struct io_latency_state snapshot;
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->latency_hist_lock, flags);
+	snapshot = priv->io_lat_s;
+	spin_unlock_irqrestore(&priv->latency_hist_lock, flags);
+	return blk_latency_hist_show(&snapshot, buf);
+}
+
+static ssize_t latency_hist_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct ufs_hba_priv *priv = to_hba_priv(dev_get_drvdata(dev));
+	unsigned long flags;
+	long value;
+
+	if (kstrtol(buf, 0, &value))
+		return -EINVAL;
+	if (value == BLK_IO_LAT_HIST_ZERO) {
+		spin_lock_irqsave(&priv->latency_hist_lock, flags);
+		blk_zero_latency_hist(&priv->io_lat_s);
+		spin_unlock_irqrestore(&priv->latency_hist_lock, flags);
+	} else if (value == BLK_IO_LAT_HIST_DISABLE || value == BLK_IO_LAT_HIST_ENABLE) {
+		WRITE_ONCE(priv->latency_hist_enabled, value);
+	}
+	return count;
+}
+static DEVICE_ATTR_RW(latency_hist);
+
+static void osborn_latency_complete(struct ufs_hba_priv *priv,
+				    struct ufshcd_lrb *lrbp)
+{
+	struct request *rq = scsi_cmd_to_rq(lrbp->cmd);
+	s64 elapsed = ktime_us_delta(ktime_get(), lrbp->lat_hist_io_start);
+	unsigned long flags;
+
+	lrbp->lat_hist_io_start = 0;
+	spin_lock_irqsave(&priv->latency_hist_lock, flags);
+	blk_update_latency_hist(&priv->io_lat_s, rq_data_dir(rq) == READ, elapsed);
+	spin_unlock_irqrestore(&priv->latency_hist_lock, flags);
+}
+
 /**
  * ufshcd_send_command - Send SCSI or device management commands
  * @hba: per adapter instance
@@ -2392,13 +2633,27 @@ void ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag,
 	struct ufshcd_lrb *lrbp = &hba->lrb[task_tag];
 	unsigned long flags;
 
-	if (hba->monitor.enabled) {
+	if (hba->monitor.enabled || to_hba_priv(hba)->osborn) {
 		lrbp->issue_time_stamp = ktime_get();
 		lrbp->issue_time_stamp_local_clock = local_clock();
 		lrbp->compl_time_stamp = ktime_set(0, 0);
 		lrbp->compl_time_stamp_local_clock = 0;
 	}
 	trace_android_vh_ufs_send_command(hba, lrbp);
+	if (unlikely(osborn_fs_log(FS_LOG_UFS_RW)) && lrbp->cmd) {
+		struct scsi_cmnd *cmd = lrbp->cmd;
+		u8 opcode = cmd->cmnd[0];
+
+		if (opcode == READ_10 || opcode == WRITE_10) {
+			struct request *rq = scsi_cmd_to_rq(cmd);
+			u32 bytes = be32_to_cpu(lrbp->ucd_req_ptr->sc.exp_data_transfer_len);
+
+			dev_info_ratelimited(hba->dev, "opcode=0x%x, lba=%llu, len=%u\n",
+					     opcode, rq->bio ?
+					     (unsigned long long)rq->bio->bi_iter.bi_sector :
+					     U64_MAX, bytes >> SECTOR_SHIFT);
+		}
+	}
 	ufshcd_add_command_trace(hba, task_tag, UFS_CMD_SEND);
 	if (lrbp->cmd)
 		ufshcd_clk_scaling_start_busy(hba);
@@ -2420,9 +2675,17 @@ void ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag,
 		if (hba->vops && hba->vops->setup_xfer_req)
 			hba->vops->setup_xfer_req(hba, lrbp->task_tag,
 						  !!lrbp->cmd);
+		if (to_hba_priv(hba)->osborn)
+			osborn_ufs_stats_issue(hba, task_tag);
 		__set_bit(lrbp->task_tag, &hba->outstanding_reqs);
+		/* Publish SCSI and management descriptors before ringing the doorbell. */
+		if (to_hba_priv(hba)->osborn)
+			wmb();
 		ufshcd_writel(hba, 1 << lrbp->task_tag,
 			      REG_UTP_TRANSFER_REQ_DOOR_BELL);
+		/* Order the doorbell before any subsequent controller writes. */
+		if (to_hba_priv(hba)->osborn)
+			wmb();
 		spin_unlock_irqrestore(&hba->outstanding_lock, flags);
 	}
 }
@@ -2641,6 +2904,8 @@ ufshcd_wait_for_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	hba->active_uic_cmd = NULL;
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
+	if (ret)
+		osborn_ufs_error(hba, OSB_ERR_COUNT);
 	trace_android_vh_ufs_wait_for_uic_cmd(hba, uic_cmd, ret);
 	return ret;
 }
@@ -2671,6 +2936,14 @@ __ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	return 0;
 }
 
+/* Measure the inter-command gap from completion on affected controllers. */
+static void osborn_dme_completed(struct ufs_hba *hba)
+{
+	lockdep_assert_held(&hba->uic_cmd_mutex);
+	if (to_hba_priv(hba)->osborn && (hba->quirks & UFSHCD_QUIRK_DELAY_BEFORE_DME_CMDS))
+		hba->last_dme_cmd_tstamp = ktime_get();
+}
+
 /**
  * ufshcd_send_uic_cmd - Send UIC commands and retrieve the result
  * @hba: per adapter instance
@@ -2697,6 +2970,7 @@ int ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	ret = __ufshcd_send_uic_cmd(hba, uic_cmd);
 	if (!ret)
 		ret = ufshcd_wait_for_uic_cmd(hba, uic_cmd);
+	osborn_dme_completed(hba);
 
 	mutex_unlock(&hba->uic_cmd_mutex);
 
@@ -3045,6 +3319,12 @@ static void ufshcd_init_lrb(struct ufs_hba *hba, struct ufshcd_lrb *lrb, int i)
 	u16 response_offset = le16_to_cpu(utrdlp[i].response_upiu_offset);
 	u16 prdt_offset = le16_to_cpu(utrdlp[i].prd_table_offset);
 
+	/* Hardware offsets use dwords unless byte granularity was negotiated. */
+	if (to_hba_priv(hba)->osborn && !(hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN)) {
+		response_offset *= sizeof(u32);
+		prdt_offset *= sizeof(u32);
+	}
+
 	lrb->utr_descriptor_ptr = utrdlp + i;
 	lrb->utrd_dma_addr = hba->utrdl_dma_addr +
 		i * sizeof(struct utp_transfer_req_desc);
@@ -3120,26 +3400,34 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 
 	lrbp = &hba->lrb[tag];
 
+	/* Match the original service interval, including command and DMA setup. */
+	ufs_osborn_qos_start(hba, tag, scsi_cmd_to_rq(cmd));
+	lrbp->lat_hist_io_start = 0;
+	if (unlikely(READ_ONCE(to_hba_priv(hba)->latency_hist_enabled)) &&
+	    !blk_rq_is_passthrough(scsi_cmd_to_rq(cmd)))
+		lrbp->lat_hist_io_start = ktime_get();
+
 	ufshcd_setup_scsi_cmd(hba, lrbp, cmd, ufshcd_scsi_to_upiu_lun(cmd->device->lun), tag);
 
 	trace_android_vh_ufs_prepare_command(hba, scsi_cmd_to_rq(cmd), lrbp,
 					     &err);
-	if (err) {
-		ufshcd_release(hba);
-		goto out;
-	}
+	if (err)
+		goto unvote;
 
 	err = ufshcd_map_sg(hba, lrbp);
-	if (err) {
-		ufshcd_release(hba);
-		goto out;
-	}
+	if (err)
+		goto unvote;
 
 	if (hba->mcq_enabled)
 		hwq = ufshcd_mcq_req_to_hwq(hba, scsi_cmd_to_rq(cmd));
 
 	ufshcd_send_command(hba, tag, hwq);
+	goto out;
 
+unvote:
+	lrbp->lat_hist_io_start = 0;
+	ufs_osborn_qos_end(hba, tag);
+	ufshcd_release(hba);
 out:
 	if (ufs_trigger_eh(hba)) {
 		unsigned long flags;
@@ -3217,7 +3505,7 @@ static int ufshcd_clear_cmd(struct ufs_hba *hba, u32 task_tag)
 	 * max. wait is 1 sec.
 	 */
 	return ufshcd_wait_for_register(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL,
-					mask, ~mask, 1000, 1000);
+					mask, ~mask, 1000, 1000, true);
 }
 
 /**
@@ -3387,6 +3675,8 @@ static int ufshcd_issue_dev_cmd(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 	ufshcd_add_query_upiu_trace(hba, UFS_QUERY_SEND, lrbp->ucd_req_ptr);
 	ufshcd_send_command(hba, tag, hba->dev_cmd_queue);
 	err = ufshcd_wait_for_dev_cmd(hba, lrbp, timeout);
+	if (err)
+		osborn_ufs_error(hba, OSB_ERR_COUNT);
 
 	ufshcd_add_query_upiu_trace(hba, err ? UFS_QUERY_ERR : UFS_QUERY_COMP,
 				    (struct utp_upiu_req *)lrbp->ucd_rsp_ptr);
@@ -3445,6 +3735,16 @@ static inline void ufshcd_init_query(struct ufs_hba *hba,
 	(*request)->upiu_req.idn = idn;
 	(*request)->upiu_req.index = index;
 	(*request)->upiu_req.selector = selector;
+#ifdef CONFIG_DEBUG_FS
+	if (to_hba_priv(hba)->osborn) {
+		struct ufs_hba_priv *priv = to_hba_priv(hba);
+
+		lockdep_assert_held(&hba->dev_cmd.lock);
+		if ((unsigned int)opcode < ARRAY_SIZE(priv->osborn_queries) &&
+		    idn < ARRAY_SIZE(priv->osborn_queries[0]))
+			priv->osborn_queries[opcode][idn]++;
+	}
+#endif
 }
 
 /*
@@ -3530,7 +3830,7 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 	if (err) {
 		dev_err(hba->dev,
 			"%s: Sending flag query for idn %d failed, err = %d\n",
-			__func__, idn, err);
+			__func__, request->upiu_req.idn, err);
 		goto out_unlock;
 	}
 
@@ -3595,7 +3895,7 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 
 	if (err) {
 		dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
-				__func__, opcode, idn, index, err);
+				__func__, opcode, request->upiu_req.idn, index, err);
 		goto out_unlock;
 	}
 
@@ -3759,7 +4059,7 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
 
 	if (err) {
 		dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
-				__func__, opcode, idn, index, err);
+				__func__, opcode, request->upiu_req.idn, index, err);
 		goto out_unlock;
 	}
 
@@ -4478,6 +4778,7 @@ EXPORT_SYMBOL_GPL(ufshcd_dme_rmw);
 static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
 {
 	DECLARE_COMPLETION_ONSTACK(uic_async_done);
+	bool restore_uic = false;
 	unsigned long flags;
 	u8 status;
 	int ret;
@@ -4491,7 +4792,12 @@ static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
 		goto out_unlock;
 	}
 	hba->uic_async_done = &uic_async_done;
+	if (to_hba_priv(hba)->osborn)
+		restore_uic = ufshcd_readl(hba, REG_INTERRUPT_ENABLE) & UIC_COMMAND_COMPL;
 	ufshcd_disable_intr(hba, UIC_COMMAND_COMPL);
+	/* Order the IRQ mask write before issuing the asynchronous command. */
+	if (restore_uic)
+		wmb();
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 	ret = __ufshcd_send_uic_cmd(hba, cmd);
 	if (ret) {
@@ -4530,15 +4836,19 @@ check_upmcrs:
 	}
 out:
 	if (ret) {
+		osborn_ufs_error(hba, OSB_ERR_COUNT);
 		ufshcd_print_host_state(hba);
 		ufshcd_print_pwr_info(hba);
 		ufshcd_print_tx_eq_params(hba);
 		ufshcd_print_evt_hist(hba);
 	}
 
+	osborn_dme_completed(hba);
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->active_uic_cmd = NULL;
 	hba->uic_async_done = NULL;
+	if (restore_uic)
+		ufshcd_enable_intr(hba, UIC_COMMAND_COMPL);
 	if (ret && !hba->pm_op_in_progress) {
 		ufshcd_set_link_broken(hba);
 		ufshcd_schedule_eh_work(hba);
@@ -4677,12 +4987,13 @@ int ufshcd_uic_hibern8_enter(struct ufs_hba *hba)
 	trace_ufshcd_profile_hibern8(hba, "enter",
 			     ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 
-	if (ret)
+	if (ret) {
+		osborn_ufs_error(hba, OSB_H8_ENTER);
 		dev_err(hba->dev, "%s: hibern8 enter failed. ret = %d\n",
 			__func__, ret);
-	else
-		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER,
-								POST_CHANGE);
+	} else {
+		ufshcd_vops_hibern8_notify(hba, UIC_CMD_DME_HIBER_ENTER, POST_CHANGE);
+	}
 
 	return ret;
 }
@@ -4703,6 +5014,7 @@ int ufshcd_uic_hibern8_exit(struct ufs_hba *hba)
 			     ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 
 	if (ret) {
+		osborn_ufs_error(hba, OSB_H8_EXIT);
 		dev_err(hba->dev, "%s: hibern8 exit failed. ret = %d\n",
 			__func__, ret);
 	} else {
@@ -4970,6 +5282,7 @@ static int ufshcd_dme_change_power_mode(struct ufs_hba *hba,
 			| pwr_mode->pwr_tx);
 
 	if (ret) {
+		osborn_ufs_error(hba, OSB_POWER_CHANGE);
 		dev_err(hba->dev,
 			"%s: power mode change failed %d\n", __func__, ret);
 	} else {
@@ -5045,7 +5358,11 @@ int ufshcd_config_pwr_mode(struct ufs_hba *hba,
 			 final_params.gear_tx,
 			 ufs_hs_rate_to_str(final_params.hs_rate), ret);
 
-	return ufshcd_change_power_mode(hba, &final_params, pmc_policy);
+	ret = ufshcd_change_power_mode(hba, &final_params, pmc_policy);
+	if (!ret && to_hba_priv(hba)->osborn)
+		ufshcd_print_pwr_info(hba);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ufshcd_config_pwr_mode);
 
@@ -5115,7 +5432,8 @@ int ufshcd_make_hba_operational(struct ufs_hba *hba)
 	u32 reg;
 
 	/* Enable required interrupts */
-	ufshcd_enable_intr(hba, UFSHCD_ENABLE_INTRS);
+	ufshcd_enable_intr(hba, to_hba_priv(hba)->osborn ?
+			   UFSHCD_ENABLE_INTRS & hba->intr_mask : UFSHCD_ENABLE_INTRS);
 
 	/* Configure interrupt aggregation */
 	if (ufshcd_is_intr_aggr_allowed(hba))
@@ -5133,6 +5451,10 @@ int ufshcd_make_hba_operational(struct ufs_hba *hba)
 	ufshcd_writel(hba, upper_32_bits(hba->utmrdl_dma_addr),
 			REG_UTP_TASK_REQ_LIST_BASE_H);
 
+	/* Publish both list bases before starting the Osborn controller. */
+	if (to_hba_priv(hba)->osborn)
+		wmb();
+
 	/*
 	 * UCRDY, UTMRLDY and UTRLRDY bits must be 1
 	 */
@@ -5149,11 +5471,7 @@ int ufshcd_make_hba_operational(struct ufs_hba *hba)
 }
 EXPORT_SYMBOL_GPL(ufshcd_make_hba_operational);
 
-/**
- * ufshcd_hba_stop - Send controller to reset state
- * @hba: per adapter instance
- */
-void ufshcd_hba_stop(struct ufs_hba *hba)
+static void ufshcd_stop_controller(struct ufs_hba *hba, bool can_sleep)
 {
 	int err;
 
@@ -5161,10 +5479,19 @@ void ufshcd_hba_stop(struct ufs_hba *hba)
 	ufshcd_writel(hba, CONTROLLER_DISABLE,  REG_CONTROLLER_ENABLE);
 	err = ufshcd_wait_for_register(hba, REG_CONTROLLER_ENABLE,
 					CONTROLLER_ENABLE, CONTROLLER_DISABLE,
-					10, 1);
+					10, 1, can_sleep);
 	ufshcd_enable_irq(hba);
 	if (err)
 		dev_err(hba->dev, "%s: Controller disable failed\n", __func__);
+}
+
+/**
+ * ufshcd_hba_stop - Send controller to reset state
+ * @hba: per adapter instance
+ */
+void ufshcd_hba_stop(struct ufs_hba *hba)
+{
+	ufshcd_stop_controller(hba, true);
 }
 EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
 
@@ -5180,7 +5507,7 @@ EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
  */
 static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
-	int retry;
+	int retry, ret;
 
 	for (retry = 3; retry > 0; retry--) {
 		if (ufshcd_is_hba_active(hba))
@@ -5190,7 +5517,9 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 		/* UniPro link is disabled at this point */
 		ufshcd_set_link_off(hba);
 
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (ret && to_hba_priv(hba)->osborn)
+			return ret;
 
 		/* start controller initialization sequence */
 		ufshcd_hba_start(hba);
@@ -5209,7 +5538,7 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 
 		/* wait for the host controller to complete initialization */
 		if (!ufshcd_wait_for_register(hba, REG_CONTROLLER_ENABLE, CONTROLLER_ENABLE,
-					      CONTROLLER_ENABLE, 1000, 50))
+					      CONTROLLER_ENABLE, 1000, 50, true))
 			break;
 
 		dev_err(hba->dev, "Enabling the controller failed\n");
@@ -5221,9 +5550,8 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	/* enable UIC related interrupts */
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 
-	ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
-
-	return 0;
+	ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	return to_hba_priv(hba)->osborn ? ret : 0;
 }
 
 int ufshcd_hba_enable(struct ufs_hba *hba)
@@ -5300,6 +5628,13 @@ void ufshcd_update_evt_hist(struct ufs_hba *hba, u32 id, u32 val)
 	if (id >= UFS_EVT_CNT)
 		return;
 
+	if (id == UFS_EVT_LINK_STARTUP_FAIL)
+		osborn_ufs_error(hba, OSB_LINK_STARTUP);
+	else if (id == UFS_EVT_SUSPEND_ERR || id == UFS_EVT_WL_SUSP_ERR)
+		osborn_ufs_error(hba, OSB_SUSPEND);
+	else if (id == UFS_EVT_RESUME_ERR || id == UFS_EVT_WL_RES_ERR)
+		osborn_ufs_error(hba, OSB_RESUME);
+
 	e = &hba->ufs_stats.event[id];
 	e->val[e->pos] = val;
 	e->tstamp[e->pos] = local_clock();
@@ -5332,7 +5667,11 @@ static int ufshcd_link_startup(struct ufs_hba *hba)
 
 link_startup:
 	do {
-		ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
+		if (ret && to_hba_priv(hba)->osborn) {
+			ufshcd_update_evt_hist(hba, UFS_EVT_LINK_STARTUP_FAIL, (u32)ret);
+			goto out;
+		}
 
 		ret = ufshcd_dme_link_startup(hba);
 
@@ -5357,6 +5696,10 @@ link_startup:
 					       (u32)ret);
 			goto out;
 		}
+		/* Include recovered errors; terminal failures are recorded separately. */
+		if (ret && retries && to_hba_priv(hba)->osborn)
+			ufshcd_update_evt_hist(hba, UFS_EVT_LINK_STARTUP_FAIL,
+					       (u32)ret);
 	} while (ret && retries--);
 
 	if (ret) {
@@ -5392,8 +5735,16 @@ link_startup:
 	ufshcd_readl(hba, REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER);
 	ret = ufshcd_make_hba_operational(hba);
 out:
-	if (ret)
+	if (ret) {
 		dev_err(hba->dev, "link startup failed %d\n", ret);
+		if (get_ufs_flag() == 0x11) {
+			ufshcd_print_host_state(hba);
+			ufshcd_print_pwr_info(hba);
+			if (ufshcd_dump_enabled(hba, OSB_DBG_REGS))
+				ufshcd_dump_regs(hba, 0, UFSHCI_REG_SPACE_SIZE,
+						 "host_regs: ");
+		}
+	}
 	trace_android_vh_ufs_link_startup(hba, ret);
 	return ret;
 }
@@ -5808,8 +6159,13 @@ ufshcd_transfer_rsp_status(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 
 	if ((host_byte(result) != DID_OK) &&
 	    (host_byte(result) != DID_REQUEUE) && !hba->silence_err_logs)
-		ufshcd_print_tr(hba, lrbp->task_tag, true);
+		ufshcd_print_tr(hba, lrbp->task_tag,
+				 !to_hba_priv(hba)->osborn ||
+				 ocs == OCS_INVALID_PRDT_ATTR ||
+				 ocs == OCS_MISMATCH_DATA_BUF_SIZE);
 
+	if (host_byte(result) == DID_ERROR || host_byte(result) == DID_ABORT)
+		osborn_ufs_error(hba, OSB_ERR_COUNT);
 	trace_android_vh_ufs_transfer_rsp_status(hba, lrbp, cqe, result);
 	return result;
 }
@@ -5888,6 +6244,7 @@ void ufshcd_release_scsi_cmd(struct ufs_hba *hba,
 {
 	struct scsi_cmnd *cmd = lrbp->cmd;
 
+	ufs_osborn_qos_end(hba, lrbp->task_tag);
 	scsi_dma_unmap(cmd);
 	ufshcd_crypto_clear_prdt(hba, lrbp);
 	ufshcd_release(hba);
@@ -5908,11 +6265,13 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
 	enum utp_ocs ocs;
 
 	lrbp = &hba->lrb[task_tag];
-	if (hba->monitor.enabled) {
+	if (hba->monitor.enabled || to_hba_priv(hba)->osborn) {
 		lrbp->compl_time_stamp = ktime_get();
 		lrbp->compl_time_stamp_local_clock = local_clock();
 	}
 	cmd = lrbp->cmd;
+	if (to_hba_priv(hba)->osborn)
+		osborn_ufs_stats_complete(hba, lrbp);
 	trace_android_vh_ufs_compl_command(hba, lrbp);
 	if (cmd) {
 		if (unlikely(ufshcd_should_inform_monitor(hba, lrbp)))
@@ -5920,6 +6279,8 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
 		ufshcd_add_command_trace(hba, task_tag, UFS_CMD_COMP);
 		cmd->result = ufshcd_transfer_rsp_status(hba, lrbp, cqe);
 		ufshcd_release_scsi_cmd(hba, lrbp);
+		if (unlikely(lrbp->lat_hist_io_start))
+			osborn_latency_complete(to_hba_priv(hba), lrbp);
 		/* Do not touch lrbp after scsi done */
 		scsi_done(cmd);
 	} else {
@@ -6614,11 +6975,14 @@ static void ufshcd_exception_event_handler(struct work_struct *work)
 	u32 status = 0;
 	hba = container_of(work, struct ufs_hba, eeh_work);
 
+	/* Device queries use the reserved slot, outside the SCSI dispatch path. */
+	if (to_hba_priv(hba)->osborn)
+		scsi_block_requests(hba->host);
 	err = ufshcd_get_ee_status(hba, &status);
 	if (err) {
 		dev_err(hba->dev, "%s: failed to get exception status %d\n",
 				__func__, err);
-		return;
+		goto out;
 	}
 
 	trace_ufshcd_exception_event(hba, status);
@@ -6640,6 +7004,9 @@ static void ufshcd_exception_event_handler(struct work_struct *work)
 	}
 
 	ufs_debugfs_exception_event(hba, status);
+out:
+	if (to_hba_priv(hba)->osborn)
+		scsi_unblock_requests(hba->host);
 }
 
 /* Complete requests that have door-bell cleared */
@@ -6797,7 +7164,7 @@ static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
 		ufshcd_setup_hba_vreg(hba, true);
 		ufshcd_enable_irq(hba);
 		ufshcd_setup_vreg(hba, true);
-		ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq);
+		ufshcd_config_vreg_hpm(hba, ufshcd_active_vccq(hba));
 		ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq2);
 		ufshcd_hold(hba);
 		if (!ufshcd_is_clkgating_allowed(hba))
@@ -6963,6 +7330,7 @@ static void ufshcd_err_handler(struct work_struct *work)
 	int pmc_err;
 
 	hba = container_of(work, struct ufs_hba, eh_work);
+	osborn_ufs_error(hba, OSB_ERR_COUNT);
 
 	dev_info(hba->dev,
 		 "%s started; HBA state %s; powered %d; shutting down %d; saved_err = 0x%x; saved_uic_err = 0x%x; force_reset = %d%s\n",
@@ -7083,6 +7451,8 @@ again:
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
 	needs_reset = ufshcd_abort_all(hba);
+	if (needs_reset)
+		osborn_ufs_error(hba, OSB_CLEAR_PENDING);
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->silence_err_logs = false;
@@ -7117,6 +7487,12 @@ do_reset:
 	if (needs_reset) {
 		int err;
 
+		if (hba->saved_err & INT_FATAL_ERRORS)
+			osborn_ufs_error(hba, OSB_FATAL);
+		if (hba->saved_err & UIC_ERROR)
+			osborn_ufs_error(hba, OSB_UIC);
+		if (hba->saved_err & CRYPTO_ENGINE_FATAL_ERROR)
+			osborn_ufs_error(hba, OSB_CRYPTO);
 		hba->force_reset = false;
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
 		err = ufshcd_reset_and_restore(hba);
@@ -7313,8 +7689,9 @@ static irqreturn_t ufshcd_check_errors(struct ufs_hba *hba, u32 intr_status)
 			dev_err(hba->dev, "%s: saved_err 0x%x saved_uic_err 0x%x\n",
 					__func__, hba->saved_err,
 					hba->saved_uic_err);
-			ufshcd_dump_regs(hba, 0, UFSHCI_REG_SPACE_SIZE,
-					 "host_regs: ");
+			if (ufshcd_dump_enabled(hba, OSB_DBG_REGS))
+				ufshcd_dump_regs(hba, 0, UFSHCI_REG_SPACE_SIZE,
+						 "host_regs: ");
 			ufshcd_print_pwr_info(hba);
 			ufshcd_print_tx_eq_params(hba);
 		}
@@ -7427,6 +7804,19 @@ static irqreturn_t ufshcd_sl_intr(struct ufs_hba *hba, u32 intr_status)
 	return retval;
 }
 
+static void osborn_record_irq(struct ufs_hba *hba, u32 status)
+{
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+	unsigned long flags;
+
+	if (!priv->osborn)
+		return;
+	spin_lock_irqsave(&priv->osborn_irq_lock, flags);
+	priv->osborn_irq_status = status;
+	priv->osborn_irq_ts = ktime_get();
+	spin_unlock_irqrestore(&priv->osborn_irq_lock, flags);
+}
+
 /**
  * ufshcd_threaded_intr - Threaded interrupt service routine
  * @irq: irq number
@@ -7444,6 +7834,7 @@ static irqreturn_t ufshcd_threaded_intr(int irq, void *__hba)
 	int retries = hba->nutrs;
 
 	last_intr_status = intr_status = ufshcd_readl(hba, REG_INTERRUPT_STATUS);
+	osborn_record_irq(hba, intr_status);
 
 	/*
 	 * There could be max of hba->nutrs reqs in flight and in worst case
@@ -7469,7 +7860,9 @@ static irqreturn_t ufshcd_threaded_intr(int irq, void *__hba)
 					intr_status,
 					last_intr_status,
 					enabled_intr_status);
-		ufshcd_dump_regs(hba, 0, UFSHCI_REG_SPACE_SIZE, "host_regs: ");
+		if (ufshcd_dump_enabled(hba, OSB_DBG_REGS))
+			ufshcd_dump_regs(hba, 0, UFSHCI_REG_SPACE_SIZE,
+					 "host_regs: ");
 	}
 
 	return retval;
@@ -7508,6 +7901,7 @@ static irqreturn_t ufshcd_intr(int irq, void *__hba)
 		return IRQ_WAKE_THREAD;
 
 	intr_status = ufshcd_readl(hba, REG_INTERRUPT_STATUS);
+	osborn_record_irq(hba, intr_status);
 	enabled_intr_status = intr_status & ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
 
 	ufshcd_writel(hba, intr_status, REG_INTERRUPT_STATUS);
@@ -7529,7 +7923,7 @@ static int ufshcd_clear_tm_cmd(struct ufs_hba *hba, int tag)
 	/* poll for max. 1 sec to clear door bell register by h/w */
 	err = ufshcd_wait_for_register(hba,
 			REG_UTP_TASK_REQ_DOOR_BELL,
-			mask, 0, 1000, 1000);
+			mask, 0, 1000, 1000, true);
 
 	dev_err(hba->dev, "Clearing task management function with tag %d %s\n",
 		tag, err < 0 ? "failed" : "succeeded");
@@ -7572,7 +7966,11 @@ static int __ufshcd_issue_tm_cmd(struct ufs_hba *hba,
 	spin_unlock_irqrestore(host->host_lock, flags);
 
 	/* send command to the controller */
+	if (to_hba_priv(hba)->osborn)
+		wmb();
 	ufshcd_writel(hba, 1 << task_tag, REG_UTP_TASK_REQ_DOOR_BELL);
+	if (to_hba_priv(hba)->osborn)
+		wmb();
 
 	ufshcd_add_tm_upiu_trace(hba, task_tag, UFS_TM_SEND);
 
@@ -8055,6 +8453,7 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	int err = FAILED;
 	u32 reg;
 
+	osborn_ufs_error(hba, OSB_ABORT);
 	ufshcd_hold(hba);
 
 	if (!hba->mcq_enabled) {
@@ -8186,7 +8585,8 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 	 * Stop the host controller and complete the requests
 	 * cleared by h/w
 	 */
-	ufshcd_hba_stop(hba);
+	/* Only the 1 ms HCE reset poll spins on Osborn. */
+	ufshcd_stop_controller(hba, !to_hba_priv(hba)->osborn);
 	hba->silence_err_logs = true;
 	ufshcd_complete_requests(hba, true);
 	hba->silence_err_logs = false;
@@ -8972,6 +9372,18 @@ static void ufshcd_tune_unipro_params(struct ufs_hba *hba)
 
 static void ufshcd_clear_dbg_ufs_stats(struct ufs_hba *hba)
 {
+	if (to_hba_priv(hba)->osborn) {
+		struct ufs_event_hist *events = hba->ufs_stats.event;
+		unsigned int i;
+
+		/* Reset only the five UIC histories cleared by the factory driver. */
+		guard(spinlock_irqsave)(hba->host->host_lock);
+		for (i = UFS_EVT_PA_ERR; i <= UFS_EVT_DME_ERR; i++)
+			memset(&events[i], 0, sizeof(events[i]));
+		hba->urgent_bkops_lvl = BKOPS_STATUS_PERF_IMPACT;
+		hba->is_urgent_bkops_lvl_checked = false;
+	}
+
 	hba->ufs_stats.hibern8_exit_cnt = 0;
 	hba->ufs_stats.last_hibern8_exit_tstamp = ktime_set(0, 0);
 	hba->req_abort_count = 0;
@@ -9251,11 +9663,30 @@ static void ufshcd_config_mcq(struct ufs_hba *hba)
 		 hba->nutrs);
 }
 
+static int osborn_configure_vccq(struct ufs_hba *hba)
+{
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+	struct ufs_vreg *vccq = hba->vreg_info.vccq;
+	int ret;
+
+	if (!priv->osborn || !vccq || priv->osborn_no_vccq ||
+	    hba->dev_info.wmanufacturerid != UFS_VENDOR_SAMSUNG)
+		return 0;
+	ret = ufshcd_disable_vreg(hba->dev, vccq);
+	if (!ret)
+		priv->osborn_no_vccq = true;
+	return ret;
+}
+
 static int ufshcd_post_device_init(struct ufs_hba *hba)
 {
 	int ret;
 
 	ufshcd_tune_unipro_params(hba);
+
+	ret = osborn_configure_vccq(hba);
+	if (ret)
+		return ret;
 
 	/* UFS device is also active now */
 	ufshcd_set_ufs_dev_active(hba);
@@ -9266,6 +9697,8 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
 		sysfs_notify_dirent(hba->dme_qos_sysfs_handle);
 
 	ufshcd_force_reset_auto_bkops(hba);
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->osborn_clear_ua, true);
 
 	ufshcd_set_timestamp_attr(hba);
 
@@ -9395,6 +9828,8 @@ static int ufshcd_probe_hba(struct ufs_hba *hba, bool init_dev_params)
 		ufshcd_write_ee_control(hba);
 	ufshcd_configure_auto_hibern8(hba);
 	trace_android_rvh_ufs_complete_init(hba);
+	if (init_dev_params)
+		osborn_hwinfo_set_ufs_version(hba->dev_info.wspecversion);
 
 	return 0;
 }
@@ -9435,6 +9870,16 @@ static enum scsi_timeout_action ufshcd_eh_timed_out(struct scsi_cmnd *scmd)
 	struct ufs_hba *hba = shost_priv(scmd->device->host);
 
 	if (!hba->system_suspending) {
+		/* A legacy slot may not have reached the doorbell yet. */
+		if (to_hba_priv(hba)->osborn && !hba->mcq_enabled) {
+			int tag = scsi_cmd_to_rq(scmd)->tag;
+
+			guard(spinlock_irqsave)(&hba->outstanding_lock);
+			if (tag >= 0 && tag < hba->nutrs &&
+			    (!test_bit(tag, &hba->outstanding_reqs) ||
+			     hba->lrb[tag].cmd != scmd))
+				return SCSI_EH_RESET_TIMER;
+		}
 		/* Activate the error handler in the SCSI core. */
 		return SCSI_EH_NOT_HANDLED;
 	}
@@ -9469,7 +9914,155 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
 	.ondemand_data.downdifferential	= 5,
 };
 
+/* Osborn's fixed-width UFS query ABI is identical for compat callers. */
+static int osborn_query_index(u32 opcode, u8 idn, u8 lun)
+{
+	switch (opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		switch (idn) {
+		case QUERY_DESC_IDN_DEVICE:
+		case QUERY_DESC_IDN_CONFIGURATION:
+		case QUERY_DESC_IDN_INTERCONNECT:
+		case QUERY_DESC_IDN_GEOMETRY:
+		case QUERY_DESC_IDN_POWER:
+			return 0;
+		case QUERY_DESC_IDN_UNIT:
+			return (lun < 8 || lun == UFS_UPIU_RPMB_WLUN) ? lun : -EINVAL;
+		}
+		break;
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+		switch (idn) {
+		case QUERY_ATTR_IDN_BOOT_LU_EN:
+		case QUERY_ATTR_IDN_POWER_MODE:
+		case QUERY_ATTR_IDN_ACTIVE_ICC_LVL:
+		case QUERY_ATTR_IDN_OOO_DATA_EN:
+		case QUERY_ATTR_IDN_BKOPS_STATUS:
+		case QUERY_ATTR_IDN_PURGE_STATUS:
+		case QUERY_ATTR_IDN_MAX_DATA_IN:
+		case QUERY_ATTR_IDN_MAX_DATA_OUT:
+		case QUERY_ATTR_IDN_REF_CLK_FREQ:
+		case QUERY_ATTR_IDN_CONF_DESC_LOCK:
+		case QUERY_ATTR_IDN_MAX_NUM_OF_RTT:
+		case QUERY_ATTR_IDN_EE_CONTROL:
+		case QUERY_ATTR_IDN_EE_STATUS:
+		case QUERY_ATTR_IDN_SECONDS_PASSED:
+			return 0;
+		case QUERY_ATTR_IDN_DYN_CAP_NEEDED:
+		case QUERY_ATTR_IDN_CORR_PRG_BLK_NUM:
+			return lun;
+		}
+		break;
+	case UPIU_QUERY_OPCODE_WRITE_ATTR:
+		if (idn == QUERY_ATTR_IDN_BOOT_LU_EN)
+			return 0;
+		break;
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		switch (idn) {
+		case QUERY_FLAG_IDN_FDEVICEINIT:
+		case QUERY_FLAG_IDN_PERMANENT_WPE:
+		case QUERY_FLAG_IDN_PWR_ON_WPE:
+		case QUERY_FLAG_IDN_BKOPS_EN:
+		case QUERY_FLAG_IDN_PURGE_ENABLE:
+		case QUERY_FLAG_IDN_FPHYRESOURCEREMOVAL:
+		case QUERY_FLAG_IDN_BUSY_RTC:
+			return 0;
+		}
+		break;
+	}
+	return -EINVAL;
+}
+
+static int osborn_ufs_ioctl(struct scsi_device *sdev, unsigned int cmd,
+			    void __user *buffer)
+{
+	struct ufs_hba *hba = shost_priv(sdev->host);
+	struct ufs_ioctl_query_data q;
+	struct ufs_ioctl_query_data __user *user = buffer;
+	void __user *payload;
+	u8 desc[QUERY_DESC_MAX_SIZE] = {};
+	int index, len, ret;
+	u32 attr = 0;
+	bool flag = false;
+	void *data;
+
+	if (!to_hba_priv(hba)->osborn)
+		return -EINVAL;
+	if (cmd != UFS_IOCTL_QUERY)
+		return -ENOIOCTLCMD;
+	if (!buffer)
+		return -EINVAL;
+	payload = buffer + sizeof(q);
+	if (copy_from_user(&q, buffer, sizeof(q)))
+		return -EFAULT;
+
+	index = osborn_query_index(q.opcode, q.idn, ufshcd_scsi_to_upiu_lun(sdev->lun));
+	if (index < 0)
+		return index;
+	switch (q.opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		len = min_t(int, q.buf_size, QUERY_DESC_MAX_SIZE);
+		if (len < QUERY_DESC_MIN_SIZE)
+			return -EINVAL;
+		data = desc;
+		break;
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		len = sizeof(flag);
+		data = &flag;
+		break;
+	default:
+		len = sizeof(attr);
+		data = &attr;
+		break;
+	}
+	if (q.buf_size < len)
+		return -EINVAL;
+	if (q.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR) {
+		/* Changing the boot LU requires the same privilege as raw I/O. */
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
+		if (copy_from_user(&attr, payload, sizeof(attr)))
+			return -EFAULT;
+		if (attr > 2)
+			return -EINVAL;
+	}
+
+	down(&hba->host_sem);
+	if (!hba->ufs_device_wlun || !ufshcd_is_user_access_allowed(hba)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = pm_runtime_resume_and_get(&hba->ufs_device_wlun->sdev_gendev);
+	if (ret < 0)
+		goto unlock;
+	switch (q.opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		ret = __ufshcd_query_descriptor(hba, q.opcode, q.idn, index, 0, desc, &len);
+		if (!ret && (len < QUERY_DESC_MIN_SIZE || len > sizeof(desc) ||
+			     len > q.buf_size))
+			ret = -EIO;
+		break;
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		ret = ufshcd_query_flag_retry(hba, q.opcode, q.idn, index, &flag);
+		break;
+	default:
+		ret = ufshcd_query_attr(hba, q.opcode, q.idn, index, 0, &attr);
+		break;
+	}
+	ufshcd_rpm_put_sync(hba);
+unlock:
+	up(&hba->host_sem);
+	if (ret || q.opcode == UPIU_QUERY_OPCODE_WRITE_ATTR)
+		return ret;
+	if (copy_to_user(payload, data, len) || put_user(len, &user->buf_size))
+		return -EFAULT;
+	return 0;
+}
+
 static const struct scsi_host_template ufshcd_driver_template = {
+	.ioctl			= osborn_ufs_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl		= osborn_ufs_ioctl,
+#endif
 	.module			= THIS_MODULE,
 	.name			= UFSHCD,
 	.proc_name		= UFSHCD,
@@ -9595,7 +10188,7 @@ static int ufshcd_setup_vreg(struct ufs_hba *hba, bool on)
 	if (ret)
 		goto out;
 
-	ret = ufshcd_toggle_vreg(dev, info->vccq, on);
+	ret = ufshcd_toggle_vreg(dev, ufshcd_active_vccq(hba), on);
 	if (ret)
 		goto out;
 
@@ -9604,7 +10197,7 @@ static int ufshcd_setup_vreg(struct ufs_hba *hba, bool on)
 out:
 	if (ret) {
 		ufshcd_toggle_vreg(dev, info->vccq2, false);
-		ufshcd_toggle_vreg(dev, info->vccq, false);
+		ufshcd_toggle_vreg(dev, ufshcd_active_vccq(hba), false);
 		ufshcd_toggle_vreg(dev, info->vcc, false);
 	}
 	return ret;
@@ -9659,7 +10252,7 @@ static int ufshcd_init_hba_vreg(struct ufs_hba *hba)
 	return ufshcd_get_vreg(hba->dev, info->vdd_hba);
 }
 
-static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
+static int __ufshcd_setup_clocks(struct ufs_hba *hba, bool on, bool *gated)
 {
 	int ret = 0;
 	struct ufs_clk_info *clki;
@@ -9701,6 +10294,8 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 		}
 	}
 
+	if (gated)
+		*gated = !on;
 	ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
 	if (ret)
 		return ret;
@@ -9710,8 +10305,14 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 out:
 	if (ret) {
 		list_for_each_entry(clki, head, list) {
-			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled)
+			if (!IS_ERR_OR_NULL(clki->clk) && clki->enabled) {
+				if (to_hba_priv(hba)->osborn && on &&
+				    ufshcd_is_link_active(hba) && clki->keep_link_active)
+					continue;
 				clk_disable_unprepare(clki->clk);
+				if (to_hba_priv(hba)->osborn)
+					clki->enabled = false;
+			}
 		}
 	} else if (!ret && on && hba->clk_gating.is_initialized) {
 		scoped_guard(spinlock_irqsave, &hba->clk_gating.lock)
@@ -9725,6 +10326,11 @@ out:
 			(on ? "on" : "off"),
 			ktime_to_us(ktime_sub(ktime_get(), start)), ret);
 	return ret;
+}
+
+static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
+{
+	return __ufshcd_setup_clocks(hba, on, NULL);
 }
 
 static enum ufs_ref_clk_freq ufshcd_parse_ref_clk_property(struct ufs_hba *hba)
@@ -9899,6 +10505,33 @@ static void ufshcd_hba_exit(struct ufs_hba *hba)
 	sysfs_put(hba->dme_qos_sysfs_handle);
 }
 
+/* After probe or reset, clear Unit Attention once on the device WLUN. */
+static int osborn_clear_unit_attention(struct ufs_hba *hba, struct scsi_device *sdp)
+{
+	const unsigned char cdb[6] = { REQUEST_SENSE, 0, 0, 0, UFS_SENSE_SIZE, 0 };
+	const struct scsi_exec_args args = {
+		.req_flags = BLK_MQ_REQ_PM,
+		.scmd_flags = SCMD_FAIL_IF_RECOVERING,
+	};
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+	u8 *buf;
+	int ret;
+
+	if (!priv->osborn || !xchg(&priv->osborn_clear_ua, false))
+		return 0;
+	buf = kzalloc(UFS_SENSE_SIZE, GFP_NOIO);
+	if (!buf) {
+		ret = -ENOMEM;
+	} else {
+		ret = scsi_execute_cmd(sdp, cdb, REQ_OP_DRV_IN, buf,
+				       UFS_SENSE_SIZE, HZ, 3, &args);
+		kfree(buf);
+	}
+	if (ret)
+		WRITE_ONCE(priv->osborn_clear_ua, true);
+	return ret > 0 ? -EIO : ret;
+}
+
 static int ufshcd_execute_start_stop(struct scsi_device *sdev,
 				     enum ufs_dev_pwr_mode pwr_mode,
 				     struct scsi_sense_hdr *sshdr)
@@ -9960,6 +10593,9 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 	 * handling context.
 	 */
 	hba->host->eh_noresume = 1;
+	ret = osborn_clear_unit_attention(hba, sdp);
+	if (ret)
+		goto out;
 
 	/*
 	 * Current function would be generally called from the power management
@@ -9980,6 +10616,7 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 		hba->curr_dev_pwr_mode = pwr_mode;
 	}
 
+out:
 	scsi_device_put(sdp);
 	hba->host->eh_noresume = 0;
 	return ret;
@@ -10054,7 +10691,7 @@ static void ufshcd_vreg_set_lpm(struct ufs_hba *hba)
 	 * rails in LPM mode.
 	 */
 	if (!ufshcd_is_link_active(hba) &&
-	    hba->dev_quirks & UFS_DEVICE_QUIRK_DELAY_BEFORE_LPM)
+	    (to_hba_priv(hba)->osborn || (hba->dev_quirks & UFS_DEVICE_QUIRK_DELAY_BEFORE_LPM)))
 		usleep_range(2000, 2100);
 
 	/*
@@ -10080,7 +10717,7 @@ static void ufshcd_vreg_set_lpm(struct ufs_hba *hba)
 		ufshcd_toggle_vreg(hba->dev, hba->vreg_info.vcc, false);
 		vcc_off = true;
 		if (ufshcd_is_link_hibern8(hba) || ufshcd_is_link_off(hba)) {
-			ufshcd_config_vreg_lpm(hba, hba->vreg_info.vccq);
+			ufshcd_config_vreg_lpm(hba, ufshcd_active_vccq(hba));
 			ufshcd_config_vreg_lpm(hba, hba->vreg_info.vccq2);
 		}
 	}
@@ -10105,7 +10742,7 @@ static int ufshcd_vreg_set_hpm(struct ufs_hba *hba)
 		vcc_on = true;
 	} else if (!ufshcd_is_ufs_dev_active(hba)) {
 		if (!ufshcd_is_link_active(hba)) {
-			ret = ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq);
+			ret = ufshcd_config_vreg_hpm(hba, ufshcd_active_vccq(hba));
 			if (ret)
 				goto vcc_disable;
 			ret = ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq2);
@@ -10118,7 +10755,7 @@ static int ufshcd_vreg_set_hpm(struct ufs_hba *hba)
 	goto out;
 
 vccq_lpm:
-	ufshcd_config_vreg_lpm(hba, hba->vreg_info.vccq);
+	ufshcd_config_vreg_lpm(hba, ufshcd_active_vccq(hba));
 vcc_disable:
 	ufshcd_toggle_vreg(hba->dev, hba->vreg_info.vcc, false);
 out:
@@ -10284,8 +10921,10 @@ vops_suspend:
 	 * host clocks are ON.
 	 */
 	ret = ufshcd_vops_suspend(hba, pm_op, POST_CHANGE);
-	if (ret)
+	if (ret) {
+		osborn_ufs_error(hba, OSB_VOPS_SUSPEND);
 		goto set_link_active;
+	}
 
 	goto out;
 
@@ -10541,6 +11180,7 @@ out:
  */
 static int ufshcd_suspend(struct ufs_hba *hba)
 {
+	bool gated = false;
 	int ret;
 
 	if (!hba->is_powered)
@@ -10550,8 +11190,18 @@ static int ufshcd_suspend(struct ufs_hba *hba)
 	 * host controller transaction expected till resume.
 	 */
 	ufshcd_disable_irq(hba);
-	ret = ufshcd_setup_clocks(hba, false);
+	ret = __ufshcd_setup_clocks(hba, false, &gated);
 	if (ret) {
+		/* An ICC release can fail after PHY and clocks are already off. */
+		if (gated && to_hba_priv(hba)->osborn) {
+			int restore = ufshcd_setup_clocks(hba, true);
+
+			if (restore) {
+				dev_err(hba->dev, "suspend clock rollback failed: %d\n",
+					restore);
+				goto out;
+			}
+		}
 		ufshcd_enable_irq(hba);
 		goto out;
 	}
@@ -10564,6 +11214,7 @@ static int ufshcd_suspend(struct ufs_hba *hba)
 	ufshcd_vreg_set_lpm(hba);
 	/* Put the host controller in low power mode if possible */
 	ufshcd_hba_vreg_set_lpm(hba);
+	ufs_osborn_qos_suspend(hba);
 	ufshcd_pm_qos_update(hba, false);
 out:
 	if (ret)
@@ -10767,6 +11418,9 @@ void ufshcd_remove(struct ufs_hba *hba)
 		ufshcd_rpm_get_sync(hba);
 	ufs_hwmon_remove(hba);
 	ufs_bsg_remove(hba);
+	ufs_osborn_qos_remove_sysfs(hba);
+	if (to_hba_priv(hba)->osborn)
+		device_remove_file(hba->dev, &dev_attr_latency_hist);
 	ufs_sysfs_remove_nodes(hba->dev);
 	cancel_delayed_work_sync(&hba->ufs_rtc_update_work);
 	blk_mq_destroy_queue(hba->tmf_queue);
@@ -11002,6 +11656,12 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	int err;
 	struct Scsi_Host *host = hba->host;
 	struct device *dev = hba->dev;
+	u32 factory_ufs = get_ufs_flag();
+
+	if (factory_ufs == 0x01)
+		dev_info(dev, "Has no UFS device\n");
+	else if (factory_ufs == 0x11)
+		dev_info(dev, "Now has a UFS device\n");
 
 	/*
 	 * dev_set_drvdata() must be called before any callbacks are registered
@@ -11065,6 +11725,25 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	/* Get UFS version supported by the controller */
 	hba->ufs_version = ufshcd_get_ufs_version(hba);
+
+	spin_lock_init(&to_hba_priv(hba)->osborn_irq_lock);
+	to_hba_priv(hba)->osborn = of_machine_is_compatible("smartisan,osborn");
+	if (to_hba_priv(hba)->osborn) {
+		u32 version = hba->ufs_version;
+
+		spin_lock_init(&to_hba_priv(hba)->latency_hist_lock);
+#ifdef CONFIG_DEBUG_FS
+		osborn_ufs_stats_init(hba);
+		to_hba_priv(hba)->osborn_dbg_mask = OSB_DBG_ALL;
+#endif
+		dev_info(hba->dev, "UFSHCI version 0x%x\n", version);
+		if (version != ufshci_version(1, 0) &&
+		    version != ufshci_version(1, 1) &&
+		    version != ufshci_version(2, 0) &&
+		    version != ufshci_version(2, 1))
+			dev_warn(hba->dev, "unexpected Osborn UFSHCI version 0x%x\n",
+				 version);
+	}
 
 	/* Get Interrupt bit mask per version */
 	hba->intr_mask = ufshcd_get_intr_mask(hba);
@@ -11237,7 +11916,11 @@ initialized:
 	if (err)
 		goto out_release;
 
+	ufs_osborn_qos_prepare(hba);
 	ufs_sysfs_add_nodes(hba->dev);
+	if (to_hba_priv(hba)->osborn &&
+	    device_create_file(hba->dev, &dev_attr_latency_hist))
+		dev_warn(hba->dev, "Failed to create latency_hist\n");
 	hba->dme_qos_sysfs_handle = sysfs_get_dirent(hba->dev->kobj.sd,
 						     "dme_qos_notification");
 	async_schedule(ufshcd_async_scan, hba);
@@ -11245,7 +11928,8 @@ initialized:
 	trace_android_vh_ufs_update_sysfs(hba);
 
 	device_enable_async_suspend(dev);
-	ufshcd_pm_qos_init(hba);
+	if (!ufs_osborn_qos_present(hba))
+		ufshcd_pm_qos_init(hba);
 	return 0;
 
 out_release:

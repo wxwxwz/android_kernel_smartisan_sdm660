@@ -33,6 +33,8 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
+#include <linux/osborn_zram.h>
+#include <linux/swap.h>
 #include <linux/kernel_read_file.h>
 
 #include "zram_drv.h"
@@ -56,6 +58,30 @@ static unsigned int num_devices = 1;
 static size_t huge_class_size;
 
 static const struct block_device_operations zram_devops;
+
+#ifdef CONFIG_ZRAM_OSBORN
+bool osborn_zram_swap(const struct swap_info_struct *si)
+{
+	return si->bdev && si->bdev->bd_disk->fops == &zram_devops;
+}
+#endif
+
+static void zram_alloc_error(u32 index, size_t size)
+{
+#ifdef CONFIG_ZRAM_OSBORN
+	static DEFINE_SPINLOCK(lock);
+	static unsigned long last;
+	unsigned long flags;
+	bool report;
+
+	spin_lock_irqsave(&lock, flags);
+	report = printk_timed_ratelimit(&last, 1000);
+	spin_unlock_irqrestore(&lock, flags);
+	if (report)
+		pr_info("Error allocating memory for compressed page: %u, size=%zu\n",
+			index, size);
+#endif
+}
 
 static void slot_free(struct zram *zram, u32 index);
 #define slot_dep_map(zram, index) (&(zram)->table[(index)].dep_map)
@@ -2533,8 +2559,10 @@ static int write_incompressible_page(struct zram *zram, struct page *page,
 	handle = zs_malloc(zram->mem_pool, PAGE_SIZE,
 			   GFP_NOIO | __GFP_NOWARN |
 			   __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA, page_to_nid(page));
-	if (IS_ERR_VALUE(handle))
+	if (IS_ERR_VALUE(handle)) {
+		zram_alloc_error(index, PAGE_SIZE);
 		return PTR_ERR((void *)handle);
+	}
 
 	if (!zram_can_store_page(zram)) {
 		zs_free(zram->mem_pool, handle);
@@ -2598,6 +2626,7 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index)
 			   __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA, page_to_nid(page));
 	if (IS_ERR_VALUE(handle)) {
 		zcomp_stream_put(zstrm);
+		zram_alloc_error(index, comp_len);
 		return PTR_ERR((void *)handle);
 	}
 

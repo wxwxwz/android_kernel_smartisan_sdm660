@@ -88,6 +88,8 @@ struct regmap {
 	unsigned int debugfs_reg_len;
 	unsigned int debugfs_val_len;
 	unsigned int debugfs_tot_len;
+	u32 osborn_address;
+	u32 osborn_count;
 
 	struct list_head debugfs_off_cache;
 	struct mutex cache_lock;

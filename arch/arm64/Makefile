@@ -165,7 +165,28 @@ BOOT_TARGETS	:= Image vmlinuz.efi image.fit
 
 PHONY += $(BOOT_TARGETS)
 
-ifeq ($(CONFIG_EFI_ZBOOT),)
+ifdef CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
+KBUILD_IMAGE	:= $(boot)/Image.gz-dtb
+osborn-names	:= $(strip $(subst ",,$(CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES)))
+ifeq ($(osborn-names),)
+osborn-names	:= qcom/sdm660-smartisan-osborn qcom/sdm630-smartisan-osborn
+endif
+export OSBORN_DTBS := $(addsuffix .dtb,$(osborn-names))
+
+# Avoid starting a second DTC job when the full tree is already requested.
+osborn-dtb-deps := $(OSBORN_DTBS)
+ifeq ($(strip $(MAKECMDGOALS)),)
+osborn-dtb-deps := dtbs
+else ifneq ($(filter all dtbs dtbs_check __all,$(MAKECMDGOALS)),)
+osborn-dtb-deps := dtbs
+endif
+
+PHONY += Image-dtb Image.gz-dtb
+Image-dtb: Image
+Image.gz-dtb: Image.gz
+Image-dtb Image.gz-dtb: $(osborn-dtb-deps)
+	$(Q)$(MAKE) $(build)=$(boot) $(boot)/$@
+else ifeq ($(CONFIG_EFI_ZBOOT),)
 KBUILD_IMAGE	:= $(boot)/Image.gz
 else
 KBUILD_IMAGE	:= $(boot)/vmlinuz.efi
@@ -229,6 +250,7 @@ virtconfig:
 define archhelp
   echo  '* Image.gz      - Compressed kernel image (arch/$(ARCH)/boot/Image.gz)'
   echo  '  Image         - Uncompressed kernel image (arch/$(ARCH)/boot/Image)'
+  echo  '  Image-dtb, Image.gz-dtb - Append DTBs (BUILD_ARM64_APPENDED_DTB_IMAGE)'
   echo  '  image.fit     - Flat Image Tree (arch/$(ARCH)/boot/image.fit)'
   echo  '  install       - Install kernel (compressed if COMPRESSED_INSTALL set)'
   echo  '  zinstall      - Install compressed kernel'

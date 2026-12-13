@@ -27,6 +27,55 @@ static LIST_HEAD(leds_lookup_list);
 
 static struct workqueue_struct *leds_wq;
 
+/*
+ * Osborn exposes a writable logical limit on its separate RGB, LCD and torch
+ * LEDs. Keep the last userspace value on the class device so restoring a
+ * limit never depends on the already clamped brightness or changes KABI.
+ */
+static bool osborn_led_has_limit(struct device *dev)
+{
+	struct led_classdev *cdev = dev_get_drvdata(dev);
+	struct device_node *np;
+
+	if (!dev->parent || !cdev || (cdev->flags & LED_MULTI_COLOR) ||
+	    !of_machine_is_compatible("smartisan,osborn"))
+		return false;
+
+	np = dev_of_node(dev->parent);
+	if (!np)
+		return false;
+	return of_device_is_compatible(np, "smartisan,osborn-td4310") ||
+	       of_device_is_compatible(np, "boe,td4310-osborn") ||
+	       of_device_is_compatible(np, "txd,td4310-osborn") ||
+	       of_device_is_compatible(np, "tianma,td4310-osborn") ||
+	       of_device_is_compatible(np, "qcom,pm660l-lpg") ||
+	       of_device_is_compatible(np, "qcom,pm660l-flash-led");
+}
+
+static void osborn_led_request_release(struct device *dev, void *res)
+{
+	/* The request contains only an unsigned int. */
+}
+
+static unsigned int *osborn_led_request(struct device *dev)
+{
+	unsigned int *request;
+
+	/* Both stores hold led_access, including the first allocation. */
+	request = devres_find(dev, osborn_led_request_release, NULL, NULL);
+	if (request)
+		return request;
+
+	request = devres_alloc(osborn_led_request_release, sizeof(*request),
+			       GFP_KERNEL);
+	if (request) {
+		*request = LED_OFF;
+		devres_add(dev, request);
+	}
+
+	return request;
+}
+
 static ssize_t brightness_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
@@ -59,6 +108,17 @@ static ssize_t brightness_store(struct device *dev,
 	if (ret)
 		goto unlock;
 
+	if (osborn_led_has_limit(dev)) {
+		unsigned int *request = osborn_led_request(dev);
+
+		if (!request) {
+			ret = -ENOMEM;
+			goto unlock;
+		}
+		state = min_t(unsigned long, state, LED_FULL);
+		*request = state;
+	}
+
 	if (state == LED_OFF)
 		led_trigger_remove(led_cdev);
 	led_set_brightness(led_cdev, state);
@@ -82,7 +142,45 @@ static ssize_t max_brightness_show(struct device *dev,
 
 	return sprintf(buf, "%u\n", max_brightness);
 }
-static DEVICE_ATTR_RO(max_brightness);
+
+static ssize_t max_brightness_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t size)
+{
+	struct led_classdev *cdev = dev_get_drvdata(dev);
+	unsigned int *request, limit;
+	int ret;
+
+	if (!osborn_led_has_limit(dev))
+		return -EOPNOTSUPP;
+	ret = kstrtouint(buf, 10, &limit);
+	if (ret)
+		return ret;
+	if (limit > LED_FULL)
+		return -ERANGE;
+
+	guard(mutex)(&cdev->led_access);
+	if (led_sysfs_is_disabled(cdev) || (cdev->flags & LED_UNREGISTERING))
+		return -EBUSY;
+
+	request = osborn_led_request(dev);
+	if (!request)
+		return -ENOMEM;
+
+	WRITE_ONCE(cdev->max_brightness, limit);
+	led_set_brightness(cdev, *request);
+	return size;
+}
+static DEVICE_ATTR_RW(max_brightness);
+
+static umode_t led_attr_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	if (attr == &dev_attr_max_brightness.attr &&
+	    !osborn_led_has_limit(kobj_to_dev(kobj)))
+		return 0444;
+
+	return attr->mode;
+}
 
 #ifdef CONFIG_LEDS_TRIGGERS
 static const BIN_ATTR(trigger, 0644, led_trigger_read, led_trigger_write, 0);
@@ -102,6 +200,7 @@ static struct attribute *led_class_attrs[] = {
 };
 
 static const struct attribute_group led_group = {
+	.is_visible = led_attr_visible,
 	.attrs = led_class_attrs,
 };
 

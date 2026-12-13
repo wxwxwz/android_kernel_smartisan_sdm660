@@ -220,7 +220,8 @@ static int try_folio_split_or_unmap(struct folio *folio, struct page *split_at,
  * Returns false if splitting failed so the caller can avoid
  * discarding the entire folio which is stubbornly unsplit.
  */
-bool truncate_inode_partial_folio(struct folio *folio, loff_t start, loff_t end)
+static bool do_truncate_inode_partial_folio(struct folio *folio, loff_t start,
+					    loff_t end, bool fill_zero)
 {
 	loff_t pos = folio_pos(folio);
 	size_t size = folio_size(folio);
@@ -239,7 +240,8 @@ bool truncate_inode_partial_folio(struct folio *folio, loff_t start, loff_t end)
 
 	folio_wait_writeback(folio);
 	if (length == size) {
-		truncate_inode_folio(folio->mapping, folio);
+		if (!truncate_inode_folio(folio->mapping, folio) && fill_zero)
+			folio_zero_range(folio, 0, size);
 		return true;
 	}
 
@@ -300,6 +302,11 @@ no_split:
 	return true;
 }
 
+bool truncate_inode_partial_folio(struct folio *folio, loff_t start, loff_t end)
+{
+	return do_truncate_inode_partial_folio(folio, start, end, false);
+}
+
 /*
  * Used to get rid of pages on hardware memory corruption.
  */
@@ -346,32 +353,8 @@ long mapping_evict_folio(struct address_space *mapping, struct folio *folio)
 	return remove_mapping(mapping, folio);
 }
 
-/**
- * truncate_inode_pages_range - truncate range of pages specified by start & end byte offsets
- * @mapping: mapping to truncate
- * @lstart: offset from which to truncate
- * @lend: offset to which to truncate (inclusive)
- *
- * Truncate the page cache, removing the pages that are between
- * specified offsets (and zeroing out partial pages
- * if lstart or lend + 1 is not page aligned).
- *
- * Truncate takes two passes - the first pass is nonblocking.  It will not
- * block on page locks and it will not block on writeback.  The second pass
- * will wait.  This is to prevent as much IO as possible in the affected region.
- * The first pass will remove most pages, so the search cost of the second pass
- * is low.
- *
- * We pass down the cache-hot hint to the page freeing code.  Even if the
- * mapping is large, it is probably the case that the final pages are the most
- * recently touched, and freeing happens in ascending file offset order.
- *
- * Note that since ->invalidate_folio() accepts range to invalidate
- * truncate_inode_pages_range is able to handle cases where lend + 1 is not
- * page aligned properly.
- */
-void truncate_inode_pages_range(struct address_space *mapping,
-				loff_t lstart, loff_t lend)
+static void do_truncate_inode_pages_range(struct address_space *mapping,
+					  loff_t lstart, loff_t lend, bool fill_zero)
 {
 	pgoff_t		start;		/* inclusive */
 	pgoff_t		end;		/* exclusive */
@@ -381,6 +364,8 @@ void truncate_inode_pages_range(struct address_space *mapping,
 	int		i;
 	struct folio	*folio;
 	bool		same_folio;
+
+	fill_zero = fill_zero && !mapping_inaccessible(mapping) && !dax_mapping(mapping);
 
 	if (mapping_empty(mapping))
 		goto out;
@@ -410,8 +395,13 @@ void truncate_inode_pages_range(struct address_space *mapping,
 		for (i = 0; i < folio_batch_count(&fbatch); i++)
 			truncate_cleanup_folio(fbatch.folios[i]);
 		delete_from_page_cache_batch(mapping, &fbatch);
-		for (i = 0; i < folio_batch_count(&fbatch); i++)
-			folio_unlock(fbatch.folios[i]);
+		for (i = 0; i < folio_batch_count(&fbatch); i++) {
+			folio = fbatch.folios[i];
+			/* Clear only detached folios while still locked and pinned. */
+			if (fill_zero && !folio->mapping)
+				folio_zero_range(folio, 0, folio_size(folio));
+			folio_unlock(folio);
+		}
 		folio_batch_release(&fbatch);
 		cond_resched();
 	}
@@ -420,7 +410,7 @@ void truncate_inode_pages_range(struct address_space *mapping,
 	folio = __filemap_get_folio(mapping, lstart >> PAGE_SHIFT, FGP_LOCK, 0);
 	if (!IS_ERR(folio)) {
 		same_folio = lend < folio_pos(folio) + folio_size(folio);
-		if (!truncate_inode_partial_folio(folio, lstart, lend)) {
+		if (!do_truncate_inode_partial_folio(folio, lstart, lend, fill_zero)) {
 			start = folio_next_index(folio);
 			if (same_folio)
 				end = folio->index;
@@ -434,7 +424,7 @@ void truncate_inode_pages_range(struct address_space *mapping,
 		folio = __filemap_get_folio(mapping, lend >> PAGE_SHIFT,
 						FGP_LOCK, 0);
 		if (!IS_ERR(folio)) {
-			if (!truncate_inode_partial_folio(folio, lstart, lend))
+			if (!do_truncate_inode_partial_folio(folio, lstart, lend, fill_zero))
 				end = folio->index;
 			folio_unlock(folio);
 			folio_put(folio);
@@ -465,7 +455,8 @@ void truncate_inode_pages_range(struct address_space *mapping,
 			folio_lock(folio);
 			VM_BUG_ON_FOLIO(!folio_contains(folio, indices[i]), folio);
 			folio_wait_writeback(folio);
-			truncate_inode_folio(mapping, folio);
+			if (!truncate_inode_folio(mapping, folio) && fill_zero)
+				folio_zero_range(folio, 0, folio_size(folio));
 			folio_unlock(folio);
 		}
 		truncate_folio_batch_exceptionals(mapping, &fbatch, indices);
@@ -475,7 +466,55 @@ void truncate_inode_pages_range(struct address_space *mapping,
 out:
 	cleancache_invalidate_inode(mapping);
 }
+
+/**
+ * truncate_inode_pages_range - truncate range of pages specified by start & end byte offsets
+ * @mapping: mapping to truncate
+ * @lstart: offset from which to truncate
+ * @lend: offset to which to truncate (inclusive)
+ *
+ * Truncate the page cache, removing the pages that are between
+ * specified offsets (and zeroing out partial pages
+ * if lstart or lend + 1 is not page aligned).
+ *
+ * Truncate takes two passes - the first pass is nonblocking.  It will not
+ * block on page locks and it will not block on writeback.  The second pass
+ * will wait.  This is to prevent as much IO as possible in the affected region.
+ * The first pass will remove most pages, so the search cost of the second pass
+ * is low.
+ *
+ * We pass down the cache-hot hint to the page freeing code.  Even if the
+ * mapping is large, it is probably the case that the final pages are the most
+ * recently touched, and freeing happens in ascending file offset order.
+ *
+ * Note that since ->invalidate_folio() accepts range to invalidate
+ * truncate_inode_pages_range is able to handle cases where lend + 1 is not
+ * page aligned properly.
+ */
+void truncate_inode_pages_range(struct address_space *mapping,
+				loff_t lstart, loff_t lend)
+{
+	do_truncate_inode_pages_range(mapping, lstart, lend, false);
+}
 EXPORT_SYMBOL(truncate_inode_pages_range);
+
+/* Osborn compatibility entry points for explicit page-cache scrubbing. */
+void truncate_inode_pages_range_fill_zero(struct address_space *mapping,
+					  loff_t lstart, loff_t lend);
+void truncate_inode_pages_fill_zero(struct address_space *mapping, loff_t lstart);
+
+void truncate_inode_pages_range_fill_zero(struct address_space *mapping,
+					  loff_t lstart, loff_t lend)
+{
+	do_truncate_inode_pages_range(mapping, lstart, lend, true);
+}
+EXPORT_SYMBOL(truncate_inode_pages_range_fill_zero);
+
+void truncate_inode_pages_fill_zero(struct address_space *mapping, loff_t lstart)
+{
+	truncate_inode_pages_range_fill_zero(mapping, lstart, (loff_t)-1);
+}
+EXPORT_SYMBOL(truncate_inode_pages_fill_zero);
 
 /**
  * truncate_inode_pages - truncate *all* the pages from an offset

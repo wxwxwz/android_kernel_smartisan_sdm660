@@ -527,7 +527,9 @@ static ssize_t buffer_size_store(struct device *dev,
 	/* The buffer size should be page aligned */
 	if (val & (PAGE_SIZE - 1))
 		return -EINVAL;
-	drvdata->size = val;
+	if (drvdata->osborn && (!val || val > U32_MAX))
+		return -EINVAL;
+	WRITE_ONCE(drvdata->size, val);
 	return size;
 }
 
@@ -603,7 +605,10 @@ static bool tmc_etr_can_use_sg(struct device *dev)
 	 * value.
 	 */
 	if (is_of_node(dev->fwnode)) {
-		return fwnode_property_present(dev->fwnode, "arm,scatter-gather");
+		struct tmc_drvdata *drvdata = dev_get_drvdata(dev);
+
+		return fwnode_property_present(dev->fwnode, "arm,scatter-gather") ||
+		       (drvdata->osborn && device_property_present(dev, "arm,sg-enable"));
 	} else if (is_acpi_device_node(dev->fwnode)) {
 		/*
 		 * TMC_DEVID_NOSCAT test in tmc_etr_setup_caps(), has already ensured
@@ -809,6 +814,7 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 	/* This device is not associated with a session */
 	drvdata->pid = -1;
 	drvdata->etr_mode = ETR_MODE_AUTO;
+	drvdata->osborn = of_machine_is_compatible("smartisan,osborn");
 
 	if (drvdata->config_type == TMC_CONFIG_TYPE_ETR) {
 		drvdata->size = tmc_etr_get_default_buffer_size(dev);
@@ -837,6 +843,14 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 		ret = tmc_etr_setup_caps(dev, devid, &desc.access);
 		if (ret)
 			goto out;
+		/* Honor the old DT preference only after the hardware SG check. */
+		if (drvdata->osborn) {
+			if (device_property_present(dev, "arm,sg-enable") &&
+			    tmc_etr_has_cap(drvdata, TMC_ETR_SG))
+				drvdata->etr_mode = ETR_MODE_ETR_SG;
+			else
+				drvdata->etr_mode = ETR_MODE_FLAT;
+		}
 		idr_init(&drvdata->idr);
 		mutex_init(&drvdata->idr_mutex);
 		dev_list = &etr_devs;

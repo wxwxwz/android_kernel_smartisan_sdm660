@@ -7,6 +7,7 @@
  */
 #include "trace.h"
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/mutex.h>
 #include <linux/ftrace.h>
 #include <linux/kprobes.h>
@@ -625,24 +626,34 @@ static void trace_print_time(struct trace_seq *s, struct trace_iterator *iter,
 		trace_seq_printf(s, " %12llu", ts);
 }
 
+static bool osborn_compact_tgid __ro_after_init;
+
+static int __init osborn_tgid_init(void)
+{
+	osborn_compact_tgid = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+core_initcall(osborn_tgid_init);
+
 int trace_print_context(struct trace_iterator *iter)
 {
 	struct trace_array *tr = iter->tr;
 	struct trace_seq *s = &iter->seq;
 	struct trace_entry *entry = iter->ent;
 	char comm[TASK_COMM_LEN];
+	bool compact = osborn_compact_tgid && (tr->trace_flags & TRACE_ITER_RECORD_TGID);
 
 	trace_find_cmdline(entry->pid, comm);
 
-	trace_seq_printf(s, "%16s-%-7d ", comm, entry->pid);
+	trace_seq_printf(s, "%16s-%-*d ", comm, compact ? 5 : 7, entry->pid);
 
 	if (tr->trace_flags & TRACE_ITER_RECORD_TGID) {
 		unsigned int tgid = trace_find_tgid(entry->pid);
 
 		if (!tgid)
-			trace_seq_printf(s, "(-------) ");
+			trace_seq_puts(s, compact ? "(-----) " : "(-------) ");
 		else
-			trace_seq_printf(s, "(%7d) ", tgid);
+			trace_seq_printf(s, "(%*u) ", compact ? 5 : 7, tgid);
 	}
 
 	trace_seq_printf(s, "[%03d] ", iter->cpu);

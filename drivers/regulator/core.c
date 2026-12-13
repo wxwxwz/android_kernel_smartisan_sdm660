@@ -116,10 +116,15 @@ static bool have_full_constraints(void)
 	return has_full_constraints || of_have_populated_dt();
 }
 
+static bool regulator_osborn __ro_after_init;
+
 static bool regulator_ops_is_valid(struct regulator_dev *rdev, int ops)
 {
 	if (!rdev->constraints) {
-		rdev_err(rdev, "no constraints\n");
+		if (regulator_osborn && ops == REGULATOR_CHANGE_DRMS)
+			rdev_dbg(rdev, "no constraints\n");
+		else
+			rdev_err(rdev, "no constraints\n");
 		return false;
 	}
 
@@ -462,6 +467,7 @@ int regulator_check_consumers(struct regulator_dev *rdev,
 {
 	struct regulator *regulator;
 	struct regulator_voltage *voltage;
+	int init_min_uV = *min_uV, init_max_uV = *max_uV;
 
 	list_for_each_entry(regulator, &rdev->consumer_list, list) {
 		voltage = &regulator->voltage[state];
@@ -471,6 +477,11 @@ int regulator_check_consumers(struct regulator_dev *rdev,
 		 */
 		if (!voltage->min_uV && !voltage->max_uV)
 			continue;
+
+		if (regulator_osborn &&
+		    (init_max_uV < voltage->min_uV || init_min_uV > voltage->max_uV))
+			rdev_err(rdev, "requested voltage range [%d, %d] does not fit within previously voted range: [%d, %d]\n",
+				 init_min_uV, init_max_uV, voltage->min_uV, voltage->max_uV);
 
 		if (*max_uV > voltage->max_uV)
 			*max_uV = voltage->max_uV;
@@ -1051,6 +1062,12 @@ static int drms_uA_update(struct regulator_dev *rdev)
 				 current_uA, input_uV, output_uV, ERR_PTR(err));
 			return err;
 		}
+
+		/* The stock DRMS path only programs a verifiable mode change. */
+		if (regulator_osborn &&
+		    (!rdev->desc->ops->get_mode ||
+		     rdev->desc->ops->get_mode(rdev) == mode))
+			return 0;
 
 		err = rdev->desc->ops->set_mode(rdev, mode);
 		if (err < 0)
@@ -3361,6 +3378,33 @@ int regulator_list_voltage(struct regulator *regulator, unsigned selector)
 EXPORT_SYMBOL_GPL(regulator_list_voltage);
 
 /**
+ * regulator_list_corner_voltage - read the calibrated ceiling of a corner
+ * @regulator: corner-based regulator
+ * @corner: hardware corner index (as defined by the driver)
+ *
+ * Unlike regulator_list_voltage(), this is a physical microvolt lookup for
+ * consumers such as the CPU OSM LUT programmer, not a regulator selector.
+ */
+int regulator_list_corner_voltage(struct regulator *regulator, int corner)
+{
+	struct regulator_dev *rdev = regulator->rdev;
+	int ret = -EOPNOTSUPP;
+
+	regulator_lock(rdev);
+	if (regulator_osborn &&
+	    (!rdev->constraints || corner < rdev->constraints->min_uV ||
+	     corner > rdev->constraints->max_uV ||
+	     !rdev->desc->ops->list_corner_voltage))
+		ret = -EINVAL;
+	else if (rdev->desc->ops->list_corner_voltage)
+		ret = rdev->desc->ops->list_corner_voltage(rdev, corner);
+	regulator_unlock(rdev);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(regulator_list_corner_voltage);
+
+/**
  * regulator_get_regmap - get the regulator's register map
  * @regulator: regulator source
  *
@@ -5216,6 +5260,37 @@ err:
 }
 EXPORT_SYMBOL_GPL(regulator_bulk_enable);
 
+/*
+ * Restore the downstream bulk vote API. On failure, earlier successful
+ * votes remain in effect, matching the factory contract.
+ */
+int regulator_bulk_set_voltage(int num_consumers,
+			       struct regulator_bulk_data *consumers)
+{
+	int i, ret;
+
+	if (num_consumers < 0 || (!consumers && num_consumers))
+		return -EINVAL;
+	for (i = 0; i < num_consumers; i++) {
+		int min_uV = consumers[i].min_uV;
+		int max_uV = consumers[i].max_uV ?: min_uV;
+
+		if (!min_uV && !max_uV)
+			continue;
+		if (min_uV < 0 || max_uV < min_uV ||
+		    IS_ERR_OR_NULL(consumers[i].consumer))
+			return -EINVAL;
+		ret = regulator_set_voltage(consumers[i].consumer, min_uV, max_uV);
+		if (ret) {
+			pr_err("Failed to set voltage for %s: %d\n",
+			       consumers[i].supply, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(regulator_bulk_set_voltage);
+
 /**
  * regulator_bulk_disable - disable multiple regulator consumers
  *
@@ -5537,6 +5612,91 @@ static void regulator_dev_release(struct device *dev)
 	kfree(rdev);
 }
 
+#ifdef CONFIG_DEBUG_FS
+/* Inspect existing consumers without acquiring another regulator handle. */
+static int osborn_consumers_show(struct seq_file *m, void *unused)
+{
+	struct regulator_dev *rdev = m->private;
+	struct regulator *reg;
+
+	regulator_lock(rdev);
+	if (rdev->open_count)
+		seq_printf(m, "%-32s EN    Min_uV   Max_uV  load_uA\n", "Device-Supply");
+	list_for_each_entry(reg, &rdev->consumer_list, list) {
+		const struct regulator_voltage *v = &reg->voltage[PM_SUSPEND_ON];
+
+		seq_printf(m, "%-32s %c   %8d %8d %8d\n",
+			   reg->supply_name ?: "(null)-(null)",
+			   reg->enable_count ? 'Y' : 'N', v->min_uV, v->max_uV, reg->uA_load);
+	}
+	regulator_unlock(rdev);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_consumers);
+
+/* Reading debugfs must not create another consumer or a bypass vote. */
+static int osborn_enable_get(void *data, u64 *value)
+{
+	struct regulator_dev *rdev = data;
+	int ret;
+
+	regulator_lock(rdev);
+	ret = _regulator_is_enabled(rdev);
+	regulator_unlock(rdev);
+	if (ret < 0)
+		return ret;
+	*value = ret;
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osborn_enable_fops, osborn_enable_get, NULL, "%llu\n");
+
+static int osborn_bypass_get(void *data, u64 *value)
+{
+	struct regulator_dev *rdev = data;
+	bool bypass = false;
+	int ret = 0;
+
+	regulator_lock(rdev);
+	if (rdev->desc->ops->get_bypass)
+		ret = rdev->desc->ops->get_bypass(rdev, &bypass);
+	else
+		bypass = rdev->bypass_count == rdev->open_count;
+	regulator_unlock(rdev);
+	if (ret)
+		return ret;
+	*value = bypass;
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osborn_bypass_fops, osborn_bypass_get, NULL, "%llu\n");
+
+static int osborn_voltage_get(void *data, u64 *value)
+{
+	struct regulator_dev *rdev = data;
+	struct ww_acquire_ctx ww_ctx;
+	int ret;
+
+	regulator_lock_dependent(rdev, &ww_ctx);
+	ret = regulator_get_voltage_rdev(rdev);
+	regulator_unlock_dependent(rdev, &ww_ctx);
+	if (ret < 0)
+		return ret;
+	*value = ret;
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osborn_voltage_fops, osborn_voltage_get, NULL, "%llu\n");
+
+static int osborn_mode_get(void *data, u64 *value)
+{
+	int ret = _regulator_get_mode(data);
+
+	if (ret < 0)
+		return ret;
+	*value = ret;
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osborn_mode_fops, osborn_mode_get, NULL, "%llu\n");
+#endif
+
 static void rdev_init_debugfs(struct regulator_dev *rdev)
 {
 	struct device *parent = rdev->dev.parent;
@@ -5554,6 +5714,32 @@ static void rdev_init_debugfs(struct regulator_dev *rdev)
 	if (IS_ERR(rdev->debugfs))
 		rdev_dbg(rdev, "Failed to create debugfs directory\n");
 
+#ifdef CONFIG_DEBUG_FS
+	if (regulator_osborn) {
+		const struct regulator_ops *ops = rdev->desc->ops;
+
+		debugfs_create_file("consumers", 0444, rdev->debugfs, rdev,
+				    &osborn_consumers_fops);
+		debugfs_create_file("enable", 0444, rdev->debugfs, rdev,
+				    &osborn_enable_fops);
+		if (ops->set_bypass)
+			debugfs_create_file("bypass", 0444, rdev->debugfs, rdev,
+					    &osborn_bypass_fops);
+		if (ops->is_enabled)
+			debugfs_create_file("force_disable", 0444, rdev->debugfs, rdev,
+					    &osborn_enable_fops);
+		if (ops->get_voltage || ops->get_voltage_sel)
+			debugfs_create_file("voltage", 0444, rdev->debugfs, rdev,
+					    &osborn_voltage_fops);
+		if (ops->get_mode) {
+			debugfs_create_file("mode", 0444, rdev->debugfs, rdev,
+					    &osborn_mode_fops);
+			/* The factory load file reads back the operating mode. */
+			debugfs_create_file("load", 0444, rdev->debugfs, rdev,
+					    &osborn_mode_fops);
+		}
+	}
+#endif
 	debugfs_create_u32("use_count", 0444, rdev->debugfs,
 			   &rdev->use_count);
 	debugfs_create_u32("open_count", 0444, rdev->debugfs,
@@ -6478,6 +6664,7 @@ static int __init regulator_init(void)
 {
 	int ret;
 
+	regulator_osborn = of_machine_is_compatible("smartisan,osborn");
 	ret = class_register(&regulator_class);
 
 	debugfs_root = debugfs_create_dir("regulator", NULL);

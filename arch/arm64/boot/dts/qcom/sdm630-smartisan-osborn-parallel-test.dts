@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Experimental only; not a production boot DTB. */
+#include "sdm630-smartisan-osborn.dts"
+#include "sdm6xx-smartisan-osborn-parallel.dtsi"

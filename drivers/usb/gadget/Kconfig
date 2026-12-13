@@ -147,6 +147,15 @@ config USB_LIBCOMPOSITE
 	select CONFIGFS_FS
 	depends on USB_GADGET
 
+config USB_OSBORN_CONFIG_COMPAT
+	bool "Smartisan Osborn USB configuration handling"
+	depends on USB_LIBCOMPOSITE
+	help
+	  Keep an active configuration on repeated host requests and require
+	  SuperSpeed descriptors before switching configurations on Osborn.
+	  Allow gadget functions to retain ownership of pre-mapped single
+	  buffers across USB transfers.
+
 config USB_F_ACM
 	tristate
 
@@ -251,6 +260,22 @@ config ANDROID_USB_CONFIGFS_UEVENT
 	  Additionally, selecting this will create the android_usb class of
 	  devices, including a "state" attribute for the android_device which
 	  shows the gadget state.
+
+config USB_F_DIAG
+	tristate
+
+config USB_F_CDEV
+	tristate
+
+config USB_CONFIGFS_F_DIAG
+	bool "Osborn diagnostic channel"
+	depends on USB_CONFIGFS
+	select USB_F_DIAG
+
+config USB_CONFIGFS_F_CDEV
+	bool "Osborn serial character interface"
+	depends on USB_CONFIGFS
+	select USB_F_CDEV
 
 config USB_CONFIGFS_SERIAL
 	bool "Generic serial bulk in/out"
@@ -380,6 +405,40 @@ config USB_CONFIGFS_F_LB_SS
 	  USB peripheral controller driver.  Then you can use host-side
 	  test software, like the "usbtest" driver, to put your hardware
 	  and its driver through a basic set of functional tests.
+
+config USB_F_AUDIO_SRC
+	tristate
+
+config USB_CONFIGFS_F_AUDIO_SRC
+	bool "Android accessory audio source"
+	depends on USB_CONFIGFS && ANDROID_USB_CONFIGFS_F_ACC
+	depends on ANDROID_USB_CONFIGFS_UEVENT && SND
+	select SND_PCM
+	select USB_U_AUDIO
+	select USB_F_AUDIO_SRC
+	help
+	  Provide the Android audio_source function and f_audio_source/pcm
+	  card lookup for 44.1 kHz stereo accessory playback.
+
+config USB_F_MTP
+	tristate
+
+config USB_F_PTP
+	tristate
+
+config USB_CONFIGFS_F_MTP
+	bool "Android MTP file transfer"
+	depends on USB_CONFIGFS
+	select USB_F_MTP
+	help
+	  Enable the mtp configfs function and /dev/mtp_usb interface.
+
+config USB_CONFIGFS_F_PTP
+	bool "Android PTP picture transfer"
+	depends on USB_CONFIGFS_F_MTP
+	select USB_F_PTP
+	help
+	  Enable ptp as an alternative to mtp using the same transport.
 
 config USB_CONFIGFS_F_FS
 	bool "Function filesystem (FunctionFS)"

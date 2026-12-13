@@ -5,6 +5,11 @@
 #include <net/busy_poll.h>
 #include <trace/events/net.h>
 #include <linux/skbuff_ref.h>
+#include <linux/osborn_napi.h>
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+DEFINE_PER_CPU(unsigned int, osborn_gro_coalesced);
+#endif
 
 #define MAX_GRO_SKBS 8
 
@@ -298,6 +303,10 @@ static void gro_complete(struct gro_node *gro, struct sk_buff *skb)
 	}
 
 out:
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	if (osborn_softnet && NAPI_GRO_CB(skb)->count > 1)
+		this_cpu_inc(osborn_gro_coalesced);
+#endif
 	gro_normal_one(gro, skb, NAPI_GRO_CB(skb)->count);
 }
 

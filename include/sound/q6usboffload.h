@@ -11,10 +11,12 @@
  * @domain: allocated iommu domain
  * @intr_num: usb interrupter number
  * @sid: streamID for iommu
+ * @legacy_dcba: old QMI firmware requires a read-only DCBA mapping
  **/
 struct q6usb_offload {
 	struct device *dev;
 	struct iommu_domain *domain;
 	u16 intr_num;
 	u8 sid;
+	bool legacy_dcba;
 };

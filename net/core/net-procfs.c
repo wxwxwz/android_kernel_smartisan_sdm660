@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/netdevice.h>
 #include <linux/proc_fs.h>
+#include <linux/osborn_napi.h>
 #include <linux/seq_file.h>
 #include <net/wext.h>
 #include <net/hotdata.h>
@@ -144,7 +145,7 @@ static int softnet_seq_show(struct seq_file *seq, void *v)
 	 */
 	seq_printf(seq,
 		   "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x "
-		   "%08x %08x\n",
+		   "%08x %08x",
 		   READ_ONCE(sd->processed),
 		   numa_drop_read(&sd->drop_counters),
 		   READ_ONCE(sd->time_squeeze), 0,
@@ -153,6 +154,13 @@ static int softnet_seq_show(struct seq_file *seq, void *v)
 		   READ_ONCE(sd->received_rps), flow_limit_count,
 		   input_qlen + process_qlen, (int)seq->index,
 		   input_qlen, process_qlen);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	/* Column 12 now stores the queue length. Keep all ACK fields intact. */
+	if (osborn_softnet)
+		seq_printf(seq, " %08x", READ_ONCE(per_cpu(osborn_gro_coalesced,
+							  (int)seq->index)));
+#endif
+	seq_putc(seq, '\n');
 	return 0;
 }
 

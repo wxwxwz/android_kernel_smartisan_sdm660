@@ -67,11 +67,28 @@ static void venus_event_notify(struct venus_core *core, u32 event)
 		return;
 	}
 
+	if (READ_ONCE(core->stopping))
+		return;
+
+	/* SYS_INIT waits with core->lock held. Complete a failed boot here
+	 * instead of making the IRQ thread wait for the command timeout.
+	 */
+	if (core->is_osborn && READ_ONCE(core->state) == CORE_UNINIT) {
+		WRITE_ONCE(core->error, HFI_ERR_SYS_FATAL);
+		complete(&core->done);
+		return;
+	}
+
 	mutex_lock(&core->lock);
 	set_bit(0, &core->sys_error);
 	set_bit(0, &core->dump_core);
-	list_for_each_entry(inst, &core->instances, list)
+	list_for_each_entry(inst, &core->instances, list) {
+		if (core->is_osborn) {
+			inst->error = HFI_ERR_SYS_FATAL;
+			complete(&inst->done);
+		}
 		inst->ops->event_notify(inst, EVT_SESSION_ERROR, NULL);
+	}
 	mutex_unlock(&core->lock);
 
 	disable_irq_nosync(core->irq);
@@ -100,10 +117,16 @@ static void venus_sys_error_handler(struct work_struct *work)
 	}
 
 	core->ops->core_deinit(core);
-	core->state = CORE_UNINIT;
+	WRITE_ONCE(core->state, CORE_UNINIT);
+
+	if (core->is_osborn && failed) {
+		pm_runtime_put_noidle(core->dev);
+		goto retry;
+	}
 
 	for (i = 0; i < max_attempts; i++) {
-		if (!pm_runtime_active(core->dev_dec) && !pm_runtime_active(core->dev_enc))
+		if ((!core->dev_dec || !pm_runtime_active(core->dev_dec)) &&
+		    (!core->dev_enc || !pm_runtime_active(core->dev_enc)))
 			break;
 		msleep(10);
 	}
@@ -132,6 +155,11 @@ static void venus_sys_error_handler(struct work_struct *work)
 	if (ret < 0) {
 		err_msg = "resume runtime PM";
 		failed = true;
+		if (core->is_osborn) {
+			pm_runtime_put_noidle(core->dev);
+			mutex_unlock(&core->lock);
+			goto retry;
+		}
 	}
 
 	ret = venus_boot(core);
@@ -140,10 +168,17 @@ static void venus_sys_error_handler(struct work_struct *work)
 		failed = true;
 	}
 
-	ret = hfi_core_resume(core, true);
+	if (!failed || !core->is_osborn)
+		ret = hfi_core_resume(core, true);
 	if (ret && !failed) {
 		err_msg = "resume HFI";
 		failed = true;
+	}
+
+	if (failed && core->is_osborn) {
+		mutex_unlock(&core->lock);
+		pm_runtime_put_sync(core->dev);
+		goto retry;
 	}
 
 	enable_irq(core->irq);
@@ -160,11 +195,7 @@ static void venus_sys_error_handler(struct work_struct *work)
 
 	if (failed) {
 		disable_irq_nosync(core->irq);
-		dev_warn_ratelimited(core->dev,
-				     "System error has occurred, recovery failed to %s\n",
-				     err_msg);
-		schedule_delayed_work(&core->work, msecs_to_jiffies(10));
-		return;
+		goto retry;
 	}
 
 	dev_warn(core->dev, "system error has occurred (recovered)\n");
@@ -173,6 +204,11 @@ static void venus_sys_error_handler(struct work_struct *work)
 	clear_bit(0, &core->sys_error);
 	wake_up_all(&core->sys_err_done);
 	mutex_unlock(&core->lock);
+	return;
+
+retry:
+	dev_warn_ratelimited(core->dev, "System error recovery failed to %s\n", err_msg);
+	schedule_delayed_work(&core->work, msecs_to_jiffies(10));
 }
 
 static u32 to_v4l2_codec_type(u32 codec)
@@ -385,6 +421,8 @@ static int venus_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	core->dev = dev;
+	core->is_osborn = of_machine_is_compatible("smartisan,osborn") &&
+			  of_device_is_compatible(dev->of_node, "qcom,sdm660-venus");
 
 	core->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(core->base))
@@ -437,13 +475,13 @@ static int venus_probe(struct platform_device *pdev)
 					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
 					"venus", core);
 	if (ret)
-		goto err_core_put;
+		goto err_hfi_destroy;
 
 	venus_assign_register_offsets(core);
 
 	ret = v4l2_device_register(dev, &core->v4l2_dev);
 	if (ret)
-		goto err_hfi_destroy;
+		goto err_stop_irq;
 
 	platform_set_drvdata(pdev, core);
 
@@ -520,6 +558,9 @@ err_runtime_disable:
 	pm_runtime_disable(dev);
 	pm_runtime_set_suspended(dev);
 	v4l2_device_unregister(&core->v4l2_dev);
+err_stop_irq:
+	disable_delayed_work_sync(&core->work);
+	disable_irq(core->irq);
 err_hfi_destroy:
 	hfi_destroy(core);
 err_core_put:
@@ -535,12 +576,16 @@ static void venus_remove(struct platform_device *pdev)
 	struct device *dev = core->dev;
 	int ret;
 
-	cancel_delayed_work_sync(&core->work);
+	WRITE_ONCE(core->stopping, true);
+	wake_up_all(&core->sys_err_done);
+	disable_delayed_work_sync(&core->work);
 	ret = pm_runtime_get_sync(dev);
 	WARN_ON(ret < 0);
 
 	ret = hfi_core_deinit(core, true);
 	WARN_ON(ret);
+	/* Drain both IRQ handlers before the shared HFI queues disappear. */
+	disable_irq(core->irq);
 
 	venus_shutdown(core);
 	of_platform_depopulate(dev);
@@ -568,7 +613,17 @@ static void venus_core_shutdown(struct platform_device *pdev)
 {
 	struct venus_core *core = platform_get_drvdata(pdev);
 
+	if (core->is_osborn) {
+		WRITE_ONCE(core->stopping, true);
+		wake_up_all(&core->sys_err_done);
+		disable_delayed_work_sync(&core->work);
+	}
 	pm_runtime_get_sync(core->dev);
+	if (core->is_osborn) {
+		disable_irq(core->irq);
+		core->ops->core_deinit(core);
+		WRITE_ONCE(core->state, CORE_UNINIT);
+	}
 	venus_shutdown(core);
 	venus_firmware_deinit(core);
 	pm_runtime_put_sync(core->dev);
@@ -603,9 +658,12 @@ static __maybe_unused int venus_runtime_suspend(struct device *dev)
 err_video_path:
 	icc_set_bw(core->cpucfg_path, kbps_to_icc(1000), 0);
 err_cpucfg_path:
-	if (pm_ops->core_power)
-		pm_ops->core_power(core, POWER_ON);
+	if (pm_ops->core_power && pm_ops->core_power(core, POWER_ON))
+		return ret;
 
+	/* The PM core leaves the device active when an ICC vote fails. */
+	if (core->is_osborn && hfi_core_resume(core, false))
+		dev_err(dev, "failed to restore HFI after interconnect error\n");
 	return ret;
 }
 
@@ -641,15 +699,25 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 
 	ret = icc_set_bw(core->cpucfg_path, kbps_to_icc(1000), 0);
 	if (ret)
-		return ret;
+		goto clear_video;
 
 	if (pm_ops->core_power) {
 		ret = pm_ops->core_power(core, POWER_ON);
 		if (ret)
-			return ret;
+			goto clear_cpu;
 	}
 
-	return hfi_core_resume(core, false);
+	ret = hfi_core_resume(core, false);
+	if (!ret)
+		return 0;
+
+	if (pm_ops->core_power)
+		pm_ops->core_power(core, POWER_OFF);
+clear_cpu:
+	icc_set_bw(core->cpucfg_path, 0, 0);
+clear_video:
+	icc_set_bw(core->video_path, 0, 0);
+	return ret;
 }
 
 static const struct dev_pm_ops venus_pm_ops = {

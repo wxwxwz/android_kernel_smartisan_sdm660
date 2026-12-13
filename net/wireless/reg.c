@@ -2716,11 +2716,19 @@ __reg_process_hint_user(struct regulatory_request *user_request)
 	 * Process user requests only after previous user/driver/core
 	 * requests have been processed
 	 */
-	if ((lr->initiator == NL80211_REGDOM_SET_BY_CORE ||
-	     lr->initiator == NL80211_REGDOM_SET_BY_DRIVER ||
-	     lr->initiator == NL80211_REGDOM_SET_BY_USER) &&
-	    regdom_changes(lr->alpha2))
-		return REG_REQ_IGNORE;
+	if (lr->initiator == NL80211_REGDOM_SET_BY_CORE ||
+	    lr->initiator == NL80211_REGDOM_SET_BY_DRIVER ||
+	    lr->initiator == NL80211_REGDOM_SET_BY_USER) {
+		if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && lr->intersect) {
+			const struct ieee80211_regdomain *rd = get_cfg80211_regdom();
+
+			/* A completed intersection carries "98", not lr->alpha2. */
+			if (!rd || !is_intersected_alpha2(rd->alpha2))
+				return REG_REQ_IGNORE;
+		} else if (regdom_changes(lr->alpha2)) {
+			return REG_REQ_IGNORE;
+		}
+	}
 
 	if (!regdom_changes(user_request->alpha2))
 		return REG_REQ_ALREADY_SET;
@@ -3276,6 +3284,10 @@ int regulatory_hint_user(const char *alpha2,
 
 	return 0;
 }
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+EXPORT_SYMBOL(regulatory_hint_user);
+#endif
 
 void regulatory_hint_indoor(bool is_indoor, u32 portid)
 {

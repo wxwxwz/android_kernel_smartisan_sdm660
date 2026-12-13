@@ -433,11 +433,33 @@ static inline const char *dwc3_gadget_generic_cmd_status_string(int status)
 
 
 #ifdef CONFIG_DEBUG_FS
+void dwc3_osborn_event(struct dwc3 *dwc, u8 ep, const char *name,
+		       int status, u32 value);
+void dwc3_osborn_queue(struct dwc3 *dwc, u8 ep, const char *name,
+		       int status, bool irq, u32 length);
+void dwc3_osborn_print(struct dwc3 *dwc, u8 ep, const char *name,
+		       int status, const char *extra);
+void dwc3_osborn_reg(struct dwc3 *dwc, const char *name, u32 value);
+void dwc3_osborn_setup(struct dwc3 *dwc, const struct usb_ctrlrequest *ctrl);
 extern void dwc3_debugfs_create_endpoint_dir(struct dwc3_ep *dep);
 extern void dwc3_debugfs_remove_endpoint_dir(struct dwc3_ep *dep);
 extern void dwc3_debugfs_init(struct dwc3 *d);
 extern void dwc3_debugfs_exit(struct dwc3 *d);
 #else
+static inline void dwc3_osborn_event(struct dwc3 *dwc, u8 ep, const char *name,
+				     int status, u32 value)
+{ }
+static inline void dwc3_osborn_queue(struct dwc3 *dwc, u8 ep, const char *name,
+				     int status, bool irq, u32 length)
+{ }
+static inline void dwc3_osborn_print(struct dwc3 *dwc, u8 ep, const char *name,
+				     int status, const char *extra)
+{ }
+static inline void dwc3_osborn_reg(struct dwc3 *dwc, const char *name, u32 value)
+{ }
+static inline void dwc3_osborn_setup(struct dwc3 *dwc,
+				     const struct usb_ctrlrequest *ctrl)
+{ }
 static inline void dwc3_debugfs_create_endpoint_dir(struct dwc3_ep *dep)
 {  }
 static inline void dwc3_debugfs_remove_endpoint_dir(struct dwc3_ep *dep)

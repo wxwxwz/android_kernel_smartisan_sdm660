@@ -224,7 +224,7 @@ static u32 ipa_aggr_size_kb(u32 rx_buffer_size, bool aggr_hard_limit)
 	 * after that limit to receive a full MTU of data plus overhead.
 	 */
 	if (!aggr_hard_limit)
-		rx_buffer_size -= IPA_MTU + IPA_RX_BUFFER_OVERHEAD;
+		rx_buffer_size -= ipa_modem_mtu() + IPA_RX_BUFFER_OVERHEAD;
 
 	/* The byte limit is encoded as a number of kilobytes */
 
@@ -264,7 +264,10 @@ static bool ipa_endpoint_data_valid_one(struct ipa *ipa, u32 count,
 
 		/* The buffer size must hold an MTU plus overhead */
 		buffer_size = rx_config->buffer_size;
-		limit = IPA_MTU + IPA_RX_BUFFER_OVERHEAD;
+		limit = ipa_modem_mtu() + IPA_RX_BUFFER_OVERHEAD;
+		/* The soft limit is calculated after removing NET_SKB_PAD. */
+		if (data->endpoint.config.aggregation && !rx_config->aggr_hard_limit)
+			limit += NET_SKB_PAD;
 		if (buffer_size < limit) {
 			dev_err(dev, "RX buffer size too small for RX endpoint %u (%u < %u)\n",
 				data->endpoint_id, buffer_size, limit);

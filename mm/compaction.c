@@ -25,6 +25,7 @@
 #include <linux/psi.h>
 #include <linux/cpuset.h>
 #include "internal.h"
+#include "osborn_vmstat.h"
 
 #ifdef CONFIG_COMPACTION
 /*
@@ -763,6 +764,22 @@ isolate_freepages_range(struct compact_control *cc,
 	return pfn;
 }
 
+static unsigned long osborn_node_snapshot(pg_data_t *pgdat, enum node_stat_item item)
+{
+	long count = atomic_long_read(&pgdat->vm_stat[item]);
+#ifdef CONFIG_SMP
+	int cpu;
+
+	for_each_online_cpu(cpu) {
+		struct per_cpu_nodestat *pcp;
+
+		pcp = per_cpu_ptr(pgdat->per_cpu_nodestats, cpu);
+		count += READ_ONCE(pcp->vm_node_stat_diff[item]);
+	}
+#endif
+	return max(count, 0L);
+}
+
 /* Similar to reclaim, but different enough that they don't share logic */
 static bool too_many_isolated(struct compact_control *cc)
 {
@@ -790,6 +807,23 @@ static bool too_many_isolated(struct compact_control *cc)
 	}
 
 	too_many = isolated > (inactive + active) / 2;
+	if (unlikely(too_many && osborn_vmstat)) {
+		/* Avoid a cross-CPU walk on the asynchronous path. */
+		if (cc->mode == MIGRATE_ASYNC)
+			return false;
+
+		inactive = osborn_node_snapshot(pgdat, NR_INACTIVE_FILE) +
+			   osborn_node_snapshot(pgdat, NR_INACTIVE_ANON);
+		active = osborn_node_snapshot(pgdat, NR_ACTIVE_FILE) +
+			 osborn_node_snapshot(pgdat, NR_ACTIVE_ANON);
+		isolated = osborn_node_snapshot(pgdat, NR_ISOLATED_FILE) +
+			   osborn_node_snapshot(pgdat, NR_ISOLATED_ANON);
+		if (cc->gfp_mask & __GFP_FS) {
+			inactive >>= 3;
+			active >>= 3;
+		}
+		too_many = isolated > (inactive + active) / 2;
+	}
 	if (!too_many)
 		wake_throttle_isolated(pgdat);
 

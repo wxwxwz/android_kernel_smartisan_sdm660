@@ -258,12 +258,23 @@ out:
 	return ret;
 }
 
+/* Combo cards need a width shared by the memory and I/O functions. */
+static unsigned int sdio_wide_width(struct mmc_card *card)
+{
+	if (mmc_card_sdio(card) && (card->host->caps & MMC_CAP_8_BIT_DATA))
+		return MMC_BUS_WIDTH_8;
+	if ((card->host->caps & MMC_CAP_4_BIT_DATA) &&
+	    (mmc_card_sdio(card) || (card->scr.bus_widths & SD_SCR_BUS_WIDTH_4)))
+		return MMC_BUS_WIDTH_4;
+	return MMC_BUS_WIDTH_1;
+}
+
 static int sdio_enable_wide(struct mmc_card *card)
 {
 	int ret;
 	u8 ctrl;
 
-	if (!(card->host->caps & MMC_CAP_4_BIT_DATA))
+	if (sdio_wide_width(card) == MMC_BUS_WIDTH_1)
 		return 0;
 
 	if (card->cccr.low_speed && !card->cccr.wide_bus)
@@ -277,9 +288,9 @@ static int sdio_enable_wide(struct mmc_card *card)
 		pr_warn("%s: SDIO_CCCR_IF is invalid: 0x%02x\n",
 			mmc_hostname(card->host), ctrl);
 
-	/* set as 4-bit bus width */
 	ctrl &= ~SDIO_BUS_WIDTH_MASK;
-	ctrl |= SDIO_BUS_WIDTH_4BIT;
+	ctrl |= sdio_wide_width(card) == MMC_BUS_WIDTH_8 ?
+		SDIO_BUS_WIDTH_8BIT : SDIO_BUS_WIDTH_4BIT;
 
 	ret = mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_IF, ctrl, NULL);
 	if (ret)
@@ -320,7 +331,7 @@ static int sdio_disable_wide(struct mmc_card *card)
 	int ret;
 	u8 ctrl;
 
-	if (!(card->host->caps & MMC_CAP_4_BIT_DATA))
+	if (sdio_wide_width(card) == MMC_BUS_WIDTH_1)
 		return 0;
 
 	if (card->cccr.low_speed && !card->cccr.wide_bus)
@@ -330,10 +341,10 @@ static int sdio_disable_wide(struct mmc_card *card)
 	if (ret)
 		return ret;
 
-	if (!(ctrl & SDIO_BUS_WIDTH_4BIT))
+	if (!(ctrl & SDIO_BUS_WIDTH_MASK))
 		return 0;
 
-	ctrl &= ~SDIO_BUS_WIDTH_4BIT;
+	ctrl &= ~SDIO_BUS_WIDTH_MASK;
 	ctrl |= SDIO_BUS_ASYNC_INT;
 
 	ret = mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_IF, ctrl, NULL);
@@ -345,7 +356,7 @@ static int sdio_disable_wide(struct mmc_card *card)
 	return 0;
 }
 
-static int sdio_disable_4bit_bus(struct mmc_card *card)
+static int sdio_disable_wide_bus(struct mmc_card *card)
 {
 	int err;
 
@@ -367,7 +378,7 @@ out:
 }
 
 
-static int sdio_enable_4bit_bus(struct mmc_card *card)
+static int sdio_enable_wide_bus(struct mmc_card *card)
 {
 	int err;
 
@@ -385,7 +396,7 @@ static int sdio_enable_4bit_bus(struct mmc_card *card)
 		}
 	}
 out:
-	mmc_set_bus_width(card->host, MMC_BUS_WIDTH_4);
+	mmc_set_bus_width(card->host, sdio_wide_width(card));
 
 	return 0;
 }
@@ -516,6 +527,31 @@ static void sdio_select_driver_type(struct mmc_card *card)
 }
 
 
+static int sdio_osborn_qca_setup(struct mmc_card *card)
+{
+	u8 val;
+	int ret;
+
+	if (card->cis.vendor != SDIO_VENDOR_ID_ATHEROS ||
+	    (card->cis.device != SDIO_DEVICE_ID_ATHEROS_AR6005 &&
+	     card->cis.device != SDIO_DEVICE_ID_ATHEROS_QCA9377))
+		return 0;
+
+	ret = mmc_io_rw_direct(card, 1, 0, 0xf2, 0x0f, NULL);
+	if (ret)
+		return ret;
+	ret = mmc_io_rw_direct(card, 0, 0, 0xf1, 0, &val);
+	if (ret)
+		return ret;
+	ret = mmc_io_rw_direct(card, 1, 0, 0xf1, val | BIT(7), NULL);
+	if (ret)
+		return ret;
+	ret = mmc_io_rw_direct(card, 0, 0, 0xf0, 0, &val);
+	if (ret)
+		return ret;
+	return mmc_io_rw_direct(card, 1, 0, 0xf0, val | BIT(5), NULL);
+}
+
 static int sdio_set_bus_speed_mode(struct mmc_card *card)
 {
 	unsigned int bus_speed, timing;
@@ -572,6 +608,11 @@ static int sdio_set_bus_speed_mode(struct mmc_card *card)
 	if (err)
 		return err;
 
+	err = sdio_osborn_qca_setup(card);
+	if (err)
+		pr_warn_ratelimited("%s: QCA SDIO setup failed (%d)\n",
+				    mmc_hostname(card->host), err);
+
 	speed &= ~SDIO_SPEED_BSS_MASK;
 	speed |= bus_speed;
 	err = mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_SPEED, speed, NULL);
@@ -598,7 +639,7 @@ static int mmc_sdio_init_uhs_card(struct mmc_card *card)
 		return 0;
 
 	/* Switch to wider bus */
-	err = sdio_enable_4bit_bus(card);
+	err = sdio_enable_wide_bus(card);
 	if (err)
 		goto out;
 
@@ -887,7 +928,7 @@ try_again:
 		/*
 		 * Switch to wider bus (if supported).
 		 */
-		err = sdio_enable_4bit_bus(card);
+		err = sdio_enable_wide_bus(card);
 		if (err)
 			goto remove;
 	}
@@ -1045,6 +1086,7 @@ remove:
  */
 static int mmc_sdio_suspend(struct mmc_host *host)
 {
+	mmc_record_sdio_pm(host, false, false, 0);
 	WARN_ON(host->sdio_irqs && !mmc_card_keep_power(host));
 
 	/* Prevent processing of SDIO IRQs in suspended state. */
@@ -1054,7 +1096,7 @@ static int mmc_sdio_suspend(struct mmc_host *host)
 	mmc_claim_host(host);
 
 	if (mmc_card_keep_power(host) && mmc_card_wake_sdio_irq(host))
-		sdio_disable_4bit_bus(host->card);
+		sdio_disable_wide_bus(host->card);
 
 	if (!mmc_card_keep_power(host)) {
 		mmc_power_off(host);
@@ -1064,6 +1106,7 @@ static int mmc_sdio_suspend(struct mmc_host *host)
 	}
 
 	mmc_release_host(host);
+	mmc_record_sdio_pm(host, false, true, 0);
 
 	return 0;
 }
@@ -1072,6 +1115,7 @@ static int mmc_sdio_resume(struct mmc_host *host)
 {
 	int err = 0;
 
+	mmc_record_sdio_pm(host, true, false, 0);
 	/* Basic card reinitialization. */
 	mmc_claim_host(host);
 
@@ -1101,7 +1145,7 @@ static int mmc_sdio_resume(struct mmc_host *host)
 		 * 4-bit mode or 8 bit mode.
 		 */
 		mmc_retune_hold_now(host);
-		err = sdio_enable_4bit_bus(host->card);
+		err = sdio_enable_wide_bus(host->card);
 		mmc_retune_release(host);
 	}
 
@@ -1121,7 +1165,8 @@ static int mmc_sdio_resume(struct mmc_host *host)
 out:
 	mmc_release_host(host);
 
-	host->pm_flags &= ~MMC_PM_KEEP_POWER;
+	host->pm_flags &= ~(MMC_PM_KEEP_POWER | MMC_PM_WAKE_SDIO_IRQ);
+	mmc_record_sdio_pm(host, true, true, err);
 	return err;
 }
 

@@ -11,6 +11,11 @@
 #include <linux/msi.h>
 #include <linux/irqchip/arm-gic-common.h>
 
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+void msm_show_resume_irq(void __iomem *base, struct irq_domain *domain,
+			 unsigned int nr);
+#endif
+
 struct gic_quirk {
 	const char *desc;
 	const char *compatible;

@@ -6,6 +6,8 @@
 #ifndef _IPA_ENDPOINT_H_
 #define _IPA_ENDPOINT_H_
 
+#include <linux/if_ether.h>
+#include <linux/of.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
@@ -22,7 +24,11 @@ struct ipa_gsi_endpoint_data;
 /* Non-zero granularity of counter used to implement aggregation timeout */
 #define IPA_AGGR_GRANULARITY		500	/* microseconds */
 
-#define IPA_MTU			ETH_DATA_LEN
+/* Keep the modem MTU and the RX aggregation reserve in sync. */
+static inline u32 ipa_modem_mtu(void)
+{
+	return of_machine_is_compatible("smartisan,osborn") ? 2000 : ETH_DATA_LEN;
+}
 
 enum ipa_endpoint_name {
 	IPA_ENDPOINT_AP_COMMAND_TX,

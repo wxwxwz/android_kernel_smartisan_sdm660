@@ -12,6 +12,9 @@
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/kobject.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -119,6 +122,13 @@ struct qcom_pas {
 
 	struct qcom_scm_pas_metadata pas_metadata;
 	struct qcom_scm_pas_metadata dtb_pas_metadata;
+
+	/* U3Pro userspace owns at most one remoteproc power reference. */
+	struct kobject *boot_kobj;
+	struct kobj_attribute boot_attr;
+	struct mutex boot_lock;
+	struct work_struct boot_work;
+	bool boot_held;
 };
 
 static void qcom_pas_segment_dump(struct rproc *rproc,
@@ -676,6 +686,100 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	}
 }
 
+static void osborn_dsp_boot_work(struct work_struct *work)
+{
+	struct qcom_pas *pas = container_of(work, struct qcom_pas, boot_work);
+	int ret;
+
+	if (pas->boot_held)
+		return;
+	ret = rproc_boot(pas->rproc);
+	if (ret)
+		dev_err(pas->dev, "DSP boot failed: %d\n", ret);
+	else
+		pas->boot_held = true;
+}
+
+/* Caller excludes further requests. The worker never takes boot_lock. */
+static int osborn_dsp_release(struct qcom_pas *pas)
+{
+	int ret;
+
+	cancel_work_sync(&pas->boot_work);
+	if (!pas->boot_held)
+		return 0;
+	ret = rproc_shutdown(pas->rproc);
+	if (!ret)
+		pas->boot_held = false;
+	return ret;
+}
+
+static ssize_t osborn_dsp_store(struct kobject *kobj, struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct qcom_pas *pas = container_of(attr, struct qcom_pas, boot_attr);
+	unsigned int value;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &value);
+	if (ret || value > 1)
+		return -EINVAL;
+
+	guard(mutex)(&pas->boot_lock);
+	if (value)
+		schedule_work(&pas->boot_work);
+	else
+		ret = osborn_dsp_release(pas);
+	return ret ? ret : count;
+}
+
+static void osborn_dsp_loader_add(struct qcom_pas *pas)
+{
+	const char *name;
+	int ret;
+
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return;
+	if (of_device_is_compatible(pas->dev->of_node, "qcom,sdm660-adsp-pas"))
+		name = "boot_adsp";
+	else if (of_device_is_compatible(pas->dev->of_node, "qcom,sdm660-cdsp-pas"))
+		name = "boot_cdsp";
+	else
+		return;
+
+	mutex_init(&pas->boot_lock);
+	INIT_WORK(&pas->boot_work, osborn_dsp_boot_work);
+	pas->boot_kobj = kobject_create_and_add(name, kernel_kobj);
+	if (!pas->boot_kobj) {
+		dev_warn(pas->dev, "unable to create %s\n", name);
+		return;
+	}
+
+	sysfs_attr_init(&pas->boot_attr.attr);
+	pas->boot_attr.attr.name = "boot";
+	pas->boot_attr.attr.mode = 0220;
+	pas->boot_attr.store = osborn_dsp_store;
+	ret = sysfs_create_file(pas->boot_kobj, &pas->boot_attr.attr);
+	if (ret) {
+		dev_warn(pas->dev, "unable to create %s/boot: %d\n", name, ret);
+		kobject_put(pas->boot_kobj);
+		pas->boot_kobj = NULL;
+	}
+}
+
+static void osborn_dsp_loader_remove(struct qcom_pas *pas)
+{
+	int ret;
+
+	if (!pas->boot_kobj)
+		return;
+	sysfs_remove_file(pas->boot_kobj, &pas->boot_attr.attr);
+	ret = osborn_dsp_release(pas);
+	if (ret)
+		dev_warn(pas->dev, "DSP release failed: %d\n", ret);
+	kobject_put(pas->boot_kobj);
+}
+
 static int qcom_pas_probe(struct platform_device *pdev)
 {
 	const struct qcom_pas_data *desc;
@@ -783,6 +887,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret)
 		goto remove_ssr_sysmon;
 
+	osborn_dsp_loader_add(pas);
 	return 0;
 
 remove_ssr_sysmon:
@@ -807,6 +912,7 @@ static void qcom_pas_remove(struct platform_device *pdev)
 {
 	struct qcom_pas *pas = platform_get_drvdata(pdev);
 
+	osborn_dsp_loader_remove(pas);
 	rproc_del(pas->rproc);
 
 	qcom_q6v5_deinit(&pas->q6v5);
@@ -995,6 +1101,17 @@ static const struct qcom_pas_data sa8775p_cdsp1_resource = {
 	.ssr_name = "cdsp1",
 	.sysmon_name = "cdsp1",
 	.ssctl_id = 0x20,
+};
+
+static const struct qcom_pas_data sdm660_cdsp_resource_init = {
+	.crash_reason_smem = 601,
+	.firmware_name = "cdsp.mdt",
+	.pas_id = 18,
+	.auto_boot = true,
+	.proxy_pd_names = (char *[]) { "cx", NULL },
+	.ssr_name = "cdsp",
+	.sysmon_name = "cdsp",
+	.ssctl_id = 0x17,
 };
 
 static const struct qcom_pas_data sdm845_cdsp_resource_init = {
@@ -1488,6 +1605,7 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sc8280xp-nsp0-pas", .data = &sc8280xp_nsp0_resource},
 	{ .compatible = "qcom,sc8280xp-nsp1-pas", .data = &sc8280xp_nsp1_resource},
 	{ .compatible = "qcom,sdm660-adsp-pas", .data = &adsp_resource_init},
+	{ .compatible = "qcom,sdm660-cdsp-pas", .data = &sdm660_cdsp_resource_init },
 	{ .compatible = "qcom,sdm845-adsp-pas", .data = &sdm845_adsp_resource_init},
 	{ .compatible = "qcom,sdm845-cdsp-pas", .data = &sdm845_cdsp_resource_init},
 	{ .compatible = "qcom,sdm845-slpi-pas", .data = &sdm845_slpi_resource_init},

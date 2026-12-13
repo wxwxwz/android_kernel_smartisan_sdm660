@@ -45,9 +45,7 @@ static ssize_t ts_write(struct file *file, const char __user *buf,
 				     (&dev->tsout_rbuf) >= count) < 0)
 		return 0;
 
-	dvb_ringbuffer_write_user(&dev->tsout_rbuf, buf, count);
-
-	return count;
+	return dvb_ringbuffer_write_user(&dev->tsout_rbuf, buf, count);
 }
 
 static ssize_t ts_read(struct file *file, char __user *buf,

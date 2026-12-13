@@ -926,6 +926,31 @@ int snd_card_register(struct snd_card *card)
 }
 EXPORT_SYMBOL(snd_card_register);
 
+/*
+ * Publish the state before setting the one-shot poll flag. The wait queue
+ * belongs to the optional machine driver's proc entry, which can disappear
+ * while a component still holds its reference to the card.
+ */
+void snd_card_change_online_state(struct snd_card *card, int online)
+{
+	wait_queue_head_t *wait;
+
+	WRITE_ONCE(card->offline, !online);
+	atomic_xchg(&card->offline_change, 1);
+	rcu_read_lock();
+	wait = rcu_dereference(card->offline_poll_wait);
+	if (wait)
+		wake_up_interruptible(wait);
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL(snd_card_change_online_state);
+
+bool snd_card_is_online_state(struct snd_card *card)
+{
+	return !READ_ONCE(card->offline);
+}
+EXPORT_SYMBOL(snd_card_is_online_state);
+
 #ifdef CONFIG_SND_PROC_FS
 static void snd_card_info_read(struct snd_info_entry *entry,
 			       struct snd_info_buffer *buffer)

@@ -7,6 +7,7 @@
  * as defined in MIPI STPv2 specification.
  */
 
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/uaccess.h>
 #include <linux/kernel.h>
@@ -925,12 +926,28 @@ EXPORT_SYMBOL_GPL(stm_register_device);
 static int __stm_source_link_drop(struct stm_source_device *src,
 				  struct stm_device *stm);
 
+/* Serialize Osborn trace subscriptions against source rewrites and sink
+ * removal. The source callback registers an ftrace exporter and may sleep.
+ */
+static DEFINE_MUTEX(osborn_link_mutex);
+
+static bool osborn_trace_source(struct stm_source_device *src)
+{
+	return IS_ENABLED(CONFIG_OSBORN_CORE_COMPAT) &&
+	       str_has_prefix(src->data->name, "osborn_") &&
+	       of_machine_is_compatible("smartisan,osborn");
+}
+
 void stm_unregister_device(struct stm_data *stm_data)
 {
 	struct stm_device *stm = stm_data->stm;
 	struct stm_source_device *src, *iter;
 	int i, ret;
+	bool osborn = IS_ENABLED(CONFIG_OSBORN_CORE_COMPAT) &&
+		      of_machine_is_compatible("smartisan,osborn");
 
+	if (osborn)
+		mutex_lock(&osborn_link_mutex);
 	pm_runtime_dont_use_autosuspend(&stm->dev);
 	pm_runtime_disable(&stm->dev);
 
@@ -962,6 +979,8 @@ void stm_unregister_device(struct stm_data *stm_data)
 
 	device_unregister(&stm->dev);
 	stm_data->stm = NULL;
+	if (osborn)
+		mutex_unlock(&osborn_link_mutex);
 }
 EXPORT_SYMBOL_GPL(stm_unregister_device);
 
@@ -1024,8 +1043,15 @@ static int stm_source_link_add(struct stm_source_device *src,
 		goto fail_free_output;
 
 	/* this is to let the source carry out all necessary preparations */
-	if (src->data->link)
-		src->data->link(src->data);
+	if (src->data->link) {
+		err = src->data->link(src->data);
+		if (err && osborn_trace_source(src)) {
+			if (stm->data->unlink)
+				stm->data->unlink(stm->data, src->output.master,
+						  src->output.channel);
+			goto fail_free_output;
+		}
+	}
 
 	return 0;
 
@@ -1163,11 +1189,9 @@ static ssize_t stm_source_link_show(struct device *dev,
 	return ret;
 }
 
-static ssize_t stm_source_link_store(struct device *dev,
-				     struct device_attribute *attr,
-				     const char *buf, size_t count)
+static ssize_t stm_source_relink(struct stm_source_device *src, const char *buf,
+				 size_t count)
 {
-	struct stm_source_device *src = to_stm_source_device(dev);
 	struct stm_device *link;
 	int err;
 
@@ -1187,6 +1211,19 @@ static ssize_t stm_source_link_store(struct device *dev,
 	}
 
 	return err ? : count;
+}
+
+static ssize_t stm_source_link_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct stm_source_device *src = to_stm_source_device(dev);
+
+	if (!osborn_trace_source(src))
+		return stm_source_relink(src, buf, count);
+
+	guard(mutex)(&osborn_link_mutex);
+	return stm_source_relink(src, buf, count);
 }
 
 static DEVICE_ATTR_RW(stm_source_link);
@@ -1245,15 +1282,18 @@ int stm_source_register_device(struct device *parent,
 	pm_runtime_no_callbacks(&src->dev);
 	pm_runtime_forbid(&src->dev);
 
-	err = device_add(&src->dev);
-	if (err)
-		goto err;
-
+	/* sysfs can call link_store as soon as device_add publishes the device. */
 	stm_output_init(&src->output);
 	spin_lock_init(&src->link_lock);
 	INIT_LIST_HEAD(&src->link_entry);
 	src->data = data;
 	data->src = src;
+
+	err = device_add(&src->dev);
+	if (err) {
+		data->src = NULL;
+		goto err;
+	}
 
 	return 0;
 
@@ -1274,6 +1314,8 @@ void stm_source_unregister_device(struct stm_source_data *data)
 {
 	struct stm_source_device *src = data->src;
 
+	if (osborn_trace_source(src))
+		device_remove_file(&src->dev, &dev_attr_stm_source_link);
 	stm_source_link_drop(src);
 
 	device_unregister(&src->dev);

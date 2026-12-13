@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Not a shipping DTB. Use only for validated pack/charger bring-up. */
+#include "sdm660-smartisan-osborn.dts"
+#include "sdm6xx-smartisan-osborn-charge.dtsi"

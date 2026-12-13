@@ -379,6 +379,14 @@ static int sdio_io_rw_ext_helper(struct sdio_func *func, int write,
  */
 u8 sdio_readb(struct sdio_func *func, unsigned int addr, int *err_ret)
 {
+	return sdio_readb_ext(func, addr, err_ret, 0);
+}
+EXPORT_SYMBOL_GPL(sdio_readb);
+
+/* Some SDIO devices use the low argument byte even on CMD52 reads. */
+u8 sdio_readb_ext(struct sdio_func *func, unsigned int addr, int *err_ret,
+		  unsigned int in)
+{
 	int ret;
 	u8 val;
 
@@ -388,7 +396,7 @@ u8 sdio_readb(struct sdio_func *func, unsigned int addr, int *err_ret)
 		return 0xFF;
 	}
 
-	ret = mmc_io_rw_direct(func->card, 0, func->num, addr, 0, &val);
+	ret = mmc_io_rw_direct(func->card, 0, func->num, addr, (u8)in, &val);
 	if (err_ret)
 		*err_ret = ret;
 	if (ret)
@@ -396,7 +404,7 @@ u8 sdio_readb(struct sdio_func *func, unsigned int addr, int *err_ret)
 
 	return val;
 }
-EXPORT_SYMBOL_GPL(sdio_readb);
+EXPORT_SYMBOL_GPL(sdio_readb_ext);
 
 /**
  *	sdio_writeb - write a single byte to a SDIO function

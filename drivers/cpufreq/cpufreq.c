@@ -24,6 +24,7 @@
 #include <linux/kernel_stat.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/pm_qos.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
@@ -33,6 +34,46 @@
 #include <linux/units.h>
 #include <trace/events/power.h>
 #include <trace/hooks/cpufreq.h>
+
+static bool cpufreq_osborn __ro_after_init;
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+#undef TRACE_INCLUDE_PATH
+#define CREATE_TRACE_POINTS
+#include <trace/events/osborn_cpufreq.h>
+#undef CREATE_TRACE_POINTS
+
+/* Reproduce the two rounding steps from 4.4 without changing ACK's
+ * scheduler frequency invariance or publishing an unconfirmed rate.
+ */
+static unsigned int osborn_scaled_capacity(unsigned long capacity,
+					  unsigned int freq, unsigned int limit,
+					  unsigned int maximum)
+{
+	u64 max_scale = div_u64((u64)limit << SCHED_CAPACITY_SHIFT, maximum);
+	u64 scale = div_u64((u64)freq << SCHED_CAPACITY_SHIFT, limit);
+
+	return ((capacity * max_scale) >> SCHED_CAPACITY_SHIFT) * scale >>
+	       SCHED_CAPACITY_SHIFT;
+}
+
+static void osborn_trace_capacity(struct cpufreq_policy *policy, unsigned int freq)
+{
+	unsigned int limit, maximum, cpu;
+
+	if (!trace_cpu_capacity_enabled() || !cpufreq_osborn)
+		return;
+	limit = READ_ONCE(policy->max);
+	maximum = READ_ONCE(policy->cpuinfo.max_freq);
+	if (!limit || !maximum)
+		return;
+
+	for_each_cpu(cpu, policy->cpus)
+		trace_cpu_capacity(osborn_scaled_capacity(arch_scale_cpu_capacity(cpu),
+							  freq, limit, maximum),
+				   cpu);
+}
+#endif
 
 static LIST_HEAD(cpufreq_policy_list);
 
@@ -100,6 +141,8 @@ static int cpufreq_boost_trigger_state(int state);
  * The mutex locks both lists.
  */
 static BLOCKING_NOTIFIER_HEAD(cpufreq_policy_notifier_list);
+ATOMIC_NOTIFIER_HEAD(cpufreq_govinfo_notifier_list);
+EXPORT_SYMBOL_GPL(cpufreq_govinfo_notifier_list);
 SRCU_NOTIFIER_HEAD_STATIC(cpufreq_transition_notifier_list);
 
 static int off __read_mostly;
@@ -120,6 +163,18 @@ bool have_governor_per_policy(void)
 	return !!(cpufreq_driver->flags & CPUFREQ_HAVE_GOVERNOR_PER_POLICY);
 }
 EXPORT_SYMBOL_GPL(have_governor_per_policy);
+
+bool cpufreq_driver_is_slow(void)
+{
+	unsigned long flags;
+	bool slow;
+
+	read_lock_irqsave(&cpufreq_driver_lock, flags);
+	slow = !cpufreq_driver || !(cpufreq_driver->flags & CPUFREQ_DRIVER_FAST);
+	read_unlock_irqrestore(&cpufreq_driver_lock, flags);
+	return slow;
+}
+EXPORT_SYMBOL_GPL(cpufreq_driver_is_slow);
 
 static struct kobject *cpufreq_global_kobject;
 
@@ -403,6 +458,9 @@ wait:
 
 	spin_unlock(&policy->transition_lock);
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+	osborn_trace_capacity(policy, freqs->new);
+#endif
 	cpufreq_notify_transition(policy, freqs, CPUFREQ_PRECHANGE);
 }
 EXPORT_SYMBOL_GPL(cpufreq_freq_transition_begin);
@@ -1194,7 +1252,8 @@ static int cpufreq_add_policy_cpu(struct cpufreq_policy *policy, unsigned int cp
 	if (has_target()) {
 		ret = cpufreq_start_governor(policy);
 		if (ret)
-			pr_err("%s: Failed to start governor\n", __func__);
+			pr_err("%s: Failed to start governor for CPU%u, policy CPU%u\n",
+			       __func__, cpu, policy->cpu);
 	}
 
 	return ret;
@@ -1703,7 +1762,8 @@ static void __cpufreq_offline(unsigned int cpu, struct cpufreq_policy *policy)
 		if (has_target()) {
 			ret = cpufreq_start_governor(policy);
 			if (ret)
-				pr_err("%s: Failed to start governor\n", __func__);
+				pr_err("%s: Failed to start governor for CPU%u, policy CPU%u\n",
+				       __func__, cpu, policy->cpu);
 		}
 
 		return;
@@ -2099,11 +2159,10 @@ EXPORT_SYMBOL_GPL(cpufreq_get_driver_data);
 /**
  * cpufreq_register_notifier - Register a notifier with cpufreq.
  * @nb: notifier function to register.
- * @list: CPUFREQ_TRANSITION_NOTIFIER or CPUFREQ_POLICY_NOTIFIER.
+ * @list: Transition, policy or governor information notifier type.
  *
- * Add a notifier to one of two lists: either a list of notifiers that run on
- * clock rate changes (once before and once after every transition), or a list
- * of notifiers that ron on cpufreq policy changes.
+ * Register for clock transitions, policy changes or governor load reports.
+ * Governor information callbacks must not sleep.
  *
  * This function may sleep and it has the same return values as
  * blocking_notifier_chain_register().
@@ -2134,6 +2193,10 @@ int cpufreq_register_notifier(struct notifier_block *nb, unsigned int list)
 		ret = blocking_notifier_chain_register(
 				&cpufreq_policy_notifier_list, nb);
 		break;
+	case CPUFREQ_GOVINFO_NOTIFIER:
+		ret = atomic_notifier_chain_register(
+				&cpufreq_govinfo_notifier_list, nb);
+		break;
 	default:
 		ret = -EINVAL;
 	}
@@ -2145,7 +2208,7 @@ EXPORT_SYMBOL(cpufreq_register_notifier);
 /**
  * cpufreq_unregister_notifier - Unregister a notifier from cpufreq.
  * @nb: notifier block to be unregistered.
- * @list: CPUFREQ_TRANSITION_NOTIFIER or CPUFREQ_POLICY_NOTIFIER.
+ * @list: Transition, policy or governor information notifier type.
  *
  * Remove a notifier from one of the cpufreq notifier lists.
  *
@@ -2173,6 +2236,10 @@ int cpufreq_unregister_notifier(struct notifier_block *nb, unsigned int list)
 	case CPUFREQ_POLICY_NOTIFIER:
 		ret = blocking_notifier_chain_unregister(
 				&cpufreq_policy_notifier_list, nb);
+		break;
+	case CPUFREQ_GOVINFO_NOTIFIER:
+		ret = atomic_notifier_chain_unregister(
+				&cpufreq_govinfo_notifier_list, nb);
 		break;
 	default:
 		ret = -EINVAL;
@@ -2994,7 +3061,10 @@ int cpufreq_register_driver(struct cpufreq_driver *driver_data)
 	hp_online = ret;
 	ret = 0;
 
-	pr_debug("driver %s up and running\n", driver_data->name);
+	if (cpufreq_osborn)
+		pr_info("driver %s up and running\n", driver_data->name);
+	else
+		pr_debug("driver %s up and running\n", driver_data->name);
 	goto out;
 
 err_if_unreg:
@@ -3028,7 +3098,10 @@ void cpufreq_unregister_driver(struct cpufreq_driver *driver)
 	if (WARN_ON(!cpufreq_driver || (driver != cpufreq_driver)))
 		return;
 
-	pr_debug("unregistering driver %s\n", driver->name);
+	if (cpufreq_osborn)
+		pr_info("unregistering driver %s\n", driver->name);
+	else
+		pr_debug("unregistering driver %s\n", driver->name);
 
 	/* Protect against concurrent cpu hotplug */
 	cpus_read_lock();
@@ -3054,6 +3127,7 @@ static int __init cpufreq_core_init(void)
 	if (cpufreq_disabled())
 		return -ENODEV;
 
+	cpufreq_osborn = of_machine_is_compatible("smartisan,osborn");
 	dev_root = bus_get_dev_root(&cpu_subsys);
 	if (dev_root) {
 		cpufreq_global_kobject = kobject_create_and_add("cpufreq", &dev_root->kobj);

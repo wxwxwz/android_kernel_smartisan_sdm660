@@ -59,6 +59,8 @@ struct usb_function *usb_get_function(struct usb_function_instance *fi)
 	struct usb_function *f;
 
 	f = fi->fd->alloc_func(fi);
+	if (!f)
+		return ERR_PTR(-ENOMEM);
 	if (IS_ERR(f))
 		return f;
 	f->fi = fi;

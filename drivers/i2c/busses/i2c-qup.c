@@ -18,6 +18,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
@@ -42,6 +43,7 @@
 #define QUP_I2C_CLK_CTL		0x400
 #define QUP_I2C_STATUS		0x404
 #define QUP_I2C_MASTER_GEN	0x408
+#define QUP_I2C_MASTER_BUS_CLR	0x40c
 
 /* QUP States and reset values */
 #define QUP_RESET_STATE		0
@@ -113,7 +115,11 @@
 
 /* Status, Error flags */
 #define I2C_STATUS_WR_BUFFER_FULL	BIT(0)
+#define I2C_STATUS_BUS_ERROR		BIT(2)
+#define I2C_STATUS_ARB_LOST		BIT(4)
 #define I2C_STATUS_BUS_ACTIVE		BIT(8)
+#define I2C_STATUS_BUS_MASTER		BIT(9)
+#define I2C_STATUS_SDA			BIT(26)
 #define I2C_STATUS_ERROR_MASK		0x38000fc
 #define QUP_STATUS_ERROR_FLAGS		0x7c
 
@@ -261,6 +267,7 @@ struct qup_i2c_dev {
 
 	/* bandwidth votes */
 	u32			src_clk_freq;
+	u32			osborn_bus_hz;
 	u32			cur_bw_clk_freq;
 
 	/* dma parameters */
@@ -824,6 +831,8 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 		ret = -ETIMEDOUT;
 
 	if (ret || qup->bus_err || qup->qup_err) {
+		bool timed_out = ret == -ETIMEDOUT;
+
 		reinit_completion(&qup->xfer);
 
 		ret = qup_i2c_change_state(qup, QUP_RUN_STATE);
@@ -838,7 +847,10 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 		if (!wait_for_completion_timeout(&qup->xfer, HZ))
 			dev_err(qup->dev, "flush timed out\n");
 
-		ret =  (qup->bus_err & QUP_I2C_NACK_FLAG) ? -ENXIO : -EIO;
+		if (timed_out && qup->osborn_bus_hz)
+			ret = -ETIMEDOUT;
+		else
+			ret = (qup->bus_err & QUP_I2C_NACK_FLAG) ? -ENXIO : -EIO;
 	}
 
 desc_err:
@@ -1563,6 +1575,43 @@ qup_i2c_determine_mode_v2(struct qup_i2c_dev *qup,
 	return 0;
 }
 
+/* The three Osborn BLSP buses are single-master. Only issue a hardware
+ * bus clear if SDA is still held low after a failed transfer and STOP.
+ */
+static void qup_i2c_osborn_recover(struct qup_i2c_dev *qup)
+{
+	unsigned int delay, retry;
+	u32 status;
+
+	if (!qup_i2c_bus_active(qup, ONE_BYTE))
+		return;
+
+	delay = max(90U * USEC_PER_SEC / qup->osborn_bus_hz, 100UL);
+	for (retry = 0; retry < 10; retry++) {
+		status = readl(qup->base + QUP_I2C_STATUS);
+		if ((status & (I2C_STATUS_SDA | I2C_STATUS_BUS_ACTIVE |
+			       I2C_STATUS_BUS_MASTER)) != I2C_STATUS_BUS_ACTIVE)
+			return;
+
+		writel(1, qup->base + QUP_SW_RESET);
+		if (qup_i2c_poll_state(qup, QUP_RESET_STATE))
+			break;
+		writel(I2C_MINI_CORE | I2C_N_VAL_V2, qup->base + QUP_CONFIG);
+		writel(QUP_V2_TAGS_EN, qup->base + QUP_I2C_MASTER_GEN);
+		if (qup_i2c_poll_state_i2c_master(qup) ||
+		    qup_i2c_change_state(qup, QUP_RUN_STATE))
+			break;
+
+		writel(qup->clk_ctl, qup->base + QUP_I2C_CLK_CTL);
+		writel(1, qup->base + QUP_I2C_MASTER_BUS_CLR);
+		usleep_range(delay, 10 * delay);
+		if (!readl(qup->base + QUP_I2C_MASTER_BUS_CLR) &&
+		    !(readl(qup->base + QUP_I2C_STATUS) & I2C_STATUS_BUS_ACTIVE))
+			return;
+	}
+	dev_warn_ratelimited(qup->dev, "I2C bus clear failed\n");
+}
+
 static int qup_i2c_xfer_v2(struct i2c_adapter *adap,
 			   struct i2c_msg msgs[],
 			   int num)
@@ -1617,8 +1666,15 @@ static int qup_i2c_xfer_v2(struct i2c_adapter *adap,
 	if (!ret)
 		ret = qup_i2c_bus_active(qup, ONE_BYTE);
 
-	if (!ret)
+	if (!ret) {
 		qup_i2c_change_state(qup, QUP_RESET_STATE);
+	} else if (qup->osborn_bus_hz &&
+		   (ret == -ETIMEDOUT ||
+		    (qup->bus_err & (I2C_STATUS_ARB_LOST | I2C_STATUS_BUS_ERROR)))) {
+		/* Both PIO and BAM have disabled the IRQ. Keep the original error. */
+		qup_i2c_osborn_recover(qup);
+		qup_i2c_change_state(qup, QUP_RESET_STATE);
+	}
 
 	if (ret == 0)
 		ret = num;
@@ -1657,10 +1713,17 @@ static const struct i2c_adapter_quirks qup_i2c_quirks_v2 = {
 	.flags = I2C_AQ_NO_ZERO_LEN,
 };
 
-static void qup_i2c_enable_clocks(struct qup_i2c_dev *qup)
+static int qup_i2c_enable_clocks(struct qup_i2c_dev *qup)
 {
-	clk_prepare_enable(qup->clk);
-	clk_prepare_enable(qup->pclk);
+	int ret;
+
+	ret = clk_prepare_enable(qup->clk);
+	if (ret)
+		return ret;
+	ret = clk_prepare_enable(qup->pclk);
+	if (ret)
+		clk_disable_unprepare(qup->clk);
+	return ret;
 }
 
 static void qup_i2c_disable_clocks(struct qup_i2c_dev *qup)
@@ -1681,6 +1744,36 @@ static const struct acpi_device_id qup_i2c_acpi_match[] = {
 	{ }
 };
 MODULE_DEVICE_TABLE(acpi, qup_i2c_acpi_match);
+
+/* QUP v2 FS/HT pairs characterized with a 19.2 MHz source on Osborn. */
+static void qup_i2c_osborn_timing(struct qup_i2c_dev *qup)
+{
+	u32 fs = 0, ht = 0, scl = 0, sda = 0;
+
+	if (qup->src_clk_freq != 19200000)
+		return;
+
+	switch (qup->osborn_bus_hz) {
+	case I2C_MAX_STANDARD_MODE_FREQ:
+		fs = 124;
+		ht = 62;
+		break;
+	case I2C_MAX_FAST_MODE_FREQ:
+		fs = 28;
+		ht = 14;
+		break;
+	case I2C_MAX_FAST_MODE_PLUS_FREQ:
+		fs = 8;
+		ht = 5;
+		break;
+	default:
+		return;
+	}
+
+	device_property_read_u32(qup->dev, "qcom,noise-rjct-scl", &scl);
+	device_property_read_u32(qup->dev, "qcom,noise-rjct-sda", &sda);
+	qup->clk_ctl = ((sda & 3) << 26) | ((scl & 3) << 24) | (ht << 16) | fs;
+}
 
 static int qup_i2c_probe(struct platform_device *pdev)
 {
@@ -1718,10 +1811,14 @@ static int qup_i2c_probe(struct platform_device *pdev)
 		qup->adap.quirks = &qup_i2c_quirks;
 		is_qup_v1 = true;
 	} else {
+		if (of_machine_is_compatible("smartisan,osborn") &&
+		    device_is_compatible(qup->dev, "qcom,i2c-qup-v2.2.1") && !scl_freq)
+			qup->osborn_bus_hz = clk_freq;
 		qup->adap.algo = &qup_i2c_algo_v2;
 		qup->adap.quirks = &qup_i2c_quirks_v2;
 		is_qup_v1 = false;
-		if (acpi_match_device(qup_i2c_acpi_match, qup->dev))
+		if (acpi_match_device(qup_i2c_acpi_match, qup->dev) ||
+		    (qup->osborn_bus_hz && device_property_read_bool(qup->dev, "qcom,disable-dma")))
 			goto nodma;
 		else
 			ret = qup_i2c_req_dma(qup);
@@ -1823,7 +1920,14 @@ nodma:
 			ret = PTR_ERR(qup->pclk);
 			goto fail_dma;
 		}
-		qup_i2c_enable_clocks(qup);
+		if (qup->osborn_bus_hz) {
+			ret = clk_set_rate(qup->clk, 19200000);
+			if (ret)
+				goto fail_dma;
+		}
+		ret = qup_i2c_enable_clocks(qup);
+		if (ret)
+			goto fail_dma;
 		src_clk_freq = clk_get_rate(qup->clk);
 	}
 	qup->src_clk_freq = src_clk_freq;
@@ -1901,6 +2005,9 @@ nodma:
 		qup->clk_ctl = ((fs_div / 2) << 16) | (hs_div << 8) | (fs_div & 0xff);
 	}
 
+	if (qup->osborn_bus_hz)
+		qup_i2c_osborn_timing(qup);
+
 	/*
 	 * Time it takes for a byte to be clocked out on the bus.
 	 * Each byte takes 9 clock cycles (8 bits + 1 ack).
@@ -1921,7 +2028,8 @@ nodma:
 
 	strscpy(qup->adap.name, "QUP I2C adapter", sizeof(qup->adap.name));
 
-	pm_runtime_set_autosuspend_delay(qup->dev, MSEC_PER_SEC);
+	pm_runtime_set_autosuspend_delay(qup->dev,
+					 qup->osborn_bus_hz ? 250 : MSEC_PER_SEC);
 	pm_runtime_use_autosuspend(qup->dev);
 	pm_runtime_set_active(qup->dev);
 	pm_runtime_enable(qup->dev);
@@ -1975,8 +2083,7 @@ static int qup_i2c_pm_resume_runtime(struct device *device)
 	struct qup_i2c_dev *qup = dev_get_drvdata(device);
 
 	dev_dbg(device, "pm_runtime: resuming...\n");
-	qup_i2c_enable_clocks(qup);
-	return 0;
+	return qup_i2c_enable_clocks(qup);
 }
 
 static int qup_i2c_suspend(struct device *device)
@@ -1988,7 +2095,13 @@ static int qup_i2c_suspend(struct device *device)
 
 static int qup_i2c_resume(struct device *device)
 {
-	qup_i2c_pm_resume_runtime(device);
+	int ret;
+
+	if (pm_runtime_suspended(device))
+		return 0;
+	ret = qup_i2c_pm_resume_runtime(device);
+	if (ret)
+		return ret;
 	pm_request_autosuspend(device);
 	return 0;
 }

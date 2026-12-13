@@ -919,7 +919,6 @@ static int vdec_queue_setup(struct vb2_queue *q,
 			    unsigned int sizes[], struct device *alloc_devs[])
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
-	struct venus_core *core = inst->core;
 	unsigned int in_num, out_num;
 	int ret = 0;
 
@@ -945,15 +944,9 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		return 0;
 	}
 
-	if (test_bit(0, &core->sys_error)) {
-		if (inst->nonblock)
-			return -EAGAIN;
-
-		ret = wait_event_interruptible(core->sys_err_done,
-					       !test_bit(0, &core->sys_error));
-		if (ret)
-			return ret;
-	}
+	ret = venus_wait_for_recovery(inst);
+	if (ret)
+		return ret;
 
 	ret = vdec_pm_get(inst);
 	if (ret)
@@ -1617,18 +1610,18 @@ static void vdec_inst_init(struct venus_inst *inst)
 	inst->hfi_codec = HFI_VIDEO_CODEC_H264;
 	inst->fmt_out = &vdec_formats[VENUS_FMT_H264];
 	inst->fmt_cap = &vdec_formats[VENUS_FMT_NV12];
-	inst->width = frame_width_min(inst);
-	inst->height = ALIGN(frame_height_min(inst), 32);
+	inst->out_width = inst->core->is_osborn ? 1920 : frame_width_min(inst);
+	inst->out_height = inst->core->is_osborn ? 1088 : frame_height_min(inst);
+	inst->width = inst->out_width;
+	inst->height = ALIGN(inst->out_height, 32);
 	inst->crop.left = 0;
 	inst->crop.top = 0;
 	inst->crop.width = inst->width;
 	inst->crop.height = inst->height;
 	inst->fw_min_cnt = 8;
-	inst->out_width = frame_width_min(inst);
-	inst->out_height = frame_height_min(inst);
-	inst->fps = 30;
+	inst->fps = inst->core->is_osborn ? 15 : 30;
 	inst->timeperframe.numerator = 1;
-	inst->timeperframe.denominator = 30;
+	inst->timeperframe.denominator = inst->fps;
 	inst->opb_buftype = HFI_BUFFER_OUTPUT;
 }
 
@@ -1819,7 +1812,7 @@ static int vdec_probe(struct platform_device *pdev)
 	core->dev_dec = dev;
 
 	video_set_drvdata(vdev, core);
-	pm_runtime_set_autosuspend_delay(dev, 2000);
+	pm_runtime_set_autosuspend_delay(dev, core->is_osborn ? 3000 : 2000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
 

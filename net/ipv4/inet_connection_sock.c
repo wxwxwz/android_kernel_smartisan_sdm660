@@ -16,6 +16,7 @@
 #include <net/inet_hashtables.h>
 #include <net/inet_timewait_sock.h>
 #include <net/ip.h>
+#include "osborn_compat.h"
 #include <net/route.h>
 #include <net/tcp_states.h>
 #include <net/xfrm.h>
@@ -524,6 +525,8 @@ int inet_csk_get_port(struct sock *sk, unsigned short snum)
 			goto success;
 		found_port = true;
 	} else {
+		if (osborn_bind_blocked(net, port))
+			return ret;
 		head = &hinfo->bhash[inet_bhashfn(net, port,
 						  hinfo->bhash_size)];
 		spin_lock_bh(&head->lock);

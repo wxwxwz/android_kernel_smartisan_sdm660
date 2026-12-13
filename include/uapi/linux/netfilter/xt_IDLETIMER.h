@@ -28,6 +28,21 @@ struct idletimer_tg_info {
 	struct idletimer_tg *timer __attribute__((aligned(8)));
 };
 
+/*
+ * Android 4.4 used revision zero with an additional notification byte.
+ * Keep the standard revision zero structure unchanged for new clients.
+ */
+struct idletimer_tg_info_osborn {
+	__u32 timeout;
+	char label[MAX_IDLETIMER_LABEL_SIZE];
+	__u8 send_nl_msg;
+	struct idletimer_tg *timer __attribute__((aligned(8)));
+};
+
+#define NLMSG_MAX_SIZE 64
+#define NL_EVENT_TYPE_INACTIVE 0
+#define NL_EVENT_TYPE_ACTIVE 1
+
 struct idletimer_tg_info_v1 {
 	__u32 timeout;
 

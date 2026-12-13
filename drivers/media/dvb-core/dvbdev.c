@@ -22,6 +22,11 @@
 #include <linux/cdev.h>
 #include <linux/mutex.h>
 #include <media/dvbdev.h>
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+#include <linux/of.h>
+#include <media/dvb_demux.h>
+#include <media/dmxdev.h>
+#endif
 
 /* Due to enum tuner_pad_index */
 #include <media/tuner.h>
@@ -548,7 +553,11 @@ int dvb_register_device(struct dvb_adapter *adap, struct dvb_device **pdvbdev,
 	}
 
 	dvbdev->minor = minor;
-	dvb_minors[minor] = dvb_device_get(dvbdev);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	/* Publish MPQ minors only after media and class registration. */
+	if (adap != &osborn_mpq_adapter)
+#endif
+		dvb_minors[minor] = dvb_device_get(dvbdev);
 	up_write(&minor_rwsem);
 	ret = dvb_register_media_device(dvbdev, type, minor, demux_sink_pads);
 	if (ret) {
@@ -586,6 +595,13 @@ int dvb_register_device(struct dvb_adapter *adap, struct dvb_device **pdvbdev,
 		return PTR_ERR(clsdev);
 	}
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (adap == &osborn_mpq_adapter) {
+		down_write(&minor_rwsem);
+		dvb_minors[minor] = dvb_device_get(dvbdev);
+		up_write(&minor_rwsem);
+	}
+#endif
 	dprintk("DVB: register adapter%d/%s%d @ minor: %i (0x%02x)\n",
 		adap->num, dnames[type], id, minor, minor);
 
@@ -1084,6 +1100,104 @@ static char *dvb_devnode(const struct device *dev, umode_t *mode)
 		dvbdev->adapter->num, dnames[dvbdev->type], dvbdev->id);
 }
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+/* Osborn uses the MPQ software plugin, with one memory input per demux. */
+struct dvb_adapter osborn_mpq_adapter;
+
+static struct osborn_mpq_channel {
+	struct dvb_demux demux;
+	struct dmxdev dev;
+	struct dmx_frontend memory;
+} osborn_mpq[OSBORN_MPQ_DEMUX_COUNT];
+
+static int osborn_mpq_start(struct dvb_demux_feed *feed)
+{
+	/* Do not forward a continuation from the preceding PES or section. */
+	feed->pusi_seen = false;
+	feed->first_cc = true;
+	feed->cc = 0;
+	return 0;
+}
+
+static int osborn_mpq_stop(struct dvb_demux_feed *feed)
+{
+	/* The feed list and its filtering state are owned by dvb_demux. */
+	return 0;
+}
+
+static int __init osborn_mpq_init_channel(unsigned int index)
+{
+	struct osborn_mpq_channel *ch = &osborn_mpq[index];
+	struct dvb_demux *demux = &ch->demux;
+	struct dmx_demux *dmx = &demux->dmx;
+	int ret;
+
+	dmx->capabilities = DMX_TS_FILTERING | DMX_PES_FILTERING |
+			    DMX_SECTION_FILTERING | DMX_MEMORY_BASED_FILTERING |
+			    DMX_CRC_CHECKING;
+	demux->filternum = OSBORN_MPQ_FILTER_COUNT;
+	demux->feednum = OSBORN_MPQ_FILTER_COUNT;
+	demux->start_feed = osborn_mpq_start;
+	demux->stop_feed = osborn_mpq_stop;
+	ret = dvb_dmx_init(demux);
+	if (ret)
+		return ret;
+
+	ch->memory.source = DMX_MEMORY_FE;
+	ret = dmx->add_frontend(dmx, &ch->memory);
+	if (ret)
+		goto release;
+	ret = dmx->connect_frontend(dmx, &ch->memory);
+	if (ret)
+		goto remove;
+
+	ch->dev.filternum = OSBORN_MPQ_FILTER_COUNT;
+	ch->dev.demux = dmx;
+	ch->dev.osborn_source = OSBORN_DMX_SOURCE_DVR0 + index;
+	ret = dvb_dmxdev_init(&ch->dev, &osborn_mpq_adapter);
+	if (!ret)
+		return 0;
+
+	dmx->disconnect_frontend(dmx);
+remove:
+	dmx->remove_frontend(dmx, &ch->memory);
+release:
+	dvb_dmx_release(demux);
+	return ret;
+}
+
+static int __init osborn_mpq_register(void)
+{
+	short nums[DVB_MAX_ADAPTERS] = { [0 ... DVB_MAX_ADAPTERS - 1] = DVB_UNSET };
+	int i, ret;
+
+	ret = dvb_register_adapter(&osborn_mpq_adapter, "Qualcomm DVB adapter",
+				   THIS_MODULE, NULL, nums);
+	if (ret < 0)
+		return ret;
+
+	for (i = 0; i < OSBORN_MPQ_DEMUX_COUNT; i++) {
+		ret = osborn_mpq_init_channel(i);
+		if (ret)
+			goto unwind;
+	}
+	return 0;
+
+unwind:
+	while (i--) {
+		struct osborn_mpq_channel *ch = &osborn_mpq[i];
+		struct dmx_demux *dmx = &ch->demux.dmx;
+
+		dvb_dmxdev_release(&ch->dev);
+		dmx->disconnect_frontend(dmx);
+		dmx->remove_frontend(dmx, &ch->memory);
+		dvb_dmx_release(&ch->demux);
+	}
+	dvb_unregister_adapter(&osborn_mpq_adapter);
+	return ret;
+}
+#endif
+
 static int __init init_dvbdev(void)
 {
 	int retval;
@@ -1109,6 +1223,14 @@ static int __init init_dvbdev(void)
 	}
 	dvb_class->dev_uevent = dvb_uevent;
 	dvb_class->devnode = dvb_devnode;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	/* Built in only. Publish nodes after class and devnode setup. */
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		retval = osborn_mpq_register();
+		if (retval)
+			pr_err("Osborn software demux registration failed: %d\n", retval);
+	}
+#endif
 	return 0;
 
 error:

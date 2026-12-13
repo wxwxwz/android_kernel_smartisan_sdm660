@@ -4,6 +4,7 @@
  * Copyright (C) 2018-2024 Linaro Ltd.
  */
 
+#include <linux/of.h>
 #include <linux/qrtr.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -253,7 +254,15 @@ static void ipa_client_init_driver(struct qmi_handle *qmi,
 				   struct sockaddr_qrtr *sq,
 				   struct qmi_txn *txn, const void *decoded)
 {
-	txn->result = 0;	/* IPA_QMI_INIT_DRIVER request was successful */
+	const struct ipa_init_modem_driver_rsp *rsp = decoded;
+
+	/* Osborn enables rmnet-ipa-ssr.  A completed QMI transaction
+	 * with a failed modem result must not bring the link up.
+	 */
+	txn->result = 0;
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    rsp->rsp.result != QMI_RESULT_SUCCESS_V01)
+		txn->result = -EREMOTEIO;
 	complete(&txn->completion);
 }
 
@@ -285,8 +294,10 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
 	const struct ipa_mem *mem;
 
 	/* The microcontroller is initialized on the first boot */
-	req.skip_uc_load_valid = 1;
 	req.skip_uc_load = ipa->uc_loaded ? 1 : 0;
+	/* Osborn's QMI v01 is_ssr_bootup TLV (0x18) is absent on cold boot. */
+	req.skip_uc_load_valid = req.skip_uc_load ||
+				 !of_machine_is_compatible("smartisan,osborn");
 
 	/* We only have to initialize most of it once */
 	if (req.platform_type_valid)
@@ -426,18 +437,21 @@ static void ipa_client_init_driver_work(struct work_struct *work)
 	ret = qmi_send_request(qmi, &ipa_qmi->modem_sq, &txn,
 			       IPA_QMI_INIT_DRIVER, IPA_QMI_INIT_DRIVER_REQ_SZ,
 			       ipa_init_modem_driver_req_ei, req);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "error %d sending init driver request\n", ret);
-	else if ((ret = qmi_txn_wait(&txn, timeout)))
-		dev_err(dev, "error %d awaiting init driver response\n", ret);
-
-	if (!ret) {
-		ipa_qmi->modem_ready = true;
-		ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
-	} else {
-		/* If any error occurs we need to cancel the transaction */
 		qmi_txn_cancel(&txn);
+		return;
 	}
+
+	/* qmi_txn_wait() consumes the transaction even on failure. */
+	ret = qmi_txn_wait(&txn, timeout);
+	if (ret) {
+		dev_err(dev, "error %d awaiting init driver response\n", ret);
+		return;
+	}
+
+	ipa_qmi->modem_ready = true;
+	ipa_qmi_ready(ipa_qmi);		/* We might be ready now */
 }
 
 /* The modem server is now available.  We will send an INIT_DRIVER request

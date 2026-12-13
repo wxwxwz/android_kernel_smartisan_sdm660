@@ -61,6 +61,13 @@ struct mmc_ioc_multi_cmd {
 	struct mmc_ioc_cmd cmds[];
 };
 
+/* Osborn legacy RPMB ABI. A zero opcode ends the transaction. */
+#define MMC_IOC_MAX_RPMB_CMD 3
+struct mmc_ioc_rpmb {
+	struct mmc_ioc_cmd cmds[MMC_IOC_MAX_RPMB_CMD];
+};
+#define MMC_IOC_RPMB_CMD _IOWR(MMC_BLOCK_MAJOR, 0, struct mmc_ioc_rpmb)
+
 #define MMC_IOC_CMD _IOWR(MMC_BLOCK_MAJOR, 0, struct mmc_ioc_cmd)
 /*
  * MMC_IOC_MULTI_CMD: Used to send an array of MMC commands described by

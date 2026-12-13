@@ -289,6 +289,7 @@ write_tag_66_packet(char *signature, u8 cipher_code,
 	size_t i = 0;
 	size_t j;
 	size_t data_len;
+	size_t record_bytes = ecryptfs_record_bytes(crypt_stat);
 	size_t checksum = 0;
 	size_t packet_size_len;
 	char *message;
@@ -304,7 +305,9 @@ write_tag_66_packet(char *signature, u8 cipher_code,
 	 *         | File Encryption Key      | arbitrary    |
 	 *         | Checksum                 | 2 bytes      |
 	 */
-	data_len = (8 + ECRYPTFS_SIG_SIZE_HEX + crypt_stat->key_size);
+	if (!record_bytes || !cipher_code)
+		return -EINVAL;
+	data_len = (8 + ECRYPTFS_SIG_SIZE_HEX + record_bytes);
 	*packet = kmalloc(data_len, GFP_KERNEL);
 	message = *packet;
 	if (!message) {
@@ -324,7 +327,7 @@ write_tag_66_packet(char *signature, u8 cipher_code,
 	memcpy(&message[i], signature, ECRYPTFS_SIG_SIZE_HEX);
 	i += ECRYPTFS_SIG_SIZE_HEX;
 	/* The encrypted key includes 1 byte cipher code and 2 byte checksum */
-	rc = ecryptfs_write_packet_length(&message[i], crypt_stat->key_size + 3,
+	rc = ecryptfs_write_packet_length(&message[i], record_bytes + 3,
 					  &packet_size_len);
 	if (rc) {
 		ecryptfs_printk(KERN_ERR, "Error generating tag 66 packet "
@@ -333,9 +336,9 @@ write_tag_66_packet(char *signature, u8 cipher_code,
 	}
 	i += packet_size_len;
 	message[i++] = cipher_code;
-	memcpy(&message[i], crypt_stat->key, crypt_stat->key_size);
-	i += crypt_stat->key_size;
-	for (j = 0; j < crypt_stat->key_size; j++)
+	memcpy(&message[i], crypt_stat->key, record_bytes);
+	i += record_bytes;
+	for (j = 0; j < record_bytes; j++)
 		checksum += crypt_stat->key[j];
 	message[i++] = (checksum / 256) % 256;
 	message[i++] = (checksum % 256);
@@ -896,6 +899,7 @@ ecryptfs_parse_tag_70_packet(char **filename, size_t *filename_size,
 			     struct ecryptfs_mount_crypt_stat *mount_crypt_stat,
 			     char *data, size_t max_packet_size)
 {
+	char full_cipher[ECRYPTFS_FULL_CIPHER_SIZE];
 	struct ecryptfs_parse_tag_70_packet_silly_stack *s;
 	struct key *auth_tok_key = NULL;
 	int rc = 0;
@@ -954,12 +958,15 @@ ecryptfs_parse_tag_70_packet(char **filename, size_t *filename_size,
 	s->fnek_sig_hex[ECRYPTFS_SIG_SIZE_HEX] = '\0';
 	(*packet_size) += ECRYPTFS_SIG_SIZE;
 	s->cipher_code = data[(*packet_size)++];
-	rc = ecryptfs_cipher_code_to_string(s->cipher_string, s->cipher_code);
+	rc = ecryptfs_cipher_code_to_string(full_cipher, s->cipher_code);
 	if (rc) {
 		printk(KERN_WARNING "%s: Cipher code [%d] is invalid\n",
 		       __func__, s->cipher_code);
 		goto out;
 	}
+	rc = ecryptfs_parse_full_cipher(full_cipher, s->cipher_string, NULL);
+	if (rc)
+		goto out;
 	rc = ecryptfs_find_auth_tok_for_sig(&auth_tok_key,
 					    &s->auth_tok, mount_crypt_stat,
 					    s->fnek_sig_hex);
@@ -1128,6 +1135,7 @@ static int
 decrypt_pki_encrypted_session_key(struct ecryptfs_auth_tok *auth_tok,
 				  struct ecryptfs_crypt_stat *crypt_stat)
 {
+	char full_cipher[ECRYPTFS_FULL_CIPHER_SIZE];
 	u8 cipher_code = 0;
 	struct ecryptfs_msg_ctx *msg_ctx;
 	struct ecryptfs_message *msg = NULL;
@@ -1168,22 +1176,28 @@ decrypt_pki_encrypted_session_key(struct ecryptfs_auth_tok *auth_tok,
 		       rc);
 		goto out;
 	}
-	auth_tok->session_key.flags |= ECRYPTFS_CONTAINS_DECRYPTED_KEY;
-	memcpy(crypt_stat->key, auth_tok->session_key.decrypted_key,
-	       auth_tok->session_key.decrypted_key_size);
-	crypt_stat->key_size = auth_tok->session_key.decrypted_key_size;
-	rc = ecryptfs_cipher_code_to_string(crypt_stat->cipher, cipher_code);
+	rc = ecryptfs_cipher_code_to_string(full_cipher, cipher_code);
 	if (rc) {
 		ecryptfs_printk(KERN_ERR, "Cipher code [%d] is invalid\n",
 				cipher_code);
 		goto out;
 	}
-	crypt_stat->flags |= ECRYPTFS_KEY_VALID;
-	if (ecryptfs_verbosity > 0) {
-		ecryptfs_printk(KERN_DEBUG, "Decrypted session key:\n");
-		ecryptfs_dump_hex(crypt_stat->key,
-				  crypt_stat->key_size);
+	rc = ecryptfs_parse_full_cipher(full_cipher, crypt_stat->cipher,
+					 crypt_stat->cipher_mode);
+	if (rc)
+		goto out;
+	if (ecryptfs_osborn && !strcmp(full_cipher, "aes_xts")) {
+		rc = -EOPNOTSUPP;
+		goto out;
 	}
+	auth_tok->session_key.flags |= ECRYPTFS_CONTAINS_DECRYPTED_KEY;
+	memcpy(crypt_stat->key, auth_tok->session_key.decrypted_key,
+	       auth_tok->session_key.decrypted_key_size);
+	crypt_stat->key_size = auth_tok->session_key.decrypted_key_size;
+	crypt_stat->flags |= ECRYPTFS_KEY_VALID;
+	if (ecryptfs_verbosity > 0)
+		ecryptfs_printk(KERN_DEBUG, "Recovered file key (%zu bytes)\n",
+				crypt_stat->key_size);
 out:
 	kfree(msg);
 	kfree(payload);
@@ -1360,6 +1374,7 @@ parse_tag_3_packet(struct ecryptfs_crypt_stat *crypt_stat,
 		   struct ecryptfs_auth_tok **new_auth_tok,
 		   size_t *packet_size, size_t max_packet_size)
 {
+	char full_cipher[ECRYPTFS_FULL_CIPHER_SIZE];
 	size_t body_size;
 	struct ecryptfs_auth_tok_list_item *auth_tok_list_item;
 	size_t length_size;
@@ -1437,8 +1452,12 @@ parse_tag_3_packet(struct ecryptfs_crypt_stat *crypt_stat,
 		rc = -EINVAL;
 		goto out_free;
 	}
-	rc = ecryptfs_cipher_code_to_string(crypt_stat->cipher,
+	rc = ecryptfs_cipher_code_to_string(full_cipher,
 					    (u16)data[(*packet_size)]);
+	if (rc)
+		goto out_free;
+	rc = ecryptfs_parse_full_cipher(full_cipher, crypt_stat->cipher,
+					 crypt_stat->cipher_mode);
 	if (rc)
 		goto out_free;
 	/* A little extra work to differentiate among the AES key
@@ -1450,6 +1469,16 @@ parse_tag_3_packet(struct ecryptfs_crypt_stat *crypt_stat,
 	default:
 		crypt_stat->key_size =
 			(*new_auth_tok)->session_key.encrypted_key_size;
+	}
+	if (crypt_stat->cipher_mode[0]) {
+		/* Verify the private record length before selecting any transform. */
+		crypt_stat->key_size = 32;
+		if (!ecryptfs_record_bytes(crypt_stat) ||
+		    ecryptfs_record_bytes(crypt_stat) !=
+		    (*new_auth_tok)->session_key.encrypted_key_size) {
+			rc = -EINVAL;
+			goto out_free;
+		}
 	}
 	rc = ecryptfs_init_crypt_ctx(crypt_stat);
 	if (rc)
@@ -1637,6 +1666,18 @@ out:
 	return rc;
 }
 
+/* The key that wraps the file key can be of a different length. */
+static size_t ecryptfs_wrapping_key_bytes(const struct ecryptfs_auth_tok *tok,
+					  size_t file_bytes)
+{
+	size_t bytes = ecryptfs_osborn ?
+		tok->token.password.session_key_encryption_key_bytes : file_bytes;
+
+	if (bytes > sizeof(tok->token.password.session_key_encryption_key))
+		return 0;
+	return bytes;
+}
+
 /**
  * decrypt_passphrase_encrypted_session_key - Decrypt the session key with the given auth_tok.
  * @auth_tok: The passphrase authentication token to use to encrypt the FEK
@@ -1653,16 +1694,14 @@ decrypt_passphrase_encrypted_session_key(struct ecryptfs_auth_tok *auth_tok,
 	struct mutex *tfm_mutex;
 	struct crypto_skcipher *tfm;
 	struct skcipher_request *req = NULL;
+	size_t wrap_bytes = ecryptfs_wrapping_key_bytes(auth_tok, crypt_stat->key_size);
 	int rc = 0;
 
-	if (unlikely(ecryptfs_verbosity > 0)) {
-		ecryptfs_printk(
-			KERN_DEBUG, "Session key encryption key (size [%d]):\n",
-			auth_tok->token.password.session_key_encryption_key_bytes);
-		ecryptfs_dump_hex(
-			auth_tok->token.password.session_key_encryption_key,
-			auth_tok->token.password.session_key_encryption_key_bytes);
-	}
+	if (!wrap_bytes || !auth_tok->session_key.encrypted_key_size ||
+	    auth_tok->session_key.encrypted_key_size >
+	    sizeof(auth_tok->session_key.decrypted_key))
+		return -EINVAL;
+
 	rc = ecryptfs_get_tfm_and_mutex_for_cipher_name(&tfm, &tfm_mutex,
 							crypt_stat->cipher);
 	if (unlikely(rc)) {
@@ -1706,9 +1745,9 @@ decrypt_passphrase_encrypted_session_key(struct ecryptfs_auth_tok *auth_tok,
 
 	skcipher_request_set_callback(req, CRYPTO_TFM_REQ_MAY_SLEEP,
 				      NULL, NULL);
-	rc = crypto_skcipher_setkey(
-		tfm, auth_tok->token.password.session_key_encryption_key,
-		crypt_stat->key_size);
+	rc = crypto_skcipher_setkey(tfm,
+				    auth_tok->token.password.session_key_encryption_key,
+				    wrap_bytes);
 	if (unlikely(rc < 0)) {
 		mutex_unlock(tfm_mutex);
 		printk(KERN_ERR "Error setting key for crypto context\n");
@@ -1728,12 +1767,9 @@ decrypt_passphrase_encrypted_session_key(struct ecryptfs_auth_tok *auth_tok,
 	memcpy(crypt_stat->key, auth_tok->session_key.decrypted_key,
 	       auth_tok->session_key.decrypted_key_size);
 	crypt_stat->flags |= ECRYPTFS_KEY_VALID;
-	if (unlikely(ecryptfs_verbosity > 0)) {
-		ecryptfs_printk(KERN_DEBUG, "FEK of size [%zd]:\n",
+	if (ecryptfs_verbosity > 0)
+		ecryptfs_printk(KERN_DEBUG, "Recovered file key (%zu bytes)\n",
 				crypt_stat->key_size);
-		ecryptfs_dump_hex(crypt_stat->key,
-				  crypt_stat->key_size);
-	}
 out:
 	skcipher_request_free(req);
 	return rc;
@@ -1965,6 +2001,7 @@ pki_encrypt_session_key(struct key *auth_tok_key,
 			struct ecryptfs_crypt_stat *crypt_stat,
 			struct ecryptfs_key_record *key_rec)
 {
+	char full_cipher[ECRYPTFS_FULL_CIPHER_SIZE];
 	struct ecryptfs_msg_ctx *msg_ctx = NULL;
 	char *payload = NULL;
 	size_t payload_len = 0;
@@ -1973,7 +2010,8 @@ pki_encrypt_session_key(struct key *auth_tok_key,
 
 	rc = write_tag_66_packet(auth_tok->token.private_key.signature,
 				 ecryptfs_code_for_cipher_string(
-					 crypt_stat->cipher,
+					 ecryptfs_get_full_cipher(crypt_stat->cipher,
+						crypt_stat->cipher_mode, full_cipher),
 					 crypt_stat->key_size),
 				 crypt_stat, &payload, &payload_len);
 	up_write(&(auth_tok_key->sem));
@@ -2025,6 +2063,7 @@ write_tag_1_packet(char *dest, size_t *remaining_bytes,
 {
 	size_t i;
 	size_t encrypted_session_key_valid = 0;
+	size_t record_bytes = ecryptfs_record_bytes(crypt_stat);
 	size_t packet_size_length;
 	size_t max_packet_size;
 	int rc = 0;
@@ -2033,7 +2072,12 @@ write_tag_1_packet(char *dest, size_t *remaining_bytes,
 	ecryptfs_from_hex(key_rec->sig, auth_tok->token.private_key.signature,
 			  ECRYPTFS_SIG_SIZE);
 	encrypted_session_key_valid = 0;
-	for (i = 0; i < crypt_stat->key_size; i++)
+	if (!record_bytes) {
+		up_write(&auth_tok_key->sem);
+		key_put(auth_tok_key);
+		return -EINVAL;
+	}
+	for (i = 0; i < record_bytes; i++)
 		encrypted_session_key_valid |=
 			auth_tok->session_key.encrypted_key[i];
 	if (encrypted_session_key_valid) {
@@ -2178,9 +2222,10 @@ write_tag_3_packet(char *dest, size_t *remaining_bytes,
 		   struct ecryptfs_crypt_stat *crypt_stat,
 		   struct ecryptfs_key_record *key_rec, size_t *packet_size)
 {
+	char full_cipher[ECRYPTFS_FULL_CIPHER_SIZE];
 	size_t i;
 	size_t encrypted_session_key_valid = 0;
-	char session_key_encryption_key[ECRYPTFS_MAX_KEY_BYTES];
+	size_t wrap_bytes, record_bytes;
 	struct scatterlist dst_sg[2];
 	struct scatterlist src_sg[2];
 	struct mutex *tfm_mutex = NULL;
@@ -2214,15 +2259,21 @@ write_tag_3_packet(char *dest, size_t *remaining_bytes,
 	if (crypt_stat->key_size == 0)
 		crypt_stat->key_size =
 			mount_crypt_stat->global_default_cipher_key_size;
-	if (auth_tok->session_key.encrypted_key_size == 0)
-		auth_tok->session_key.encrypted_key_size =
-			crypt_stat->key_size;
+	if (!crypt_stat->key_size || crypt_stat->key_size > sizeof(crypt_stat->key)) {
+		rc = -EINVAL;
+		goto out;
+	}
+	record_bytes = ecryptfs_record_bytes(crypt_stat);
+	if (!record_bytes) {
+		rc = -EINVAL;
+		goto out;
+	}
 	if (crypt_stat->key_size == 24
 	    && strcmp("aes", crypt_stat->cipher) == 0) {
 		memset((crypt_stat->key + 24), 0, 8);
 		auth_tok->session_key.encrypted_key_size = 32;
 	} else
-		auth_tok->session_key.encrypted_key_size = crypt_stat->key_size;
+		auth_tok->session_key.encrypted_key_size = record_bytes;
 	key_rec->enc_key_size =
 		auth_tok->session_key.encrypted_key_size;
 	encrypted_session_key_valid = 0;
@@ -2239,23 +2290,14 @@ write_tag_3_packet(char *dest, size_t *remaining_bytes,
 		       key_rec->enc_key_size);
 		goto encrypted_session_key_set;
 	}
-	if (auth_tok->token.password.flags &
-	    ECRYPTFS_SESSION_KEY_ENCRYPTION_KEY_SET) {
-		ecryptfs_printk(KERN_DEBUG, "Using previously generated "
-				"session key encryption key of size [%d]\n",
-				auth_tok->token.password.
-				session_key_encryption_key_bytes);
-		memcpy(session_key_encryption_key,
-		       auth_tok->token.password.session_key_encryption_key,
-		       crypt_stat->key_size);
-		ecryptfs_printk(KERN_DEBUG,
-				"Cached session key encryption key:\n");
-		if (ecryptfs_verbosity > 0)
-			ecryptfs_dump_hex(session_key_encryption_key, 16);
+	if (!(auth_tok->token.password.flags & ECRYPTFS_SESSION_KEY_ENCRYPTION_KEY_SET)) {
+		rc = -ENOKEY;
+		goto out;
 	}
-	if (unlikely(ecryptfs_verbosity > 0)) {
-		ecryptfs_printk(KERN_DEBUG, "Session key encryption key:\n");
-		ecryptfs_dump_hex(session_key_encryption_key, 16);
+	wrap_bytes = ecryptfs_wrapping_key_bytes(auth_tok, crypt_stat->key_size);
+	if (!wrap_bytes) {
+		rc = -EINVAL;
+		goto out;
 	}
 	rc = virt_to_scatterlist(crypt_stat->key, key_rec->enc_key_size,
 				 src_sg, 2);
@@ -2279,8 +2321,9 @@ write_tag_3_packet(char *dest, size_t *remaining_bytes,
 		goto out;
 	}
 	mutex_lock(tfm_mutex);
-	rc = crypto_skcipher_setkey(tfm, session_key_encryption_key,
-				    crypt_stat->key_size);
+	rc = crypto_skcipher_setkey(tfm,
+				    auth_tok->token.password.session_key_encryption_key,
+				    wrap_bytes);
 	if (rc < 0) {
 		mutex_unlock(tfm_mutex);
 		ecryptfs_printk(KERN_ERR, "Error setting key for crypto "
@@ -2354,7 +2397,9 @@ encrypted_session_key_set:
 	dest[(*packet_size)++] = 0x04; /* version 4 */
 	/* TODO: Break from RFC2440 so that arbitrary ciphers can be
 	 * specified with strings */
-	cipher_code = ecryptfs_code_for_cipher_string(crypt_stat->cipher,
+	cipher_code = ecryptfs_code_for_cipher_string(
+				ecryptfs_get_full_cipher(crypt_stat->cipher,
+					crypt_stat->cipher_mode, full_cipher),
 						      crypt_stat->key_size);
 	if (cipher_code == 0) {
 		ecryptfs_printk(KERN_WARNING, "Unable to generate code for "

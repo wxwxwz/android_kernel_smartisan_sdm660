@@ -29,7 +29,7 @@ static void rmnet_set_skb_proto(struct sk_buff *skb)
 		skb->protocol = htons(ETH_P_IPV6);
 		break;
 	default:
-		skb->protocol = htons(ETH_P_MAP);
+		skb->protocol = rmnet_map_protocol;
 		break;
 	}
 }
@@ -175,7 +175,7 @@ static int rmnet_map_egress_handler(struct sk_buff *skb,
 		return -ENOMEM;
 	}
 
-	skb->protocol = htons(ETH_P_MAP);
+	skb->protocol = rmnet_map_protocol;
 	return 0;
 }
 

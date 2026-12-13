@@ -14,6 +14,14 @@ config ZRAM
 
 	  See Documentation/admin-guide/blockdev/zram.rst for more information.
 
+config ZRAM_OSBORN
+	bool "Osborn fast zram swap policy"
+	depends on ZRAM=y && SWAP && ARCH_QCOM
+	help
+	  Skip speculative reads on zram swap and reclaim cache-only
+	  entries without waiting for system-wide swap pressure. Keep
+	  the normal swap policy for all other devices.
+
 config ZRAM_BACKEND_LZ4
 	bool "lz4 compression support"
 	depends on ZRAM

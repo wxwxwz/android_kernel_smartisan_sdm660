@@ -65,6 +65,9 @@ struct gether {
 
 	/* hooks for added framing, as needed for RNDIS and EEM. */
 	u32				header_len;
+	u8				ul_max_pkts_per_xfer;
+	u8				tx_frames; /* returned by wrap under link lock */
+	bool				tx_batch; /* may retain a frame until flush */
 	/* NCM requires fixed size bundles */
 	bool				is_fixed;
 	u32				fixed_out_len;
@@ -284,6 +287,9 @@ int gether_get_ifname(struct net_device *net, char *name, int len);
 int gether_set_ifname(struct net_device *net, const char *name, int len);
 
 void gether_cleanup(struct eth_dev *dev);
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+struct net_device *gether_osborn_clone(struct net_device *config);
+#endif
 
 void gether_suspend(struct gether *link);
 void gether_resume(struct gether *link);
@@ -291,6 +297,7 @@ void gether_resume(struct gether *link);
 /* connect/disconnect is handled by individual functions */
 struct net_device *gether_connect(struct gether *);
 void gether_disconnect(struct gether *);
+bool gether_flush_tx(struct gether *link);
 
 /* Some controllers can't support CDC Ethernet (ECM) ... */
 static inline bool can_support_ecm(struct usb_gadget *gadget)

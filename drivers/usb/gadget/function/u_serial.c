@@ -10,6 +10,7 @@
  * Copyright (C) 1999 - 2002 Greg Kroah-Hartman (greg@kroah.com)
  * Copyright (C) 2000 Peter Berger (pberger@brimson.com)
  * Copyright (C) 2000 Al Borchers (alborchers@steinerpoint.com)
+ * Copyright (c) 2013-2017 The Linux Foundation. All rights reserved.
  */
 
 /* #define VERBOSE_DEBUG */
@@ -30,6 +31,8 @@
 #include <linux/workqueue.h>
 #include <linux/kfifo.h>
 #include <linux/serial.h>
+#include <linux/debugfs.h>
+#include <linux/of.h>
 
 #include "u_serial.h"
 
@@ -81,6 +84,20 @@
  * consider it a NOP.  A third layer is provided by the TTY code.
  */
 #define QUEUE_SIZE		16
+#define FACTORY_QUEUE_SIZE	8
+#define FACTORY_REQ_SIZE	4096
+
+static bool factory_serial_buffers;
+
+static unsigned int gs_queue_size(void)
+{
+	return factory_serial_buffers ? FACTORY_QUEUE_SIZE : QUEUE_SIZE;
+}
+
+static unsigned int gs_req_size(struct usb_ep *ep)
+{
+	return factory_serial_buffers ? FACTORY_REQ_SIZE : ep->maxpacket;
+}
 #define WRITE_BUF_SIZE		8192		/* TX only */
 #define GS_CONSOLE_BUF_SIZE	8192
 
@@ -106,6 +123,7 @@ struct gs_port {
 	spinlock_t		port_lock;	/* guard port_* access */
 
 	struct gserial		*port_usb;
+	u32 connection_gen;
 #ifdef CONFIG_U_SERIAL_CONSOLE
 	struct gs_console	*console;
 #endif
@@ -129,6 +147,12 @@ struct gs_port {
 	bool			suspended;	/* port suspended */
 	bool			start_delayed;	/* delay start when suspended */
 	struct async_icount	icount;
+	/* Factory per-connection diagnostics, protected by port_lock. */
+	u64 nbytes_from_host;
+	u64 nbytes_to_tty;
+	u64 nbytes_from_tty;
+	u64 nbytes_to_host;
+	struct dentry *debugfs_dir;
 
 	/* REVISIT this state ... */
 	struct usb_cdc_line_coding port_line_coding;	/* 8-N-1 etc */
@@ -138,6 +162,8 @@ static struct portmaster {
 	struct mutex	lock;			/* protect open/close */
 	struct gs_port	*port;
 } ports[MAX_U_SERIAL_PORTS];
+
+static struct workqueue_struct *gserial_wq;
 
 #define GS_CLOSE_TIMEOUT		15		/* seconds */
 
@@ -238,23 +264,27 @@ __acquires(&port->port_lock)
 {
 	struct list_head	*pool = &port->write_pool;
 	struct usb_ep		*in;
+	struct gserial *connection;
+	u32 generation;
 	int			status = 0;
 	bool			do_tty_wake = false;
 
 	if (!port->port_usb)
 		return status;
 
-	in = port->port_usb->in;
+	connection = port->port_usb;
+	generation = port->connection_gen;
+	in = connection->in;
 
 	while (!port->write_busy && !list_empty(pool)) {
 		struct usb_request	*req;
 		int			len;
 
-		if (port->write_started >= QUEUE_SIZE)
+		if (port->write_started >= gs_queue_size())
 			break;
 
 		req = list_entry(pool->next, struct usb_request, list);
-		len = gs_send_packet(port, req->buf, in->maxpacket);
+		len = gs_send_packet(port, req->buf, gs_req_size(in));
 		if (len == 0) {
 			wake_up_interruptible(&port->drain_wait);
 			break;
@@ -264,6 +294,7 @@ __acquires(&port->port_lock)
 
 		req->length = len;
 		list_del(&req->list);
+		/* DWC3 implements req->zero; avoid a cross-port prev_len. */
 		req->zero = kfifo_is_empty(&port->port_write_buf);
 
 		pr_vdebug("ttyGS%d: tx len=%d, %3ph ...\n", port->port_num, len, req->buf);
@@ -276,23 +307,32 @@ __acquires(&port->port_lock)
 		 * the TTY closed (dev->ioport->port_tty is NULL).
 		 */
 		port->write_busy = true;
+		/* Completion may run before usb_ep_queue() returns. */
+		port->write_started++;
+		port->nbytes_from_tty += len;
 		spin_unlock(&port->port_lock);
 		status = usb_ep_queue(in, req, GFP_ATOMIC);
 		spin_lock(&port->port_lock);
 		port->write_busy = false;
 
+		if (port->port_usb != connection || port->connection_gen != generation) {
+			/* Success transfers ownership to completion/disable.
+			 * A rejected request is still ours and no longer pooled.
+			 */
+			if (status)
+				gs_free_req(in, req);
+			do_tty_wake = false;
+			break;
+		}
 		if (status) {
+			port->write_started--;
+			port->nbytes_from_tty -= min_t(u64, port->nbytes_from_tty, len);
 			pr_debug("%s: %s %s err %d\n",
 					__func__, "queue", in->name, status);
 			list_add(&req->list, pool);
 			break;
 		}
 
-		port->write_started++;
-
-		/* abort immediately after disconnect */
-		if (!port->port_usb)
-			break;
 	}
 
 	if (do_tty_wake)
@@ -309,8 +349,17 @@ __releases(&port->port_lock)
 __acquires(&port->port_lock)
 */
 {
-	struct list_head	*pool = &port->read_pool;
-	struct usb_ep		*out = port->port_usb->out;
+	struct list_head	*pool;
+	struct usb_ep		*out;
+	struct gserial *connection;
+	u32 generation;
+
+	if (!port || !port->port_usb)
+		return 0;
+	connection = port->port_usb;
+	generation = port->connection_gen;
+	pool = &port->read_pool;
+	out = connection->out;
 
 	while (!list_empty(pool)) {
 		struct usb_request	*req;
@@ -322,31 +371,34 @@ __acquires(&port->port_lock)
 		if (!tty)
 			break;
 
-		if (port->read_started >= QUEUE_SIZE)
+		if (port->read_started >= gs_queue_size())
 			break;
 
 		req = list_entry(pool->next, struct usb_request, list);
 		list_del(&req->list);
-		req->length = out->maxpacket;
+		req->length = gs_req_size(out);
 
 		/* drop lock while we call out; the controller driver
 		 * may need to call us back (e.g. for disconnect)
 		 */
+		port->read_started++;
 		spin_unlock(&port->port_lock);
 		status = usb_ep_queue(out, req, GFP_ATOMIC);
 		spin_lock(&port->port_lock);
 
+		if (port->port_usb != connection || port->connection_gen != generation) {
+			if (status)
+				gs_free_req(out, req);
+			break;
+		}
 		if (status) {
+			port->read_started--;
 			pr_debug("%s: %s %s err %d\n",
 					__func__, "queue", out->name, status);
 			list_add(&req->list, pool);
 			break;
 		}
-		port->read_started++;
 
-		/* abort immediately after disconnect */
-		if (!port->port_usb)
-			break;
 	}
 	return port->read_started;
 }
@@ -415,6 +467,7 @@ static void gs_rx_push(struct work_struct *work)
 			port->icount.rx += size;
 			count = tty_insert_flip_string(&port->port, packet,
 					size);
+			port->nbytes_to_tty += count;
 			if (count)
 				do_push = true;
 			if (count != size) {
@@ -446,7 +499,7 @@ static void gs_rx_push(struct work_struct *work)
 	 * either it is throttled or there is no more room in flip buffer.
 	 */
 	if (!list_empty(queue) && !tty_throttled(tty))
-		schedule_delayed_work(&port->push, 1);
+		queue_delayed_work(gserial_wq, &port->push, 1);
 
 	/* If we're still connected, refill the USB RX queue. */
 	if (!disconnect && port->port_usb)
@@ -458,19 +511,23 @@ static void gs_rx_push(struct work_struct *work)
 static void gs_read_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct gs_port	*port = ep->driver_data;
+	unsigned long flags;
 
 	/* Queue all received data until the tty layer is ready for it. */
-	spin_lock(&port->port_lock);
+	spin_lock_irqsave(&port->port_lock, flags);
+	port->nbytes_from_host += req->actual;
 	list_add_tail(&req->list, &port->read_queue);
-	schedule_delayed_work(&port->push, 0);
-	spin_unlock(&port->port_lock);
+	queue_delayed_work(gserial_wq, &port->push, 0);
+	spin_unlock_irqrestore(&port->port_lock, flags);
 }
 
 static void gs_write_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct gs_port	*port = ep->driver_data;
+	unsigned long flags;
 
-	spin_lock(&port->port_lock);
+	spin_lock_irqsave(&port->port_lock, flags);
+	port->nbytes_to_host += req->actual;
 	list_add(&req->list, &port->write_pool);
 	port->write_started--;
 
@@ -491,7 +548,7 @@ static void gs_write_complete(struct usb_ep *ep, struct usb_request *req)
 		break;
 	}
 
-	spin_unlock(&port->port_lock);
+	spin_unlock_irqrestore(&port->port_lock, flags);
 }
 
 static void gs_free_requests(struct usb_ep *ep, struct list_head *head,
@@ -514,14 +571,14 @@ static int gs_alloc_requests(struct usb_ep *ep, struct list_head *head,
 {
 	int			i;
 	struct usb_request	*req;
-	int n = allocated ? QUEUE_SIZE - *allocated : QUEUE_SIZE;
+	int n = gs_queue_size() - (allocated ? *allocated : 0);
 
 	/* Pre-allocate up to QUEUE_SIZE transfers, but if we can't
 	 * do quite that many this time, don't fail ... we just won't
 	 * be as speedy as we might otherwise be.
 	 */
 	for (i = 0; i < n; i++) {
-		req = gs_alloc_req(ep, ep->maxpacket, GFP_ATOMIC);
+		req = gs_alloc_req(ep, gs_req_size(ep), GFP_ATOMIC);
 		if (!req)
 			return list_empty(head) ? -ENOMEM : 0;
 		req->complete = fn;
@@ -543,10 +600,19 @@ static int gs_alloc_requests(struct usb_ep *ep, struct list_head *head,
  */
 static int gs_start_io(struct gs_port *port)
 {
-	struct list_head	*head = &port->read_pool;
-	struct usb_ep		*ep = port->port_usb->out;
+	struct list_head *head;
+	struct usb_ep *ep;
+	struct gserial *connection;
+	u32 generation;
 	int			status;
 	unsigned		started;
+
+	if (!port || !port->port_usb)
+		return -EIO;
+	connection = port->port_usb;
+	generation = port->connection_gen;
+	head = &port->read_pool;
+	ep = connection->out;
 
 	/* Allocate RX and TX I/O buffers.  We can't easily do this much
 	 * earlier (with GFP_KERNEL) because the requests are coupled to
@@ -569,6 +635,8 @@ static int gs_start_io(struct gs_port *port)
 	/* queue read requests */
 	port->n_read = 0;
 	started = gs_start_rx(port);
+	if (port->port_usb != connection || port->connection_gen != generation)
+		return -EIO;
 
 	if (started) {
 		gs_start_tx(port);
@@ -754,7 +822,11 @@ static ssize_t gs_write(struct tty_struct *tty, const u8 *buf, size_t count)
 	struct gs_port	*port = tty->driver_data;
 	unsigned long	flags;
 	int ret = 0;
-	struct gserial  *gser = port->port_usb;
+	struct gserial *gser;
+
+	if (!port)
+		return 0;
+	gser = port->port_usb;
 
 	pr_vdebug("gs_write: ttyGS%d (%p) writing %zu bytes\n",
 			port->port_num, tty, count);
@@ -787,6 +859,9 @@ static int gs_put_char(struct tty_struct *tty, u8 ch)
 	unsigned long	flags;
 	int		status;
 
+	if (!port)
+		return 0;
+
 	pr_vdebug("gs_put_char: (%d,%p) char=0x%x, called from %ps\n",
 		port->port_num, tty, ch, __builtin_return_address(0));
 
@@ -802,7 +877,11 @@ static void gs_flush_chars(struct tty_struct *tty)
 	struct gs_port	*port = tty->driver_data;
 	unsigned long	flags;
 	int ret = 0;
-	struct gserial  *gser = port->port_usb;
+	struct gserial *gser;
+
+	if (!port)
+		return;
+	gser = port->port_usb;
 
 	pr_vdebug("gs_flush_chars: (%d,%p)\n", port->port_num, tty);
 
@@ -827,6 +906,9 @@ static unsigned int gs_write_room(struct tty_struct *tty)
 	struct gs_port	*port = tty->driver_data;
 	unsigned long	flags;
 	unsigned int room = 0;
+
+	if (!port)
+		return 0;
 
 	spin_lock_irqsave(&port->port_lock, flags);
 	if (port->port_usb)
@@ -861,6 +943,9 @@ static void gs_unthrottle(struct tty_struct *tty)
 	struct gs_port		*port = tty->driver_data;
 	unsigned long		flags;
 
+	if (!port)
+		return;
+
 	spin_lock_irqsave(&port->port_lock, flags);
 	if (port->port_usb) {
 		/* Kickstart read queue processing.  We don't do xon/xoff,
@@ -868,7 +953,7 @@ static void gs_unthrottle(struct tty_struct *tty)
 		 * read queue backs up enough we'll be NAKing OUT packets.
 		 */
 		pr_vdebug("ttyGS%d: unthrottle\n", port->port_num);
-		schedule_delayed_work(&port->push, 0);
+		queue_delayed_work(gserial_wq, &port->push, 0);
 	}
 	spin_unlock_irqrestore(&port->port_lock, flags);
 }
@@ -878,6 +963,9 @@ static int gs_break_ctl(struct tty_struct *tty, int duration)
 	struct gs_port	*port = tty->driver_data;
 	int		status = 0;
 	struct gserial	*gser;
+
+	if (!port)
+		return 0;
 
 	pr_vdebug("gs_break_ctl: ttyGS%d, send break (%d) \n",
 			port->port_num, duration);
@@ -908,6 +996,43 @@ static int gs_get_icount(struct tty_struct *tty,
 	return 0;
 }
 
+/* The factory modem function exposes host DTR/RTS and device CD/RI. */
+static int gs_tiocmget(struct tty_struct *tty)
+{
+	struct gs_port *port = tty->driver_data;
+	struct gserial *gser;
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	if (!port)
+		return ret;
+	spin_lock_irqsave(&port->port_lock, flags);
+	gser = port->port_usb;
+	if (gser)
+		ret = gser->get_mctrl ? gser->get_mctrl(gser) : -ENOIOCTLCMD;
+	spin_unlock_irqrestore(&port->port_lock, flags);
+	return ret;
+}
+
+static int gs_tiocmset(struct tty_struct *tty, unsigned int set,
+		      unsigned int clear)
+{
+	struct gs_port *port = tty->driver_data;
+	struct gserial *gser;
+	unsigned long flags;
+	int ret = -ENODEV;
+
+	if (!port)
+		return ret;
+	spin_lock_irqsave(&port->port_lock, flags);
+	gser = port->port_usb;
+	if (gser)
+		ret = gser->set_mctrl ? gser->set_mctrl(gser, set, clear) :
+				      -ENOIOCTLCMD;
+	spin_unlock_irqrestore(&port->port_lock, flags);
+	return ret;
+}
+
 static const struct tty_operations gs_tty_ops = {
 	.open =			gs_open,
 	.close =		gs_close,
@@ -918,6 +1043,8 @@ static const struct tty_operations gs_tty_ops = {
 	.chars_in_buffer =	gs_chars_in_buffer,
 	.unthrottle =		gs_unthrottle,
 	.break_ctl =		gs_break_ctl,
+	.tiocmget =		gs_tiocmget,
+	.tiocmset =		gs_tiocmset,
 	.get_icount =		gs_get_icount,
 };
 
@@ -1203,6 +1330,93 @@ static void gs_console_exit(struct gs_port *port)
 
 #endif
 
+/* One debugfs directory per port, unlike the factory global dentry. */
+static ssize_t gs_debug_read_status(struct file *file, char __user *ubuf,
+				   size_t count, loff_t *ppos)
+{
+	struct gs_port *port = file->private_data;
+	char buf[384];
+	u64 from_host, to_tty, from_tty, to_host;
+	unsigned long tty_flags = 0;
+	bool tty_present;
+	unsigned long flags;
+	int len, mctrl = -ENODEV;
+
+	spin_lock_irqsave(&port->port_lock, flags);
+	if (port->port_usb && port->port_usb->get_mctrl)
+		mctrl = port->port_usb->get_mctrl(port->port_usb);
+	from_host = port->nbytes_from_host;
+	to_tty = port->nbytes_to_tty;
+	from_tty = port->nbytes_from_tty;
+	to_host = port->nbytes_to_host;
+	tty_present = !!port->port.tty;
+	if (tty_present)
+		tty_flags = port->port.tty->flags;
+	spin_unlock_irqrestore(&port->port_lock, flags);
+
+	len = scnprintf(buf, sizeof(buf),
+		"nbytes_from_host: %llu\n"
+		"nbytes_to_tty: %llu\n"
+		"nbytes_with_usb_OUT_txr: %llu\n"
+		"nbytes_from_tty: %llu\n"
+		"nbytes_to_host: %llu\n"
+		"nbytes_with_usb_IN_txr: %llu\n",
+		from_host, to_tty, from_host - min(from_host, to_tty),
+		from_tty, to_host, from_tty - min(from_tty, to_host));
+	if (tty_present)
+		len += scnprintf(buf + len, sizeof(buf) - len, "tty_flags: %lu\n", tty_flags);
+	if (mctrl >= 0)
+		len += scnprintf(buf + len, sizeof(buf) - len,
+				 "DTR_status: %d\n", mctrl & TIOCM_DTR);
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static void gs_reset_stats(struct gs_port *port)
+{
+	port->nbytes_from_host = 0;
+	port->nbytes_to_tty = 0;
+	port->nbytes_from_tty = 0;
+	port->nbytes_to_host = 0;
+}
+
+static ssize_t gs_debug_write_reset(struct file *file, const char __user *buf,
+				    size_t count, loff_t *ppos)
+{
+	struct gs_port *port = file->private_data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&port->port_lock, flags);
+	gs_reset_stats(port);
+	spin_unlock_irqrestore(&port->port_lock, flags);
+	return count;
+}
+
+static const struct file_operations gs_debug_status_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = gs_debug_read_status,
+	.llseek = default_llseek,
+};
+static const struct file_operations gs_debug_reset_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = gs_debug_write_reset,
+};
+
+static void gs_debug_init(struct gs_port *port)
+{
+	char name[32];
+
+	snprintf(name, sizeof(name), "usb_serial%u", port->port_num);
+	port->debugfs_dir = debugfs_create_dir(name, NULL);
+	if (IS_ERR_OR_NULL(port->debugfs_dir))
+		return;
+	debugfs_create_file("readstatus", 0444, port->debugfs_dir,
+			    port, &gs_debug_status_fops);
+	debugfs_create_file("reset", 0200, port->debugfs_dir,
+			    port, &gs_debug_reset_fops);
+}
+
 static int
 gs_port_alloc(unsigned port_num, struct usb_cdc_line_coding *coding)
 {
@@ -1235,6 +1449,7 @@ gs_port_alloc(unsigned port_num, struct usb_cdc_line_coding *coding)
 	port->port_num = port_num;
 	port->port_line_coding = *coding;
 
+	gs_debug_init(port);
 	ports[port_num].port = port;
 out:
 	mutex_unlock(&ports[port_num].lock);
@@ -1254,6 +1469,8 @@ static int gs_closed(struct gs_port *port)
 
 static void gserial_free_port(struct gs_port *port)
 {
+	/* debugfs proxy drains active file operations before port free. */
+	debugfs_remove_recursive(port->debugfs_dir);
 	cancel_delayed_work_sync(&port->push);
 	/* wait for old opens to finish */
 	wait_event(port->close_wait, gs_closed(port));
@@ -1392,6 +1609,7 @@ int gserial_connect(struct gserial *gser, u8 port_num)
 	/* then tell the tty glue that I/O can work */
 	spin_lock_irqsave(&port->port_lock, flags);
 	gser->ioport = port;
+	port->connection_gen++;
 	port->port_usb = gser;
 
 	/* REVISIT unclear how best to handle this state...
@@ -1453,6 +1671,7 @@ void gserial_disconnect(struct gserial *gser)
 	/* REVISIT as above: how best to track this? */
 	port->port_line_coding = gser->port_line_coding;
 
+	port->connection_gen++;
 	port->port_usb = NULL;
 	gser->ioport = NULL;
 	if (port->port.count > 0) {
@@ -1478,6 +1697,7 @@ void gserial_disconnect(struct gserial *gser)
 
 	port->read_allocated = port->read_started =
 		port->write_allocated = port->write_started = 0;
+	gs_reset_stats(port);
 
 	spin_unlock_irqrestore(&port->port_lock, flags);
 }
@@ -1548,8 +1768,10 @@ static int __init userial_init(void)
 	unsigned			i;
 	int				status;
 
+	factory_serial_buffers = of_machine_is_compatible("smartisan,osborn");
 	driver = tty_alloc_driver(MAX_U_SERIAL_PORTS, TTY_DRIVER_REAL_RAW |
-			TTY_DRIVER_DYNAMIC_DEV);
+			TTY_DRIVER_DYNAMIC_DEV |
+			(factory_serial_buffers ? TTY_DRIVER_RESET_TERMIOS : 0));
 	if (IS_ERR(driver))
 		return PTR_ERR(driver);
 
@@ -1574,11 +1796,18 @@ static int __init userial_init(void)
 	for (i = 0; i < MAX_U_SERIAL_PORTS; i++)
 		mutex_init(&ports[i].lock);
 
+	gserial_wq = alloc_ordered_workqueue("k_gserial", WQ_MEM_RECLAIM);
+	if (!gserial_wq) {
+		status = -ENOMEM;
+		goto fail;
+	}
+
 	/* export the driver ... */
 	status = tty_register_driver(driver);
 	if (status) {
 		pr_err("%s: cannot register, err %d\n",
 				__func__, status);
+		destroy_workqueue(gserial_wq);
 		goto fail;
 	}
 
@@ -1600,6 +1829,7 @@ static void __exit userial_cleanup(void)
 	tty_unregister_driver(gs_tty_driver);
 	tty_driver_kref_put(gs_tty_driver);
 	gs_tty_driver = NULL;
+	destroy_workqueue(gserial_wq);
 }
 module_exit(userial_cleanup);
 

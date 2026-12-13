@@ -7,6 +7,7 @@
 #include <linux/coresight-pmu.h>
 #include <linux/cpumask.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
@@ -142,7 +143,14 @@ static void coresight_trace_id_release_all(struct coresight_trace_id_map *id_map
 static int _coresight_trace_id_get_cpu_id(int cpu, struct coresight_trace_id_map *id_map)
 {
 	unsigned long flags;
-	int id;
+	int id, preferred = CORESIGHT_LEGACY_CPU_TRACE_ID(cpu);
+
+	/* The Osborn ETM decoder numbers CPUs from one. A conflict still
+	 * falls back to an unused ID in the session's map.
+	 */
+	if (IS_ENABLED(CONFIG_OSBORN_CORE_COMPAT) &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		preferred = cpu + 1;
 
 	raw_spin_lock_irqsave(&id_map->lock, flags);
 
@@ -161,9 +169,7 @@ static int _coresight_trace_id_get_cpu_id(int cpu, struct coresight_trace_id_map
 	 * If the generated legacy ID is invalid, or not available then the next
 	 * available dynamic ID will be used.
 	 */
-	id = coresight_trace_id_alloc_new_id(id_map,
-					     CORESIGHT_LEGACY_CPU_TRACE_ID(cpu),
-					     TRACE_ID_ANY);
+	id = coresight_trace_id_alloc_new_id(id_map, preferred, TRACE_ID_ANY);
 	if (!IS_VALID_CS_TRACE_ID(id))
 		goto get_cpu_id_out_unlock;
 

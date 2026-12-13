@@ -5,6 +5,7 @@
 
 #include <linux/indirect_call_wrapper.h>
 #include <linux/ip.h>
+#include <linux/osborn_napi.h>
 #include <linux/ipv6.h>
 #include <net/ip6_checksum.h>
 #include <linux/skbuff.h>
@@ -457,8 +458,14 @@ static inline int inet_gro_flush(const struct iphdr *iph, const struct iphdr *ip
 	 * continue this flow as an atomic flow with a fixed ID or if we use
 	 * an incrementing ID.
 	 */
-	if (count == 1 && !ipid_offset)
+	if (count == 1 && !ipid_offset) {
+#ifdef CONFIG_IP_OSBORN_COMPAT
+		/* The factory stack only accepts fixed IDs for atomic packets. */
+		if (osborn_softnet && !(id2 & IP_DF))
+			return true;
+#endif
 		NAPI_GRO_CB(p)->ip_fixedid |= 1 << inner;
+	}
 
 	return ipid_offset ^ (count * !(NAPI_GRO_CB(p)->ip_fixedid & (1 << inner)));
 }

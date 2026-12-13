@@ -5,6 +5,7 @@
  *  Copyright 2006-2007 Pierre Ossman
  */
 
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/types.h>
@@ -18,6 +19,7 @@
 #include "card.h"
 #include "host.h"
 #include "mmc_ops.h"
+#include "osborn-trace.h"
 
 #define MMC_BKOPS_TIMEOUT_MS		(120 * 1000) /* 120s */
 #define MMC_SANITIZE_TIMEOUT_MS		(240 * 1000) /* 240s */
@@ -507,10 +509,10 @@ static int mmc_busy_cb(void *cb_data, bool *busy)
 	return 0;
 }
 
-int __mmc_poll_for_busy(struct mmc_host *host, unsigned int period_us,
+static int mmc_poll_busy_windows(struct mmc_host *host, unsigned int period_us,
 			unsigned int timeout_ms,
 			int (*busy_cb)(void *cb_data, bool *busy),
-			void *cb_data)
+			void *cb_data, unsigned int retries)
 {
 	int err;
 	unsigned long timeout;
@@ -532,9 +534,12 @@ int __mmc_poll_for_busy(struct mmc_host *host, unsigned int period_us,
 
 		/* Timeout if the device still remains busy. */
 		if (expired && busy) {
-			pr_err("%s: Card stuck being busy! %s\n",
-				mmc_hostname(host), __func__);
-			return -ETIMEDOUT;
+			pr_err("%s: card busy after %u ms, retries left %u\n",
+			       mmc_hostname(host), timeout_ms, retries);
+			if (!retries)
+				return -ETIMEDOUT;
+			retries--;
+			timeout = jiffies + msecs_to_jiffies(timeout_ms) + 1;
 		}
 
 		/* Throttle the polling rate to avoid hogging the CPU. */
@@ -546,6 +551,15 @@ int __mmc_poll_for_busy(struct mmc_host *host, unsigned int period_us,
 	} while (busy);
 
 	return 0;
+}
+
+int __mmc_poll_for_busy(struct mmc_host *host, unsigned int period_us,
+			unsigned int timeout_ms,
+			int (*busy_cb)(void *cb_data, bool *busy),
+			void *cb_data)
+{
+	return mmc_poll_busy_windows(host, period_us, timeout_ms, busy_cb,
+				     cb_data, 0);
 }
 EXPORT_SYMBOL_GPL(__mmc_poll_for_busy);
 
@@ -559,7 +573,12 @@ int mmc_poll_for_busy(struct mmc_card *card, unsigned int timeout_ms,
 	cb_data.retry_crc_err = retry_crc_err;
 	cb_data.busy_cmd = busy_cmd;
 
-	return __mmc_poll_for_busy(host, 0, timeout_ms, &mmc_busy_cb, &cb_data);
+	/*
+	 * Extend the programming wait only. Never repeat CMD6, retry a
+	 * failed status command, or extend erase / HPI polling.
+	 */
+	return mmc_poll_busy_windows(host, 0, timeout_ms, mmc_busy_cb, &cb_data,
+				     mmc_is_osborn && busy_cmd == MMC_BUSY_CMD6 ? 5 : 0);
 }
 EXPORT_SYMBOL_GPL(mmc_poll_for_busy);
 
@@ -865,6 +884,19 @@ int mmc_bus_test(struct mmc_card *card, u8 bus_width)
 	return mmc_send_bus_test(card, card->host, MMC_BUS_TEST_R, width);
 }
 
+/* DAT0 deassertion alone does not establish that the card is in TRAN. */
+static int mmc_osborn_hpi_busy(void *data, bool *busy)
+{
+	struct mmc_card *card = data;
+	u32 status;
+	int err;
+
+	err = mmc_send_status(card, &status);
+	if (!err)
+		*busy = R1_CURRENT_STATE(status) != R1_STATE_TRAN;
+	return err;
+}
+
 static int mmc_send_hpi_cmd(struct mmc_card *card)
 {
 	unsigned int busy_timeout_ms = card->ext_csd.out_of_int_time;
@@ -883,10 +915,19 @@ static int mmc_send_hpi_cmd(struct mmc_card *card)
 
 	err = mmc_wait_for_cmd(host, &cmd, 0);
 	if (err) {
-		pr_warn("%s: HPI error %d. Command response %#x\n",
-			mmc_hostname(host), err, cmd.resp[0]);
+		if (of_machine_is_compatible("smartisan,osborn"))
+			pr_debug("%s: HPI error %d. Command response %#x\n",
+				 mmc_hostname(host), err, cmd.resp[0]);
+		else
+			pr_warn("%s: HPI error %d. Command response %#x\n",
+				mmc_hostname(host), err, cmd.resp[0]);
 		return err;
 	}
+
+	/* Poll CMD13 once more after expiry before declaring a timeout. */
+	if (mmc_is_osborn)
+		return __mmc_poll_for_busy(host, 0, busy_timeout_ms,
+					   mmc_osborn_hpi_busy, card);
 
 	/* No need to poll when using HW busy detection. */
 	if (host->caps & MMC_CAP_WAIT_WHILE_BUSY && use_r1b_resp)
@@ -903,7 +944,7 @@ static int mmc_send_hpi_cmd(struct mmc_card *card)
  *	Issued High Priority Interrupt, and check for card status
  *	until out-of prg-state.
  */
-static int mmc_interrupt_hpi(struct mmc_card *card)
+int mmc_interrupt_hpi(struct mmc_card *card)
 {
 	int err;
 	u32 status;
@@ -960,6 +1001,11 @@ static int mmc_read_bkops_status(struct mmc_card *card)
 
 	card->ext_csd.raw_bkops_status = ext_csd[EXT_CSD_BKOPS_STATUS];
 	card->ext_csd.raw_exception_status = ext_csd[EXT_CSD_EXP_EVENTS_STATUS];
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		/* Urgency is two bits. Event bit 3 is packed command failure. */
+		card->ext_csd.raw_bkops_status &= GENMASK(1, 0);
+		card->ext_csd.raw_exception_status &= GENMASK(3, 0);
+	}
 	kfree(ext_csd);
 	return 0;
 }
@@ -973,9 +1019,10 @@ static int mmc_read_bkops_status(struct mmc_card *card)
 */
 void mmc_run_bkops(struct mmc_card *card)
 {
+	bool auto_mode = card->ext_csd.auto_bkops_en;
 	int err;
 
-	if (!card->ext_csd.man_bkops_en)
+	if (!card->ext_csd.man_bkops_en && !auto_mode)
 		return;
 
 	err = mmc_read_bkops_status(card);
@@ -985,7 +1032,10 @@ void mmc_run_bkops(struct mmc_card *card)
 		return;
 	}
 
-	if (!card->ext_csd.raw_bkops_status ||
+	if (card->ext_csd.raw_bkops_status < 4)
+		mmc_osborn_bkops_count(card, MMC_OSB_LEVEL + card->ext_csd.raw_bkops_status);
+
+	if (auto_mode || !card->ext_csd.raw_bkops_status ||
 	    card->ext_csd.raw_bkops_status < EXT_CSD_BKOPS_LEVEL_2)
 		return;
 
@@ -1003,11 +1053,15 @@ void mmc_run_bkops(struct mmc_card *card)
 	 * R1_STATE_PRG. Rather than continue to wait, let's try to abort
 	 * it with a HPI command to get back into R1_STATE_TRAN.
 	 */
-	if (err == -ETIMEDOUT && !mmc_interrupt_hpi(card))
+	if (err == -ETIMEDOUT && !mmc_interrupt_hpi(card)) {
+		mmc_osborn_bkops_count(card, MMC_OSB_HPI);
 		pr_warn("%s: BKOPS aborted\n", mmc_hostname(card->host));
-	else if (err)
+	} else if (err) {
 		pr_warn("%s: Error %d running bkops\n",
 			mmc_hostname(card->host), err);
+	} else {
+		mmc_osborn_bkops_count(card, MMC_OSB_MANUAL);
+	}
 
 	mmc_retune_release(card->host);
 }
@@ -1058,8 +1112,12 @@ int mmc_sanitize(struct mmc_card *card, unsigned int timeout_ms)
 
 	mmc_retune_hold(host);
 
+	if (mmc_is_osborn)
+		trace_mmc_blk_erase_start(EXT_CSD_SANITIZE_START, 0, 0);
 	err = __mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_SANITIZE_START,
 			   1, timeout_ms, 0, true, false, 0);
+	if (mmc_is_osborn)
+		trace_mmc_blk_erase_end(EXT_CSD_SANITIZE_START, 0, 0);
 	if (err)
 		pr_err("%s: Sanitize failed err=%d\n", mmc_hostname(host), err);
 

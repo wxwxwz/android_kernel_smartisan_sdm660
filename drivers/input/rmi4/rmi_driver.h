@@ -97,6 +97,7 @@ int rmi_probe_interrupts(struct rmi_driver_data *data);
 void rmi_enable_irq(struct rmi_device *rmi_dev, bool clear_wake);
 void rmi_disable_irq(struct rmi_device *rmi_dev, bool enable_wake);
 int rmi_init_functions(struct rmi_driver_data *data);
+int rmi_driver_reset_resume(struct rmi_device *rmi_dev);
 int rmi_initial_reset(struct rmi_device *rmi_dev, void *ctx,
 		      const struct pdt_entry *pdt);
 
@@ -140,4 +141,7 @@ extern struct rmi_function_handler rmi_f34_handler;
 extern struct rmi_function_handler rmi_f3a_handler;
 extern struct rmi_function_handler rmi_f54_handler;
 extern struct rmi_function_handler rmi_f55_handler;
+#ifdef CONFIG_RMI4_F54
+extern const struct attribute_group osborn_f54_group;
+#endif
 #endif

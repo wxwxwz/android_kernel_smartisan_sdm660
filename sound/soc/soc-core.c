@@ -2592,6 +2592,12 @@ int snd_soc_register_card(struct snd_soc_card *card)
 }
 EXPORT_SYMBOL_GPL(snd_soc_register_card);
 
+void snd_soc_card_change_online_state(struct snd_soc_card *card, int online)
+{
+	snd_card_change_online_state(card->snd_card, online);
+}
+EXPORT_SYMBOL(snd_soc_card_change_online_state);
+
 /**
  * snd_soc_unregister_card - Unregister a card with the ASoC core
  *

@@ -20,6 +20,7 @@
 #include <linux/umh.h>
 #include <linux/security.h>
 #include <linux/overflow.h>
+#include <linux/of.h>
 
 #include "do_mounts.h"
 #include "initramfs_internal.h"
@@ -591,6 +592,18 @@ static int __init keepinitrd_setup(char *__unused)
 __setup("keepinitrd", keepinitrd_setup);
 #endif
 
+static bool __initdata osborn_skip_initramfs;
+
+static int __init osborn_skip_initramfs_setup(char *arg)
+{
+	if (*arg || !of_machine_is_compatible("smartisan,osborn") ||
+	    IS_ENABLED(CONFIG_INITRAMFS_FORCE))
+		return 0;
+	osborn_skip_initramfs = true;
+	return 1;
+}
+__setup("skip_initramfs", osborn_skip_initramfs_setup);
+
 static bool __initdata initramfs_async = true;
 static int __init initramfs_async_setup(char *str)
 {
@@ -717,8 +730,17 @@ static void __init populate_initrd_image(char *err)
 
 static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
 {
+	char *err;
+
+	/* Keep the initramfs completion, security hook and initrd cleanup. */
+	if (osborn_skip_initramfs) {
+		if (default_rootfs())
+			panic("Cannot create Osborn default rootfs");
+		goto done;
+	}
+
 	/* Load the built in initramfs */
-	char *err = unpack_to_rootfs(__initramfs_start, __initramfs_size);
+	err = unpack_to_rootfs(__initramfs_start, __initramfs_size);
 	if (err)
 		panic_show_mem("%s", err); /* Failed to decompress INTERNAL initramfs */
 

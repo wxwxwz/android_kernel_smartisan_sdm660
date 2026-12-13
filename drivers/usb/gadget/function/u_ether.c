@@ -10,6 +10,7 @@
 /* #define VERBOSE_DEBUG */
 
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/gfp.h>
 #include <linux/device.h>
@@ -52,6 +53,8 @@
 #define GETHER_MAX_MTU_SIZE 15412
 #define GETHER_MAX_ETH_FRAME_LEN (GETHER_MAX_MTU_SIZE + ETH_HLEN)
 
+static struct workqueue_struct *osborn_rx_wq;
+
 struct eth_dev {
 	/* lock is held while accessing port_usb
 	 */
@@ -66,6 +69,10 @@ struct eth_dev {
 	atomic_t		tx_qlen;
 
 	struct sk_buff_head	rx_frames;
+	struct sk_buff_head	deferred_rx;
+	struct work_struct	rx_work;
+	bool			osborn_rx;
+	unsigned int		tx_irq_count;
 
 	unsigned		qmult;
 
@@ -141,27 +148,12 @@ static void defer_kevent(struct eth_dev *dev, int flag)
 
 static void rx_complete(struct usb_ep *ep, struct usb_request *req);
 
-static int
-rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+static size_t rx_buffer_size(struct eth_dev *dev, struct usb_ep *out)
 {
 	struct usb_gadget *g = dev->gadget;
-	struct sk_buff	*skb;
-	int		retval = -ENOMEM;
-	size_t		size = 0;
-	struct usb_ep	*out;
-	unsigned long	flags;
+	size_t size = 0;
 
-	spin_lock_irqsave(&dev->lock, flags);
-	if (dev->port_usb)
-		out = dev->port_usb->out_ep;
-	else
-		out = NULL;
-
-	if (!out)
-	{
-		spin_unlock_irqrestore(&dev->lock, flags);
-		return -ENOTCONN;
-	}
+	lockdep_assert_held(&dev->lock);
 
 	/* Padding up to RX_EXTRA handles minor disagreements with host.
 	 * Normally we use the USB "terminate on short read" convention;
@@ -177,6 +169,11 @@ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
 	 */
 	size += sizeof(struct ethhdr) + dev->net->mtu + RX_EXTRA;
 	size += dev->port_usb->header_len;
+	if (dev->port_usb->ul_max_pkts_per_xfer) {
+		/* Match RNDIS INIT_CMPLT, including its 22-byte allowance. */
+		size += 22 - RX_EXTRA;
+		size *= dev->port_usb->ul_max_pkts_per_xfer;
+	}
 
 	if (g->quirk_ep_out_aligned_size) {
 		size += out->maxpacket - 1;
@@ -185,7 +182,15 @@ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
 
 	if (dev->port_usb->is_fixed)
 		size = max_t(size_t, size, dev->port_usb->fixed_out_len);
-	spin_unlock_irqrestore(&dev->lock, flags);
+	return size;
+}
+
+static int rx_queue(struct eth_dev *dev, struct usb_request *req,
+		    struct usb_ep *out, size_t size, gfp_t gfp_flags)
+{
+	struct sk_buff *skb;
+	unsigned long flags;
+	int retval = -ENOMEM;
 
 	skb = __netdev_alloc_skb(dev->net, size + NET_IP_ALIGN, gfp_flags);
 	if (skb == NULL) {
@@ -220,16 +225,147 @@ enomem:
 	return retval;
 }
 
+static int rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+{
+	struct usb_ep *out;
+	unsigned long flags;
+	size_t size;
+
+	spin_lock_irqsave(&dev->lock, flags);
+	out = dev->port_usb ? dev->port_usb->out_ep : NULL;
+	if (!out) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		return -ENOTCONN;
+	}
+	size = rx_buffer_size(dev, out);
+	spin_unlock_irqrestore(&dev->lock, flags);
+	return rx_queue(dev, req, out, size, gfp_flags);
+}
+
+/* Keep a request in the pool or owned by the UDC whenever disconnect
+ * acquires dev->lock.  No sleeping allocation while holding the lock.
+ */
+static void osborn_rx_fill(struct eth_dev *dev)
+{
+	unsigned long flags;
+	unsigned int count = 0;
+
+	for (;;) {
+		struct usb_request *req;
+		struct usb_ep *out;
+		int ret;
+
+		spin_lock_irqsave(&dev->lock, flags);
+		if (!dev->port_usb || !netif_running(dev->net) ||
+		    !netif_carrier_ok(dev->net) ||
+		    count++ >= qlen(dev->gadget, dev->qmult))
+			goto done;
+
+		out = dev->port_usb->out_ep;
+		spin_lock(&dev->req_lock);
+		req = list_first_entry_or_null(&dev->rx_reqs, struct usb_request, list);
+		if (req)
+			list_del_init(&req->list);
+		spin_unlock(&dev->req_lock);
+		if (!req)
+			goto done;
+
+		ret = rx_queue(dev, req, out, rx_buffer_size(dev, out), GFP_ATOMIC);
+		spin_unlock_irqrestore(&dev->lock, flags);
+		if (ret)
+			return; /* rx_queue already returned this request once */
+	}
+done:
+	spin_unlock_irqrestore(&dev->lock, flags);
+}
+
+#define OSBORN_RX_LIMIT 128
+
+static void osborn_rx_schedule(struct eth_dev *dev)
+{
+	struct workqueue_struct *wq = READ_ONCE(osborn_rx_wq);
+
+	if (wq)
+		queue_work(wq, &dev->rx_work);
+	else
+		schedule_work(&dev->rx_work);
+}
+
+static void osborn_rx_worker(struct work_struct *work)
+{
+	struct eth_dev *dev = container_of(work, struct eth_dev, rx_work);
+	unsigned int budget = OSBORN_RX_LIMIT;
+	unsigned long flags;
+
+	while (budget--) {
+		struct sk_buff *skb;
+
+		/* Serialize dequeue through handoff with gether_disconnect().
+		 * Restore IRQs and release the lock before allowing softirqs.
+		 */
+		local_bh_disable();
+		spin_lock_irqsave(&dev->lock, flags);
+		skb = skb_dequeue(&dev->deferred_rx);
+		if (skb) {
+			if (!dev->port_usb || !netif_running(dev->net) ||
+			    !netif_carrier_ok(dev->net)) {
+				dev_kfree_skb_any(skb);
+			} else {
+				skb->protocol = eth_type_trans(skb, dev->net);
+				dev->net->stats.rx_packets++;
+				dev->net->stats.rx_bytes += skb->len;
+				netif_rx(skb);
+			}
+		}
+		spin_unlock_irqrestore(&dev->lock, flags);
+		local_bh_enable();
+		if (!skb)
+			break;
+		cond_resched();
+	}
+	osborn_rx_fill(dev);
+}
+
+static void osborn_rx_enqueue(struct eth_dev *dev, struct sk_buff *skb)
+{
+	struct sk_buff_head *queue = &dev->deferred_rx;
+	unsigned long flags;
+
+	spin_lock_irqsave(&queue->lock, flags);
+	if (skb_queue_len(queue) >= OSBORN_RX_LIMIT) {
+		spin_unlock_irqrestore(&queue->lock, flags);
+		dev->net->stats.rx_dropped++;
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	__skb_queue_tail(queue, skb);
+	spin_unlock_irqrestore(&queue->lock, flags);
+}
+
+static void osborn_rx_purge(struct eth_dev *dev)
+{
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(&dev->deferred_rx)))
+		dev_kfree_skb_any(skb);
+}
+
 static void rx_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct sk_buff	*skb = req->context, *skb2;
 	struct eth_dev	*dev = ep->driver_data;
 	int		status = req->status;
+	bool		refill = status != -ESHUTDOWN && status != -ECONNRESET;
 
 	switch (status) {
 
 	/* normal completion */
 	case 0:
+		if (unlikely(req->actual > req->length)) {
+			dev->net->stats.rx_over_errors++;
+			dev->net->stats.rx_errors++;
+			break;
+		}
 		skb_put(skb, req->actual);
 
 		if (dev->unwrap) {
@@ -243,6 +379,12 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req)
 			} else {
 				dev_kfree_skb_any(skb);
 				status = -ENOTCONN;
+			}
+			if (dev->port_usb && dev->port_usb->ul_max_pkts_per_xfer &&
+			    (status == -EINVAL || status == -EOVERFLOW)) {
+				dev->net->stats.rx_errors++;
+				if (status == -EOVERFLOW)
+					dev->net->stats.rx_over_errors++;
 			}
 			spin_unlock_irqrestore(&dev->lock, flags);
 		} else {
@@ -259,6 +401,10 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req)
 				dev->net->stats.rx_length_errors++;
 				DBG(dev, "rx length %d\n", skb2->len);
 				dev_kfree_skb_any(skb2);
+				goto next_frame;
+			}
+			if (dev->osborn_rx) {
+				osborn_rx_enqueue(dev, skb2);
 				goto next_frame;
 			}
 			skb2->protocol = eth_type_trans(skb2, dev->net);
@@ -301,15 +447,19 @@ quiesce:
 
 	if (skb)
 		dev_kfree_skb_any(skb);
-	if (!netif_running(dev->net)) {
-clean:
-		spin_lock(&dev->req_lock);
-		list_add(&req->list, &dev->rx_reqs);
-		spin_unlock(&dev->req_lock);
-		req = NULL;
-	}
-	if (req)
+	if (!dev->osborn_rx && netif_running(dev->net)) {
 		rx_submit(dev, req, GFP_ATOMIC);
+		return;
+	}
+clean:
+	spin_lock(&dev->req_lock);
+	list_add(&req->list, &dev->rx_reqs);
+	spin_unlock(&dev->req_lock);
+	/* Schedule even for short, dropped or bad frames so the RX pool is
+	 * refilled. Shutdown completions must never restart transfers.
+	 */
+	if (dev->osborn_rx && refill)
+		osborn_rx_schedule(dev);
 }
 
 static int prealloc(struct list_head *list, struct usb_ep *ep, unsigned n)
@@ -375,6 +525,11 @@ static void rx_fill(struct eth_dev *dev, gfp_t gfp_flags)
 	struct usb_request	*req;
 	unsigned long		flags;
 
+	if (dev->osborn_rx) {
+		osborn_rx_fill(dev);
+		return;
+	}
+
 	/* fill unused rxq slots with some skb */
 	spin_lock_irqsave(&dev->req_lock, flags);
 	while (!list_empty(&dev->rx_reqs)) {
@@ -409,6 +564,7 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct sk_buff	*skb = req->context;
 	struct eth_dev	*dev = ep->driver_data;
+	u8 frames = skb->cb[0];
 
 	switch (req->status) {
 	default:
@@ -423,10 +579,13 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 		dev->net->stats.tx_bytes += skb->len;
 		dev_consume_skb_any(skb);
 	}
-	dev->net->stats.tx_packets++;
+	dev->net->stats.tx_packets += frames;
 
 	spin_lock(&dev->req_lock);
-	list_add(&req->list, &dev->tx_reqs);
+	if (dev->osborn_rx)
+		list_add_tail(&req->list, &dev->tx_reqs);
+	else
+		list_add(&req->list, &dev->tx_reqs);
 	spin_unlock(&dev->req_lock);
 
 	atomic_dec(&dev->tx_qlen);
@@ -453,8 +612,8 @@ static int ether_wakeup_host(struct gether *port)
 	return ret;
 }
 
-static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
-					struct net_device *net)
+static netdev_tx_t __eth_start_xmit(struct sk_buff *skb, struct net_device *net,
+				    struct gether *flush)
 {
 	struct eth_dev		*dev = netdev_priv(net);
 	int			length = 0;
@@ -463,8 +622,13 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	unsigned long		flags;
 	struct usb_ep		*in;
 	u16			cdc_filter;
+	u8 frames = 1;
 
 	spin_lock_irqsave(&dev->lock, flags);
+	if (flush && (dev->port_usb != flush || dev->port_usb->is_suspend)) {
+		spin_unlock_irqrestore(&dev->lock, flags);
+		return NETDEV_TX_BUSY;
+	}
 	if (dev->port_usb) {
 		in = dev->port_usb->in_ep;
 		cdc_filter = dev->port_usb->cdc_filter;
@@ -538,8 +702,21 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 		unsigned long	flags;
 
 		spin_lock_irqsave(&dev->lock, flags);
-		if (dev->port_usb)
+		if (dev->port_usb && (!flush || flush == dev->port_usb)) {
+			dev->port_usb->tx_frames = 1;
+			/* U3ProKernel only holds a new RNDIS frame while
+			 * more than five requests are already in flight.
+			 */
+			dev->port_usb->tx_batch = skb &&
+				(dev->osborn_rx ? atomic_read(&dev->tx_qlen) > 5 :
+						 netdev_xmit_more());
 			skb = dev->wrap(dev->port_usb, skb);
+			frames = dev->port_usb->tx_frames;
+		} else {
+			spin_unlock_irqrestore(&dev->lock, flags);
+			dev_kfree_skb_any(skb);
+			goto drop;
+		}
 		spin_unlock_irqrestore(&dev->lock, flags);
 		if (!skb) {
 			/* Multi frame CDC protocols may store the frame for
@@ -552,6 +729,10 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 		}
 	}
 
+	if (!skb)
+		goto multiframe;
+	/* The queued skb belongs to gether until tx_complete. */
+	skb->cb[0] = frames;
 	length = skb->len;
 	req->buf = skb->data;
 	req->context = skb;
@@ -570,10 +751,30 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	 * though any robust network rx path ignores extra padding.
 	 * and some hardware doesn't like to write zlps.
 	 */
-	if (req->zero && !dev->zlp && (length % in->maxpacket) == 0)
-		length++;
+	if (req->zero && !dev->zlp && (length % in->maxpacket) == 0) {
+		if (skb_tailroom(skb) < 1 || skb_cloned(skb)) {
+			if (pskb_expand_head(skb, 0, 1, GFP_ATOMIC)) {
+				dev_kfree_skb_any(skb);
+				goto drop;
+			}
+			req->buf = skb->data;
+		}
+		skb->data[length++] = 0;
+		req->zero = 0;
+	}
 
 	req->length = length;
+	if (dev->osborn_rx) {
+		/* A lone transfer must still generate a completion. */
+		if (dev->gadget->speed == USB_SPEED_HIGH &&
+		    atomic_read(&dev->tx_qlen) > 0 &&
+		    ++dev->tx_irq_count < dev->qmult / 2) {
+			req->no_interrupt = 1;
+		} else {
+			req->no_interrupt = 0;
+			dev->tx_irq_count = 0;
+		}
+	}
 
 	retval = usb_ep_queue(in, req, GFP_ATOMIC);
 	switch (retval) {
@@ -588,7 +789,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	if (retval) {
 		dev_kfree_skb_any(skb);
 drop:
-		dev->net->stats.tx_dropped++;
+		dev->net->stats.tx_dropped += frames;
 multiframe:
 		spin_lock_irqsave(&dev->req_lock, flags);
 		if (list_empty(&dev->tx_reqs))
@@ -600,6 +801,27 @@ multiframe:
 }
 
 /*-------------------------------------------------------------------------*/
+
+static netdev_tx_t eth_start_xmit(struct sk_buff *skb, struct net_device *net)
+{
+	return __eth_start_xmit(skb, net, NULL);
+}
+
+/* Serialize the timeout path with normal sends on the single TX queue. */
+bool gether_flush_tx(struct gether *link)
+{
+	struct eth_dev *dev = link->ioport;
+	struct netdev_queue *txq = netdev_get_tx_queue(dev->net, 0);
+	bool done = false;
+
+	if (!__netif_tx_trylock(txq))
+		return false;
+	if (!netif_tx_queue_stopped(txq))
+		done = __eth_start_xmit(NULL, dev->net, link) == NETDEV_TX_OK;
+	__netif_tx_unlock(txq);
+	return done;
+}
+EXPORT_SYMBOL_GPL(gether_flush_tx);
 
 static void eth_start(struct eth_dev *dev, gfp_t gfp_flags)
 {
@@ -667,6 +889,8 @@ static int eth_stop(struct net_device *net)
 		out = link->out_ep->desc;
 		usb_ep_disable(link->in_ep);
 		usb_ep_disable(link->out_ep);
+		if (dev->osborn_rx)
+			osborn_rx_purge(dev);
 		if (netif_carrier_ok(net)) {
 			DBG(dev, "host still using in/out endpoints\n");
 			link->in_ep->desc = in;
@@ -755,6 +979,9 @@ struct eth_dev *gether_setup_name(struct usb_gadget *g,
 	spin_lock_init(&dev->lock);
 	spin_lock_init(&dev->req_lock);
 	INIT_WORK(&dev->work, eth_work);
+	INIT_WORK(&dev->rx_work, osborn_rx_worker);
+	skb_queue_head_init(&dev->deferred_rx);
+	dev->osborn_rx = of_machine_is_compatible("smartisan,osborn");
 	INIT_LIST_HEAD(&dev->tx_reqs);
 	INIT_LIST_HEAD(&dev->rx_reqs);
 
@@ -826,6 +1053,9 @@ struct net_device *gether_setup_name_default(const char *netname)
 	spin_lock_init(&dev->lock);
 	spin_lock_init(&dev->req_lock);
 	INIT_WORK(&dev->work, eth_work);
+	INIT_WORK(&dev->rx_work, osborn_rx_worker);
+	skb_queue_head_init(&dev->deferred_rx);
+	dev->osborn_rx = of_machine_is_compatible("smartisan,osborn");
 	INIT_LIST_HEAD(&dev->tx_reqs);
 	INIT_LIST_HEAD(&dev->rx_reqs);
 
@@ -855,6 +1085,28 @@ struct net_device *gether_setup_name_default(const char *netname)
 	return net;
 }
 EXPORT_SYMBOL_GPL(gether_setup_name_default);
+
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+/* Keep the unregistered configfs instance across bind/unbind cycles. */
+struct net_device *gether_osborn_clone(struct net_device *config)
+{
+	struct net_device *net = gether_setup_default();
+	struct eth_dev *src = netdev_priv(config);
+	struct eth_dev *dst;
+
+	if (IS_ERR(net))
+		return net;
+	dst = netdev_priv(net);
+	ether_addr_copy(dst->dev_mac, src->dev_mac);
+	ether_addr_copy(dst->host_mac, src->host_mac);
+	dst->qmult = src->qmult;
+	dst->ifname_set = src->ifname_set;
+	strscpy(net->name, config->name);
+	net->addr_assign_type = config->addr_assign_type;
+	return net;
+}
+EXPORT_SYMBOL_GPL(gether_osborn_clone);
+#endif
 
 int gether_register_netdev(struct net_device *net)
 {
@@ -1115,6 +1367,8 @@ void gether_cleanup(struct eth_dev *dev)
 
 	unregister_netdev(dev->net);
 	flush_work(&dev->work);
+	cancel_work_sync(&dev->rx_work);
+	osborn_rx_purge(dev);
 	free_netdev(dev->net);
 }
 EXPORT_SYMBOL_GPL(gether_cleanup);
@@ -1260,6 +1514,8 @@ void gether_disconnect(struct gether *link)
 		spin_lock(&dev->req_lock);
 	}
 	spin_unlock(&dev->req_lock);
+	/* No RX completion can append after the synchronous disable. */
+	osborn_rx_purge(dev);
 	link->out_ep->desc = NULL;
 
 	/* finish forgetting about this USB link episode */
@@ -1268,6 +1524,23 @@ void gether_disconnect(struct gether *link)
 	dev->wrap = NULL;
 }
 EXPORT_SYMBOL_GPL(gether_disconnect);
+
+static int __init gether_init(void)
+{
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+
+	osborn_rx_wq = alloc_ordered_workqueue("uether", WQ_MEM_RECLAIM);
+	return osborn_rx_wq ? 0 : -ENOMEM;
+}
+module_init(gether_init);
+
+static void __exit gether_exit(void)
+{
+	if (osborn_rx_wq)
+		destroy_workqueue(osborn_rx_wq);
+}
+module_exit(gether_exit);
 
 MODULE_DESCRIPTION("Ethernet-over-USB link layer utilities for Gadget stack");
 MODULE_LICENSE("GPL");

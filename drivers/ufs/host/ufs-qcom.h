@@ -202,6 +202,10 @@ enum {
 /* QUniPro Vendor specific attributes */
 #define PA_TX_HSG1_SYNC_LENGTH	0x1552
 #define PA_VS_CONFIG_REG1	0x9000
+#define OSBORN_SAVECONFIGTIME_MODE	GENMASK(14, 13)
+
+/* SDM660 AH8 clock requests: SYS, ICE, UniPro, AUX. Leave HCLK alone. */
+#define OSBORN_AH8_CLK_REQ	GENMASK(5, 2)
 #define DME_VS_CORE_CLK_CTRL	0xD002
 #define TX_HS_EQUALIZER		0x0037
 
@@ -343,6 +347,10 @@ struct ufs_qcom_host {
 	struct reset_controller_dev rcdev;
 
 	struct gpio_desc *device_reset;
+	bool osborn;
+	bool osborn_disable_lpm;
+	struct pinctrl *osborn_reset_pins;
+	struct pinctrl_state *osborn_reset_assert, *osborn_reset_deassert;
 
 	struct ufs_host_params host_params;
 	u32 phy_gear;

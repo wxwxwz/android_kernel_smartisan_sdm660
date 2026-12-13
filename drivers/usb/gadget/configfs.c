@@ -5,11 +5,13 @@
 #include <linux/device.h>
 #include <linux/kstrtox.h>
 #include <linux/nls.h>
+#include <linux/of.h>
 #include <linux/usb/composite.h>
 #include <linux/usb/func_utils.h>
 #include <linux/usb/gadget_configfs.h>
 #include <linux/usb/webusb.h>
 #include "configfs.h"
+#include "osborn-debug.h"
 #include "u_os_desc.h"
 #include "android_configfs_uevent.h"
 
@@ -647,6 +649,16 @@ static struct config_group *function_make(
 
 	gi = container_of(group, struct gadget_info, functions_group);
 
+#if IS_ENABLED(CONFIG_USB_F_AUDIO_SRC)
+	/* Only here do we know which androidN owns this audio source. */
+	if (!strcmp(fi->fd->name, "audio_source")) {
+		ret = android_audio_source_create(fi, &gi->cdev.android_opts);
+		if (ret) {
+			usb_put_function_instance(fi);
+			return ERR_PTR(ret);
+		}
+	}
+#endif
 	mutex_lock(&gi->lock);
 	list_add_tail(&fi->cfs_list, &gi->available_func);
 	mutex_unlock(&gi->lock);
@@ -741,7 +753,13 @@ static struct config_group *config_desc_make(
 		goto err;
 	}
 	cfg->c.bConfigurationValue = num;
-	cfg->c.MaxPower = CONFIG_USB_GADGET_VBUS_DRAW;
+	/*
+	 * The three Osborn configurations used 500 mA at high speed. Apply
+	 * that as the configfs default so userspace can still lower it.
+	 */
+	cfg->c.MaxPower = IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) &&
+			  of_machine_is_compatible("smartisan,osborn") ?
+			  500 : CONFIG_USB_GADGET_VBUS_DRAW;
 	cfg->c.bmAttributes = USB_CONFIG_ATT_ONE;
 	INIT_LIST_HEAD(&cfg->string_list);
 	INIT_LIST_HEAD(&cfg->func_list);
@@ -1824,11 +1842,13 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
 	}
 
 	usb_ep_autoconfig_reset(cdev->gadget);
+	osborn_gadget_event("bind", 0);
 	return 0;
 
 err_purge_funcs:
 	purge_configs_funcs(gi);
 err_comp_cleanup:
+	osborn_gadget_event("bind_failed", ret);
 	composite_dev_cleanup(cdev);
 	return ret;
 }
@@ -1845,6 +1865,7 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
 	gi = container_of(cdev, struct gadget_info, cdev);
 	spin_lock_irqsave(&gi->spinlock, flags);
 	gi->unbind = 1;
+	osborn_gadget_event("unbind", 0);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 
 	kfree(otg_desc[0]);
@@ -1903,6 +1924,7 @@ static void configfs_composite_disconnect(struct usb_gadget *gadget)
 		return;
 	}
 
+	osborn_gadget_event("disconnect", 0);
 	composite_disconnect(gadget);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
@@ -1925,6 +1947,7 @@ static void configfs_composite_reset(struct usb_gadget *gadget)
 		return;
 	}
 
+	osborn_gadget_event("reset", 0);
 	composite_reset(gadget);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
@@ -1947,6 +1970,7 @@ static void configfs_composite_suspend(struct usb_gadget *gadget)
 		return;
 	}
 
+	osborn_gadget_event("suspend", 0);
 	composite_suspend(gadget);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
@@ -1969,6 +1993,7 @@ static void configfs_composite_resume(struct usb_gadget *gadget)
 		return;
 	}
 
+	osborn_gadget_event("resume", 0);
 	composite_resume(gadget);
 	spin_unlock_irqrestore(&gi->spinlock, flags);
 }
@@ -2050,15 +2075,13 @@ static struct config_group *gadgets_make(
 	gi->composite.name = gi->composite.gadget_driver.function;
 
 	if (!gi->composite.gadget_driver.function)
-		goto out_free_driver_name;
+		goto out_free_driver_name_and_function;
 
 	if (android_device_create(&gi->cdev.android_opts))
 		goto out_free_driver_name_and_function;
 
 	return &gi->group;
 
-out_free_driver_name:
-	kfree(gi->composite.gadget_driver.driver.name);
 out_free_driver_name_and_function:
 	kfree(gi->composite.gadget_driver.driver.name);
 	kfree(gi->composite.gadget_driver.function);
@@ -2119,6 +2142,8 @@ static int __init gadget_cfs_init(void)
 	ret = configfs_register_subsystem(&gadget_subsys);
 	if (ret)
 		android_class_destroy();
+	else
+		osborn_gadget_log_init();
 	return ret;
 }
 module_init(gadget_cfs_init);
@@ -2126,6 +2151,7 @@ module_init(gadget_cfs_init);
 static void __exit gadget_cfs_exit(void)
 {
 	configfs_unregister_subsystem(&gadget_subsys);
+	osborn_gadget_log_exit();
 	android_class_destroy();
 }
 module_exit(gadget_cfs_exit);

@@ -205,6 +205,274 @@ bool adreno_has_gpu(struct device_node *node)
 	return true;
 }
 
+/* Read the filtered OPP set, never the superset shared by all speed bins. */
+static ssize_t osborn_freq_table(struct device *dev, char *buf, unsigned long unit)
+{
+	unsigned long hz = ULONG_MAX;
+	struct dev_pm_opp *opp;
+	int len = 0;
+
+	while (hz) {
+		opp = dev_pm_opp_find_freq_floor(dev, &hz);
+		if (IS_ERR(opp)) {
+			if (PTR_ERR(opp) == -ERANGE)
+				break;
+			return PTR_ERR(opp);
+		}
+		dev_pm_opp_put(opp);
+		if (!hz)
+			break;
+		len += sysfs_emit_at(buf, len, "%lu ", hz / unit);
+		if (len >= PAGE_SIZE - 2)
+			return -EOVERFLOW;
+		hz--;
+	}
+	return len + sysfs_emit_at(buf, len, "\n");
+}
+
+static ssize_t gpu_available_frequencies_show(struct device *dev,
+					     struct device_attribute *attr, char *buf)
+{
+	return osborn_freq_table(dev, buf, 1);
+}
+static DEVICE_ATTR_RO(gpu_available_frequencies);
+
+static ssize_t freq_table_mhz_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	return osborn_freq_table(dev, buf, 1000000);
+}
+static DEVICE_ATTR_RO(freq_table_mhz);
+
+static ssize_t num_pwrlevels_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	int count = dev_pm_opp_get_opp_count(dev);
+
+	if (count < 0)
+		return count;
+	return sysfs_emit(buf, "%d\n", count);
+}
+static DEVICE_ATTR_RO(num_pwrlevels);
+
+static ssize_t gpu_model_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	const struct adreno_platform_config *config = dev_get_platdata(dev);
+
+	return sysfs_emit(buf, "Adreno%uv%u\n", config->info->revn,
+			  (config->chip_id & 0xff) + 1);
+}
+static DEVICE_ATTR_RO(gpu_model);
+
+/* Mirror the factory active target, including the next submit's idle vote. */
+static unsigned long osborn_gpu_rate(struct device *dev)
+{
+	struct msm_gpu *gpu = dev_to_gpu(dev);
+	struct msm_gpu_devfreq *df = &gpu->devfreq;
+
+	if (df->devfreq) {
+		guard(mutex)(&df->devfreq->lock);
+		return df->idle_freq ?: clk_get_rate(gpu->core_clk);
+	}
+	return clk_get_rate(gpu->core_clk);
+}
+
+static ssize_t gpuclk_show(struct device *dev,
+			   struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%lu\n", osborn_gpu_rate(dev));
+}
+static DEVICE_ATTR_RO(gpuclk);
+
+static ssize_t clock_mhz_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%lu\n", osborn_gpu_rate(dev) / 1000000);
+}
+static DEVICE_ATTR_RO(clock_mhz);
+
+static ssize_t reset_count_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(dev_to_gpu(dev));
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(adreno_gpu->osborn_reset_count));
+}
+static DEVICE_ATTR_RO(reset_count);
+
+static ssize_t pmqos_active_latency_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	struct msm_gpu_osborn_qos *q = &dev_to_gpu(dev)->osborn_qos;
+
+	if (!q->enabled)
+		return -EOPNOTSUPP;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(q->active_us));
+}
+
+static ssize_t pmqos_active_latency_store(struct device *dev,
+					  struct device_attribute *attr,
+					  const char *buf, size_t count)
+{
+	struct msm_gpu_osborn_qos *q = &dev_to_gpu(dev)->osborn_qos;
+	unsigned int latency;
+	int ret;
+
+	if (!q->enabled)
+		return -EOPNOTSUPP;
+	ret = kstrtouint(buf, 0, &latency);
+	if (ret)
+		return ret;
+	if (latency > S32_MAX)
+		return -EINVAL;
+
+	/* Like KGSL, sample the new latency at the next power-up. */
+	WRITE_ONCE(q->active_us, latency);
+	return count;
+}
+static DEVICE_ATTR_RW(pmqos_active_latency);
+
+#ifdef CONFIG_PM
+static ssize_t idle_timer_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(dev->power.autosuspend_delay));
+}
+
+static ssize_t idle_timer_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	unsigned int delay;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &delay);
+	if (ret)
+		return ret;
+	/* Negative runtime PM delays disable autosuspend. */
+	if (delay > INT_MAX)
+		return -EINVAL;
+	delay = jiffies_to_msecs(msecs_to_jiffies(delay));
+	if (delay > INT_MAX)
+		return -EINVAL;
+	pm_runtime_set_autosuspend_delay(dev, delay);
+	return count;
+}
+static DEVICE_ATTR_RW(idle_timer);
+#endif
+
+static ssize_t osborn_busy_report(struct device *dev, char *buf, bool percentage)
+{
+	struct msm_gpu_devfreq *df = &dev_to_gpu(dev)->devfreq;
+	struct msm_osborn_activity *a = df->activity;
+	u64 busy, total, pct = 0;
+
+	if (!a)
+		return -EOPNOTSUPP;
+
+	guard(mutex)(&df->lock);
+	busy = a->last_busy;
+	total = a->last_total;
+	/* KGSL consumes the shared snapshot when AXI is off. */
+	if (df->suspended) {
+		a->last_busy = 0;
+		a->last_total = 0;
+	}
+	if (!percentage)
+		return sysfs_emit(buf, "%7llu %7llu\n", busy, total);
+
+	if (total)
+		pct = mul_u64_u64_div_u64(busy, 100, total);
+	return sysfs_emit(buf, "%llu %%\n", pct);
+}
+
+static ssize_t gpubusy_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return osborn_busy_report(dev, buf, false);
+}
+static DEVICE_ATTR_RO(gpubusy);
+
+static ssize_t gpu_busy_percentage_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	return osborn_busy_report(dev, buf, true);
+}
+static DEVICE_ATTR_RO(gpu_busy_percentage);
+
+static ssize_t gpu_clock_stats_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return msm_osborn_clock_stats(dev_to_gpu(dev), buf);
+}
+static DEVICE_ATTR_RO(gpu_clock_stats);
+
+static struct attribute *osborn_gpu_attrs[] = {
+	&dev_attr_gpubusy.attr,
+	&dev_attr_gpu_busy_percentage.attr,
+	&dev_attr_gpu_clock_stats.attr,
+	&dev_attr_gpu_available_frequencies.attr,
+	&dev_attr_freq_table_mhz.attr,
+	&dev_attr_num_pwrlevels.attr,
+	&dev_attr_gpu_model.attr,
+	&dev_attr_gpuclk.attr,
+	&dev_attr_clock_mhz.attr,
+	&dev_attr_reset_count.attr,
+	&dev_attr_pmqos_active_latency.attr,
+#ifdef CONFIG_PM
+	&dev_attr_idle_timer.attr,
+#endif
+	NULL,
+};
+
+static const struct attribute_group osborn_gpu_group = {
+	.attrs = osborn_gpu_attrs,
+};
+
+/* Each devfreq read consumes its own sampling window. */
+static ssize_t gpu_load_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct msm_gpu_devfreq *df = &dev_to_gpu(dev->parent)->devfreq;
+	u64 load = 0;
+
+	guard(mutex)(&df->lock);
+	if (df->osborn_total)
+		load = mul_u64_u64_div_u64(df->osborn_busy, 100, df->osborn_total);
+	df->osborn_busy = 0;
+	df->osborn_total = 0;
+	return sysfs_emit(buf, "%llu\n", load);
+}
+static DEVICE_ATTR_RO(gpu_load);
+
+static ssize_t suspend_time_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct msm_gpu_devfreq *df = &dev_to_gpu(dev->parent)->devfreq;
+	u64 elapsed;
+
+	guard(mutex)(&df->lock);
+	elapsed = df->osborn_sleep_ms;
+	if (df->suspended) {
+		u64 now = ktime_to_ms(ktime_get());
+
+		elapsed += now - df->osborn_since_ms;
+		df->osborn_since_ms = now;
+	}
+	df->osborn_sleep_ms = 0;
+	return sysfs_emit(buf, "%llu\n", elapsed);
+}
+static DEVICE_ATTR_RO(suspend_time);
+
+static struct attribute *osborn_stats_attrs[] = {
+	&dev_attr_gpu_load.attr,
+	&dev_attr_suspend_time.attr,
+	NULL,
+};
+
+static const struct attribute_group osborn_stats_group = {
+	.attrs = osborn_stats_attrs,
+};
+
 static int adreno_bind(struct device *dev, struct device *master, void *data)
 {
 	static struct adreno_platform_config config = {};
@@ -245,6 +513,20 @@ static int adreno_bind(struct device *dev, struct device *master, void *data)
 	if (ret)
 		return ret;
 
+	if (gpu->osborn_boot_rate && of_machine_is_compatible("smartisan,osborn")) {
+		ret = device_add_group(dev, &osborn_gpu_group);
+		to_adreno_gpu(gpu)->osborn_attrs_added = !ret;
+		if (ret)
+			dev_warn(dev, "GPU attribute registration failed: %d\n", ret);
+
+		if (gpu->devfreq.devfreq) {
+			ret = device_add_group(&gpu->devfreq.devfreq->dev, &osborn_stats_group);
+			gpu->devfreq.osborn_stats_added = !ret;
+			if (ret)
+				dev_warn(dev, "GPU statistics registration failed: %d\n", ret);
+		}
+	}
+
 	return 0;
 }
 
@@ -254,6 +536,11 @@ static void adreno_unbind(struct device *dev, struct device *master,
 {
 	struct msm_drm_private *priv = dev_get_drvdata(master);
 	struct msm_gpu *gpu = dev_to_gpu(dev);
+
+	if (gpu->devfreq.osborn_stats_added)
+		device_remove_group(&gpu->devfreq.devfreq->dev, &osborn_stats_group);
+	if (to_adreno_gpu(gpu)->osborn_attrs_added)
+		device_remove_group(dev, &osborn_gpu_group);
 
 	if (pm_runtime_enabled(dev))
 		WARN_ON_ONCE(adreno_system_suspend(dev));

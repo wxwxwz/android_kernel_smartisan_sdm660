@@ -3,6 +3,7 @@
  * Copyright (c) 2017, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/osborn_platform.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/delay.h>
@@ -347,6 +348,96 @@ static const struct qmp_phy_init_tbl sm6115_ufsphy_pcs[] = {
 	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_TX_LARGE_AMP_POST_EMP_LVL, 0x12),
 	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_TX_SMALL_AMP_POST_EMP_LVL, 0x0f),
 	QMP_PHY_INIT_CFG(QPHY_V2_PCS_UFS_RX_MIN_HIBERN8_TIME, 0x9a), /* 8 us */
+};
+
+/* SDM660 UFS PHY 3.1.1: factory calibration, offsets per subblock. */
+static const struct qmp_phy_init_tbl sdm660_ufs_pcs_a[] = {
+	QMP_PHY_INIT_CFG(0x154, 0x15), /* UFS_PHY_RX_PWM_GEAR_BAND */
+	QMP_PHY_INIT_CFG(0x148, 0x6c), /* UFS_PHY_RX_SIGDET_CTRL2 */
+	QMP_PHY_INIT_CFG(0x034, 0x0A), /* UFS_PHY_TX_LARGE_AMP_DRV_LVL */
+	QMP_PHY_INIT_CFG(0x03c, 0x02), /* UFS_PHY_TX_SMALL_AMP_DRV_LVL */
+	QMP_PHY_INIT_CFG(0x0cc, 0x28), /* UFS_PHY_RX_MIN_STALL_NOCONFIG_TIME_CAP */
+	QMP_PHY_INIT_CFG(0x13c, 0x03), /* UFS_PHY_RX_SYM_RESYNC_CTRL */
+};
+
+static const struct qmp_phy_init_tbl sdm660_ufs_serdes_a[] = {
+	QMP_PHY_INIT_CFG(0x194, 0x0e), /* QSERDES_COM_CMN_CONFIG */
+	QMP_PHY_INIT_CFG(0x0ac, 0x14), /* QSERDES_COM_SYSCLK_EN_SEL */
+	QMP_PHY_INIT_CFG(0x174, 0x30), /* QSERDES_COM_CLK_SELECT */
+	QMP_PHY_INIT_CFG(0x03c, 0x02), /* QSERDES_COM_SYS_CLK_CTRL */
+	QMP_PHY_INIT_CFG(0x034, 0x08), /* QSERDES_COM_BIAS_EN_CLKBUFLR_EN */
+	QMP_PHY_INIT_CFG(0x00c, 0x0a), /* QSERDES_COM_BG_TIMER */
+	QMP_PHY_INIT_CFG(0x178, 0x00), /* QSERDES_COM_HSCLK_SEL */
+	QMP_PHY_INIT_CFG(0x184, 0x0a), /* QSERDES_COM_CORECLK_DIV */
+	QMP_PHY_INIT_CFG(0x1bc, 0x0a), /* QSERDES_COM_CORECLK_DIV_MODE1 */
+	QMP_PHY_INIT_CFG(0x0c8, 0x01), /* QSERDES_COM_LOCK_CMP_EN */
+	QMP_PHY_INIT_CFG(0x124, 0x00), /* QSERDES_COM_VCO_TUNE_CTRL */
+	QMP_PHY_INIT_CFG(0x0b4, 0x20), /* QSERDES_COM_RESETSM_CNTRL */
+	QMP_PHY_INIT_CFG(0x18c, 0x00), /* QSERDES_COM_CORE_CLK_EN */
+	QMP_PHY_INIT_CFG(0x0cc, 0x00), /* QSERDES_COM_LOCK_CMP_CFG */
+	QMP_PHY_INIT_CFG(0x144, 0xff), /* QSERDES_COM_VCO_TUNE_TIMER1 */
+	QMP_PHY_INIT_CFG(0x148, 0x3f), /* QSERDES_COM_VCO_TUNE_TIMER2 */
+	QMP_PHY_INIT_CFG(0x128, 0x04), /* QSERDES_COM_VCO_TUNE_MAP */
+	QMP_PHY_INIT_CFG(0x19c, 0x05), /* QSERDES_COM_SVS_MODE_CLK_SEL */
+	QMP_PHY_INIT_CFG(0x0d0, 0x82), /* QSERDES_COM_DEC_START_MODE0 */
+	QMP_PHY_INIT_CFG(0x0dc, 0x00), /* QSERDES_COM_DIV_FRAC_START1_MODE0 */
+	QMP_PHY_INIT_CFG(0x0e0, 0x00), /* QSERDES_COM_DIV_FRAC_START2_MODE0 */
+	QMP_PHY_INIT_CFG(0x0e4, 0x00), /* QSERDES_COM_DIV_FRAC_START3_MODE0 */
+	QMP_PHY_INIT_CFG(0x078, 0x0b), /* QSERDES_COM_CP_CTRL_MODE0 */
+	QMP_PHY_INIT_CFG(0x084, 0x16), /* QSERDES_COM_PLL_RCTRL_MODE0 */
+	QMP_PHY_INIT_CFG(0x090, 0x28), /* QSERDES_COM_PLL_CCTRL_MODE0 */
+	QMP_PHY_INIT_CFG(0x108, 0x80), /* QSERDES_COM_INTEGLOOP_GAIN0_MODE0 */
+	QMP_PHY_INIT_CFG(0x10c, 0x00), /* QSERDES_COM_INTEGLOOP_GAIN1_MODE0 */
+	QMP_PHY_INIT_CFG(0x12c, 0x28), /* QSERDES_COM_VCO_TUNE1_MODE0 */
+	QMP_PHY_INIT_CFG(0x130, 0x02), /* QSERDES_COM_VCO_TUNE2_MODE0 */
+	QMP_PHY_INIT_CFG(0x04c, 0xff), /* QSERDES_COM_LOCK_CMP1_MODE0 */
+	QMP_PHY_INIT_CFG(0x050, 0x0c), /* QSERDES_COM_LOCK_CMP2_MODE0 */
+	QMP_PHY_INIT_CFG(0x054, 0x00), /* QSERDES_COM_LOCK_CMP3_MODE0 */
+	QMP_PHY_INIT_CFG(0x0d4, 0x98), /* QSERDES_COM_DEC_START_MODE1 */
+	QMP_PHY_INIT_CFG(0x0e8, 0x00), /* QSERDES_COM_DIV_FRAC_START1_MODE1 */
+	QMP_PHY_INIT_CFG(0x0ec, 0x00), /* QSERDES_COM_DIV_FRAC_START2_MODE1 */
+	QMP_PHY_INIT_CFG(0x0f0, 0x00), /* QSERDES_COM_DIV_FRAC_START3_MODE1 */
+	QMP_PHY_INIT_CFG(0x07c, 0x0b), /* QSERDES_COM_CP_CTRL_MODE1 */
+	QMP_PHY_INIT_CFG(0x088, 0x16), /* QSERDES_COM_PLL_RCTRL_MODE1 */
+	QMP_PHY_INIT_CFG(0x094, 0x28), /* QSERDES_COM_PLL_CCTRL_MODE1 */
+	QMP_PHY_INIT_CFG(0x110, 0x80), /* QSERDES_COM_INTEGLOOP_GAIN0_MODE1 */
+	QMP_PHY_INIT_CFG(0x114, 0x00), /* QSERDES_COM_INTEGLOOP_GAIN1_MODE1 */
+	QMP_PHY_INIT_CFG(0x134, 0xd6), /* QSERDES_COM_VCO_TUNE1_MODE1 */
+	QMP_PHY_INIT_CFG(0x138, 0x00), /* QSERDES_COM_VCO_TUNE2_MODE1 */
+	QMP_PHY_INIT_CFG(0x058, 0x32), /* QSERDES_COM_LOCK_CMP1_MODE1 */
+	QMP_PHY_INIT_CFG(0x05c, 0x0f), /* QSERDES_COM_LOCK_CMP2_MODE1 */
+	QMP_PHY_INIT_CFG(0x060, 0x00), /* QSERDES_COM_LOCK_CMP3_MODE1 */
+	QMP_PHY_INIT_CFG(0x048, 0x0F), /* QSERDES_COM_PLL_IVCO */
+	QMP_PHY_INIT_CFG(0x070, 0x0F), /* QSERDES_COM_BG_TRIM */
+	QMP_PHY_INIT_CFG(0x13c, 0xFF), /* QSERDES_COM_VCO_TUNE_INITVAL1 */
+	QMP_PHY_INIT_CFG(0x140, 0x00), /* QSERDES_COM_VCO_TUNE_INITVAL2 */
+};
+
+static const struct qmp_phy_init_tbl sdm660_ufs_tx_a[] = {
+	QMP_PHY_INIT_CFG(0x068, 0x45), /* QSERDES_TX_HIGHZ_TRANSCEIVER_BIAS_DRVR_EN */
+	QMP_PHY_INIT_CFG(0x094, 0x06), /* QSERDES_TX_LANE_MODE */
+};
+
+static const struct qmp_phy_init_tbl sdm660_ufs_rx_a[] = {
+	QMP_PHY_INIT_CFG(0x118, 0x24), /* QSERDES_RX_SIGDET_LVL */
+	QMP_PHY_INIT_CFG(0x114, 0x0F), /* QSERDES_RX_SIGDET_CNTRL */
+	QMP_PHY_INIT_CFG(0x12c, 0x40), /* QSERDES_RX_RX_INTERFACE_MODE */
+	QMP_PHY_INIT_CFG(0x11c, 0x1E), /* QSERDES_RX_SIGDET_DEGLITCH_CNTRL */
+	QMP_PHY_INIT_CFG(0x040, 0x0B), /* QSERDES_RX_UCDR_FASTLOCK_FO_GAIN */
+	QMP_PHY_INIT_CFG(0x090, 0x5B), /* QSERDES_RX_RX_TERM_BW */
+	QMP_PHY_INIT_CFG(0x0c4, 0xFF), /* QSERDES_RX_RX_EQ_GAIN1_LSB */
+	QMP_PHY_INIT_CFG(0x0c8, 0x3F), /* QSERDES_RX_RX_EQ_GAIN1_MSB */
+	QMP_PHY_INIT_CFG(0x0cc, 0xFF), /* QSERDES_RX_RX_EQ_GAIN2_LSB */
+	QMP_PHY_INIT_CFG(0x0d0, 0x3F), /* QSERDES_RX_RX_EQ_GAIN2_MSB */
+	QMP_PHY_INIT_CFG(0x0d8, 0x0D), /* QSERDES_RX_RX_EQU_ADAPTOR_CNTRL2 */
+	QMP_PHY_INIT_CFG(0x030, 0x04), /* QSERDES_RX_UCDR_SVS_SO_GAIN_HALF */
+	QMP_PHY_INIT_CFG(0x034, 0x04), /* QSERDES_RX_UCDR_SVS_SO_GAIN_QUARTER */
+	QMP_PHY_INIT_CFG(0x03c, 0x04), /* QSERDES_RX_UCDR_SVS_SO_GAIN */
+	QMP_PHY_INIT_CFG(0x048, 0x4B), /* QSERDES_RX_UCDR_SO_SATURATION_ENABLE */
+};
+
+static const struct qmp_phy_init_tbl sdm660_ufs_serdes_b[] = {
+	QMP_PHY_INIT_CFG(0x128, 0x44), /* QSERDES_COM_VCO_TUNE_MAP */
 };
 
 static const struct qmp_phy_init_tbl sdm845_ufsphy_serdes[] = {
@@ -1383,6 +1474,45 @@ static const struct qmp_phy_cfg sc8280xp_ufsphy_cfg = {
 	.regs			= ufsphy_v5_regs_layout,
 };
 
+#define SDM660_UFS_LINECFG_DISABLE		0x138
+#define SDM660_UFS_RX_LINECFG_DISABLE		BIT(1)
+
+static const unsigned int ufsphy_sdm660_regs_layout[QPHY_LAYOUT_SIZE] = {
+	[QPHY_START_CTRL] = 0x000,
+	[QPHY_PCS_READY_STATUS] = 0x168,
+	[QPHY_PCS_POWER_DOWN_CONTROL] = 0x004,
+};
+
+static const struct regulator_bulk_data sdm660_ufsphy_vreg_l[] = {
+	{ .supply = "vdda-phy", .init_load_uA = 51400 },
+	{ .supply = "vdda-pll", .init_load_uA = 14200 },
+	{ .supply = "vddp-ref-clk", .init_load_uA = 100 },
+};
+
+static const struct qmp_phy_cfg sdm660_ufsphy_cfg = {
+	.lanes = 1,
+	.offsets = &qmp_ufs_offsets,
+	.max_supported_gear = UFS_HS_G3,
+	.tbls = {
+		.serdes = sdm660_ufs_serdes_a,
+		.serdes_num = ARRAY_SIZE(sdm660_ufs_serdes_a),
+		.tx = sdm660_ufs_tx_a,
+		.tx_num = ARRAY_SIZE(sdm660_ufs_tx_a),
+		.rx = sdm660_ufs_rx_a,
+		.rx_num = ARRAY_SIZE(sdm660_ufs_rx_a),
+		.pcs = sdm660_ufs_pcs_a,
+		.pcs_num = ARRAY_SIZE(sdm660_ufs_pcs_a),
+	},
+	.tbls_hs_b = {
+		.serdes = sdm660_ufs_serdes_b,
+		.serdes_num = ARRAY_SIZE(sdm660_ufs_serdes_b),
+	},
+	.vreg_list = sdm660_ufsphy_vreg_l,
+	.num_vregs = ARRAY_SIZE(sdm660_ufsphy_vreg_l),
+	.regs = ufsphy_sdm660_regs_layout,
+	.no_pcs_sw_reset = true,
+};
+
 static const struct qmp_phy_cfg sdm845_ufsphy_cfg = {
 	.lanes			= 2,
 
@@ -1867,6 +1997,10 @@ static int qmp_ufs_phy_calibrate(struct phy *phy)
 	if (ret)
 		return ret;
 
+	/* The 3.1.1 calibration starts with SW_PWRDN set under reset. */
+	if (cfg == &sdm660_ufsphy_cfg)
+		qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+
 	qmp_ufs_init_registers(qmp, cfg);
 
 	ret = reset_control_deassert(qmp->ufs_reset);
@@ -1881,12 +2015,20 @@ static int qmp_ufs_phy_calibrate(struct phy *phy)
 	qphy_setbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START);
 
 	status = pcs + cfg->regs[QPHY_PCS_READY_STATUS];
-	ret = readl_poll_timeout(status, val, (val & PCS_READY), 200,
-				 PHY_INIT_COMPLETE_TIMEOUT);
+	if (cfg == &sdm660_ufsphy_cfg)
+		ret = readl_poll_timeout(status, val, val & PCS_READY, 10, 1000000);
+	else
+		ret = readl_poll_timeout(status, val, val & PCS_READY, 200,
+					 PHY_INIT_COMPLETE_TIMEOUT);
 	if (ret) {
 		dev_err(qmp->dev, "phy initialization timed-out\n");
 		return ret;
 	}
+
+	/* Receive LineCfg before link startup, including after power loss. */
+	if (cfg == &sdm660_ufsphy_cfg)
+		qphy_clrbits(pcs, SDM660_UFS_LINECFG_DISABLE,
+			     SDM660_UFS_RX_LINECFG_DISABLE);
 
 	return 0;
 }
@@ -1960,6 +2102,21 @@ static const struct phy_ops qcom_qmp_ufs_phy_ops = {
 	.set_mode	= qmp_ufs_set_mode,
 	.owner		= THIS_MODULE,
 };
+
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+const char *ufs_qcom_phy_name(struct phy *phy)
+{
+	struct qmp_ufs *qmp;
+
+	if (IS_ERR_OR_NULL(phy) || phy->ops != &qcom_qmp_ufs_phy_ops)
+		return NULL;
+	qmp = phy_get_drvdata(phy);
+	if (!qmp || qmp->cfg != &sdm660_ufsphy_cfg)
+		return NULL;
+	return "ufs_phy_qmp_v3_660";
+}
+EXPORT_SYMBOL(ufs_qcom_phy_name);
+#endif
 
 
 static int qmp_ufs_clk_init(struct qmp_ufs *qmp)
@@ -2123,6 +2280,12 @@ static int qmp_ufs_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* SDM660 requires both analog rails. Avoid silent dummy supplies. */
+	if (qmp->cfg == &sdm660_ufsphy_cfg &&
+	    (!of_property_present(dev->of_node, "vdda-phy-supply") ||
+	     !of_property_present(dev->of_node, "vdda-pll-supply")))
+		return dev_err_probe(dev, -ENODATA, "missing UFS analog supply\n");
+
 	ret = devm_regulator_bulk_get_const(dev, qmp->cfg->num_vregs,
 					    qmp->cfg->vreg_list,
 					    &qmp->vregs);
@@ -2165,6 +2328,7 @@ err_node_put:
 }
 
 static const struct of_device_id qmp_ufs_of_match_table[] = {
+	{ .compatible = "qcom,sdm660-qmp-ufs-phy", .data = &sdm660_ufsphy_cfg },
 	{
 		.compatible = "qcom,msm8996-qmp-ufs-phy",
 		.data = &msm8996_ufsphy_cfg,

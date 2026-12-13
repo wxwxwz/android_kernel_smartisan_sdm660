@@ -5,11 +5,19 @@
 
 #include <linux/cpu.h>
 #include <linux/irqflags.h>
+#include <linux/osborn_idle.h>
 
 #include <asm/barrier.h>
 #include <asm/cpuidle.h>
 #include <asm/cpufeature.h>
 #include <asm/sysreg.h>
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+void arch_cpu_idle_exit(void)
+{
+	osborn_idle_record(-1);
+}
+#endif
 
 /*
  *	cpu_do_idle()

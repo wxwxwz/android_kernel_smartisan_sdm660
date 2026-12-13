@@ -9,6 +9,7 @@
 
 #include <linux/device.h>
 #include <linux/clocksource.h>
+#include <linux/of.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/sched.h> /* for spin_unlock_irq() using preempt_count() m68k */
@@ -999,11 +1000,11 @@ static inline void clocksource_update_max_deferment(struct clocksource *cs)
 	cs->max_raw_delta = (cs->mask >> 1) + (cs->mask >> 2) + (cs->mask >> 3);
 }
 
-static struct clocksource *clocksource_find_best(bool oneshot, bool skipcur)
+static struct clocksource *clocksource_find_best(bool oneshot, bool skipcur, bool early)
 {
 	struct clocksource *cs;
 
-	if (!finished_booting || list_empty(&clocksource_list))
+	if ((!finished_booting && !early) || list_empty(&clocksource_list))
 		return NULL;
 
 	/*
@@ -1021,13 +1022,13 @@ static struct clocksource *clocksource_find_best(bool oneshot, bool skipcur)
 	return NULL;
 }
 
-static void __clocksource_select(bool skipcur)
+static void __clocksource_select(bool skipcur, bool early)
 {
 	bool oneshot = tick_oneshot_mode_active();
 	struct clocksource *best, *cs;
 
 	/* Find the best suitable clocksource */
-	best = clocksource_find_best(oneshot, skipcur);
+	best = clocksource_find_best(oneshot, skipcur, early);
 	if (!best)
 		return;
 
@@ -1082,12 +1083,21 @@ found:
  */
 static void clocksource_select(void)
 {
-	__clocksource_select(false);
+	__clocksource_select(false, false);
 }
+
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+void clocksource_select_force(void)
+{
+	mutex_lock(&clocksource_mutex);
+	__clocksource_select(false, true);
+	mutex_unlock(&clocksource_mutex);
+}
+#endif
 
 static void clocksource_select_fallback(void)
 {
-	__clocksource_select(true);
+	__clocksource_select(true, false);
 }
 
 /*
@@ -1100,7 +1110,8 @@ static void clocksource_select_fallback(void)
 static int __init clocksource_done_booting(void)
 {
 	mutex_lock(&clocksource_mutex);
-	curr_clocksource = clocksource_default_clock();
+	if (!curr_clocksource)
+		curr_clocksource = clocksource_default_clock();
 	finished_booting = 1;
 	/*
 	 * Run the watchdog first to eliminate unstable clock sources
@@ -1259,7 +1270,16 @@ int __clocksource_register_scale(struct clocksource *cs, u32 scale, u32 freq)
 	clocksource_enqueue_watchdog(cs);
 	clocksource_watchdog_unlock(&flags);
 
-	clocksource_select();
+	/*
+	 * U3Pro selects a timekeeper when the architectural counter arrives,
+	 * before secondary CPUs start. Keep the normal ranking, override and
+	 * oneshot rules, and do not mark unrelated registrations booted.
+	 */
+	if (!finished_booting && cs->id == CSID_ARM_ARCH_COUNTER &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		__clocksource_select(false, true);
+	else
+		clocksource_select();
 	clocksource_select_watchdog(false);
 	__clocksource_suspend_select(cs);
 	mutex_unlock(&clocksource_mutex);

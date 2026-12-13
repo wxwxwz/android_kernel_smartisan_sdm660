@@ -102,6 +102,11 @@ struct dmx_ts_feed {
 		   ktime_t timeout);
 	int (*start_filtering)(struct dmx_ts_feed *feed);
 	int (*stop_filtering)(struct dmx_ts_feed *feed);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	int (*get_scrambling_bits)(struct dmx_ts_feed *feed, u8 *value);
+	u32 osborn_out_format;
+	void (*osborn_status)(void *priv, u16 pid, u8 old, u8 new);
+#endif
 };
 
 /*
@@ -184,6 +189,11 @@ struct dmx_section_feed {
 			      struct dmx_section_filter *filter);
 	int (*start_filtering)(struct dmx_section_feed *feed);
 	int (*stop_filtering)(struct dmx_section_feed *feed);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	int (*get_scrambling_bits)(struct dmx_section_feed *feed, u8 *value);
+	void (*osborn_crc_error)(struct dmx_section_filter *filter);
+	void (*osborn_status)(void *priv, u16 pid, u8 old, u8 new);
+#endif
 };
 
 /**
@@ -316,6 +326,13 @@ typedef int (*dmx_section_cb)(const u8 *buffer1,
 enum dmx_frontend_source {
 	DMX_MEMORY_FE,
 	DMX_FRONTEND_0,
+	DMX_FRONTEND_1,
+	DMX_FRONTEND_2,
+	DMX_FRONTEND_3,
+	DMX_STREAM_0,
+	DMX_STREAM_1,
+	DMX_STREAM_2,
+	DMX_STREAM_3,
 };
 
 /**
@@ -349,8 +366,11 @@ struct dmx_frontend {
  */
 enum dmx_demux_caps {
 	DMX_TS_FILTERING = 1,
+	DMX_PES_FILTERING = 2,
 	DMX_SECTION_FILTERING = 4,
 	DMX_MEMORY_BASED_FILTERING = 8,
+	DMX_CRC_CHECKING = 16,
+	DMX_TS_DESCRAMBLING = 32,
 };
 
 /*
@@ -585,6 +605,10 @@ struct dmx_demux {
 	int (*disconnect_frontend)(struct dmx_demux *demux);
 
 	int (*get_pes_pids)(struct dmx_demux *demux, u16 *pids);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	int (*set_tsp_format)(struct dmx_demux *demux, u32 format);
+	int (*get_tsp_size)(struct dmx_demux *demux);
+#endif
 
 	/* private: */
 

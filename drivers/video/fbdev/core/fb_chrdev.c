@@ -59,9 +59,17 @@ static ssize_t fb_write(struct file *file, const char __user *buf, size_t count,
 	return info->fbops->fb_write(info, buf, count, ppos);
 }
 
-static long do_fb_ioctl(struct fb_info *info, unsigned int cmd,
-			unsigned long arg)
+static const struct fb_file_ops *fb_file_ops_for(const struct fb_info *info)
 {
+	if (!(info->flags & FBINFO_FILE_OPS))
+		return NULL;
+	return container_of_const(info->fbops, struct fb_file_ops, ops);
+}
+
+static long do_fb_ioctl(struct fb_info *info, unsigned int cmd,
+			unsigned long arg, struct file *file)
+{
+	const struct fb_file_ops *fops;
 	const struct fb_ops *fb;
 	struct fb_var_screeninfo var;
 	struct fb_fix_screeninfo fix;
@@ -149,6 +157,12 @@ static long do_fb_ioctl(struct fb_info *info, unsigned int cmd,
 		console_unlock();
 		break;
 	default:
+		fops = fb_file_ops_for(info);
+		if (fops && fops->fb_ioctl_v2) {
+			ret = fops->fb_ioctl_v2(info, cmd, arg, file);
+			if (ret != -ENOIOCTLCMD)
+				break;
+		}
 		lock_fb_info(info);
 		fb = info->fbops;
 		if (fb->fb_ioctl)
@@ -166,7 +180,7 @@ static long fb_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (!info)
 		return -ENODEV;
-	return do_fb_ioctl(info, cmd, arg);
+	return do_fb_ioctl(info, cmd, arg, file);
 }
 
 #ifdef CONFIG_COMPAT
@@ -276,6 +290,7 @@ static long fb_compat_ioctl(struct file *file, unsigned int cmd,
 {
 	struct fb_info *info = file_fb_info(file);
 	const struct fb_ops *fb;
+	const struct fb_file_ops *fops;
 	long ret = -ENOIOCTLCMD;
 
 	if (!info)
@@ -290,7 +305,7 @@ static long fb_compat_ioctl(struct file *file, unsigned int cmd,
 		arg = (unsigned long) compat_ptr(arg);
 		fallthrough;
 	case FBIOBLANK:
-		ret = do_fb_ioctl(info, cmd, arg);
+		ret = do_fb_ioctl(info, cmd, arg, file);
 		break;
 
 	case FBIOGET_FSCREENINFO:
@@ -303,6 +318,12 @@ static long fb_compat_ioctl(struct file *file, unsigned int cmd,
 		break;
 
 	default:
+		fops = fb_file_ops_for(info);
+		if (fops && fops->fb_compat_ioctl_v2) {
+			ret = fops->fb_compat_ioctl_v2(info, cmd, arg, file);
+			if (ret != -ENOIOCTLCMD)
+				break;
+		}
 		if (fb->fb_compat_ioctl)
 			ret = fb->fb_compat_ioctl(info, cmd, arg);
 		break;
@@ -334,6 +355,7 @@ __acquires(&info->lock)
 __releases(&info->lock)
 {
 	int fbidx = iminor(inode);
+	const struct fb_file_ops *fops;
 	struct fb_info *info;
 	int res = 0;
 
@@ -353,10 +375,14 @@ __releases(&info->lock)
 		goto out;
 	}
 	file->private_data = info;
-	if (info->fbops->fb_open) {
+	fops = fb_file_ops_for(info);
+	if (fops && fops->fb_open_file)
+		res = fops->fb_open_file(info, file);
+	else if (info->fbops->fb_open)
 		res = info->fbops->fb_open(info, 1);
-		if (res)
-			module_put(info->fbops->owner);
+	if (res) {
+		module_put(info->fbops->owner);
+		goto out;
 	}
 #ifdef CONFIG_FB_DEFERRED_IO
 	if (info->fbdefio)
@@ -374,13 +400,17 @@ __acquires(&info->lock)
 __releases(&info->lock)
 {
 	struct fb_info * const info = file->private_data;
+	const struct fb_file_ops *fops;
 
 	lock_fb_info(info);
 #if IS_ENABLED(CONFIG_FB_DEFERRED_IO)
 	if (info->fbdefio)
 		fb_deferred_io_release(info);
 #endif
-	if (info->fbops->fb_release)
+	fops = fb_file_ops_for(info);
+	if (fops && fops->fb_release_file)
+		fops->fb_release_file(info, file);
+	else if (info->fbops->fb_release)
 		info->fbops->fb_release(info, 1);
 	module_put(info->fbops->owner);
 	unlock_fb_info(info);

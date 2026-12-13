@@ -8,6 +8,8 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/pm_opp.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include "msm_gem.h"
 #include "msm_mmu.h"
@@ -646,11 +648,10 @@ static int a5xx_zap_shader_resume(struct msm_gpu *gpu)
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	int ret;
 
-	/*
-	 * Adreno 506 have CPZ Retention feature and doesn't require
-	 * to resume zap shader
-	 */
-	if (adreno_is_a506(adreno_gpu))
+	/* CPZ retains the loaded shader address across power collapse. */
+	if (adreno_is_a506(adreno_gpu) ||
+	    ((adreno_is_a508(adreno_gpu) || adreno_is_a512(adreno_gpu)) &&
+	     of_machine_is_compatible("smartisan,osborn")))
 		return 0;
 
 	ret = qcom_scm_set_remote_state(SCM_GPU_ZAP_SHADER_RESUME, GPU_PAS_ID);
@@ -1008,6 +1009,11 @@ static int a5xx_hw_init(struct msm_gpu *gpu)
 
 	/* Last step - yield the ringbuffer */
 	a5xx_preempt_start(gpu);
+
+	/* KGSL counts successful ring starts, including cold starts. */
+	if (gpu->osborn_boot_rate)
+		WRITE_ONCE(adreno_gpu->osborn_reset_count,
+			   adreno_gpu->osborn_reset_count + 1);
 
 	return 0;
 }
@@ -1719,36 +1725,68 @@ static const struct adreno_gpu_funcs funcs = {
 	.get_timestamp = a5xx_get_timestamp,
 };
 
-static void check_speed_bin(struct device *dev)
+static int check_speed_bin(struct device *dev)
 {
 	struct nvmem_cell *cell;
-	u32 val;
+	u32 val = BIT(7);
+	int ret;
 
-	/*
-	 * If the OPP table specifies a opp-supported-hw property then we have
-	 * to set something with dev_pm_opp_set_supported_hw() or the table
-	 * doesn't get populated so pick an arbitrary value that should
-	 * ensure the default frequencies are selected but not conflict with any
-	 * actual bins
+	/* Factory SDM630/660 uses raw FMAX encoding, e.g. 146 and 157,
+	 * rather than a small bit number. The lab DT contains the exact
+	 * list of supported factory values in mask-bit order.
 	 */
-	val = 0x80;
+	if (device_property_present(dev, "smartisan,speed-bin-values")) {
+		u32 bins[32], raw;
+		int n, i;
 
-	cell = nvmem_cell_get(dev, "speed_bin");
-
-	if (!IS_ERR(cell)) {
-		void *buf = nvmem_cell_read(cell, NULL);
-
-		if (!IS_ERR(buf)) {
-			u8 bin = *((u8 *) buf);
-
-			val = (1 << bin);
-			kfree(buf);
+		n = device_property_count_u32(dev, "smartisan,speed-bin-values");
+		if (n <= 0 || n >= ARRAY_SIZE(bins))
+			return -EINVAL;
+		ret = device_property_read_u32_array(dev,
+				"smartisan,speed-bin-values", bins, n);
+		if (ret)
+			return ret;
+		ret = nvmem_cell_read_variable_le_u32(dev, "speed_bin", &raw);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		for (i = 0; !ret && i < n; i++)
+			if (bins[i] == raw)
+				break;
+		if (ret || i == n) {
+			/* Lab CPR table is only legal for a known factory bin.
+			 * Default DT reserves BIT(31) for its 2 lowest OPPs.
+			 */
+			if (device_property_present(dev, "vdd-gfx-supply"))
+				return dev_err_probe(dev, ret ?: -ENODEV,
+						     "unknown factory GPU bin\n");
+			val = BIT(31);
+			dev_warn(dev, "unknown GPU bin; limiting to low OPPs\n");
+		} else {
+			val = BIT(i);
+			dev_info(dev, "factory GPU bin %u -> OPP mask %#x\n", raw, val);
 		}
+	} else {
+		/* Preserve the upstream fallback for other A5xx DTs, but
+		 * do not shift a 32-bit value by an out-of-range raw fuse.
+		 */
+		cell = nvmem_cell_get(dev, "speed_bin");
+		if (!IS_ERR(cell)) {
+			size_t len;
+			void *buf = nvmem_cell_read(cell, &len);
 
-		nvmem_cell_put(cell);
+			if (!IS_ERR(buf)) {
+				u8 bin = len ? *((u8 *)buf) : U8_MAX;
+
+				if (bin < 32)
+					val = BIT(bin);
+				kfree(buf);
+			}
+			nvmem_cell_put(cell);
+		}
 	}
 
-	devm_pm_opp_set_supported_hw(dev, &val, 1);
+	ret = devm_pm_opp_set_supported_hw(dev, &val, 1);
+	return ret < 0 ? ret : 0;
 }
 
 struct msm_gpu *a5xx_gpu_init(struct drm_device *dev)
@@ -1774,7 +1812,11 @@ struct msm_gpu *a5xx_gpu_init(struct drm_device *dev)
 
 	a5xx_gpu->lm_leakage = 0x4E001A;
 
-	check_speed_bin(&pdev->dev);
+	ret = check_speed_bin(&pdev->dev);
+	if (ret) {
+		kfree(a5xx_gpu);
+		return ERR_PTR(ret);
+	}
 
 	nr_rings = 4;
 

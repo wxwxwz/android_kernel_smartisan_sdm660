@@ -26,7 +26,9 @@
 #include <linux/kstrtox.h>
 #include <linux/mutex.h>
 #include <linux/rcupdate.h>
+#include <linux/of.h>
 #include "input-compat.h"
+#include "osborn-jack.h"
 #include "input-core-private.h"
 #include "input-poller.h"
 
@@ -250,7 +252,7 @@ static int input_get_disposition(struct input_dev *dev,
 		break;
 
 	case EV_SW:
-		if (is_event_supported(code, dev->swbit, SW_MAX) &&
+		if (is_event_supported(code, dev->swbit, osborn_switch_max(dev)) &&
 		    !!test_bit(code, dev->sw) != !!value) {
 
 			__change_bit(code, dev->sw);
@@ -1123,7 +1125,7 @@ static int input_devices_seq_show(struct seq_file *seq, void *v)
 	if (test_bit(EV_FF, dev->evbit))
 		input_seq_print_bitmap(seq, "FF", dev->ffbit, FF_MAX);
 	if (test_bit(EV_SW, dev->evbit))
-		input_seq_print_bitmap(seq, "SW", dev->swbit, SW_MAX);
+		input_seq_print_bitmap(seq, "SW", dev->swbit, osborn_switch_max(dev));
 
 	seq_putc(seq, '\n');
 
@@ -1346,7 +1348,7 @@ static int input_print_modalias_parts(char *buf, int size, int full_len,
 	len += input_print_modalias_bits(buf + len, size - len,
 				'f', id->ffbit, 0, FF_MAX);
 	len += input_print_modalias_bits(buf + len, size - len,
-				'w', id->swbit, 0, SW_MAX);
+				'w', id->swbit, 0, osborn_switch_max(id));
 
 	return len;
 }
@@ -1678,7 +1680,7 @@ static int input_dev_uevent(const struct device *device, struct kobj_uevent_env 
 	if (test_bit(EV_FF, dev->evbit))
 		INPUT_ADD_HOTPLUG_BM_VAR("FF=", dev->ffbit, FF_MAX);
 	if (test_bit(EV_SW, dev->evbit))
-		INPUT_ADD_HOTPLUG_BM_VAR("SW=", dev->swbit, SW_MAX);
+		INPUT_ADD_HOTPLUG_BM_VAR("SW=", dev->swbit, osborn_switch_max(dev));
 
 	INPUT_ADD_HOTPLUG_MODALIAS_VAR(dev);
 
@@ -1716,6 +1718,20 @@ static void input_dev_toggle(struct input_dev *dev, bool activate)
 	}
 }
 
+/*
+ * INPUT_PROP_NO_DUMMY_RELEASE was bit 6 in the factory kernel, now used
+ * for INPUT_PROP_ACCELEROMETER. Identify only the Osborn analog jack by
+ * the two overcurrent capabilities assigned in sound/soc/qcom/common.c.
+ */
+static bool osborn_keep_jack_buttons(const struct input_dev *dev)
+{
+	return IS_ENABLED(CONFIG_SND_SOC_OSBORN) && dev->phys &&
+	       !strcmp(dev->phys, "ALSA") && test_bit(KEY_MEDIA, dev->keybit) &&
+	       test_bit(OSBORN44_SW_HPHL_OVERCURRENT, dev->swbit) &&
+	       test_bit(OSBORN44_SW_HPHR_OVERCURRENT, dev->swbit) &&
+	       of_machine_is_compatible("smartisan,osborn");
+}
+
 /**
  * input_reset_device() - reset/restore the state of input device
  * @dev: input device whose state needs to be reset
@@ -1727,6 +1743,10 @@ static void input_dev_toggle(struct input_dev *dev, bool activate)
 void input_reset_device(struct input_dev *dev)
 {
 	guard(mutex)(&dev->mutex);
+
+	if (osborn_keep_jack_buttons(dev))
+		return;
+
 	guard(spinlock_irqsave)(&dev->event_lock);
 
 	input_dev_toggle(dev, true);

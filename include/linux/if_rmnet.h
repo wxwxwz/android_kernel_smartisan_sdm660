@@ -7,6 +7,9 @@
 
 #include <linux/types.h>
 
+/* Private skb protocol used by the Osborn modem stack. */
+#define RMNET_OSBORN_MAP_PROTO	0xda1a
+
 struct rmnet_map_header {
 	u8 flags;			/* MAP_CMD_FLAG, MAP_PAD_LEN_MASK */
 	u8 mux_id;

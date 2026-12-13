@@ -7,6 +7,8 @@
 #ifndef _RMI_F34_H
 #define _RMI_F34_H
 
+#include <linux/math64.h>
+
 /* F34 image file offsets. */
 #define F34_FW_IMAGE_OFFSET	0x100
 
@@ -238,6 +240,15 @@ struct f34v5_data {
 	u16 block_size;
 	u16 fw_blocks;
 	u16 config_blocks;
+	u16 pm_blocks;
+	u16 bl_blocks;
+	u16 display_blocks;
+	u16 guest_blocks;
+	u16 force_blocks;
+	u16 lockdown_blocks;
+	u16 lcm_blocks;
+	u16 oem_blocks;
+	u8 config_id_last;
 	u16 ctrl_address;
 	u8 status;
 
@@ -255,7 +266,7 @@ struct f34v7_data {
 	u8 flash_status;
 	u16 block_size;
 	u16 config_block_count;
-	u16 config_size;
+	unsigned int config_size;
 	u16 config_area;
 	u16 flash_config_length;
 	u16 payload_length;
@@ -278,7 +289,6 @@ struct f34_data {
 	unsigned char bootloader_id[5];
 	unsigned char configuration_id[CONFIG_ID_SIZE*2 + 1];
 
-	int update_status;
 	int update_progress;
 	int update_size;
 
@@ -287,6 +297,16 @@ struct f34_data {
 		struct f34v7_data v7;
 	};
 };
+
+static inline void rmi_f34_report_progress(struct f34_data *f34)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(&f34->fn->rmi_dev->dev);
+
+	if (f34->update_size > 0)
+		WRITE_ONCE(data->fw_update_status,
+			   (int)div_s64((s64)f34->update_progress * 100,
+					f34->update_size));
+}
 
 int rmi_f34v7_start_reflash(struct f34_data *f34, const struct firmware *fw);
 int rmi_f34v7_do_reflash(struct f34_data *f34, const struct firmware *fw);

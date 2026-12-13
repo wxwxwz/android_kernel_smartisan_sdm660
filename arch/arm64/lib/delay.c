@@ -14,6 +14,7 @@
 #include <linux/timex.h>
 
 #include <clocksource/arm_arch_timer.h>
+#include <clocksource/arm_arch_timer_read.h>
 
 #define USECS_TO_CYCLES(time_usecs)			\
 	xloops_to_cycles((time_usecs) * 0x10C7UL)
@@ -35,7 +36,7 @@ static inline unsigned long xloops_to_cycles(unsigned long xloops)
 static cycles_t notrace __delay_cycles(void)
 {
 	guard(preempt_notrace)();
-	return __arch_counter_get_cntvct_stable();
+	return arch_timer_read_virtual_stable();
 }
 
 void __delay(unsigned long cycles)

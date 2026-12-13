@@ -87,6 +87,7 @@
 #include <trace/hooks/mm.h>
 
 #include "internal.h"
+#include "osborn_reclaim.h"
 
 static struct kmem_cache *anon_vma_cachep;
 static struct kmem_cache *anon_vma_chain_cachep;
@@ -2280,6 +2281,49 @@ void try_to_unmap(struct folio *folio, enum ttu_flags flags)
 	else
 		rmap_walk(folio, &rwc);
 }
+
+#ifdef CONFIG_PROCESS_RECLAIM
+struct osborn_unmap {
+	struct vm_area_struct *target;
+	enum ttu_flags flags;
+};
+
+static bool osborn_unmap_skip(struct vm_area_struct *vma, void *arg)
+{
+	const struct osborn_unmap *ctx = arg;
+
+	return vma != ctx->target;
+}
+
+static bool osborn_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+			     unsigned long address, void *arg)
+{
+	const struct osborn_unmap *ctx = arg;
+
+	return try_to_unmap_one(folio, vma, address, (void *)ctx->flags);
+}
+
+/*
+ * The process reclaim caller holds mmap_lock for the target VMA. Filter
+ * ACK's locked walk instead of guessing the address of a shared folio.
+ * Anonymous, file and KSM walks all consult invalid_vma before rmap_one.
+ */
+void osborn_unmap_vma(struct folio *folio, enum ttu_flags flags,
+		      struct vm_area_struct *vma)
+{
+	struct osborn_unmap ctx = { .target = vma, .flags = flags };
+	struct rmap_walk_control rwc = {
+		.rmap_one = osborn_unmap_one,
+		.invalid_vma = osborn_unmap_skip,
+		.arg = &ctx,
+		.done = folio_not_mapped,
+		.anon_lock = folio_lock_anon_vma_read,
+	};
+
+	mmap_assert_locked(vma->vm_mm);
+	rmap_walk(folio, &rwc);
+}
+#endif
 
 /*
  * @arg: enum ttu_flags will be passed to this argument.

@@ -1548,6 +1548,14 @@ static int show_smap(struct seq_file *m, void *v)
 
 	show_map_vma(m, vma);
 
+	/* Reuse the kernel-owned VMA name, never refault a user pointer. */
+	if (proc_osborn && vma->vm_mm) {
+		struct anon_vma_name *name = anon_vma_name(vma);
+
+		if (name)
+			seq_printf(m, "Name:           [anon:%s]\n", name->name);
+	}
+
 	SEQ_PUT_DEC("Size:           ", VMA_PAD_START(vma) - vma->vm_start);
 	SEQ_PUT_DEC(" kB\nKernelPageSize: ", vma_kernel_pagesize(vma));
 	SEQ_PUT_DEC(" kB\nMMUPageSize:    ", vma_mmu_pagesize(vma));

@@ -79,6 +79,8 @@ struct g_audio {
 	struct snd_uac_chip *uac;
 
 	struct uac_params params;
+	int card_number; /* valid between successful setup and cleanup */
+	bool fixed_playback_pitch;
 };
 
 static inline struct g_audio *func_to_g_audio(struct usb_function *f)

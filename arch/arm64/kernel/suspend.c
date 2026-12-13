@@ -18,6 +18,7 @@
 #include <asm/mmu_context.h>
 #include <asm/smp_plat.h>
 #include <asm/suspend.h>
+#include "osborn_ipi.h"
 
 /*
  * This is allocated by cpu_suspend_init(), and used to store a pointer to
@@ -109,6 +110,10 @@ int cpu_suspend(unsigned long arg, int (*fn)(unsigned long))
 	 * after alternatives have been patched.
 	 */
 	WARN_ON(!system_capabilities_finalized());
+
+	/* Abort cluster collapse before changing tracing or interrupt state. */
+	if (osborn_cluster_ipi_pending(arg))
+		return -EBUSY;
 
 	/* Report any MTE async fault before going to suspend */
 	mte_suspend_enter();

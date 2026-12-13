@@ -1,0 +1,1170 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "pm660.dtsi"
+#include "pm660l.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+
+/ {
+	chassis-type = "handset";
+
+	aliases {
+		serial0 = &blsp1_uart2;
+		serial1 = &blsp2_uart1;
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	reserved-memory {
+		/* Framebuffer retained by the bootloader during display handoff. */
+		framebuffer@9d400000 {
+			reg = <0 0x9d400000 0 0x02400000>;
+			no-map;
+		};
+
+		ramoops@a0000000 {
+			compatible = "ramoops";
+			reg = <0 0xa0000000 0 0x00100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&osborn_gpio_keys>;
+		pinctrl-1 = <&osborn_gpio_keys>;
+
+		key-volume-down {
+			label = "volume_down";
+			gpios = <&tlmm 42 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+
+		key-smart {
+			label = "smart";
+			gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
+			/* Preserve the input code reported by the stock kernel. */
+			linux,code = <0x2fe>;
+			debounce-interval = <15>;
+			wakeup-source;
+		};
+	};
+};
+
+/* The bootloader reads this word from shared IMEM before Linux starts. */
+&{/soc@0/sram@146bf000} {
+	reboot-mode {
+		compatible = "syscon-reboot-mode";
+		offset = <0x65c>;
+		mode-normal = <0x77665501>;
+		mode-bootloader = <0x77665500>;
+		mode-recovery = <0x77665502>;
+		mode-rtc = <0x77665503>;
+		mode-dm-verity-device-corrupted = <0x77665508>;
+		mode-dm-verity-enforcing = <0x77665509>;
+		mode-keys-clear = <0x7766550a>;
+	};
+};
+
+/* Gen2 PON keeps the second copy through a hard reset. */
+&pon {
+	mode-rtc = <3>;
+	mode-dm-verity-device-corrupted = <4>;
+	mode-dm-verity-enforcing = <5>;
+	mode-keys-clear = <6>;
+};
+
+&pon_pwrkey {
+	status = "okay";
+};
+
+&pon_resin {
+	linux,code = <KEY_VOLUMEUP>;
+	status = "okay";
+};
+
+&rpm_requests {
+	regulators-0 {
+		compatible = "qcom,rpm-pm660l-regulators";
+		vdd_l1_l9_l10-supply = <&vreg_s2b_1p05>;
+		vdd_l3_l5_l7_l8-supply = <&vreg_bob>;
+		vdd_l4_l6-supply = <&vreg_bob>;
+		vdd_s2-supply = <&vph_pwr>;
+		vdd_bob-supply = <&vph_pwr>;
+		vdd-bob-pin1-supply = <&vreg_bob>;
+
+		vreg_s2b_1p05: s2 {
+			regulator-min-microvolt = <1050000>;
+			regulator-max-microvolt = <1050000>;
+			regulator-enable-ramp-delay = <200>;
+		};
+		vreg_l1b_0p925: l1 {
+			regulator-min-microvolt = <880000>;
+			regulator-max-microvolt = <925000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-allow-set-load;
+		};
+		vreg_l3b_3p3: l3 {
+			regulator-min-microvolt = <1710000>;
+			regulator-max-microvolt = <3600000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-allow-set-load;
+		};
+		vreg_l4b_2p95: l4 {
+			regulator-min-microvolt = <2944000>;
+			regulator-max-microvolt = <2952000>;
+			regulator-enable-ramp-delay = <250>;
+
+			regulator-min-microamp = <200>;
+			regulator-max-microamp = <600000>;
+			regulator-system-load = <570000>;
+			regulator-allow-set-load;
+		};
+		vreg_l5b: l5 {
+			regulator-min-microvolt = <1721000>;
+			regulator-max-microvolt = <3600000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l7b_3p125: l7 {
+			regulator-min-microvolt = <2700000>;
+			regulator-max-microvolt = <3125000>;
+			regulator-enable-ramp-delay = <250>;
+		};
+		vreg_bob_pin1: bob-pin1 {
+			regulator-min-microvolt = <3600000>;
+			regulator-max-microvolt = <3600000>;
+			qcom,pin-idle-microvolt = <3300000>;
+		};
+
+		vreg_bob: bob {
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3600000>;
+			regulator-enable-ramp-delay = <500>;
+		};
+	};
+
+	osborn_pm660_rpm: regulators-1 {
+		compatible = "qcom,rpm-pm660-regulators";
+		vdd_s4-supply = <&vph_pwr>;
+		vdd_s5-supply = <&vph_pwr>;
+		vdd_l5-supply = <&vreg_s2b_1p05>;
+		vdd_l1_l6_l7-supply = <&vreg_s5a_1p35>;
+		vdd_l8_l9_l10_l11_l12_l13_l14-supply = <&vreg_s4a_2p04>;
+		vdd_l15_l16_l17_l18_l19-supply = <&vreg_bob>;
+
+		vreg_s4a_2p04: s4 {
+			regulator-min-microvolt = <1805000>;
+			regulator-max-microvolt = <2040000>;
+			regulator-enable-ramp-delay = <200>;
+			regulator-always-on;
+		};
+
+		vreg_s5a_1p35: s5 {
+			regulator-min-microvolt = <1224000>;
+			regulator-max-microvolt = <1350000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l1a_1p2: l1 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1250000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l11a_1p8: l11 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1950000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l5a: l5 {
+			regulator-min-microvolt = <525000>;
+			regulator-max-microvolt = <950000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l18a: l18 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l6a: l6 {
+			regulator-min-microvolt = <1304000>;
+			regulator-max-microvolt = <1370000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l9a: l9 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l19a: l19 {
+			regulator-min-microvolt = <3312000>;
+			regulator-max-microvolt = <3400000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l8a_1p8: l8 {
+			regulator-min-microvolt = <1750000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-system-load = <325000>;
+			regulator-allow-set-load;
+		};
+		vreg_l10a_1p8: l10 {
+			regulator-min-microvolt = <1780000>;
+			regulator-max-microvolt = <1950000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-allow-set-load;
+		};
+		vreg_l13a_1p8: l13 {
+			regulator-min-microvolt = <1780000>;
+			regulator-max-microvolt = <1950000>;
+			regulator-enable-ramp-delay = <250>;
+			regulator-boot-on;
+			regulator-always-on;
+			regulator-allow-set-load;
+		};
+	};
+};
+
+&sdhc_1 {
+	qcom,devfreq,freq-table = <50000000 200000000>;
+	qcom,pm-qos-irq-type = "affine_irq";
+	qcom,pm-qos-irq-latency = <43 518>;
+	qcom,pm-qos-cpu-groups = <0x0f 0xf0>;
+	qcom,pm-qos-legacy-latency-us = <43 518>, <40 518>;
+	qcom,pm-qos-cmdq-latency-us = <43 518>, <40 518>;
+	supports-cqe;
+	vmmc-supply = <&vreg_l4b_2p95>;
+	vqmmc-supply = <&vreg_l8a_1p8>;
+	mmc-ddr-1_8v;
+	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	status = "okay";
+};
+
+&sdhc_2 {
+	qcom,devfreq,freq-table = <50000000 200000000>;
+	qcom,pm-qos-irq-type = "affine_irq";
+	qcom,pm-qos-irq-latency = <43 518>;
+	qcom,pm-qos-cpu-groups = <0x0f 0xf0>;
+	qcom,pm-qos-legacy-latency-us = <43 518>, <40 518>;
+};
+
+&vreg_l8a_1p8 {
+	regulator-always-on;
+	regulator-boot-on;
+};
+
+&qusb2phy0 {
+	vdd-supply = <&vreg_l1b_0p925>;
+	vdda-pll-supply = <&vreg_l10a_1p8>;
+	vdda-phy-dpdm-supply = <&vreg_l7b_3p125>;
+	status = "okay";
+};
+
+&usb2 {
+	qcom,pm-qos-latency = <52>;
+};
+
+&usb3 {
+	qcom,pm-qos-latency = <41>;
+	qcom,select-utmi-as-pipe-clk;
+	status = "okay";
+};
+
+&usb2_dwc3 {
+	snps,is-utmi-l1-suspend;
+};
+
+&usb3_dwc3 {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	tx-fifo-resize;
+	snps,disable-clk-gating;
+	snps,has-lpm-erratum;
+	snps,is-utmi-l1-suspend;
+	phys = <&qusb2phy0>;
+	phy-names = "usb2-phy";
+};
+
+&tlmm {
+	pinctrl-names = "default";
+	pinctrl-0 = <&osborn_nc>;
+
+	/* Factory GPIO42/44 active and suspend settings are identical. */
+	osborn_gpio_keys: gpio-keys-state {
+		pins = "gpio42", "gpio44";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	/* GPIO56 doubles as the low product-ID bit. Set its bias before sampling. */
+	osborn_id_low: product-id-low-state {
+		pins = "gpio56";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
+	osborn_rf_detect: rf-detect-state {
+		pins = "gpio61";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	osborn_nc: nc-state {
+		pins = "gpio21";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
+	osborn_fpc_reset: fpc-reset-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	osborn_goodix_irq: goodix-irq-state {
+		pins = "gpio72";
+		function = "gpio";
+		bias-disable;
+		drive-strength = <2>;
+		input-enable;
+	};
+
+	osborn_fpc_irq: fpc-irq-state {
+		pins = "gpio72";
+		function = "gpio";
+		bias-pull-down;
+		drive-strength = <2>;
+		input-enable;
+	};
+};
+
+/ {
+	fingerprint {
+		compatible = "fpc,fpc1020";
+		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
+		irq-gpios = <&tlmm 72 GPIO_ACTIVE_HIGH>;
+		vddio-supply = <&vreg_l13a_1p8>;
+		fpc,enable-on-boot;
+		pinctrl-names = "fpc-active", "fpc1020_irq_active";
+		pinctrl-0 = <&osborn_fpc_reset &osborn_fpc_irq>;
+		pinctrl-1 = <&osborn_fpc_reset &osborn_fpc_irq>;
+	};
+};
+
+&blsp_i2c4 {
+	status = "okay";
+
+	light-sensor@44 {
+		compatible = "nxu8010";
+		reg = <0x44>;
+		vdd-supply = <&vreg_l3b_3p3>;
+	};
+};
+
+&spmi_bus {
+	qcom,reserved-chan = <511>;
+
+	pmic@1 {
+		vibrator@c000 {
+			compatible = "smartisan,osborn-pm660-haptics";
+			reg = <0xc000>;
+			interrupts = <1 0xc0 0 IRQ_TYPE_EDGE_BOTH>;
+			interrupt-names = "short";
+		};
+	};
+
+	pmic@0 {
+		/* Stock PM660 values are read back without changing charge settings. */
+		coincell@2800 {
+			compatible = "qcom,qpnp-coincell";
+			reg = <0x2800>;
+		};
+
+		/* Initial SOC reporting; profile writes require matched pack data. */
+		osborn_fg: fuel-gauge@4000 {
+			compatible = "qcom,pm660-fg";
+			reg = <0x4000>, <0x4100>, <0x4400>;
+			interrupts = <0 0x40 0 IRQ_TYPE_EDGE_BOTH>,
+				     <0 0x40 1 IRQ_TYPE_EDGE_BOTH>,
+				     <0 0x40 2 IRQ_TYPE_EDGE_RISING>,
+				     <0 0x40 3 IRQ_TYPE_EDGE_RISING>,
+				     <0 0x41 3 IRQ_TYPE_EDGE_BOTH>,
+				     <0 0x41 6 IRQ_TYPE_EDGE_BOTH>;
+			interrupt-names = "soc-update", "soc-ready", "bsoc-delta",
+					  "msoc-delta", "batt-missing", "batt-temp-delta";
+			io-channels = <&pm660_rradc 0>;
+			io-channel-names = "batt_id";
+			power-supplies = <&pm660_charger>;
+			qcom,fg-cutoff-voltage = <3400>;
+			qcom,cycle-counter-en;
+			qcom,fg-chg-term-current = <150>;
+			qcom,fg-sys-term-current = <(-180)>;
+			qcom,fg-esr-timer-awake = <96 96>;
+			qcom,fg-esr-timer-asleep = <256 256>;
+			qcom,fg-esr-timer-charging = <0 96>;
+			qcom,fg-jeita-thresholds = <0 15 45 60>;
+			qcom,hold-soc-while-full;
+			qcom,battery-thermal-coefficients = [9d 50 ff];
+			qcom,fg-recharge-voltage = <4395>;
+			qcom,fg-recharge-soc-thr = <99>;
+			qcom,fg-auto-recharge-soc;
+			status = "disabled";
+
+			qcom,battery-data {
+				qcom,batt-id-range-pct = <15>;
+				#include "sdm6xx-osborn-battery-data.dtsi"
+			};
+		};
+
+		/* Keep OTG sourcing disabled until fault IRQs and role switching
+		 * are tested on hardware; early bring-up uses peripheral USB.
+		 */
+		osborn_typec: typec@1300 {
+			compatible = "smartisan,osborn-pm660-cc";
+			reg = <0x1300>;
+			interrupts = <0 0x11 0 IRQ_TYPE_EDGE_BOTH>,
+				     <0 0x11 1 IRQ_TYPE_EDGE_BOTH>,
+				     <0 0x11 2 IRQ_TYPE_EDGE_BOTH>,
+				     <0 0x13 7 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "otg-fail", "otg-overcurrent",
+					  "otg-oc-dis", "typec-change";
+			status = "disabled";
+		};
+	};
+};
+
+&blsp_i2c2 {
+	status = "okay";
+
+	osborn_smb1351: charger@1d {
+		compatible = "smartisan,osborn-smb1351";
+		reg = <0x1d>;
+		qcom,float-voltage-mv = <4400>;
+		qcom,recharge-mv = <100>;
+		qcom,parallel-en-pin-polarity = <1>;
+		power-supplies = <&pm660_charger>;
+		status = "disabled";
+	};
+};
+
+&spmi_bus {
+	pmic@3 {
+		osborn_lcdb: regulator@ec00 {
+			compatible = "smartisan,osborn-pm660l-lcdb";
+			reg = <0xec00>;
+			regulator-name = "osborn-lcd-bias";
+			regulator-min-microvolt = <4600000>;
+			regulator-max-microvolt = <4600000>;
+		};
+	};
+};
+
+&pm660l_wled {
+	qcom,cabc;
+	qcom,current-boost-limit = <970>;
+	qcom,ovp-millivolt = <29600>;
+	qcom,switching-freq = <800>;
+	qcom,current-limit-microamp = <20000>;
+	qcom,num-strings = <2>;
+	qcom,enabled-strings = <0 1>;
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&tlmm {
+	/* The panel driver owns the reset GPIO and drives the reset sequence. */
+	osborn_dsi_reset_active: dsi-reset-active-state {
+		pins = "gpio53";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	osborn_dsi_reset_sleep: dsi-reset-sleep-state {
+		pins = "gpio53";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	osborn_dsi_te: dsi-te-state {
+		pins = "gpio59";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+&mdss_dsi0 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&osborn_dsi_reset_active &osborn_dsi_te>;
+	pinctrl-1 = <&osborn_dsi_reset_sleep &osborn_dsi_te>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	vdda-supply = <&vreg_l1a_1p2>;
+	status = "okay";
+
+	osborn_panel: panel@0 {
+		compatible = "smartisan,osborn-td4310";
+		reg = <0>;
+		reset-gpios = <&tlmm 53 GPIO_ACTIVE_LOW>;
+		panel-id-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>,
+				 <&tlmm 40 GPIO_ACTIVE_HIGH>;
+		iovcc-supply = <&vreg_l11a_1p8>;
+		vsp-supply = <&osborn_lcdb>;
+		vsn-supply = <&osborn_lcdb>;
+		backlight = <&pm660l_wled>;
+
+		port {
+			osborn_panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&osborn_panel_in>;
+};
+
+&mdss_dsi0_phy {
+	vcca-supply = <&vreg_l1b_0p925>;
+	status = "okay";
+};
+
+&adreno_gpu {
+	status = "okay";
+};
+
+/* Match the factory DSX bus idle bias on GPIO14 and GPIO15. */
+&i2c4_sleep {
+	/delete-property/ bias-pull-up;
+	bias-disable;
+};
+
+&blsp_i2c4 {
+	touchscreen@4b {
+		compatible = "syna,rmi4-i2c";
+		reg = <0x4b>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <67 IRQ_TYPE_LEVEL_LOW>;
+		panel = <&osborn_panel>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		/* Stock Synaptics connection: both axes reversed. */
+		rmi4-f11@11 {
+			reg = <0x11>;
+			touchscreen-inverted-x;
+			touchscreen-inverted-y;
+		};
+		rmi4-f12@12 {
+			reg = <0x12>;
+			touchscreen-inverted-x;
+			touchscreen-inverted-y;
+		};
+	};
+};
+
+/* Factory serial0 is the PIO UARTDM, separate from the BT serdev port. */
+&blsp1_uart2 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+};
+
+&blsp2_uart1_default {
+	rx-pins {
+		/delete-property/ bias-pull-up;
+		bias-disable;
+	};
+
+	cts-pins {
+		/delete-property/ bias-pull-down;
+		bias-disable;
+	};
+};
+
+&blsp2_uart1 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "smartisan,osborn-wcn3990-bt";
+		vddxo-supply = <&vreg_l9a>;
+		vddrf-supply = <&vreg_l6a>;
+		vddch0-supply = <&vreg_l19a>;
+		vddchippwd-supply = <&vreg_bob_pin1>;
+		clocks = <&rpmcc RPM_SMD_RF_CLK1_PIN>;
+		/* BOB hardware-pin vote follows the stock BT supply. */
+	};
+};
+
+&pm660_rradc {
+	status = "okay";
+};
+
+&pm660_charger {
+	compatible = "smartisan,osborn-smb2";
+	backlight = <&pm660l_wled>;
+	qcom,fcc-max-ua = <3400000>;
+	qcom,usb-icl-ua = <3000000>;
+	qcom,fv-max-uv = <4402500>;
+	qcom,float-option = <2>;
+	qcom,thermal-mitigation = <3400 3200 2800 2400 2000 1500 1000 500>;
+	qcom,thermal-mitigation-usb-5v = <2800 2600 2400 2200 2000 1800 1600 1400 1200 1000 0>;
+	qcom,thermal-mitigation-usb-6v = <2300 2200 2000 1800 1700 1500 1300 1200 1000 850 0>;
+	qcom,thermal-mitigation-usb-7v = <2000 1900 1700 1600 1400 1300 1100 1000 875 725 0>;
+	qcom,thermal-mitigation-usb-8v = <1800 1600 1500 1400 1300 1100 1000 900 750 625 0>;
+	qcom,thermal-mitigation-usb-9v = <1500 1400 1300 1200 1100 1000 900 800 675 550 0>;
+	status = "disabled";
+};
+
+/ {
+	goodix-fingerprint {
+		compatible = "goodix,fingerprint";
+		panel = <&osborn_panel>;
+		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
+		irq-gpios = <&tlmm 72 GPIO_ACTIVE_HIGH>;
+		power-gpios = <&pm660l_gpios 6 GPIO_ACTIVE_HIGH>;
+		vddio-supply = <&vreg_l13a_1p8>;
+		pinctrl-names = "goodix-active";
+		pinctrl-0 = <&osborn_fpc_reset &osborn_goodix_irq>;
+	};
+};
+
+&wifi {
+	/* Stock WCN3990: four actual rails. CH1 is not populated. */
+	compatible = "smartisan,osborn-wcn3990-wifi", "qcom,wcn3990-wifi";
+	vdd-0.8-cx-mx-supply = <&vreg_l5a>;
+	vdd-1.8-xo-supply = <&vreg_l9a>;
+	vdd-1.3-rfa-supply = <&vreg_l6a>;
+	vdd-3.3-ch0-supply = <&vreg_l19a>;
+	status = "okay";
+};
+
+&remoteproc_mss {
+	firmware-name = "mba.mbn", "modem.mdt";
+	status = "okay";
+};
+
+&adsp_pil {
+	firmware-name = "adsp.mdt";
+	status = "okay";
+};
+
+&mmss_smmu {
+	status = "okay";
+};
+
+&venus {
+	firmware-name = "venus.mdt";
+	status = "okay";
+};
+
+&pm660l_lpg {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	qcom,power-source = <1>;
+	status = "okay";
+
+	led@1 {
+		reg = <1>;
+		color = <LED_COLOR_ID_BLUE>;
+		function = LED_FUNCTION_STATUS;
+		label = "blue";
+	};
+	led@2 {
+		reg = <2>;
+		color = <LED_COLOR_ID_GREEN>;
+		function = LED_FUNCTION_STATUS;
+		label = "green";
+	};
+	led@3 {
+		reg = <3>;
+		color = <LED_COLOR_ID_RED>;
+		function = LED_FUNCTION_STATUS;
+		label = "red";
+	};
+};
+
+&pm660l_flash {
+	status = "okay";
+	osborn_flash0: led-0 {
+		led-sources = <1>;
+		led-max-microamp = <150000>;
+		flash-max-microamp = <1000000>;
+		flash-max-timeout-us = <1280000>;
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+	};
+	osborn_flash1: led-1 {
+		led-sources = <2>;
+		led-max-microamp = <150000>;
+		flash-max-microamp = <1000000>;
+		flash-max-timeout-us = <1280000>;
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+	};
+};
+
+&tlmm {
+	osborn_nfc_irq: nfc-irq-state {
+		pins = "gpio28";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		input-enable;
+	};
+
+	osborn_nfc_enable: nfc-enable-state {
+		pins = "gpio29", "gpio30", "gpio31";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	osborn_nfc_sleep: nfc-sleep-state {
+		pins = "gpio29", "gpio30", "gpio31";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&blsp_i2c6 {
+	status = "okay";
+
+	nfc@28 {
+		compatible = "smartisan,osborn-nq-nci", "qcom,nq-nci";
+		reg = <0x28>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <28 IRQ_TYPE_LEVEL_HIGH>;
+		irq-gpios = <&tlmm 28 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&tlmm 29 GPIO_ACTIVE_HIGH>;
+		firmware-gpios = <&tlmm 30 GPIO_ACTIVE_HIGH>;
+		ese-power-gpios = <&tlmm 31 GPIO_ACTIVE_HIGH>;
+		clkreq-gpios = <&pm660_gpios 4 GPIO_ACTIVE_HIGH>;
+
+		clocks = <&rpmcc RPM_SMD_LN_BB_CLK3_PIN>;
+		clock-names = "ref_clk";
+		pinctrl-names = "nfc_active", "nfc_suspend";
+		pinctrl-0 = <&osborn_nfc_irq &osborn_nfc_enable>;
+		pinctrl-1 = <&osborn_nfc_irq &osborn_nfc_sleep>;
+		wakeup-source;
+	};
+};
+
+&{/soc@0} {
+	avtimer@150f700c {
+		compatible = "qcom,avtimer";
+		reg = <0x150f700c 0x4>, <0x150f7010 0x4>;
+		reg-names = "avtimer_lsb_addr", "avtimer_msb_addr";
+		qcom,clk-div = <27>;
+	};
+
+	memshare {
+		compatible = "qcom,memshare";
+		client-0 {
+			compatible = "qcom,memshare-peripheral";
+			qcom,peripheral-size = <0x200000>;
+			qcom,client-id = <0>;
+			qcom,allocate-boot-time;
+			label = "modem";
+		};
+		client-1 {
+			compatible = "qcom,memshare-peripheral";
+			qcom,peripheral-size = <0>;
+			qcom,client-id = <1>;
+			label = "modem";
+		};
+		client-2 {
+			compatible = "qcom,memshare-peripheral";
+			qcom,peripheral-size = <0x300000>;
+			qcom,client-id = <2>;
+			label = "modem";
+		};
+	};
+};
+
+&blsp_i2c2 {
+	osborn_amp: audio-codec@3a {
+		compatible = "maxim,max98927";
+		reg = <0x3a>;
+		#sound-dai-cells = <0>;
+		reset-gpios = <&tlmm 43 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&tlmm {
+	osborn_sec_mi2s: secondary-mi2s-state {
+		pins = "gpio24", "gpio25", "gpio26", "gpio27";
+		function = "sec_mi2s";
+		bias-disable;
+		drive-strength = <8>;
+	};
+};
+
+/* The Q6ASM component registers only front ends described by child nodes.
+ * Stock Compress1 and Compress2 use MultiMedia4 and MultiMedia7 respectively.
+ * ASoC compressed devices are unidirectional, and Q6ASM supports playback.
+ */
+&q6asmdai {
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+	};
+
+	dai@1 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+	};
+
+	dai@2 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
+	};
+
+	dai@3 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+	};
+
+	dai@5 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA6>;
+	};
+
+	dai@6 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA7>;
+		direction = <Q6ASM_DAI_RX>;
+		is-compress-dai;
+	};
+
+	dai@7 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA8>;
+	};
+};
+
+&q6afedai {
+	dai@12 {
+		reg = <SECONDARY_MI2S_RX>;
+		qcom,sd-lines = <0>;
+	};
+	dai@13 {
+		reg = <SECONDARY_MI2S_TX>;
+		qcom,sd-lines = <1>;
+	};
+};
+
+&sound {
+	compatible = "smartisan,osborn-sndcard";
+	model = "sdm660-snd-card-skush";
+	pinctrl-names = "default";
+	pinctrl-0 = <&osborn_sec_mi2s>;
+
+	mm1-dai-link {
+		link-name = "MultiMedia1";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>; };
+	};
+
+	mm2-dai-link {
+		link-name = "MultiMedia2";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>; };
+	};
+
+	mm3-dai-link {
+		link-name = "MultiMedia3";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>; };
+	};
+
+	mm4-dai-link {
+		link-name = "MultiMedia4";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>; };
+	};
+
+	mm5-dai-link {
+		link-name = "MultiMedia5";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>; };
+	};
+
+	mm6-dai-link {
+		link-name = "MultiMedia6";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA6>; };
+	};
+
+	mm7-dai-link {
+		link-name = "MultiMedia7";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA7>; };
+	};
+
+	mm8-dai-link {
+		link-name = "MultiMedia8";
+		cpu { sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA8>; };
+	};
+
+	speaker-playback-dai-link {
+		link-name = "Secondary MI2S RX";
+		cpu { sound-dai = <&q6afedai SECONDARY_MI2S_RX>; };
+		platform { sound-dai = <&q6routing>; };
+		codec { sound-dai = <&osborn_amp>; };
+	};
+
+	speaker-feedback-dai-link {
+		link-name = "Secondary MI2S TX";
+		cpu { sound-dai = <&q6afedai SECONDARY_MI2S_TX>; };
+		platform { sound-dai = <&q6routing>; };
+		codec { sound-dai = <&osborn_amp>; };
+	};
+};
+
+/ {
+	hardware-info {
+		compatible = "smartisan,osborn-hwinfo";
+		pinctrl-names = "default";
+		pinctrl-0 = <&osborn_id_low>;
+		product-id-gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>, <&tlmm 56 GPIO_ACTIVE_HIGH>;
+		hw-id-gpios = <&tlmm 55 GPIO_ACTIVE_HIGH>, <&tlmm 54 GPIO_ACTIVE_HIGH>,
+			      <&tlmm 45 GPIO_ACTIVE_HIGH>;
+	};
+	rf-cable {
+		compatible = "smartisan,osborn-rf-cable";
+		pinctrl-names = "default";
+		pinctrl-0 = <&osborn_rf_detect>;
+		detect-gpios = <&tlmm 61 GPIO_ACTIVE_HIGH>;
+	};
+	sensors-ssc {
+		compatible = "qcom,msm-ssc-sensors";
+	};
+};
+
+/ {
+	osborn_cam_vaf: regulator-camera-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_vaf_gpio_regulator";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pm660l_gpios 3 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&vreg_bob>;
+	};
+};
+
+&tlmm {
+	osborn_cam0_mclk: camera0-mclk-state {
+		pins = "gpio32";
+		function = "cam_mclk";
+		bias-disable;
+		drive-strength = <2>;
+	};
+	osborn_cam1_mclk: camera1-mclk-state {
+		pins = "gpio35";
+		function = "cam_mclk";
+		bias-disable;
+		drive-strength = <2>;
+	};
+	osborn_cam2_mclk: camera2-mclk-state {
+		pins = "gpio33";
+		function = "cam_mclk";
+		bias-disable;
+		drive-strength = <2>;
+	};
+};
+
+&tlmm {
+	osborn_cci_sleep: cci-sleep-state {
+		pins = "gpio36", "gpio37", "gpio38", "gpio39";
+		function = "cci_i2c";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+&cci {
+	reg = <0x0ca0c000 0x4000>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-1 = <&osborn_cci_sleep>;
+	status = "okay";
+};
+
+&camss {
+	/*
+	 * Osborn CSID 5.0, ISPIF 3.0 and VFE 4.8 resource sizes.
+	 * Keep the whole mux window for the RDI selector at +0x8.
+	 * The shared VBIF is not part of either VFE register range.
+	 */
+	reg = <0x0ca00020 0x10>,
+	      <0x0ca30000 0x400>,
+	      <0x0ca30400 0x400>,
+	      <0x0ca30800 0x400>,
+	      <0x0ca30c00 0x400>,
+	      <0x0c824000 0x1000>,
+	      <0x0ca00120 0x4>,
+	      <0x0c825000 0x1000>,
+	      <0x0ca00124 0x4>,
+	      <0x0c826000 0x1000>,
+	      <0x0ca00128 0x4>,
+	      <0x0ca31000 0xc00>,
+	      <0x0ca10000 0x4000>,
+	      <0x0ca14000 0x4000>;
+
+	/* sdm660-camera.dtsi supplies the CSIDs and the shared CAMSS domain. */
+	vdda-supply = <&vreg_l1a_1p2>;
+	vdd_sec-supply = <&vreg_l1b_0p925>;
+	power-domains = <&mmcc CAMSS_VFE0_GDSC>,
+			<&mmcc CAMSS_VFE1_GDSC>,
+			<&mmcc CAMSS_TOP_GDSC>;
+	status = "okay";
+};
+
+/* The module libraries give slave addresses and lane counts. The physical
+ * routing still needs confirmation, so only the camera test DTs bind them.
+ */
+
+&adsp_pil {
+	glink-edge {
+		fastrpc {
+			compatible = "qcom,fastrpc";
+			qcom,glink-channels = "fastrpcglink-apps-dsp";
+			label = "adsp";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			compute-cb@3 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <3>;
+				iommus = <&lpass_smmu 3>;
+				dma-coherent;
+			};
+
+			compute-cb@7 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <7>;
+				iommus = <&lpass_smmu 7>;
+				dma-coherent;
+			};
+
+			compute-cb@8 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <8>;
+				iommus = <&lpass_smmu 8>;
+				dma-coherent;
+			};
+
+			compute-cb@9 {
+				compatible = "qcom,fastrpc-compute-cb";
+				reg = <9>;
+				iommus = <&lpass_smmu 9>;
+				dma-coherent;
+			};
+		};
+	};
+};
+
+&remoteproc_mss {
+	glink-edge {
+		packet-at-mdm0 {
+			compatible = "smartisan,osborn-glink-pkt";
+			qcom,glink-channels = "DS";
+			qcom,glinkpkt-dev-name = "at_mdm0";
+		};
+		packet-smdcntl8 {
+			compatible = "smartisan,osborn-glink-pkt";
+			qcom,glink-channels = "DATA40_CNTL";
+			qcom,glinkpkt-dev-name = "smdcntl8";
+		};
+		packet-smd7 {
+			compatible = "smartisan,osborn-glink-pkt";
+			qcom,glink-channels = "DATA1";
+			qcom,glinkpkt-dev-name = "smd7";
+		};
+		packet-smd8 {
+			compatible = "smartisan,osborn-glink-pkt";
+			qcom,glink-channels = "DATA4";
+			qcom,glinkpkt-dev-name = "smd8";
+		};
+		packet-smd11 {
+			compatible = "smartisan,osborn-glink-pkt";
+			qcom,glink-channels = "DATA11";
+			qcom,glinkpkt-dev-name = "smd11";
+		};
+	};
+};
+
+&adsp_pil {
+	glink-edge {
+		packet-apr-apps2 {
+			compatible = "smartisan,osborn-glink-pkt";
+			qcom,glink-channels = "apr_apps2";
+			qcom,glinkpkt-dev-name = "apr_apps2";
+		};
+	};
+};
+
+/* Both factory boards use RPM master statistics v2 at 0x778150 + n * 0x1000. */
+&rpm_msg_ram {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	ranges = <0 0x00778000 0x7000>;
+
+	osborn_apss_stats: sram@150 {
+		reg = <0x150 0x50>;
+	};
+
+	osborn_mpss_stats: sram@1150 {
+		reg = <0x1150 0x50>;
+	};
+
+	osborn_adsp_stats: sram@2150 {
+		reg = <0x2150 0x50>;
+	};
+
+	osborn_cdsp_stats: sram@3150 {
+		reg = <0x3150 0x50>;
+	};
+
+	osborn_tz_stats: sram@4150 {
+		reg = <0x4150 0x50>;
+	};
+};
+
+&rpm {
+	master-stats {
+		compatible = "qcom,rpm-master-stats";
+		qcom,rpm-msg-ram = <&osborn_apss_stats>, <&osborn_mpss_stats>,
+				   <&osborn_adsp_stats>, <&osborn_cdsp_stats>,
+				   <&osborn_tz_stats>;
+		qcom,master-names = "APSS", "MPSS", "ADSP", "CDSP", "TZ";
+	};
+};

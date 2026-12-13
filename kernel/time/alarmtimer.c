@@ -16,6 +16,7 @@
 #include <linux/hrtimer.h>
 #include <linux/timerqueue.h>
 #include <linux/rtc.h>
+#include <linux/of.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/debug.h>
 #include <linux/alarmtimer.h>
@@ -79,6 +80,210 @@ struct rtc_device *alarmtimer_get_rtcdev(void)
 }
 EXPORT_SYMBOL_GPL(alarmtimer_get_rtcdev);
 
+/*
+ * Factory clock 12 uses the RTC class alarm (aie_timer), not raw PMIC
+ * registers. It is intentionally separate from the transient suspend timer.
+ * As in the factory ABI, closing a timerfd does not cancel a committed
+ * power-on alarm; setting the timer to zero explicitly cancels it.
+ */
+static DEFINE_MUTEX(factory_poweroff_lock);
+static bool factory_poweroff_armed;
+static time64_t factory_poweroff_rtc_seconds;
+static struct alarm factory_boot_alarm;
+static bool factory_boot_alarm_initialized;
+static atomic_t factory_boot_replace = ATOMIC_INIT(0);
+
+bool alarmtimer_poweroff_supported(void)
+{
+	struct rtc_device *rtc = alarmtimer_get_rtcdev();
+
+	return rtc && of_machine_is_compatible("smartisan,osborn") &&
+	       rtc->dev.parent &&
+	       of_device_is_compatible(rtc->dev.parent->of_node, "qcom,pm8941-rtc");
+}
+EXPORT_SYMBOL_GPL(alarmtimer_poweroff_supported);
+
+static bool factory_poweroff_next(ktime_t *deadline)
+{
+	struct alarm_base *base = &alarm_bases[ALARM_POWEROFF_REALTIME];
+	struct timerqueue_node *next;
+
+	guard(spinlock_irqsave)(&base->lock);
+	next = timerqueue_getnext(&base->timerqueue);
+	if (!next)
+		return false;
+	*deadline = next->expires;
+	return true;
+}
+
+/* The RTC core has already imported the hardware alarm before registering it.
+ * Call after RTC registration (including hctosys), not from class add_dev.
+ * Adopt only an enabled future alarm; the original imported stale alarms too.
+ */
+void alarmtimer_poweroff_init(struct rtc_device *rtc)
+{
+	struct rtc_wkalrm alarm;
+	struct rtc_time now;
+	time64_t rtc_secs, alarm_secs;
+	ktime_t deadline;
+
+	if (rtc != alarmtimer_get_rtcdev() ||
+	    !alarmtimer_poweroff_supported())
+		return;
+
+	guard(mutex)(&factory_poweroff_lock);
+	if (factory_poweroff_armed || factory_boot_alarm_initialized ||
+	    atomic_read(&factory_boot_replace) || factory_poweroff_next(&deadline))
+		return;
+	if (rtc_read_alarm(rtc, &alarm) || !alarm.enabled ||
+	    rtc_valid_tm(&alarm.time) || rtc_read_time(rtc, &now))
+		return;
+
+	rtc_secs = rtc_tm_to_time64(&now);
+	alarm_secs = rtc_tm_to_time64(&alarm.time);
+	if (alarm_secs <= rtc_secs + 1)
+		return;
+
+	deadline = ktime_add_safe(ktime_get_real(),
+				  ktime_set(alarm_secs - rtc_secs, 0));
+	alarm_init(&factory_boot_alarm, ALARM_POWEROFF_REALTIME, NULL);
+	factory_boot_alarm_initialized = true;
+	factory_poweroff_rtc_seconds = alarm_secs;
+	factory_poweroff_armed = true;
+	alarm_start(&factory_boot_alarm, deadline);
+}
+EXPORT_SYMBOL_GPL(alarmtimer_poweroff_init);
+
+
+/* Called under factory_poweroff_lock; never cancel another RTC user's alarm. */
+static bool factory_poweroff_owns_alarm(struct rtc_device *rtc)
+{
+	struct rtc_wkalrm alarm;
+
+	return factory_poweroff_armed && !rtc_read_alarm(rtc, &alarm) &&
+	       alarm.enabled &&
+	       rtc_tm_to_time64(&alarm.time) == factory_poweroff_rtc_seconds;
+}
+
+static void factory_poweroff_cancel(struct rtc_device *rtc)
+{
+	int ret;
+
+	if (!factory_poweroff_owns_alarm(rtc)) {
+		factory_poweroff_armed = false;
+		return;
+	}
+	ret = rtc_alarm_irq_enable(rtc, 0);
+	if (ret)
+		pr_warn("poweroff alarm cancel failed: %d\n", ret);
+	else
+		factory_poweroff_armed = false;
+}
+
+/*
+ * The PMIC alarm and the original wall-to-RTC adjustment both use whole
+ * seconds. Truncating after subtraction can lose one second on either
+ * side of the admission boundary.
+ */
+static time64_t factory_alarm_delta(ktime_t deadline, ktime_t now)
+{
+	return ktime_to_timespec64(deadline).tv_sec -
+	       ktime_to_timespec64(now).tv_sec;
+}
+
+static void factory_poweroff_program(struct work_struct *work)
+{
+	struct rtc_device *rtc = alarmtimer_get_rtcdev();
+	struct rtc_wkalrm alarm = { .enabled = 1 };
+	struct rtc_time tm;
+	ktime_t deadline, delta;
+	time64_t seconds;
+	bool queued;
+	int ret;
+
+	if (!alarmtimer_poweroff_supported())
+		return;
+	guard(mutex)(&factory_poweroff_lock);
+	/* An explicit new timer request supersedes the imported boot value. */
+	if (atomic_xchg(&factory_boot_replace, 0) &&
+	    factory_boot_alarm_initialized) {
+		alarm_cancel(&factory_boot_alarm);
+		factory_boot_alarm_initialized = false;
+	}
+	queued = factory_poweroff_next(&deadline);
+	if (!queued) {
+		/* Do not cancel an unrelated RTC alarm unless this API owned it. */
+		factory_poweroff_cancel(rtc);
+		return;
+	}
+	seconds = factory_alarm_delta(deadline, ktime_get_real());
+	if (seconds <= 1)
+		goto expired;
+	delta = ktime_set(seconds, 0);
+	/* Do not silently program an earlier power-on beyond RTC range. */
+	if (rtc_bound_alarmtime(rtc, delta) < delta) {
+		pr_warn("poweroff alarm exceeds RTC range\n");
+		goto expired;
+	}
+	ret = rtc_read_time(rtc, &tm);
+	if (ret)
+		goto fail;
+	alarm.time = rtc_ktime_to_tm(ktime_add_safe(rtc_tm_to_ktime(tm), delta));
+	ret = rtc_set_alarm(rtc, &alarm);
+	if (ret)
+		goto fail;
+	factory_poweroff_rtc_seconds = rtc_tm_to_time64(&alarm.time);
+	factory_poweroff_armed = true;
+	return;
+
+expired:
+	factory_poweroff_cancel(rtc);
+	return;
+fail:
+	pr_warn("poweroff alarm programming failed: %d\n", ret);
+	factory_poweroff_cancel(rtc);
+}
+static DECLARE_WORK(factory_poweroff_work, factory_poweroff_program);
+
+/* This entry is called from the sleepable timerfd_settime path. */
+void set_power_on_alarm(void)
+{
+	if (!alarmtimer_poweroff_supported())
+		return;
+	atomic_set(&factory_boot_replace, 1);
+	schedule_work(&factory_poweroff_work);
+	flush_work(&factory_poweroff_work);
+}
+
+static void factory_poweroff_queue(void)
+{
+	if (alarmtimer_poweroff_supported())
+		schedule_work(&factory_poweroff_work);
+}
+
+/* POSIX timer_set holds it_lock and cannot flush a sleepable RTC work item. */
+static void factory_poweroff_replace_queue(void)
+{
+	if (alarmtimer_poweroff_supported()) {
+		atomic_set(&factory_boot_replace, 1);
+		schedule_work(&factory_poweroff_work);
+	}
+}
+
+
+bool alarmtimer_poweroff_should_persist(struct rtc_device *rtc)
+{
+	bool armed;
+
+	if (rtc != alarmtimer_get_rtcdev() || !alarmtimer_poweroff_supported())
+		return false;
+	flush_work(&factory_poweroff_work);
+	guard(mutex)(&factory_poweroff_lock);
+	armed = factory_poweroff_owns_alarm(rtc);
+	return armed;
+}
+EXPORT_SYMBOL_GPL(alarmtimer_poweroff_should_persist);
+
 static int alarmtimer_rtc_add_device(struct device *dev)
 {
 	struct rtc_device *rtc = to_rtc_device(dev);
@@ -135,6 +340,8 @@ static void alarmtimer_rtc_interface_remove(void)
 static inline int alarmtimer_rtc_interface_setup(void) { return 0; }
 static inline void alarmtimer_rtc_interface_remove(void) { }
 static inline void alarmtimer_rtc_timer_init(void) { }
+static inline void factory_poweroff_queue(void) { }
+static inline void factory_poweroff_replace_queue(void) { }
 #endif
 
 /**
@@ -194,6 +401,8 @@ static enum hrtimer_restart alarmtimer_fired(struct hrtimer *timer)
 	if (alarm->function)
 		alarm->function(alarm, base->get_ktime());
 
+	if (alarm->type == ALARM_POWEROFF_REALTIME)
+		factory_poweroff_queue();
 	trace_alarmtimer_fired(alarm, base->get_ktime());
 	return HRTIMER_NORESTART;
 }
@@ -234,21 +443,25 @@ static int alarmtimer_suspend(struct device *dev)
 	if (!rtc)
 		return 0;
 
+	if (alarmtimer_poweroff_supported())
+		flush_work(&factory_poweroff_work);
+
 	/* Find the soonest timer to expire*/
 	for (i = 0; i < ALARM_NUMTYPE; i++) {
 		struct alarm_base *base = &alarm_bases[i];
 		struct timerqueue_node *next;
 		ktime_t delta;
 
-		scoped_guard(spinlock_irqsave, &base->lock)
+		scoped_guard(spinlock_irqsave, &base->lock) {
 			next = timerqueue_getnext(&base->timerqueue);
-		if (!next)
-			continue;
-		delta = ktime_sub(next->expires, base->get_ktime());
-		if (!min || (delta < min)) {
-			expires = next->expires;
-			min = delta;
-			type = i;
+			if (!next)
+				continue;
+			delta = ktime_sub(next->expires, base->get_ktime());
+			if (!min || (delta < min)) {
+				expires = next->expires;
+				min = delta;
+				type = i;
+			}
 		}
 	}
 	if (min == 0)
@@ -263,7 +476,11 @@ static int alarmtimer_suspend(struct device *dev)
 
 	/* Setup an rtc timer to fire that far in the future */
 	rtc_timer_cancel(rtc, &rtctimer);
-	rtc_read_time(rtc, &tm);
+	ret = rtc_read_time(rtc, &tm);
+	if (ret) {
+		pm_wakeup_event(dev, MSEC_PER_SEC);
+		return ret;
+	}
 	now = rtc_tm_to_ktime(tm);
 
 	/*
@@ -290,8 +507,17 @@ static int alarmtimer_resume(struct device *dev)
 	struct rtc_device *rtc;
 
 	rtc = alarmtimer_get_rtcdev();
-	if (rtc)
+	if (rtc) {
+		ktime_t deadline;
+
 		rtc_timer_cancel(rtc, &rtctimer);
+		/* Recompute an active request without discarding a committed
+		 * power-on alarm solely because its timerfd was closed.
+		 */
+		if (alarmtimer_poweroff_supported() &&
+		    factory_poweroff_next(&deadline))
+			factory_poweroff_queue();
+	}
 	return 0;
 }
 
@@ -466,8 +692,9 @@ static void alarmtimer_freezerset(ktime_t absexp, enum alarmtimer_type type)
 	ktime_t delta;
 
 	switch(type) {
+	case ALARM_POWEROFF_REALTIME:
 	case ALARM_REALTIME:
-		base = &alarm_bases[ALARM_REALTIME];
+		base = &alarm_bases[type];
 		type = ALARM_REALTIME_FREEZER;
 		break;
 	case ALARM_BOOTTIME:
@@ -497,6 +724,8 @@ static enum alarmtimer_type clock2alarm(clockid_t clockid)
 {
 	if (clockid == CLOCK_REALTIME_ALARM)
 		return ALARM_REALTIME;
+	if (clockid == CLOCK_POWEROFF_ALARM)
+		return ALARM_POWEROFF_REALTIME;
 
 	WARN_ON_ONCE(clockid != CLOCK_BOOTTIME_ALARM);
 	return ALARM_BOOTTIME;
@@ -529,6 +758,8 @@ static bool alarm_timer_rearm(struct k_itimer *timr)
 
 	timr->it_overrun += alarm_forward_now(alarm, timr->it_interval);
 	alarm_start(alarm, alarm->node.expires);
+	if (alarm->type == ALARM_POWEROFF_REALTIME)
+		factory_poweroff_queue();
 	return true;
 }
 
@@ -609,7 +840,8 @@ static bool alarm_timer_arm(struct k_itimer *timr, ktime_t expires,
  */
 static int alarm_clock_getres(const clockid_t which_clock, struct timespec64 *tp)
 {
-	if (!alarmtimer_get_rtcdev())
+	if (!alarmtimer_get_rtcdev() ||
+	    (which_clock == CLOCK_POWEROFF_ALARM && !alarmtimer_poweroff_supported()))
 		return -EINVAL;
 
 	tp->tv_sec = 0;
@@ -628,7 +860,8 @@ static int alarm_clock_get_timespec(clockid_t which_clock, struct timespec64 *tp
 {
 	struct alarm_base *base = &alarm_bases[clock2alarm(which_clock)];
 
-	if (!alarmtimer_get_rtcdev())
+	if (!alarmtimer_get_rtcdev() ||
+	    (which_clock == CLOCK_POWEROFF_ALARM && !alarmtimer_poweroff_supported()))
 		return -EINVAL;
 
 	base->get_timespec(tp);
@@ -646,7 +879,8 @@ static ktime_t alarm_clock_get_ktime(clockid_t which_clock)
 {
 	struct alarm_base *base = &alarm_bases[clock2alarm(which_clock)];
 
-	if (!alarmtimer_get_rtcdev())
+	if (!alarmtimer_get_rtcdev() ||
+	    (which_clock == CLOCK_POWEROFF_ALARM && !alarmtimer_poweroff_supported()))
 		return -EINVAL;
 
 	return base->get_ktime();
@@ -662,7 +896,8 @@ static int alarm_timer_create(struct k_itimer *new_timer)
 {
 	enum  alarmtimer_type type;
 
-	if (!alarmtimer_get_rtcdev())
+	if (!alarmtimer_get_rtcdev() ||
+	    (new_timer->it_clock == CLOCK_POWEROFF_ALARM && !alarmtimer_poweroff_supported()))
 		return -EOPNOTSUPP;
 
 	if (!capable(CAP_WAKE_ALARM))
@@ -779,7 +1014,8 @@ static int alarm_timer_nsleep(const clockid_t which_clock, int flags,
 	ktime_t exp;
 	int ret;
 
-	if (!alarmtimer_get_rtcdev())
+	if (!alarmtimer_get_rtcdev() ||
+	    (which_clock == CLOCK_POWEROFF_ALARM && !alarmtimer_poweroff_supported()))
 		return -EOPNOTSUPP;
 
 	if (flags & ~TIMER_ABSTIME)
@@ -814,13 +1050,35 @@ static int alarm_timer_nsleep(const clockid_t which_clock, int flags,
 	return ret;
 }
 
+static int alarm_timer_set(struct k_itimer *timr, int flags,
+			   struct itimerspec64 *new_setting,
+			   struct itimerspec64 *old_setting)
+{
+	int ret = common_timer_set(timr, flags, new_setting, old_setting);
+
+	if (!ret && timr->it_clock == CLOCK_POWEROFF_ALARM &&
+	    timr->it_sigev_notify != SIGEV_NONE)
+		factory_poweroff_replace_queue();
+	return ret;
+}
+
+static int alarm_timer_del(struct k_itimer *timr)
+{
+	bool active = timr->it_status == POSIX_TIMER_ARMED;
+	int ret = common_timer_del(timr);
+
+	if (!ret && active && timr->it_clock == CLOCK_POWEROFF_ALARM)
+		factory_poweroff_queue();
+	return ret;
+}
+
 const struct k_clock alarm_clock = {
 	.clock_getres		= alarm_clock_getres,
 	.clock_get_ktime	= alarm_clock_get_ktime,
 	.clock_get_timespec	= alarm_clock_get_timespec,
 	.timer_create		= alarm_timer_create,
-	.timer_set		= common_timer_set,
-	.timer_del		= common_timer_del,
+	.timer_set		= alarm_timer_set,
+	.timer_del		= alarm_timer_del,
 	.timer_get		= common_timer_get,
 	.timer_arm		= alarm_timer_arm,
 	.timer_rearm		= alarm_timer_rearm,
@@ -869,6 +1127,9 @@ static int __init alarmtimer_init(void)
 	alarm_bases[ALARM_REALTIME].base_clockid = CLOCK_REALTIME;
 	alarm_bases[ALARM_REALTIME].get_ktime = &ktime_get_real;
 	alarm_bases[ALARM_REALTIME].get_timespec = ktime_get_real_ts64;
+	alarm_bases[ALARM_POWEROFF_REALTIME].base_clockid = CLOCK_REALTIME;
+	alarm_bases[ALARM_POWEROFF_REALTIME].get_ktime = &ktime_get_real;
+	alarm_bases[ALARM_POWEROFF_REALTIME].get_timespec = ktime_get_real_ts64;
 	alarm_bases[ALARM_BOOTTIME].base_clockid = CLOCK_BOOTTIME;
 	alarm_bases[ALARM_BOOTTIME].get_ktime = &ktime_get_boottime;
 	alarm_bases[ALARM_BOOTTIME].get_timespec = get_boottime_timespec;

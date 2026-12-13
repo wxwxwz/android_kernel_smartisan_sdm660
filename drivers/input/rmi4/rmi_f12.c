@@ -5,6 +5,7 @@
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/rmi.h>
+#include <linux/of.h>
 #include "rmi_driver.h"
 #include "rmi_2d_sensor.h"
 
@@ -32,6 +33,7 @@ struct f12_data {
 	bool has_dribble;
 
 	u16 data_addr;
+	bool report_glove;
 
 	struct rmi_register_descriptor query_reg_desc;
 	struct rmi_register_descriptor control_reg_desc;
@@ -180,6 +182,10 @@ static void rmi_f12_process_objects(struct f12_data *f12, u8 *data1, int size)
 		obj->mt_tool = MT_TOOL_FINGER;
 
 		switch (data1[0]) {
+		case RMI_F12_OBJECT_GLOVED_FINGER:
+			if (!f12->report_glove)
+				break;
+			fallthrough;
 		case RMI_F12_OBJECT_FINGER:
 			obj->type = RMI_2D_OBJECT_FINGER;
 			break;
@@ -383,6 +389,8 @@ static int rmi_f12_probe(struct rmi_function *fn)
 	set_bit(fn->irq_pos, f12->abs_mask);
 	set_bit(fn->irq_pos + 1, f12->rel_mask);
 
+	f12->report_glove = of_machine_is_compatible("smartisan,osborn") &&
+		of_device_is_compatible(rmi_dev->xport->dev->of_node, "syna,rmi4-i2c");
 	f12->has_dribble = !!(buf & BIT(3));
 
 	if (fn->dev.of_node) {

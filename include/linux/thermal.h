@@ -36,6 +36,31 @@ struct thermal_instance;
 struct thermal_debugfs;
 struct thermal_attr;
 
+/* Keep vendor trip selectors out of the netlink ABI. */
+enum thermal_trip_activation_mode {
+	THERMAL_TRIP_ACTIVATION_DISABLED = 0,
+	THERMAL_TRIP_ACTIVATION_ENABLED,
+};
+#define THERMAL_TRIP_CONFIGURABLE_HI	((enum thermal_trip_type)4)
+#define THERMAL_TRIP_CONFIGURABLE_LOW	((enum thermal_trip_type)5)
+#define THERMAL_TRIP_CRITICAL_LOW	((enum thermal_trip_type)6)
+
+/* The owner keeps this object and data alive until sensor_cancel_trip()
+ * returns. notify runs in a non-sleeping RCU read section. Defer all
+ * registration, activation and cancellation to process context.
+ */
+struct sensor_threshold {
+	long temp;
+	enum thermal_trip_type trip;
+	int (*notify)(enum thermal_trip_type type, int temp, void *data);
+	void *data;
+	u8 active;
+	struct list_head list;
+	/* Private delivery state, protected by the zone's sensor lock. */
+	bool pending;
+	int sample;
+};
+
 enum thermal_trend {
 	THERMAL_TREND_STABLE, /* temperature is stable */
 	THERMAL_TREND_RAISING, /* temperature is raising */
@@ -234,6 +259,13 @@ void thermal_zone_set_trip_temp(struct thermal_zone_device *tz,
 int thermal_zone_get_crit_temp(struct thermal_zone_device *tz, int *temp);
 
 #ifdef CONFIG_THERMAL
+int sensor_get_id(char *name);
+int sensor_get_temp(u32 sensor_id, int *temp);
+int sensor_set_trip(u32 sensor_id, struct sensor_threshold *threshold);
+int sensor_cancel_trip(u32 sensor_id, struct sensor_threshold *threshold);
+int sensor_activate_trip(u32 sensor_id, struct sensor_threshold *threshold, bool enable);
+int thermal_sensor_trip(struct thermal_zone_device *tz, enum thermal_trip_type trip, long temp);
+
 struct thermal_zone_device *thermal_zone_device_register_with_trips(
 					const char *type,
 					const struct thermal_trip *trips,
@@ -283,6 +315,19 @@ int thermal_zone_device_enable(struct thermal_zone_device *tz);
 int thermal_zone_device_disable(struct thermal_zone_device *tz);
 void thermal_zone_device_critical(struct thermal_zone_device *tz);
 #else
+static inline int sensor_get_id(char *name)
+{ return -ENODEV; }
+static inline int sensor_get_temp(u32 sensor_id, int *temp)
+{ return -ENODEV; }
+static inline int sensor_set_trip(u32 sensor_id, struct sensor_threshold *threshold)
+{ return -ENODEV; }
+static inline int sensor_cancel_trip(u32 sensor_id, struct sensor_threshold *threshold)
+{ return -ENODEV; }
+static inline int sensor_activate_trip(u32 sensor_id, struct sensor_threshold *threshold, bool enable)
+{ return -ENODEV; }
+static inline int thermal_sensor_trip(struct thermal_zone_device *tz, enum thermal_trip_type trip, long temp)
+{ return -ENODEV; }
+
 static inline struct thermal_zone_device *thermal_zone_device_register_with_trips(
 					const char *type,
 					const struct thermal_trip *trips,

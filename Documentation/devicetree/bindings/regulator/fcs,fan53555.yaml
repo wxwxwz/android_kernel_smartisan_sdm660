@@ -18,6 +18,7 @@ properties:
       - enum:
           - fcs,fan53555
           - fcs,fan53526
+          - halo,hl7509
           - rockchip,rk8600
           - rockchip,rk8602
           - silergy,syr827
@@ -32,6 +33,10 @@ properties:
 
   reg:
     maxItems: 1
+
+  fcs,disable-suspend:
+    type: boolean
+    description: Leave the suspend voltage selector unchanged.
 
   fcs,suspend-voltage-selector:
     description: Declares which of the two available voltage selector

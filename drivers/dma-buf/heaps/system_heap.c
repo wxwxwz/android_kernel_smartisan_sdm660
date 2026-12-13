@@ -24,6 +24,12 @@
 #include <linux/swiotlb.h>
 #include <linux/vmalloc.h>
 
+#ifdef CONFIG_DMABUF_OSBORN_ION
+#include <asm/cacheflush.h>
+#include <uapi/linux/msm_ion.h>
+#endif
+#include "../osborn_ion.h"
+
 struct system_heap_buffer {
 	struct dma_heap *heap;
 	struct list_head attachments;
@@ -34,6 +40,10 @@ struct system_heap_buffer {
 	void *vaddr;
 
 	bool uncached;
+#if defined(CONFIG_DMABUF_OSBORN_ION) && defined(CONFIG_DEBUG_FS)
+	bool osborn_tracked;
+	unsigned long osborn_handles;
+#endif
 };
 
 struct dma_heap_attachment {
@@ -331,6 +341,55 @@ static void system_heap_vunmap(struct dma_buf *dmabuf, struct iosys_map *map)
 	iosys_map_clear(map);
 }
 
+#if defined(CONFIG_DMABUF_OSBORN_ION) && defined(CONFIG_DEBUG_FS)
+/*
+ * Count only buffers visible to the legacy system heap. A shared fd can
+ * outlive all ION handles; keep its bytes charged until DMA-BUF release.
+ * No callback or lock acquisition is allowed inside the stats lock.
+ */
+static DEFINE_SPINLOCK(osborn_ion_stats_lock);
+static struct osborn_ion_totals osborn_stats;
+
+void osborn_ion_handle_change(struct dma_buf *buf, bool add)
+{
+	struct system_heap_buffer *buffer;
+
+	if (WARN_ON_ONCE(!osborn_ion_system_buffer(buf)))
+		return;
+	buffer = buf->priv;
+	guard(spinlock)(&osborn_ion_stats_lock);
+	if (add) {
+		if (!buffer->osborn_tracked) {
+			osborn_stats.allocated += buffer->len;
+			buffer->osborn_tracked = true;
+		}
+		if (!buffer->osborn_handles++)
+			osborn_stats.held += buffer->len;
+	} else {
+		if (WARN_ON_ONCE(!buffer->osborn_handles))
+			return;
+		if (!--buffer->osborn_handles)
+			osborn_stats.held -= buffer->len;
+	}
+}
+
+static void osborn_ion_release_stats(struct system_heap_buffer *buffer)
+{
+	if (!buffer->osborn_tracked)
+		return;
+	guard(spinlock)(&osborn_ion_stats_lock);
+	if (WARN_ON_ONCE(buffer->osborn_handles))
+		osborn_stats.held -= buffer->len;
+	osborn_stats.allocated -= buffer->len;
+}
+
+void osborn_ion_read_totals(struct osborn_ion_totals *totals)
+{
+	guard(spinlock)(&osborn_ion_stats_lock);
+	*totals = osborn_stats;
+}
+#endif
+
 static void system_heap_dma_buf_release(struct dma_buf *dmabuf)
 {
 	struct system_heap_buffer *buffer = dmabuf->priv;
@@ -338,6 +397,9 @@ static void system_heap_dma_buf_release(struct dma_buf *dmabuf)
 	struct scatterlist *sg;
 	int i;
 
+#if defined(CONFIG_DMABUF_OSBORN_ION) && defined(CONFIG_DEBUG_FS)
+	osborn_ion_release_stats(buffer);
+#endif
 	table = &buffer->sg_table;
 	for_each_sgtable_sg(table, sg, i) {
 		struct page *page = sg_page(sg);
@@ -360,6 +422,70 @@ static const struct dma_buf_ops system_heap_buf_ops = {
 	.vunmap = system_heap_vunmap,
 	.release = system_heap_dma_buf_release,
 };
+
+#ifdef CONFIG_DMABUF_OSBORN_ION
+/*
+ * The original MSM ioctls operate on the backing pages even before a
+ * device attaches. This heap has no partial DMA-BUF CPU access callbacks.
+ * Use only the immutable, original SG entries, never an IOVA or a user VA.
+ */
+int osborn_ion_cache_range(struct dma_buf *buf, unsigned int cmd,
+			   unsigned int offset, unsigned int len)
+{
+	struct system_heap_buffer *buffer;
+	void (*op)(unsigned long, unsigned long);
+	struct scatterlist *sg;
+	int i;
+
+	if (!osborn_ion_system_buffer(buf))
+		return -EINVAL;
+	buffer = buf->priv;
+	if (offset > buffer->len || len > buffer->len - offset)
+		return -EINVAL;
+
+	switch (cmd) {
+	case ION_IOC_CLEAN_CACHES:
+		op = dcache_clean_poc;
+		break;
+	case ION_IOC_INV_CACHES:
+		op = dcache_inval_poc;
+		break;
+	case ION_IOC_CLEAN_INV_CACHES:
+		op = dcache_clean_inval_poc;
+		break;
+	default:
+		return -ENOTTY;
+	}
+	if (buffer->uncached || !len)
+		return 0;
+
+	mutex_lock(&buffer->lock);
+	for_each_sgtable_sg(&buffer->sg_table, sg, i) {
+		unsigned long start;
+		unsigned int size;
+
+		if (offset >= sg->length) {
+			offset -= sg->length;
+			continue;
+		}
+		size = min(len, sg->length - offset);
+		start = (unsigned long)sg_virt(sg) + offset;
+		op(start, start + size);
+		len -= size;
+		if (!len)
+			break;
+		offset = 0;
+		cond_resched();
+	}
+	mutex_unlock(&buffer->lock);
+	return len ? -EINVAL : 0;
+}
+
+bool osborn_ion_system_buffer(const struct dma_buf *buf)
+{
+	return buf->ops == &system_heap_buf_ops;
+}
+#endif
 
 static struct page *alloc_largest_available(unsigned long size,
 					    unsigned int max_order)
@@ -441,6 +567,19 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 		list_del(&page->lru);
 	}
 
+	/*
+	 * For uncached buffers, we need to initially flush cpu cache, since
+	 * the __GFP_ZERO on the allocation means the zeroing was done by the
+	 * cpu and thus it is likely cached. Map (and implicitly flush) and
+	 * unmap it now so we don't get corruption later on.
+	 */
+	if (buffer->uncached) {
+		ret = dma_map_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
+		if (ret)
+			goto free_pages;
+		dma_unmap_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
+	}
+
 	/* create the dmabuf */
 	exp_info.exp_name = dma_heap_get_name(heap);
 	exp_info.ops = &system_heap_buf_ops;
@@ -451,17 +590,6 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	if (IS_ERR(dmabuf)) {
 		ret = PTR_ERR(dmabuf);
 		goto free_pages;
-	}
-
-	/*
-	 * For uncached buffers, we need to initially flush cpu cache, since
-	 * the __GFP_ZERO on the allocation means the zeroing was done by the
-	 * cpu and thus it is likely cached. Map (and implicitly flush) and
-	 * unmap it now so we don't get corruption later on.
-	 */
-	if (buffer->uncached) {
-		dma_map_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
-		dma_unmap_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
 	}
 
 	return dmabuf;

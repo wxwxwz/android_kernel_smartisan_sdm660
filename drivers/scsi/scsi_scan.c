@@ -26,6 +26,7 @@
  * 		or a LUN is seen that cannot have a device attached to it.
  */
 
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/init.h>
@@ -930,9 +931,10 @@ static int scsi_add_lun(struct scsi_device *sdev, unsigned char *inq_result,
 		 * to enumerate them correctly.
 		 */
 		if (scsi_is_wlun(sdev->lun) && sdev->type != TYPE_WLUN) {
-			sdev_printk(KERN_WARNING, sdev,
-				"%s: correcting incorrect peripheral device type 0x%x for W-LUN 0x%16xhN\n",
-				__func__, sdev->type, (unsigned int)sdev->lun);
+			if (!of_machine_is_compatible("smartisan,osborn"))
+				sdev_printk(KERN_WARNING, sdev,
+					"%s: correcting incorrect peripheral device type 0x%x for W-LUN 0x%16xhN\n",
+					__func__, sdev->type, (unsigned int)sdev->lun);
 			sdev->type = TYPE_WLUN;
 		}
 

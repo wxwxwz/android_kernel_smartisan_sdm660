@@ -37,6 +37,10 @@ static u_long videomemorysize = VIDEOMEMSIZE;
 module_param(videomemorysize, ulong, 0);
 MODULE_PARM_DESC(videomemorysize, "RAM available to frame buffer (in bytes)");
 
+static int bpp = 8;
+module_param(bpp, int, 0);
+MODULE_PARM_DESC(bpp, "Default bits per pixel when the mode does not specify it");
+
 static char *mode_option = NULL;
 module_param(mode_option, charp, 0);
 MODULE_PARM_DESC(mode_option, "Preferred video mode (e.g. 640x480-8@60)");
@@ -412,8 +416,15 @@ static int __init vfb_setup(char *options)
 		/* Test disable for backwards compatibility */
 		if (!strcmp(this_opt, "disable"))
 			vfb_enable = 0;
-		else
+		else if (!strncmp(this_opt, "bpp=", 4)) {
+			if (kstrtoint(this_opt + 4, 0, &bpp) || bpp < 1 || bpp > 32)
+				bpp = 8;
+		} else if (!strncmp(this_opt, "memsize=", 8)) {
+			if (kstrtoul(this_opt + 8, 0, &videomemorysize))
+				videomemorysize = VIDEOMEMSIZE;
+		} else {
 			mode_option = this_opt;
+		}
 	}
 	return 1;
 }
@@ -426,8 +437,14 @@ static int __init vfb_setup(char *options)
 static int vfb_probe(struct platform_device *dev)
 {
 	struct fb_info *info;
-	unsigned int size = PAGE_ALIGN(videomemorysize);
+	unsigned int size;
 	int retval = -ENOMEM;
+
+	/* smem_len and the allocation size must describe the same buffer. */
+	if (!videomemorysize || videomemorysize > (UINT_MAX & PAGE_MASK) ||
+	    bpp < 1 || bpp > 32)
+		return -EINVAL;
+	size = PAGE_ALIGN(videomemorysize);
 
 	/*
 	 * For real video cards we use ioremap.
@@ -444,7 +461,7 @@ static int vfb_probe(struct platform_device *dev)
 	info->fbops = &vfb_ops;
 
 	if (!fb_find_mode(&info->var, info, mode_option,
-			  NULL, 0, &vfb_default, 8)){
+			  NULL, 0, &vfb_default, bpp)) {
 		fb_err(info, "Unable to find usable video mode.\n");
 		retval = -EINVAL;
 		goto err1;

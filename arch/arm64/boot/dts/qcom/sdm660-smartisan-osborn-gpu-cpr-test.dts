@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Hardware validation only. */
+#include "sdm660-smartisan-osborn.dts"
+#include "sdm660-smartisan-osborn-gpu-cpr.dtsi"

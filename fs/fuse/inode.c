@@ -11,6 +11,7 @@
 #include "dev_uring_i.h"
 
 #include <linux/dax.h>
+#include <linux/of.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
 #include <linux/file.h>
@@ -1524,6 +1525,7 @@ static void process_init_reply(struct fuse_mount *fm, struct fuse_args *args,
 		unsigned int timeout = 0;
 
 		process_init_limits(fc, arg);
+		fc->is_osborn = of_machine_is_compatible("smartisan,osborn");
 
 		if (arg->minor >= 6) {
 			u64 flags = arg->flags;
@@ -1567,8 +1569,20 @@ static void process_init_reply(struct fuse_mount *fm, struct fuse_args *args,
 				fc->async_dio = 1;
 			if (flags & FUSE_WRITEBACK_CACHE)
 				fc->writeback_cache = 1;
-			if (flags & FUSE_PARALLEL_DIROPS)
+			/*
+			 * On the stock 7.23 ABI bit 18 meant fd passthrough.
+			 * It became PARALLEL_DIROPS in 7.25. Never reinterpret
+			 * modern replies or enable the ID protocol for old fds.
+			 */
+			if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH) &&
+			    fc->is_osborn && arg->minor == 23 &&
+			    (flags & FUSE_OSBORN_PASSTHROUGH) &&
+			    !(flags & FUSE_INIT_EXT)) {
+				fc->osborn_fd = 1;
+				fm->sb->s_stack_depth = FILESYSTEM_MAX_STACK_DEPTH;
+			} else if (flags & FUSE_PARALLEL_DIROPS) {
 				fc->parallel_dirops = 1;
+			}
 			if (flags & FUSE_HANDLE_KILLPRIV)
 				fc->handle_killpriv = 1;
 			if (arg->time_gran && arg->time_gran <= 1000000000)

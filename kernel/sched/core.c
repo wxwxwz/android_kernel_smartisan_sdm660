@@ -86,9 +86,17 @@
 #include <linux/sched/rseq_api.h>
 #include <trace/events/sched.h>
 #include <trace/events/ipi.h>
+#ifdef CONFIG_OSBORN_CPU_QOS
+#include <trace/events/osborn_sched.h>
+#undef TRACE_INCLUDE_FILE
+#undef TRACE_SYSTEM_VAR
+#endif
 #undef CREATE_TRACE_POINTS
 
 #include "sched.h"
+#include <linux/osborn_wake.h>
+#include "osborn_tune.h"
+#include "osborn.h"
 #include "stats.h"
 
 #include "autogroup.h"
@@ -1432,7 +1440,7 @@ static void nohz_csd_func(void *info)
 	flags = atomic_fetch_andnot(NOHZ_KICK_MASK | NOHZ_NEWILB_KICK, nohz_flags(cpu));
 	WARN_ON(!(flags & NOHZ_KICK_MASK));
 
-	rq->idle_balance = idle_cpu(cpu);
+	rq->idle_balance = idle_cpu(cpu) && !osborn_sched_isolated(cpu);
 	if (rq->idle_balance) {
 		rq->nohz_idle_balance = flags;
 		__raise_softirq_irqoff(SCHED_SOFTIRQ);
@@ -2211,6 +2219,16 @@ unsigned long get_wchan(struct task_struct *p)
 }
 EXPORT_SYMBOL_GPL(get_wchan);
 
+static __always_inline void osborn_trace_queue(struct rq *rq,
+					       struct task_struct *p, bool enqueue)
+{
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (trace_sched_enq_deq_task_enabled() && osborn_track_idle)
+		trace_sched_enq_deq_task(p, enqueue, rq->nr_running,
+					 rq->cfs.avg.load_avg, rq->rt.rt_nr_running);
+#endif
+}
+
 void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	if (!(flags & ENQUEUE_NOCLOCK))
@@ -2226,6 +2244,8 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	trace_android_rvh_enqueue_task(rq, p, flags);
 	rq->queue_mask |= p->sched_class->queue_mask;
 	p->sched_class->enqueue_task(rq, p, flags);
+	osborn_st_enqueue(p, cpu_of(rq));
+	osborn_trace_queue(rq, p, true);
 	trace_android_rvh_after_enqueue_task(rq, p, flags);
 
 	psi_enqueue(p, flags);
@@ -2258,11 +2278,14 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	 * Must be before ->dequeue_task() because ->dequeue_task() can 'fail'
 	 * and mark the task ->sched_delayed.
 	 */
+	osborn_st_dequeue(p, cpu_of(rq));
 	uclamp_rq_dec(rq, p);
 	rq->queue_mask |= p->sched_class->queue_mask;
 	trace_android_rvh_dequeue_task(rq, p, flags);
 	dequeue_task_result = p->sched_class->dequeue_task(rq, p, flags);
 	trace_android_rvh_after_dequeue_task(rq, p, flags, &dequeue_task_result);
+	if (dequeue_task_result)
+		osborn_trace_queue(rq, p, false);
 	return dequeue_task_result;
 }
 
@@ -2576,6 +2599,12 @@ unsigned long wait_task_inactive(struct task_struct *p, unsigned int match_state
 		if (unlikely(queued)) {
 			ktime_t to = NSEC_PER_SEC / HZ;
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+			/* Osborn retries in one millisecond regardless of HZ. */
+			if (READ_ONCE(osborn_track_idle))
+				to = NSEC_PER_MSEC;
+#endif
+
 			set_current_state(TASK_UNINTERRUPTIBLE);
 			schedule_hrtimeout(&to, HRTIMER_MODE_REL_HARD);
 			continue;
@@ -2772,6 +2801,32 @@ struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
 EXPORT_SYMBOL_GPL(__migrate_task);
 
 /*
+ * Keep the caller's affinity intact. Only the placement decision prefers
+ * a non-isolated CPU. Internal pinning still needs the isolated fallback.
+ */
+static int osborn_affinity_target(const struct cpumask *mask)
+{
+	int cpu, fallback = nr_cpu_ids;
+
+	for_each_cpu_and(cpu, mask, cpu_active_mask) {
+		if (!osborn_sched_isolated(cpu))
+			return cpu;
+		if (fallback == nr_cpu_ids)
+			fallback = cpu;
+	}
+	return fallback;
+}
+
+/* Recheck the current mask under pi_lock after racing affinity changes. */
+static bool osborn_leave_isolated(struct task_struct *p, int dest)
+{
+	return osborn_sched_active() && !(p->flags & PF_KTHREAD) &&
+	       !is_migration_disabled(p) && osborn_sched_isolated(task_cpu(p)) &&
+	       (unsigned int)dest < nr_cpu_ids && cpu_active(dest) &&
+	       !osborn_sched_isolated(dest) && cpumask_test_cpu(dest, &p->cpus_mask);
+}
+
+/*
  * migration_cpu_stop - this will be executed by a high-prio stopper thread
  * and performs thread migration by bumping thread off CPU then
  * 'pushing' onto another runqueue.
@@ -2819,7 +2874,8 @@ static int migration_cpu_stop(void *data)
 			p->migration_pending = NULL;
 			complete = true;
 
-			if (cpumask_test_cpu(task_cpu(p), &p->cpus_mask))
+			if (cpumask_test_cpu(task_cpu(p), &p->cpus_mask) &&
+			    !osborn_leave_isolated(p, arg->dest_cpu))
 				goto out;
 		}
 
@@ -3167,7 +3223,8 @@ static int affine_move_task(struct rq *rq, struct task_struct *p, struct rq_flag
 	 * holding proxy, (and potentially has been migrated outside its
 	 * current or previous affinity mask)
 	 */
-	if (cpumask_test_cpu(task_cpu(p), &p->cpus_mask) ||
+	if ((cpumask_test_cpu(task_cpu(p), &p->cpus_mask) &&
+	     ((flags & SCA_MIGRATE_ENABLE) || !osborn_leave_isolated(p, dest_cpu))) ||
 	    (task_current_donor(rq, p) && !task_current(rq, p))) {
 		struct task_struct *push_task = NULL;
 
@@ -3370,7 +3427,11 @@ static int __set_cpus_allowed_ptr_locked(struct task_struct *p,
 	 * for groups of tasks (ie. cpuset), so that load balancing is not
 	 * immediately required to distribute the tasks within their new mask.
 	 */
-	dest_cpu = cpumask_any_and_distribute(cpu_valid_mask, ctx->new_mask);
+	if (osborn_sched_active() && !kthread && !is_migration_disabled(p) &&
+	    !(ctx->flags & SCA_MIGRATE_ENABLE))
+		dest_cpu = osborn_affinity_target(ctx->new_mask);
+	else
+		dest_cpu = cpumask_any_and_distribute(cpu_valid_mask, ctx->new_mask);
 	trace_android_rvh_set_cpus_allowed_by_task(cpu_valid_mask, ctx->new_mask, p, &dest_cpu);
 	if (dest_cpu >= nr_cpu_ids) {
 		ret = -EINVAL;
@@ -3757,6 +3818,7 @@ int select_fallback_rq(int cpu, struct task_struct *p)
 	const struct cpumask *nodemask = NULL;
 	enum { cpuset, possible, fail } state = cpuset;
 	int dest_cpu = -1;
+	int isolated = -1;
 
 	trace_android_rvh_select_fallback_rq(cpu, p, &dest_cpu);
 	if (dest_cpu >= 0)
@@ -3772,7 +3834,7 @@ int select_fallback_rq(int cpu, struct task_struct *p)
 
 		/* Look for allowed, online CPU in same node. */
 		for_each_cpu(dest_cpu, nodemask) {
-			if (is_cpu_allowed(p, dest_cpu))
+			if (is_cpu_allowed(p, dest_cpu) && !osborn_sched_isolated(dest_cpu))
 				return dest_cpu;
 		}
 	}
@@ -3782,7 +3844,16 @@ int select_fallback_rq(int cpu, struct task_struct *p)
 		for_each_cpu(dest_cpu, p->cpus_ptr) {
 			if (!is_cpu_allowed(p, dest_cpu))
 				continue;
+			if (osborn_sched_isolated(dest_cpu)) {
+				isolated = dest_cpu;
+				continue;
+			}
+			goto out;
+		}
 
+		/* A pinned task must not escape its last allowed CPU. */
+		if (isolated >= 0) {
+			dest_cpu = isolated;
 			goto out;
 		}
 
@@ -3852,7 +3923,9 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 	 * [ this allows ->select_task() to simply return task_cpu(p) and
 	 *   not worry about this generic constraint ]
 	 */
-	if (unlikely(!is_cpu_allowed(p, cpu)))
+	if (unlikely(!is_cpu_allowed(p, cpu)) ||
+	    (!(p->flags & PF_KTHREAD) && !is_migration_disabled(p) &&
+	     p->nr_cpus_allowed > 1 && osborn_sched_isolated(cpu)))
 		cpu = select_fallback_rq(task_cpu(p), p);
 
 	return cpu;
@@ -5119,6 +5192,10 @@ EXPORT_SYMBOL(wake_up_state);
  */
 static void __sched_fork(u64 clone_flags, struct task_struct *p)
 {
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+	/* The child inherits the idle hint, never its parent's queue slot. */
+	p->osborn_st_slot &= OSBORN_WAKE_IDLE;
+#endif
 	p->on_rq			= 0;
 
 	p->se.on_rq			= 0;
@@ -6173,7 +6250,7 @@ void sched_exec(void)
 {
 	struct task_struct *p = current;
 	struct migration_arg arg;
-	int dest_cpu;
+	int dest_cpu, src_cpu;
 	bool cond = false;
 
 	trace_android_rvh_sched_exec(&cond);
@@ -6181,16 +6258,17 @@ void sched_exec(void)
 		return;
 
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
-		dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
+		src_cpu = task_cpu(p);
+		dest_cpu = p->sched_class->select_task_rq(p, src_cpu, WF_EXEC);
 		if (dest_cpu == smp_processor_id())
 			return;
 
-		if (unlikely(!cpu_active(dest_cpu)))
+		if (unlikely(!cpu_active(dest_cpu)) || osborn_sched_isolated(dest_cpu))
 			return;
 
 		arg = (struct migration_arg){ p, dest_cpu };
 	}
-	stop_one_cpu(task_cpu(p), migration_cpu_stop, &arg);
+	stop_one_cpu(osborn_sched_active() ? src_cpu : task_cpu(p), migration_cpu_stop, &arg);
 }
 
 DEFINE_PER_CPU(struct kernel_stat, kstat);
@@ -6616,6 +6694,8 @@ static noinline void __schedule_bug(struct task_struct *prev)
 	check_panic_on_warn("scheduling while atomic");
 
 	trace_android_rvh_schedule_bug(prev);
+	if (IS_ENABLED(CONFIG_PANIC_ON_SCHED_BUG))
+		BUG();
 
 	dump_stack();
 	add_taint(TAINT_WARN, LOCKDEP_STILL_OK);
@@ -9880,6 +9960,8 @@ void __might_resched(const char *file, int line, unsigned int offsets)
 				 preempt_disable_ip);
 
 	trace_android_rvh_schedule_bug(NULL);
+	if (IS_ENABLED(CONFIG_PANIC_ON_SCHED_BUG))
+		BUG();
 
 	dump_stack();
 	add_taint(TAINT_WARN, LOCKDEP_STILL_OK);
@@ -10942,7 +11024,37 @@ static int cpu_idle_write_s64(struct cgroup_subsys_state *css,
 }
 #endif /* CONFIG_GROUP_SCHED_WEIGHT */
 
+#ifdef OSBORN_GROUP_UPMIGRATE
+static u64 cpu_upmigrate_discourage_read_u64(struct cgroup_subsys_state *css,
+					    struct cftype *cft)
+{
+	return READ_ONCE(css_tg(css)->upmigrate_discouraged);
+}
+
+static int cpu_upmigrate_discourage_write_u64(struct cgroup_subsys_state *css,
+					     struct cftype *cft, u64 value)
+{
+	struct task_group *tg = css_tg(css);
+	bool discourage = !!value;
+
+	if (!osborn_sched_active())
+		return -EOPNOTSUPP;
+	if (READ_ONCE(tg->upmigrate_discouraged) != discourage) {
+		WRITE_ONCE(tg->upmigrate_discouraged, discourage);
+		osborn_refresh_group_misfit(tg);
+	}
+	return 0;
+}
+#endif
+
 static struct cftype cpu_legacy_files[] = {
+#ifdef OSBORN_GROUP_UPMIGRATE
+	{
+		.name = "upmigrate_discourage",
+		.read_u64 = cpu_upmigrate_discourage_read_u64,
+		.write_u64 = cpu_upmigrate_discourage_write_u64,
+	},
+#endif
 #ifdef CONFIG_GROUP_SCHED_WEIGHT
 	{
 		.name = "shares",

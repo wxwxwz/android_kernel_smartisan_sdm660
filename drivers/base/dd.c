@@ -21,6 +21,7 @@
 #include <linux/delay.h>
 #include <linux/dma-map-ops.h>
 #include <linux/init.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/kthread.h>
 #include <linux/wait.h>
@@ -175,7 +176,7 @@ static bool driver_deferred_probe_enable;
  */
 void driver_deferred_probe_trigger(void)
 {
-	if (!driver_deferred_probe_enable)
+	if (!READ_ONCE(driver_deferred_probe_enable))
 		return;
 
 	/*
@@ -335,6 +336,29 @@ void deferred_probe_extend_timeout(void)
 	}
 }
 
+#if defined(CONFIG_ARCH_QCOM) && defined(CONFIG_OF)
+/*
+ * Osborn brings up suppliers in several initcall levels. Retry the currently
+ * deferred consumers between levels, without ending the dependency grace
+ * period, flushing unrelated work or starting the late-init timeout.
+ */
+static int __init osborn_probe_cycle(void)
+{
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+
+	WRITE_ONCE(driver_deferred_probe_enable, true);
+	driver_deferred_probe_trigger();
+	flush_work(&deferred_probe_work);
+	WRITE_ONCE(driver_deferred_probe_enable, false);
+	return 0;
+}
+arch_initcall_sync(osborn_probe_cycle);
+subsys_initcall_sync(osborn_probe_cycle);
+fs_initcall_sync(osborn_probe_cycle);
+device_initcall_sync(osborn_probe_cycle);
+#endif
+
 /**
  * deferred_probe_initcall() - Enable probing of deferred devices
  *
@@ -347,7 +371,7 @@ static int deferred_probe_initcall(void)
 	debugfs_create_file("devices_deferred", 0444, NULL, NULL,
 			    &deferred_devs_fops);
 
-	driver_deferred_probe_enable = true;
+	WRITE_ONCE(driver_deferred_probe_enable, true);
 	driver_deferred_probe_trigger();
 	/* Sort as many dependencies as possible before exiting initcalls */
 	flush_work(&deferred_probe_work);

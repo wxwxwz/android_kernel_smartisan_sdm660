@@ -58,7 +58,7 @@ static void rmnet_map_send_ack(struct sk_buff *skb,
 		skb_trim(skb,
 			 skb->len - sizeof(struct rmnet_map_dl_csum_trailer));
 
-	skb->protocol = htons(ETH_P_MAP);
+	skb->protocol = rmnet_map_protocol;
 
 	/* Command data immediately follows the MAP header */
 	cmd = (struct rmnet_map_control_command *)(map_header + 1);

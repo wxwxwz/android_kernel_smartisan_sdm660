@@ -37,6 +37,7 @@
 #include <linux/sched/task.h>
 #include <linux/security.h>
 #include <linux/oom.h>
+#include <linux/of.h>
 #include <linux/sched/isolation.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -356,6 +357,18 @@ static inline bool is_in_v2_mode(void)
 	      (cpuset_cgrp_subsys.root->flags & CGRP_ROOT_CPUSET_V2_MODE);
 }
 
+/*
+ * On Osborn legacy hierarchies cpus_allowed is the persistent request.
+ * Only effective_cpus is narrowed by hotplug. This mirrors the v2 split
+ * without inheriting a parent's CPUs when the last requested CPU leaves.
+ */
+static bool osborn_cpuset __ro_after_init;
+
+static bool osborn_legacy_cpus(void)
+{
+	return osborn_cpuset && !is_in_v2_mode();
+}
+
 static inline bool cpuset_is_populated(struct cpuset *cs)
 {
 	lockdep_assert_held(&cpuset_mutex);
@@ -433,10 +446,14 @@ static void guarantee_active_cpus(struct task_struct *tsk,
 	rcu_read_lock();
 	cs = task_cs(tsk);
 
-	while (!cpumask_intersects(cs->effective_cpus, pmask))
+	while (cs && !cpumask_intersects(cs->effective_cpus, pmask))
 		cs = parent_cs(cs);
 
-	cpumask_and(pmask, pmask, cs->effective_cpus);
+	/* During hotplug even the root mask can be stale. The initial mask
+	 * is already bounded by both CPU availability and task affinity.
+	 */
+	if (cs)
+		cpumask_and(pmask, pmask, cs->effective_cpus);
 	rcu_read_unlock();
 }
 
@@ -665,6 +682,7 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 	struct cgroup_subsys_state *css;
 	struct cpuset *c, *par;
 	bool xcpus_changed;
+	const struct cpumask *trial_active = user_xcpus(trial);
 	int ret = 0;
 
 	rcu_read_lock();
@@ -679,6 +697,11 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 		goto out;
 
 	par = parent_cs(cur);
+	if (osborn_legacy_cpus()) {
+		cpumask_and(trial->effective_cpus, trial->cpus_allowed,
+			    par->effective_cpus);
+		trial_active = trial->effective_cpus;
+	}
 
 	/*
 	 * Cpusets with tasks - existing or newly being attached - can't
@@ -686,6 +709,9 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 	 */
 	ret = -ENOSPC;
 	if (cpuset_is_populated(cur)) {
+		if (osborn_legacy_cpus() && !cpumask_empty(cur->effective_cpus) &&
+		    cpumask_empty(trial_active))
+			goto out;
 		if (!cpumask_empty(cur->cpus_allowed) &&
 		    cpumask_empty(trial->cpus_allowed))
 			goto out;
@@ -699,8 +725,8 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 	 * tasks. This check is not done when scheduling is disabled as the
 	 * users should know what they are doing.
 	 *
-	 * For v1, effective_cpus == cpus_allowed & user_xcpus() returns
-	 * cpus_allowed.
+	 * For legacy Osborn use only active CPUs for deadline admission.
+	 * For other v1 systems effective_cpus == cpus_allowed.
 	 *
 	 * For v2, is_cpu_exclusive() & is_sched_load_balance() are true only
 	 * for non-isolated partition root. At this point, the target
@@ -713,7 +739,7 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 	 */
 	ret = -EBUSY;
 	if (is_cpu_exclusive(cur) && is_sched_load_balance(cur) &&
-	    !cpuset_cpumask_can_shrink(cur->effective_cpus, user_xcpus(trial)))
+	    !cpuset_cpumask_can_shrink(cur->effective_cpus, trial_active))
 		goto out;
 
 	/*
@@ -2303,8 +2329,11 @@ get_css:
 
 		notify_partition_change(cp, old_prs);
 
-		WARN_ON(!is_in_v2_mode() &&
-			!cpumask_equal(cp->cpus_allowed, cp->effective_cpus));
+		if (osborn_legacy_cpus())
+			WARN_ON(!cpumask_subset(cp->effective_cpus, cp->cpus_allowed));
+		else
+			WARN_ON(!is_in_v2_mode() &&
+				!cpumask_equal(cp->cpus_allowed, cp->effective_cpus));
 
 		cpuset_update_tasks_cpumask(cp, tmp->new_cpus);
 
@@ -3099,7 +3128,7 @@ static struct cpuset *cpuset_attach_old_cs;
  * Check to see if a cpuset can accept a new task
  * For v1, cpus_allowed and mems_allowed can't be empty.
  * For v2, effective_cpus can't be empty.
- * Note that in v1, effective_cpus = cpus_allowed.
+ * Osborn v1 requests may also contain CPUs that are currently offline.
  */
 static int cpuset_can_attach_check(struct cpuset *cs)
 {
@@ -3650,7 +3679,8 @@ static int cpuset_css_online(struct cgroup_subsys_state *css)
 	cs->mems_allowed = parent->mems_allowed;
 	cs->effective_mems = parent->mems_allowed;
 	cpumask_copy(cs->cpus_allowed, parent->cpus_allowed);
-	cpumask_copy(cs->effective_cpus, parent->cpus_allowed);
+	cpumask_copy(cs->effective_cpus, osborn_legacy_cpus() ?
+		     parent->effective_cpus : parent->cpus_allowed);
 	spin_unlock_irq(&callback_lock);
 out_unlock:
 	cpuset_full_unlock();
@@ -3710,8 +3740,8 @@ static void cpuset_bind(struct cgroup_subsys_state *root_css)
 		cpumask_copy(top_cpuset.effective_xcpus, cpu_possible_mask);
 		top_cpuset.mems_allowed = node_possible_map;
 	} else {
-		cpumask_copy(top_cpuset.cpus_allowed,
-			     top_cpuset.effective_cpus);
+		cpumask_copy(top_cpuset.cpus_allowed, osborn_cpuset ?
+			     cpu_present_mask : top_cpuset.effective_cpus);
 		top_cpuset.mems_allowed = top_cpuset.effective_mems;
 	}
 
@@ -3839,6 +3869,7 @@ struct cgroup_subsys cpuset_cgrp_subsys = {
 
 int __init cpuset_init(void)
 {
+	osborn_cpuset = of_machine_is_compatible("smartisan,osborn");
 	BUG_ON(!alloc_cpumask_var(&top_cpuset.cpus_allowed, GFP_KERNEL));
 	BUG_ON(!alloc_cpumask_var(&top_cpuset.effective_cpus, GFP_KERNEL));
 	BUG_ON(!alloc_cpumask_var(&top_cpuset.effective_xcpus, GFP_KERNEL));
@@ -4045,12 +4076,13 @@ static void cpuset_handle_hotplug(void)
 		       !cpumask_empty(subpartitions_cpus);
 	mems_updated = !nodes_equal(top_cpuset.effective_mems, new_mems);
 
-	/* For v1, synchronize cpus_allowed to cpu_active_mask */
+	/* Osborn v1 retains the request for present but offline CPUs. */
 	if (cpus_updated) {
 		cpuset_force_rebuild();
 		spin_lock_irq(&callback_lock);
 		if (!on_dfl)
-			cpumask_copy(top_cpuset.cpus_allowed, &new_cpus);
+			cpumask_copy(top_cpuset.cpus_allowed, osborn_cpuset ?
+				     cpu_present_mask : &new_cpus);
 		/*
 		 * Make sure that CPUs allocated to child partitions
 		 * do not show up in effective_cpus. If no CPU is left,

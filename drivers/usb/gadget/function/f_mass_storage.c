@@ -196,6 +196,9 @@
 #include <linux/usb/composite.h>
 
 #include <linux/nospec.h>
+#include <linux/of.h>
+#include <linux/pm_runtime.h>
+#include <uapi/linux/cdrom.h>
 
 #include "configfs.h"
 
@@ -236,6 +239,7 @@ struct fsg_common {
 	struct usb_gadget	*gadget;
 	struct usb_composite_dev *cdev;
 	struct fsg_dev		*fsg;
+	struct device		*osborn_pm_parent;
 	wait_queue_head_t	io_wait;
 	wait_queue_head_t	fsg_wait;
 
@@ -364,6 +368,45 @@ static int fsg_set_halt(struct fsg_dev *fsg, struct usb_ep *ep)
 
 /* These routines may be called in process context or in_irq */
 
+/* CONFIG_CHANGE requests coalesce. One parent reference covers both the
+ * pending altsetting and any enabled endpoints, including reconfiguration.
+ */
+static void osborn_fsg_hold_parent(struct fsg_common *common)
+{
+	struct device *parent;
+	int ret;
+
+	if (common->osborn_pm_parent || !common->gadget ||
+	    !of_machine_is_compatible("smartisan,osborn"))
+		return;
+	parent = common->gadget->dev.parent;
+	if (!parent)
+		return;
+	ret = pm_runtime_get(parent);
+	if (ret < 0 && ret != -EINPROGRESS) {
+		pm_runtime_put_noidle(parent);
+		return;
+	}
+	common->osborn_pm_parent = get_device(parent);
+}
+
+static void osborn_fsg_release_parent(struct fsg_common *common)
+{
+	struct device *parent = NULL;
+
+	spin_lock_irq(&common->lock);
+	if (!common->fsg && !(common->state == FSG_STATE_CONFIG_CHANGE &&
+			      common->exception_arg)) {
+		parent = common->osborn_pm_parent;
+		common->osborn_pm_parent = NULL;
+	}
+	spin_unlock_irq(&common->lock);
+	if (parent) {
+		pm_runtime_put(parent);
+		put_device(parent);
+	}
+}
+
 static void __raise_exception(struct fsg_common *common, enum fsg_state new_state,
 			      void *arg)
 {
@@ -376,6 +419,8 @@ static void __raise_exception(struct fsg_common *common, enum fsg_state new_stat
 	 */
 	spin_lock_irqsave(&common->lock, flags);
 	if (common->state <= new_state) {
+		if (new_state == FSG_STATE_CONFIG_CHANGE && arg)
+			osborn_fsg_hold_parent(common);
 		common->exception_req_tag = common->ep0_req_tag;
 		common->state = new_state;
 		common->exception_arg = arg;
@@ -414,8 +459,14 @@ static int ep0_queue(struct fsg_common *common)
 
 static void bulk_in_complete(struct usb_ep *ep, struct usb_request *req)
 {
-	struct fsg_common	*common = ep->driver_data;
+	struct fsg_common	*common = READ_ONCE(ep->driver_data);
 	struct fsg_buffhd	*bh = req->context;
+
+	/* Endpoint teardown can detach the owner before giveback. */
+	if (unlikely(!common)) {
+		smp_store_release(&bh->state, BUF_STATE_EMPTY);
+		return;
+	}
 
 	if (req->status || req->actual != req->length)
 		DBG(common, "%s --> %d, %u/%u\n", __func__,
@@ -430,8 +481,14 @@ static void bulk_in_complete(struct usb_ep *ep, struct usb_request *req)
 
 static void bulk_out_complete(struct usb_ep *ep, struct usb_request *req)
 {
-	struct fsg_common	*common = ep->driver_data;
+	struct fsg_common	*common = READ_ONCE(ep->driver_data);
 	struct fsg_buffhd	*bh = req->context;
+
+	/* Endpoint teardown can detach the owner before giveback. */
+	if (unlikely(!common)) {
+		smp_store_release(&bh->state, BUF_STATE_EMPTY);
+		return;
+	}
 
 	dump_msg(common, "bulk-out", req->buf, req->actual);
 	if (req->status || req->actual != bh->bulk_out_intended_length)
@@ -604,7 +661,7 @@ static int sleep_thread(struct fsg_common *common, bool can_freeze,
 
 /*-------------------------------------------------------------------------*/
 
-static int do_read(struct fsg_common *common)
+static int do_read_blocks(struct fsg_common *common, unsigned int blkbits)
 {
 	struct fsg_lun		*curlun = common->curlun;
 	u64			lba;
@@ -632,7 +689,8 @@ static int do_read(struct fsg_common *common)
 		 * cache) and FUA (Force Unit Access = don't read from the
 		 * cache), but we don't implement them.
 		 */
-		if ((common->cmnd[1] & ~0x18) != 0) {
+		if (common->cmnd[0] != GPCMD_READ_CD &&
+		    (common->cmnd[1] & ~0x18) != 0) {
 			curlun->sense_data = SS_INVALID_FIELD_IN_CDB;
 			return -EINVAL;
 		}
@@ -641,7 +699,7 @@ static int do_read(struct fsg_common *common)
 		curlun->sense_data = SS_LOGICAL_BLOCK_ADDRESS_OUT_OF_RANGE;
 		return -EINVAL;
 	}
-	file_offset = ((loff_t) lba) << curlun->blkbits;
+	file_offset = ((loff_t) lba) << blkbits;
 
 	/* Carry out the file reads */
 	amount_left = common->data_size_from_cmnd;
@@ -673,7 +731,7 @@ static int do_read(struct fsg_common *common)
 			curlun->sense_data =
 					SS_LOGICAL_BLOCK_ADDRESS_OUT_OF_RANGE;
 			curlun->sense_data_info =
-					file_offset >> curlun->blkbits;
+					file_offset >> blkbits;
 			curlun->info_valid = 1;
 			bh->inreq->length = 0;
 			bh->state = BUF_STATE_FULL;
@@ -695,7 +753,7 @@ static int do_read(struct fsg_common *common)
 		} else if (nread < amount) {
 			LDBG(curlun, "partial file read: %d/%u\n",
 			     (int)nread, amount);
-			nread = round_down(nread, curlun->blksize);
+			nread = round_down(nread, 1U << blkbits);
 		}
 		file_offset  += nread;
 		amount_left  -= nread;
@@ -713,7 +771,7 @@ static int do_read(struct fsg_common *common)
 		if (nread < amount) {
 			curlun->sense_data = SS_UNRECOVERED_READ_ERROR;
 			curlun->sense_data_info =
-					file_offset >> curlun->blkbits;
+					file_offset >> blkbits;
 			curlun->info_valid = 1;
 			break;
 		}
@@ -730,6 +788,11 @@ static int do_read(struct fsg_common *common)
 	}
 
 	return -EIO;		/* No default reply */
+}
+
+static int do_read(struct fsg_common *common)
+{
+	return do_read_blocks(common, common->curlun->blkbits);
 }
 
 
@@ -1201,6 +1264,111 @@ static int do_read_header(struct fsg_common *common, struct fsg_buffhd *bh)
 	return 8;
 }
 
+/*
+ * Original Osborn CD-ROM emulation supports a raw Mode 1 frame in addition
+ * to its 2048-byte payload. Like the factory implementation, the EDC/ECC
+ * area is zero-filled, not a physical optical-disc error-correction stream.
+ */
+#define FACTORY_CD_RAW_SIZE	2352
+#define FACTORY_CD_DATA_SIZE	2048
+
+static void factory_cd_raw_header(u8 *sector, u32 lba)
+{
+	u32 addr = lba + 150;
+
+	sector[0] = 0;
+	memset(sector + 1, 0xff, 10);
+	sector[11] = 0;
+	/* Osborn's virtual CD uses binary MSF, like its raw TOC. */
+	sector[12] = addr / (75 * 60);
+	sector[13] = (addr / 75) % 60;
+	sector[14] = addr % 75;
+	sector[15] = 1;
+	memset(sector + 16 + FACTORY_CD_DATA_SIZE, 0,
+	       FACTORY_CD_RAW_SIZE - 16 - FACTORY_CD_DATA_SIZE);
+}
+
+/* Assemble a byte stream of complete raw frames using the modern BOT buffer
+ * ring. Do not emit a short USB packet between frames or read stale bytes.
+ */
+static int do_read_cd_raw(struct fsg_common *common)
+{
+	struct fsg_lun *curlun = common->curlun;
+	u32 lba = get_unaligned_be32(&common->cmnd[2]);
+	u32 left = common->data_size_from_cmnd;
+	unsigned int pos = FACTORY_CD_RAW_SIZE;
+	struct fsg_buffhd *bh;
+	u8 *sector;
+	int ret = -EIO;
+
+	if (!left)
+		return 0;
+	sector = kmalloc(FACTORY_CD_RAW_SIZE, GFP_KERNEL);
+	if (!sector)
+		return -ENOMEM;
+	while (left) {
+		unsigned int wanted = min_t(u32, left, FSG_BUFLEN);
+		unsigned int filled = 0;
+		int rc;
+
+		bh = common->next_buffhd_to_fill;
+		rc = sleep_thread(common, false, bh);
+		if (rc) {
+			ret = rc;
+			break;
+		}
+		while (filled < wanted) {
+			unsigned int n;
+
+			if (pos == FACTORY_CD_RAW_SIZE) {
+				loff_t offset;
+				ssize_t nr;
+
+				if (lba >= curlun->num_sectors ||
+				    lba >= 100 * 60 * 75 - 150) {
+					curlun->sense_data =
+						SS_LOGICAL_BLOCK_ADDRESS_OUT_OF_RANGE;
+					curlun->sense_data_info = lba;
+					curlun->info_valid = 1;
+					break;
+				}
+				offset = (loff_t)lba << curlun->blkbits;
+				nr = kernel_read(curlun->filp, sector + 16,
+						 FACTORY_CD_DATA_SIZE, &offset);
+				if (signal_pending(current)) {
+					ret = -EINTR;
+					goto out;
+				}
+				if (nr != FACTORY_CD_DATA_SIZE) {
+					curlun->sense_data = SS_UNRECOVERED_READ_ERROR;
+					curlun->sense_data_info = lba;
+					curlun->info_valid = 1;
+					break;
+				}
+				factory_cd_raw_header(sector, lba++);
+				pos = 0;
+			}
+			n = min(wanted - filled, FACTORY_CD_RAW_SIZE - pos);
+			memcpy((u8 *)bh->buf + filled, sector + pos, n);
+			pos += n;
+			filled += n;
+		}
+		common->residue -= filled;
+		left -= filled;
+		bh->inreq->length = filled;
+		bh->state = BUF_STATE_FULL;
+		if (filled != wanted || !left)
+			break;
+		bh->inreq->zero = 0;
+		if (!start_in_transfer(common, bh))
+			break;
+		common->next_buffhd_to_fill = bh->next;
+	}
+out:
+	kfree(sector);
+	return ret;
+}
+
 static int do_read_toc(struct fsg_common *common, struct fsg_buffhd *bh)
 {
 	struct fsg_lun	*curlun = common->curlun;
@@ -1208,7 +1376,8 @@ static int do_read_toc(struct fsg_common *common, struct fsg_buffhd *bh)
 	int		start_track = common->cmnd[6];
 	u8		*buf = (u8 *)bh->buf;
 	u8		format;
-	int		i, len;
+	int		i, len, descriptors;
+	bool factory = of_machine_is_compatible("smartisan,osborn");
 
 	format = common->cmnd[2] & 0xf;
 
@@ -1245,7 +1414,8 @@ static int do_read_toc(struct fsg_common *common, struct fsg_buffhd *bh)
 
 	case 2:
 		/* Raw TOC */
-		len = 4 + 3*11;		/* 4 byte header + 3 descriptors */
+		descriptors = factory ? 4 : 3;
+		len = 4 + descriptors * 11;
 		memset(buf, 0, len);	/* Header + A0, A1 & A2 descriptors */
 		buf[1] = len - 2;	/* TOC Length excludes length field */
 		buf[2] = 1;		/* First complete session */
@@ -1255,7 +1425,7 @@ static int do_read_toc(struct fsg_common *common, struct fsg_buffhd *bh)
 		/* fill in A0, A1 and A2 points */
 		for (i = 0; i < 3; i++) {
 			buf[0] = 1;	/* Session number */
-			buf[1] = 0x16;	/* Data track, copying allowed */
+			buf[1] = factory ? 0x14 : 0x16;
 			/* 2 - Track number 0 ->  TOC */
 			buf[3] = 0xA0 + i; /* A0, A1, A2 point */
 			/* 4, 5, 6 - Min, sec, frame is zero */
@@ -1266,6 +1436,13 @@ static int do_read_toc(struct fsg_common *common, struct fsg_buffhd *bh)
 
 		/* For A2, 7, 8, 9, 10 - zero, Pmin, Psec, Pframe of Lead out */
 		store_cdrom_address(&buf[7], msf, curlun->num_sectors);
+		if (factory) {
+			buf += 11;
+			buf[0] = 1;
+			buf[1] = 0x14;
+			buf[3] = 1;	/* Track 1 POINT, as in factory raw TOC */
+			store_cdrom_address(&buf[7], msf, 0);
+		}
 		return len;
 
 	default:
@@ -1990,6 +2167,55 @@ static int do_scsi_command(struct fsg_common *common)
 			reply = do_read(common);
 		break;
 
+	case GPCMD_READ_CD: {
+		u32 blocks, bytes;
+		u8 type = common->cmnd[1] & 0x1c;
+		u8 fields = common->cmnd[9];
+		bool raw = fields == 0xf8;
+		bool legacy;
+		u32 stride;
+
+		if (!of_machine_is_compatible("smartisan,osborn") ||
+		    !common->curlun || !common->curlun->cdrom)
+			goto unknown_cmnd;
+		blocks = get_unaligned_be24(&common->cmnd[6]);
+		/*
+		 * Original Osborn hosts may request 512 bytes per non-raw
+		 * block, including a 512-byte LBA stride. Use that convention
+		 * only for an exact CBW match. Keep normal 2048-byte READ CD
+		 * and full 2352-byte raw transfers independent of this quirk.
+		 */
+		legacy = !raw && blocks && (u64)blocks * 512 == common->data_size;
+		stride = raw ? FACTORY_CD_RAW_SIZE :
+			 legacy ? 512U : FACTORY_CD_DATA_SIZE;
+		if (check_mul_overflow(blocks, stride, &bytes)) {
+			common->phase_error = 1;
+			reply = -EINVAL;
+			break;
+		}
+		common->data_size_from_cmnd = bytes;
+		reply = check_command(common, 12, DATA_DIR_TO_HOST,
+				      (1 << 1) | (0xff << 2), 1, "READ CD");
+		if (reply)
+			break;
+		if ((type != 0 && type != 0x08) ||
+		    (common->cmnd[1] & 3) || common->cmnd[10] ||
+		    (fields != 0x10 && !raw && !(legacy && !fields))) {
+			common->curlun->sense_data = SS_INVALID_FIELD_IN_CDB;
+			reply = -EINVAL;
+			break;
+		}
+		if (blocks && common->data_size_from_cmnd) {
+			if (raw)
+				reply = do_read_cd_raw(common);
+			else if (legacy)
+				reply = do_read_blocks(common, 9);
+			else
+				reply = do_read(common);
+		}
+		break;
+	}
+
 	case READ_CAPACITY:
 		common->data_size_from_cmnd = 8;
 		reply = check_command(common, 10, DATA_DIR_TO_HOST,
@@ -2547,6 +2773,7 @@ static void handle_exception(struct fsg_common *common)
 
 	case FSG_STATE_CONFIG_CHANGE:
 		do_set_interface(common, new_fsg);
+		osborn_fsg_release_parent(common);
 		if (new_fsg)
 			usb_composite_setup_continue(common->cdev);
 		break;
@@ -2556,6 +2783,7 @@ static void handle_exception(struct fsg_common *common)
 		spin_lock_irq(&common->lock);
 		common->state = FSG_STATE_TERMINATED;	/* Stop the thread */
 		spin_unlock_irq(&common->lock);
+		osborn_fsg_release_parent(common);
 		break;
 
 	case FSG_STATE_TERMINATED:
@@ -3517,6 +3745,7 @@ static struct usb_function_instance *fsg_alloc_inst(void)
 
 	memset(&config, 0, sizeof(config));
 	config.removable = true;
+	config.cdrom = of_machine_is_compatible("smartisan,osborn");
 	rc = fsg_common_create_lun(opts->common, &config, 0, "lun.0",
 			(const char **)&opts->func_inst.group.cg_item.ci_name);
 	if (rc)

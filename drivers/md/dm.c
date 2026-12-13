@@ -1419,8 +1419,8 @@ static void __map_bio(struct bio *clone)
 		down(&md->swap_bios_semaphore);
 	}
 
-	if (likely(ti->type->map == linear_map))
-		r = linear_map(ti, clone);
+	if (likely(ti->type->map == dm_linear_map))
+		r = dm_linear_map(ti, clone);
 	else if (ti->type->map == stripe_map)
 		r = stripe_map(ti, clone);
 	else

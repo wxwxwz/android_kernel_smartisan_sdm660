@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Lab-only variant; not the default boot device tree. */
+#include "sdm660-smartisan-osborn.dts"
+#include "sdm6xx-smartisan-osborn-wlan-pins.dtsi"

@@ -382,10 +382,12 @@ static int ispif_set_power(struct v4l2_subdev *sd, int on)
 			goto exit;
 		}
 
+		enable_irq(ispif->irq);
 		ret = ispif_reset(ispif, line->vfe_id);
 		if (ret < 0) {
-			pm_runtime_put_sync(dev);
+			disable_irq(ispif->irq);
 			camss_disable_clocks(ispif->nclocks, ispif->clock);
+			pm_runtime_put_sync(dev);
 			goto exit;
 		}
 
@@ -398,6 +400,7 @@ static int ispif_set_power(struct v4l2_subdev *sd, int on)
 			dev_err(dev, "ispif power off on power_count == 0\n");
 			goto exit;
 		} else if (ispif->power_count == 1) {
+			disable_irq(ispif->irq);
 			camss_disable_clocks(ispif->nclocks, ispif->clock);
 			pm_runtime_put_sync(dev);
 		}
@@ -809,7 +812,7 @@ static int ispif_set_stream(struct v4l2_subdev *sd, int enable)
 	u8 vfe = line->vfe_id;
 	u8 vc = 0; /* Virtual Channel 0 */
 	u8 cid = vc * 4; /* id of Virtual Channel and Data Type set */
-	int ret;
+	int ret = 0;
 
 	if (enable) {
 		if (!media_pad_remote_pad_first(&line->pads[MSM_ISPIF_PAD_SINK]))
@@ -844,8 +847,14 @@ static int ispif_set_stream(struct v4l2_subdev *sd, int enable)
 		mutex_unlock(&ispif->config_lock);
 
 		ret = ispif_wait_for_stop(ispif, intf, vfe);
-		if (ret < 0)
-			return ret;
+		if (ret < 0) {
+			/* A stalled sensor cannot deliver the next frame boundary. */
+			mutex_lock(&ispif->config_lock);
+			ispif_set_intf_cmd(ispif, CMD_DISABLE_IMMEDIATELY,
+					   intf, vfe, vc);
+			mutex_unlock(&ispif->config_lock);
+			ret = ispif_wait_for_stop(ispif, intf, vfe);
+		}
 
 		mutex_lock(&ispif->config_lock);
 		if (camss->res->version == CAMSS_8x96 ||
@@ -862,7 +871,7 @@ static int ispif_set_stream(struct v4l2_subdev *sd, int enable)
 
 	mutex_unlock(&ispif->config_lock);
 
-	return 0;
+	return ret;
 }
 
 /*
@@ -1164,12 +1173,14 @@ int msm_ispif_subdev_init(struct camss *camss,
 		 dev_name(dev), MSM_ISPIF_NAME);
 	if (camss->res->version == CAMSS_8x16)
 		ret = devm_request_irq(dev, ispif->irq, ispif_isr_8x16,
-			       IRQF_TRIGGER_RISING, ispif->irq_name, ispif);
+				       IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN,
+				       ispif->irq_name, ispif);
 	else if (camss->res->version == CAMSS_8x96 ||
 		 camss->res->version == CAMSS_8x53 ||
 		 camss->res->version == CAMSS_660)
 		ret = devm_request_irq(dev, ispif->irq, ispif_isr_8x96,
-			       IRQF_TRIGGER_RISING, ispif->irq_name, ispif);
+				       IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN,
+				       ispif->irq_name, ispif);
 	else
 		ret = -EINVAL;
 

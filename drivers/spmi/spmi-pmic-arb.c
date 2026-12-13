@@ -18,6 +18,8 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/spmi.h>
+#include <linux/syscore_ops.h>
+#include "../irqchip/osborn-resume.h"
 
 /* PMIC Arbiter configuration registers */
 #define PMIC_ARB_VERSION		0x0000
@@ -147,6 +149,8 @@ struct spmi_pmic_arb;
  * @mapping_table:	in-memory copy of PPID -> APID mapping table.
  * @mapping_table_valid:bitmap containing valid-only periphs
  * @ppid_to_apid:	in-memory copy of PPID -> APID mapping table.
+ * @reserved_chan:	APID reserved by firmware or U32_MAX
+ * @parent_wake:	Parent IRQ has an extra wake reference
  * @last_apid:		Highest value APID in use
  * @apid_data:		Table of data for all APIDs
  * @min_apid:		minimum APID (used for bounding IRQ search)
@@ -166,6 +170,8 @@ struct spmi_pmic_arb_bus {
 	u32			*mapping_table;
 	DECLARE_BITMAP(mapping_table_valid, PMIC_ARB_MAX_PERIPHS);
 	u16			*ppid_to_apid;
+	u32			reserved_chan;
+	bool			parent_wake;
 	u16			last_apid;
 	struct apid_data	*apid_data;
 	u16			min_apid;
@@ -373,7 +379,8 @@ pmic_arb_non_data_cmd_v2(struct spmi_controller *ctrl, u8 opc, u8 sid)
 /* Non-data command */
 static int pmic_arb_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid)
 {
-	struct spmi_pmic_arb *pmic_arb = spmi_controller_get_drvdata(ctrl);
+	struct spmi_pmic_arb_bus *bus = spmi_controller_get_drvdata(ctrl);
+	struct spmi_pmic_arb *pmic_arb = bus->pmic_arb;
 
 	dev_dbg(&ctrl->dev, "cmd op:0x%x sid:%d\n", opc, sid);
 
@@ -650,7 +657,22 @@ static void cleanup_irq(struct spmi_pmic_arb_bus *bus, u16 apid, int id)
 	writel_relaxed(irq_mask, pmic_arb->ver_ops->irq_clear(bus, apid));
 }
 
-static int periph_interrupt(struct spmi_pmic_arb_bus *bus, u16 apid)
+static void osborn_log_spmi_irq(unsigned int irq, u8 sid, u8 per, u32 id)
+{
+	struct irq_desc *desc = irq_to_desc(irq);
+	char name[64] = "stray irq";
+
+	if (desc) {
+		raw_spin_lock(&desc->lock);
+		strscpy(name, desc->action && desc->action->name ?
+			desc->action->name : "null");
+		raw_spin_unlock(&desc->lock);
+	}
+	pr_warn("spmi_show_resume_irq: %u triggered [0x%x, 0x%02x, 0x%x] %s\n",
+		irq, sid, per, id, name);
+}
+
+static int periph_interrupt(struct spmi_pmic_arb_bus *bus, u16 apid, bool report)
 {
 	struct spmi_pmic_arb *pmic_arb = bus->pmic_arb;
 	unsigned int irq;
@@ -665,6 +687,12 @@ static int periph_interrupt(struct spmi_pmic_arb_bus *bus, u16 apid)
 		status &= ~BIT(id);
 		irq = irq_find_mapping(bus->domain,
 				       spec_to_hwirq(sid, per, id, apid));
+		if (report) {
+			/* Snapshot only. Leave status intact for normal IRQ dispatch. */
+			if (irq)
+				osborn_log_spmi_irq(irq, sid, per, id);
+			continue;
+		}
 		if (irq == 0) {
 			cleanup_irq(bus, apid, id);
 			continue;
@@ -676,12 +704,10 @@ static int periph_interrupt(struct spmi_pmic_arb_bus *bus, u16 apid)
 	return handled;
 }
 
-static void pmic_arb_chained_irq(struct irq_desc *desc)
+static u32 pmic_arb_scan_irqs(struct spmi_pmic_arb_bus *bus, bool report)
 {
-	struct spmi_pmic_arb_bus *bus = irq_desc_get_handler_data(desc);
 	struct spmi_pmic_arb *pmic_arb = bus->pmic_arb;
 	const struct pmic_arb_ver_ops *ver_ops = pmic_arb->ver_ops;
-	struct irq_chip *chip = irq_desc_get_chip(desc);
 	int first = bus->min_apid;
 	int last = bus->max_apid;
 	/*
@@ -696,7 +722,8 @@ static void pmic_arb_chained_irq(struct irq_desc *desc)
 	bool acc_valid = false;
 	u32 irq_status = 0;
 
-	chained_irq_enter(chip, desc);
+	if (first > last)
+		return 0;
 
 	for (i = first >> 5; i <= last >> 5; ++i) {
 		status = readl_relaxed(ver_ops->owner_acc_status(bus, ee, i - acc_offset));
@@ -707,7 +734,11 @@ static void pmic_arb_chained_irq(struct irq_desc *desc)
 			id = ffs(status) - 1;
 			status &= ~BIT(id);
 			apid = id + i * 32;
+			if (apid == bus->reserved_chan)
+				continue;
 			if (apid < first || apid > last) {
+				if (report)
+					continue;
 				WARN_ONCE(true, "spurious spmi irq received for apid=%d\n",
 					apid);
 				continue;
@@ -715,7 +746,7 @@ static void pmic_arb_chained_irq(struct irq_desc *desc)
 			enable = readl_relaxed(
 					ver_ops->acc_enable(bus, apid));
 			if (enable & SPMI_PIC_ACC_ENABLE_BIT)
-				if (periph_interrupt(bus, apid) != 0)
+				if (periph_interrupt(bus, apid, report) != 0)
 					handled++;
 		}
 	}
@@ -724,7 +755,8 @@ static void pmic_arb_chained_irq(struct irq_desc *desc)
 	if (!acc_valid) {
 		for (i = first; i <= last; i++) {
 			/* skip if APPS is not irq owner */
-			if (bus->apid_data[i].irq_ee != pmic_arb->ee)
+			if (i == bus->reserved_chan ||
+			    bus->apid_data[i].irq_ee != pmic_arb->ee)
 				continue;
 
 			irq_status = readl_relaxed(
@@ -736,18 +768,42 @@ static void pmic_arb_chained_irq(struct irq_desc *desc)
 					dev_dbg(&bus->spmic->dev,
 						"Dispatching IRQ for apid=%d status=%x\n",
 						i, irq_status);
-					if (periph_interrupt(bus, i) != 0)
+					if (periph_interrupt(bus, i, report) != 0)
 						handled++;
 				}
 			}
 		}
 	}
 
-	if (handled == 0)
+	return handled;
+}
+
+static void pmic_arb_chained_irq(struct irq_desc *desc)
+{
+	struct spmi_pmic_arb_bus *bus = irq_desc_get_handler_data(desc);
+	struct irq_chip *chip = irq_desc_get_chip(desc);
+
+	chained_irq_enter(chip, desc);
+	if (!pmic_arb_scan_irqs(bus, false))
 		handle_bad_irq(desc);
 
 	chained_irq_exit(chip, desc);
 }
+
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+/* The legacy DT has a single PMIC arbiter. Registration follows bus lifetime. */
+static struct spmi_pmic_arb_bus *osborn_resume_bus;
+
+static void osborn_spmi_resume(void)
+{
+	if (osborn_show_resume_irq())
+		pmic_arb_scan_irqs(osborn_resume_bus, true);
+}
+
+static struct syscore_ops osborn_spmi_syscore_ops = {
+	.resume = osborn_spmi_resume,
+};
+#endif
 
 static void qpnpint_irq_ack(struct irq_data *d)
 {
@@ -1093,9 +1149,12 @@ static u16 pmic_arb_find_apid(struct spmi_pmic_arb_bus *bus, u16 ppid)
 	u32 regval, offset;
 	u16 id, apid;
 
-	for (apid = bus->last_apid; ; apid++, apidd++) {
+	for (apid = bus->last_apid; apid < pmic_arb->max_periphs; apid++, apidd++) {
+		if (apid == bus->reserved_chan)
+			continue;
+
 		offset = pmic_arb->ver_ops->apid_map_offset(apid);
-		if (offset >= pmic_arb->core_size)
+		if (offset + sizeof(u32) > pmic_arb->core_size)
 			break;
 
 		regval = readl_relaxed(pmic_arb->ver_ops->apid_owner(bus,
@@ -1187,8 +1246,11 @@ static int pmic_arb_read_apid_map_v5(struct spmi_pmic_arb_bus *bus)
 	apidd = &bus->apid_data[bus->base_apid];
 	apid_max = bus->base_apid + bus->apid_count;
 	for (i = bus->base_apid; i < apid_max; i++, apidd++) {
+		if (i == bus->reserved_chan)
+			continue;
+
 		offset = pmic_arb->ver_ops->apid_map_offset(i);
-		if (offset >= pmic_arb->core_size)
+		if (offset + sizeof(u32) > pmic_arb->core_size)
 			break;
 
 		regval = readl_relaxed(pmic_arb->core + offset);
@@ -1730,6 +1792,14 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	bus->irq = irq;
 	bus->spmic = ctrl;
 	bus->id = bus_index;
+	bus->reserved_chan = U32_MAX;
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    of_property_present(node, "qcom,reserved-chan")) {
+		ret = of_property_read_u32(node, "qcom,reserved-chan",
+					   &bus->reserved_chan);
+		if (ret || bus->reserved_chan >= pmic_arb->max_periphs)
+			return -EINVAL;
+	}
 
 	ret = pmic_arb->ver_ops->init_apid(bus, bus_index);
 	if (ret)
@@ -1750,8 +1820,23 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	dev_set_name(&ctrl->dev, "spmi-%d", bus_index);
 
 	ret = devm_spmi_controller_add(dev, ctrl);
-	if (ret)
+	if (ret) {
+		irq_set_chained_handler_and_data(bus->irq, NULL, NULL);
+		irq_domain_remove(bus->domain);
 		return ret;
+	}
+
+	if (bus->reserved_chan != U32_MAX) {
+		ret = enable_irq_wake(bus->irq);
+		if (!ret)
+			bus->parent_wake = true;
+		else
+			dev_warn(dev, "PMIC parent IRQ wake failed: %d\n", ret);
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+		if (!cmpxchg(&osborn_resume_bus, NULL, bus))
+			register_syscore_ops(&osborn_spmi_syscore_ops);
+#endif
+	}
 
 	pmic_arb->buses_available++;
 
@@ -1787,6 +1872,15 @@ static void spmi_pmic_arb_deregister_buses(struct spmi_pmic_arb *pmic_arb)
 	for (i = 0; i < pmic_arb->buses_available; i++) {
 		struct spmi_pmic_arb_bus *bus = pmic_arb->buses[i];
 
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+		if (READ_ONCE(osborn_resume_bus) == bus) {
+			unregister_syscore_ops(&osborn_spmi_syscore_ops);
+			WRITE_ONCE(osborn_resume_bus, NULL);
+		}
+#endif
+		if (bus->parent_wake)
+			disable_irq_wake(bus->irq);
+
 		irq_set_chained_handler_and_data(bus->irq,
 						 NULL, NULL);
 		irq_domain_remove(bus->domain);
@@ -1807,6 +1901,12 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "core");
+	if (!res || resource_size(res) < sizeof(u32))
+		return dev_err_probe(dev, -EINVAL, "invalid core resource\n");
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    resource_size(res) < 0x800 + sizeof(u32))
+		return dev_err_probe(dev, -EINVAL, "core resource too small\n");
+
 	core = devm_ioremap(dev, res->start, resource_size(res));
 	if (!core)
 		return -ENOMEM;
@@ -1887,7 +1987,28 @@ static struct platform_driver spmi_pmic_arb_driver = {
 		.of_match_table = spmi_pmic_arb_match_table,
 	},
 };
+#ifdef MODULE
 module_platform_driver(spmi_pmic_arb_driver);
+#else
+/* The SPMI bus is registered at postcore, before Osborn's PMIC consumers. */
+static int __init spmi_pmic_arb_osborn_init(void)
+{
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+
+	return platform_driver_register(&spmi_pmic_arb_driver);
+}
+arch_initcall(spmi_pmic_arb_osborn_init);
+
+static int __init spmi_pmic_arb_init(void)
+{
+	if (of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+
+	return platform_driver_register(&spmi_pmic_arb_driver);
+}
+device_initcall(spmi_pmic_arb_init);
+#endif
 
 MODULE_DESCRIPTION("Qualcomm MSM SPMI Controller (PMIC Arbiter) driver");
 MODULE_LICENSE("GPL v2");

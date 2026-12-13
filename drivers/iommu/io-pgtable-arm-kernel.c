@@ -6,7 +6,11 @@
  *
  * Author: Will Deacon <will.deacon@arm.com>
  */
+#include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
+#include <linux/init.h>
+#include <linux/iommu.h>
+#include <linux/of.h>
 
 #include <linux/io-pgtable.h>
 #include <linux/kernel.h>
@@ -14,6 +18,41 @@
 
 #include "io-pgtable-arm.h"
 #include "iommu-pages.h"
+
+/* The original counter is in allocation-order pages, not live PTEs. */
+static bool osborn_lpae_stats __ro_after_init;
+static atomic_t osborn_lpae_pages = ATOMIC_INIT(0);
+
+#if defined(CONFIG_DEBUG_FS) && defined(CONFIG_OF)
+static int __init osborn_lpae_stats_init(void)
+{
+	osborn_lpae_stats = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+early_initcall(osborn_lpae_stats_init);
+
+static int __init osborn_lpae_debugfs_init(void)
+{
+	struct dentry *root, *dir;
+
+	if (!osborn_lpae_stats)
+		return 0;
+
+#ifdef CONFIG_IOMMU_DEBUGFS
+	root = iommu_debugfs_dir;
+#else
+	root = debugfs_create_dir("iommu", NULL);
+#endif
+	if (IS_ERR_OR_NULL(root))
+		return 0;
+
+	dir = debugfs_create_dir("io-pgtable", root);
+	if (!IS_ERR_OR_NULL(dir))
+		debugfs_create_atomic_t("pages", 0400, dir, &osborn_lpae_pages);
+	return 0;
+}
+postcore_initcall(osborn_lpae_debugfs_init);
+#endif
 
 static dma_addr_t __arm_lpae_dma_addr(void *pages)
 {
@@ -56,6 +95,8 @@ void *__arm_lpae_alloc_pages(size_t size, gfp_t gfp,
 			goto out_unmap;
 	}
 
+	if (osborn_lpae_stats)
+		atomic_add(1 << get_order(size), &osborn_lpae_pages);
 	return pages;
 
 out_unmap:
@@ -83,6 +124,8 @@ void __arm_lpae_free_pages(void *pages, size_t size,
 		cfg->free(cookie, pages, size);
 	else
 		iommu_free_pages(pages);
+	if (osborn_lpae_stats)
+		atomic_sub(1 << get_order(size), &osborn_lpae_pages);
 }
 
 void __arm_lpae_sync_pte(arm_lpae_iopte *ptep, int num_entries,

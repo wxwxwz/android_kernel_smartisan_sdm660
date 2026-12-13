@@ -8,6 +8,7 @@
 
 #include <linux/interrupt.h>
 #include <linux/oom.h>
+#include <linux/of.h>
 #include <linux/suspend.h>
 #include <linux/module.h>
 #include <linux/sched/debug.h>
@@ -87,7 +88,11 @@ static int try_to_freeze_tasks(bool user_only)
 	elapsed = ktime_sub(end, start);
 	elapsed_msecs = ktime_to_ms(elapsed);
 
-	if (todo) {
+	if (IS_ENABLED(CONFIG_OSBORN_PM_DIAGNOSTICS) && wakeup &&
+	    of_machine_is_compatible("smartisan,osborn")) {
+		pr_err("Freezing of tasks aborted after %d.%03d seconds\n",
+		       elapsed_msecs / 1000, elapsed_msecs % 1000);
+	} else if (todo) {
 		pr_err("Freezing %s %s after %d.%03d seconds "
 		       "(%d tasks refusing to freeze, wq_busy=%d):\n", what,
 		       wakeup ? "aborted" : "failed",

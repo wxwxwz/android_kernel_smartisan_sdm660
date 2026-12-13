@@ -614,7 +614,14 @@ static void request_wait_answer(struct fuse_req *req)
 	 * Either request is already in userspace, or it was forced.
 	 * Wait it out.
 	 */
-	wait_event(req->waitq, test_bit(FR_FINISHED, &req->flags));
+	if (fc->is_osborn) {
+		/* Preserve the forced wait even with fatal signals pending. */
+		(void)___wait_event(req->waitq, test_bit(FR_FINISHED, &req->flags),
+				    (TASK_UNINTERRUPTIBLE | TASK_FREEZABLE), 0, 0,
+				    schedule());
+	} else {
+		wait_event(req->waitq, test_bit(FR_FINISHED, &req->flags));
+	}
 }
 
 static void __fuse_request_send(struct fuse_req *req)
@@ -2306,6 +2313,11 @@ static ssize_t fuse_dev_do_write(struct fuse_dev *fud,
 	else
 		err = fuse_copy_out_args(cs, req->args, nbytes);
 	fuse_copy_finish(cs);
+
+	/* Resolve the descriptor before leaving the replying daemon's context. */
+	if (!err && !oh.error && fc->osborn_fd &&
+	    (req->in.h.opcode == FUSE_OPEN || req->in.h.opcode == FUSE_CREATE))
+		fuse_osborn_capture_fd(req->args);
 
 	if (!err && req->in.h.opcode == FUSE_CANONICAL_PATH && !oh.error) {
 		char *path = (char *)req->args->out_args[0].value;

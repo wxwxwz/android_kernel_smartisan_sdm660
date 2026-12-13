@@ -27,6 +27,7 @@
 #include <linux/swap.h>
 #include <linux/pid_namespace.h>
 #include <linux/notifier.h>
+#include <linux/of.h>
 #include <linux/thread_info.h>
 #include <linux/time.h>
 #include <linux/jiffies.h>
@@ -52,6 +53,7 @@
 #include <asm/io.h>
 
 #include "tick-internal.h"
+#include "osborn_deferrable.h"
 #include "timer_migration.h"
 
 #define CREATE_TRACE_POINTS
@@ -267,6 +269,40 @@ struct timer_base {
 } ____cacheline_aligned;
 
 static DEFINE_PER_CPU(struct timer_base, timer_bases[NR_BASES]);
+
+#ifdef OSBORN_DEFERRABLE_TIMERS
+/*
+ * The factory timer wheel shared only unbound deferrable timers. Keep the
+ * base choice immutable after timers_init(), including across CPU hotplug.
+ * Pinned timers must always use the normal per-CPU deferrable base.
+ */
+static struct timer_base osborn_def_base;
+static bool osborn_share_def __ro_after_init;
+static atomic_t osborn_def_pending = ATOMIC_INIT(0);
+
+static bool osborn_unbound_def(u32 flags)
+{
+	return osborn_share_def &&
+	       (flags & (TIMER_DEFERRABLE | TIMER_PINNED)) == TIMER_DEFERRABLE;
+}
+
+bool osborn_deferred_due(void)
+{
+	int owner;
+
+	if (!osborn_share_def ||
+	    time_before(jiffies, READ_ONCE(osborn_def_base.next_expiry)))
+		return false;
+
+	owner = READ_ONCE(tick_do_timer_cpu);
+	/* A handoff cannot strand a request on the previous owner. */
+	if (owner != TICK_DO_TIMER_NONE)
+		return owner == smp_processor_id();
+
+	/* When all ticks stop, let only one idle entrant schedule the work. */
+	return atomic_cmpxchg(&osborn_def_pending, 0, 1) == 0;
+}
+#endif
 
 #ifdef CONFIG_NO_HZ_COMMON
 
@@ -918,6 +954,11 @@ static inline struct timer_base *get_timer_cpu_base(u32 tflags, u32 cpu)
 {
 	int index = tflags & TIMER_PINNED ? BASE_LOCAL : BASE_GLOBAL;
 
+#ifdef OSBORN_DEFERRABLE_TIMERS
+	if (osborn_unbound_def(tflags))
+		return &osborn_def_base;
+#endif
+
 	/*
 	 * If the timer is deferrable and NO_HZ_COMMON is set then we need
 	 * to use the deferrable base.
@@ -931,6 +972,11 @@ static inline struct timer_base *get_timer_cpu_base(u32 tflags, u32 cpu)
 static inline struct timer_base *get_timer_this_cpu_base(u32 tflags)
 {
 	int index = tflags & TIMER_PINNED ? BASE_LOCAL : BASE_GLOBAL;
+
+#ifdef OSBORN_DEFERRABLE_TIMERS
+	if (osborn_unbound_def(tflags))
+		return &osborn_def_base;
+#endif
 
 	/*
 	 * If the timer is deferrable and NO_HZ_COMMON is set then we need
@@ -2402,6 +2448,17 @@ static void run_timer_base(int index)
  */
 static __latent_entropy void run_timer_softirq(void)
 {
+#ifdef OSBORN_DEFERRABLE_TIMERS
+	if (osborn_share_def) {
+		int owner = READ_ONCE(tick_do_timer_cpu);
+		bool claimed = atomic_read(&osborn_def_pending) &&
+			       atomic_cmpxchg(&osborn_def_pending, 1, 0) == 1;
+
+		if (owner == smp_processor_id() ||
+		    (owner == TICK_DO_TIMER_NONE && claimed))
+			__run_timer_base(&osborn_def_base);
+	}
+#endif
 	run_timer_base(BASE_LOCAL);
 	if (IS_ENABLED(CONFIG_NO_HZ_COMMON)) {
 		run_timer_base(BASE_GLOBAL);
@@ -2420,6 +2477,11 @@ static void run_local_timers(void)
 	struct timer_base *base = this_cpu_ptr(&timer_bases[BASE_LOCAL]);
 
 	hrtimer_run_queues();
+
+	if (osborn_deferred_due()) {
+		raise_timer_softirq(TIMER_SOFTIRQ);
+		return;
+	}
 
 	for (int i = 0; i < NR_BASES; i++, base++) {
 		/*
@@ -2572,6 +2634,19 @@ static void __init init_timer_cpus(void)
 
 	for_each_possible_cpu(cpu)
 		init_timer_cpu(cpu);
+
+#ifdef OSBORN_DEFERRABLE_TIMERS
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		struct timer_base *base = &osborn_def_base;
+
+		base->cpu = smp_processor_id();
+		raw_spin_lock_init(&base->lock);
+		base->clk = jiffies;
+		base->next_expiry = base->clk + TIMER_NEXT_MAX_DELTA;
+		timer_base_init_expiry_lock(base);
+		osborn_share_def = true;
+	}
+#endif
 }
 
 void __init timers_init(void)

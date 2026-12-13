@@ -216,6 +216,8 @@
 #define SDHCI_CQE_INT_MASK (SDHCI_CQE_INT_ERR_MASK | SDHCI_INT_CQE)
 
 #define SDHCI_AUTO_CMD_STATUS	0x3C
+#define  SDHCI_AUTO_CMD12_NOT_EXEC	0x00000001
+#define  SDHCI_AUTO_CMD12_NOT_ISSUED	0x00000080
 #define  SDHCI_AUTO_CMD_TIMEOUT	0x00000002
 #define  SDHCI_AUTO_CMD_CRC	0x00000004
 #define  SDHCI_AUTO_CMD_END_BIT	0x00000008
@@ -537,6 +539,8 @@ struct sdhci_host {
 #define SDHCI_QUIRK2_USE_32BIT_BLK_CNT			(1<<18)
 /* Issue CMD and DATA reset together */
 #define SDHCI_QUIRK2_ISSUE_CMD_DAT_RESET_TOGETHER	(1<<19)
+/* The host must read eMMC CMD21 tuning patterns through the FIFO. */
+#define SDHCI_QUIRK2_USE_PIO_FOR_EMMC_TUNING		(1<<20)
 
 	int irq;		/* Device IRQ */
 	void __iomem *ioaddr;	/* Mapped address */
@@ -573,6 +577,9 @@ struct sdhci_host {
 #define SDHCI_SIGNALING_330	(1<<14)	/* Host is capable of 3.3V signaling */
 #define SDHCI_SIGNALING_180	(1<<15)	/* Host is capable of 1.8V signaling */
 #define SDHCI_SIGNALING_120	(1<<16)	/* Host is capable of 1.2V signaling */
+#define SDHCI_OSBORN_SLOW_INT_CLR (1<<19) /* Vendor version 0x2b */
+#define SDHCI_OSBORN_SDCC	(1<<18)	/* SDM630/660 Osborn host */
+#define SDHCI_OSBORN_TRACE	(1<<17)	/* Record SDHCI events in the MMC ring */
 
 	unsigned int version;	/* SDHCI spec. version */
 
@@ -676,10 +683,18 @@ struct sdhci_host {
 
 	u64			data_timeout;
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, ktime_t osborn_data_start);
 
 	unsigned long private[] ____cacheline_aligned;
 };
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+struct sdhci_qos_ops {
+	void (*init)(struct sdhci_host *host);
+	void (*exit)(struct sdhci_host *host);
+	void (*request)(struct sdhci_host *host, struct mmc_request *mrq, bool start);
+};
+#endif
 
 struct sdhci_ops {
 #ifdef CONFIG_MMC_SDHCI_IO_ACCESSORS
@@ -728,7 +743,11 @@ struct sdhci_ops {
 	void	(*dump_uhs2_regs)(struct sdhci_host *host);
 	void    (*uhs2_pre_detect_init)(struct sdhci_host *host);
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+	ANDROID_KABI_USE(1, const struct sdhci_qos_ops *qos);
+#else
 	ANDROID_KABI_RESERVE(1);
+#endif
 };
 
 #ifdef CONFIG_MMC_SDHCI_IO_ACCESSORS

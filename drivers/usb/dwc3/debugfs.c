@@ -436,7 +436,7 @@ static ssize_t dwc3_mode_write(struct file *file,
 	struct seq_file		*s = file->private_data;
 	struct dwc3		*dwc = s->private;
 	u32			mode = 0;
-	char			buf[32];
+	char			buf[32] = { 0 };
 
 	if (copy_from_user(&buf, ubuf, min_t(size_t, sizeof(buf) - 1, count)))
 		return -EFAULT;
@@ -523,7 +523,7 @@ static ssize_t dwc3_testmode_write(struct file *file,
 	struct dwc3		*dwc = s->private;
 	unsigned long		flags;
 	u32			testmode = 0;
-	char			buf[32];
+	char			buf[32] = { 0 };
 	int			ret;
 
 	if (copy_from_user(&buf, ubuf, min_t(size_t, sizeof(buf) - 1, count)))
@@ -611,7 +611,7 @@ static ssize_t dwc3_link_state_write(struct file *file,
 	struct dwc3		*dwc = s->private;
 	unsigned long		flags;
 	enum dwc3_link_state	state = 0;
-	char			buf[32];
+	char			buf[32] = { 0 };
 	u32			reg;
 	u8			speed;
 	int			ret;
@@ -980,11 +980,361 @@ static const struct dwc3_ep_file_map dwc3_ep_file_map[] = {
 	{ "GDBGEPINFO", &dwc3_ep_info_register_fops, },
 };
 
+/* The factory event and endpoint views belong to a controller, not a role.
+ * Do not keep request or endpoint addresses in historical records.
+ */
+#define OSBORN_EVENT_COUNT 2048
+#define OSBORN_REQUEST_LIMIT 1024
+
+static unsigned int ep_addr_rxdbg_mask = 1;
+module_param(ep_addr_rxdbg_mask, uint, 0644);
+static unsigned int ep_addr_txdbg_mask = 1;
+module_param(ep_addr_txdbg_mask, uint, 0644);
+
+/* A setup packet fits the two 32-bit payload words of one record. */
+static const char osborn_setup_name[] = "SETUP";
+#define OSBORN_SETUP_FMT "%02X %02X %04X %04X %u"
+#define OSBORN_SETUP_FIELDS(a, b) \
+	((u32)(a) & 0xff), (((u32)(a) >> 8) & 0xff), ((u32)(a) >> 16), \
+	((b) & 0xffff), ((b) >> 16)
+
+enum osborn_payload {
+	OSBORN_NUMBER,
+	OSBORN_QUEUE_IRQ,
+	OSBORN_QUEUE_NOIRQ,
+	OSBORN_REGISTER,
+	OSBORN_TEXT,
+};
+
+struct dwc3_osborn_record {
+	u64 us;
+	const char *name; /* static strings in the DWC3 driver */
+	u32 value;
+	int status;
+	u8 ep;
+	u8 payload;
+	char extra[14];
+};
+
+struct dwc3_osborn_debug {
+	/* Live endpoints and selector protected by dwc->lock. */
+	struct dwc3_ep *active[DWC3_ENDPOINTS_NUM];
+	unsigned int selected;
+	spinlock_t lock;
+	unsigned int next;
+	bool tty;
+	struct dwc3_osborn_record ring[OSBORN_EVENT_COUNT];
+};
+
+static bool dwc3_event_selected(u8 ep)
+{
+	unsigned int mask;
+
+	if (ep == 0xff)
+		return true;
+	if (ep >= DWC3_ENDPOINTS_NUM)
+		return false;
+	mask = ep & 1 ? READ_ONCE(ep_addr_txdbg_mask) : READ_ONCE(ep_addr_rxdbg_mask);
+	return mask & BIT(ep >> 1);
+}
+
+static void dwc3_osborn_record_event(struct dwc3 *dwc, u8 ep, const char *name,
+				     int status, u32 value,
+				     enum osborn_payload payload, const char *extra)
+{
+	struct dwc3_osborn_debug *dbg;
+	struct dwc3_osborn_record *r;
+	unsigned long flags;
+
+	if (!dwc->int_stats || !dwc->int_stats->osborn || !dwc3_event_selected(ep))
+		return;
+
+	dbg = dwc->int_stats->osborn;
+	spin_lock_irqsave(&dbg->lock, flags);
+	r = &dbg->ring[dbg->next];
+	r->us = ktime_to_us(ktime_get());
+	r->ep = ep;
+	r->name = name;
+	r->status = status;
+	r->value = value;
+	r->payload = payload;
+	if (payload == OSBORN_TEXT)
+		snprintf(r->extra, sizeof(r->extra), "%s", extra);
+	dbg->next = (dbg->next + 1) % OSBORN_EVENT_COUNT;
+	spin_unlock_irqrestore(&dbg->lock, flags);
+
+	if (!READ_ONCE(dbg->tty))
+		return;
+
+	if (payload == OSBORN_REGISTER)
+		dev_notice_ratelimited(dwc->dev, "%s = 0x%08x\n", name, value);
+	else if (payload == OSBORN_TEXT)
+		dev_notice_ratelimited(dwc->dev, "%02X %-12s %d %.13s\n",
+				       ep, name, status, extra);
+	else if (payload == OSBORN_QUEUE_IRQ || payload == OSBORN_QUEUE_NOIRQ)
+		dev_notice_ratelimited(dwc->dev, "%02X %-12s %d %d %u\n",
+				       ep, name, status, payload == OSBORN_QUEUE_IRQ, value);
+	else if (name == osborn_setup_name)
+		dev_notice_ratelimited(dwc->dev, "00 SETUP " OSBORN_SETUP_FMT "\n",
+				       OSBORN_SETUP_FIELDS(status, value));
+	else
+		dev_notice_ratelimited(dwc->dev, "%02X %-12s %d %u\n",
+				       ep, name, status, value);
+}
+
+void dwc3_osborn_event(struct dwc3 *dwc, u8 ep, const char *name,
+		       int status, u32 value)
+{
+	dwc3_osborn_record_event(dwc, ep, name, status, value, OSBORN_NUMBER, NULL);
+}
+
+void dwc3_osborn_queue(struct dwc3 *dwc, u8 ep, const char *name,
+		       int status, bool irq, u32 length)
+{
+	dwc3_osborn_record_event(dwc, ep, name, status, length,
+				 irq ? OSBORN_QUEUE_IRQ : OSBORN_QUEUE_NOIRQ, NULL);
+}
+
+void dwc3_osborn_print(struct dwc3 *dwc, u8 ep, const char *name,
+		       int status, const char *extra)
+{
+	dwc3_osborn_record_event(dwc, ep, name, status, 0, OSBORN_TEXT, extra);
+}
+
+void dwc3_osborn_reg(struct dwc3 *dwc, const char *name, u32 value)
+{
+	dwc3_osborn_record_event(dwc, 0xff, name, 0, value, OSBORN_REGISTER, NULL);
+}
+
+static int dwc3_events_show(struct seq_file *s, void *unused)
+{
+	struct dwc3 *dwc = s->private;
+	struct dwc3_osborn_debug *dbg = dwc->int_stats->osborn;
+	struct dwc3_osborn_record *copy;
+	unsigned long flags;
+	unsigned int i, start;
+
+	copy = kvmalloc(sizeof(dbg->ring), GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	spin_lock_irqsave(&dbg->lock, flags);
+	memcpy(copy, dbg->ring, sizeof(dbg->ring));
+	start = dbg->next;
+	spin_unlock_irqrestore(&dbg->lock, flags);
+
+	for (i = 0; i < OSBORN_EVENT_COUNT; i++) {
+		struct dwc3_osborn_record *r = &copy[(start + i) % OSBORN_EVENT_COUNT];
+		u32 rem;
+		u64 sec;
+
+		if (!r->name)
+			continue;
+		if (r->payload == OSBORN_REGISTER) {
+			seq_printf(s, "%s = 0x%08x\n", r->name, r->value);
+			continue;
+		}
+		sec = div_u64_rem(r->us, USEC_PER_SEC, &rem);
+		if (r->name == osborn_setup_name) {
+			seq_printf(s, "[%5llu.%06u] 00 SETUP " OSBORN_SETUP_FMT "\n",
+				   sec, rem, OSBORN_SETUP_FIELDS(r->status, r->value));
+			continue;
+		}
+		seq_printf(s, "[%5llu.%06u] \t? %02X %-12s %4i ?\t",
+			   sec, rem, r->ep, r->name, r->status);
+		if (r->payload == OSBORN_TEXT)
+			seq_printf(s, "%s\n", r->extra);
+		else if (r->payload == OSBORN_QUEUE_IRQ || r->payload == OSBORN_QUEUE_NOIRQ)
+			seq_printf(s, "%d %u\n", r->payload == OSBORN_QUEUE_IRQ, r->value);
+		else
+			seq_printf(s, "%u\n", r->value);
+	}
+	kvfree(copy);
+	return 0;
+}
+
+void dwc3_osborn_setup(struct dwc3 *dwc, const struct usb_ctrlrequest *ctrl)
+{
+	u32 first, second;
+
+	if (!dwc->is_osborn)
+		return;
+
+	first = ctrl->bRequestType | (ctrl->bRequest << 8) |
+		((u32)le16_to_cpu(ctrl->wValue) << 16);
+	second = le16_to_cpu(ctrl->wIndex) | ((u32)le16_to_cpu(ctrl->wLength) << 16);
+	dwc3_osborn_event(dwc, 0, osborn_setup_name, first, second);
+}
+
+static ssize_t dwc3_events_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *pos)
+{
+	struct dwc3 *dwc = file_inode(file)->i_private;
+	u8 tty;
+	int ret;
+
+	ret = kstrtou8_from_user(buf, count, 0, &tty);
+	if (ret || tty > 1)
+		return ret ?: -EINVAL;
+	WRITE_ONCE(dwc->int_stats->osborn->tty, !!tty);
+	return count;
+}
+DEFINE_SHOW_STORE_ATTRIBUTE(dwc3_events);
+
+static ssize_t dwc3_select_ep(struct file *file, const char __user *buf,
+			      size_t count, loff_t *pos)
+{
+	struct dwc3 *dwc = file_inode(file)->i_private;
+	struct dwc3_osborn_debug *dbg = dwc->int_stats->osborn;
+	char input[24], trailing;
+	unsigned int num, dir, ep;
+	unsigned long flags;
+
+	if (!count || count >= sizeof(input))
+		return -EINVAL;
+	if (copy_from_user(input, buf, count))
+		return -EFAULT;
+	input[count] = 0;
+	if (sscanf(input, "%2u %1u %c", &num, &dir, &trailing) != 2 ||
+	    num >= DWC3_ENDPOINTS_NUM / 2 || dir > 1)
+		return -EINVAL;
+	ep = 2 * num + dir;
+	spin_lock_irqsave(&dwc->lock, flags);
+	if (!dbg->active[ep]) {
+		spin_unlock_irqrestore(&dwc->lock, flags);
+		return -EINVAL;
+	}
+	dbg->selected = ep;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+	return count;
+}
+
+enum dwc3_ep_view { VIEW_PENDING, VIEW_STARTED, VIEW_TRBS };
+
+struct dwc3_request_sample {
+	u32 length;
+	int status;
+	unsigned int num_sgs;
+	unsigned int num_trbs;
+};
+
+static int dwc3_ep_view_show(struct seq_file *s, enum dwc3_ep_view view)
+{
+	struct dwc3 *dwc = s->private;
+	struct dwc3_osborn_debug *dbg = dwc->int_stats->osborn;
+	struct dwc3_ep *dep;
+	struct dwc3_request *req;
+	struct dwc3_request_sample *sample;
+	struct dwc3_trb *trbs;
+	struct list_head *head;
+	unsigned long flags;
+	unsigned int i, n = 0, ep, state;
+	u8 enqueue, dequeue;
+	bool truncated = false;
+	void *data;
+
+	data = kvmalloc(view == VIEW_TRBS ? sizeof(*trbs) * DWC3_TRB_NUM :
+			sizeof(*sample) * OSBORN_REQUEST_LIMIT, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	trbs = data;
+	sample = data;
+	spin_lock_irqsave(&dwc->lock, flags);
+	ep = dbg->selected;
+	dep = dbg->active[ep];
+	if (!dep || (view == VIEW_TRBS && (ep < 2 || !dep->trb_pool))) {
+		spin_unlock_irqrestore(&dwc->lock, flags);
+		kvfree(data);
+		return 0;
+	}
+	state = dep->flags;
+	enqueue = dep->trb_enqueue;
+	dequeue = dep->trb_dequeue;
+	if (view == VIEW_TRBS) {
+		memcpy(trbs, dep->trb_pool, sizeof(*trbs) * DWC3_TRB_NUM);
+	} else {
+		head = view == VIEW_STARTED ? &dep->started_list : &dep->pending_list;
+		list_for_each_entry(req, head, list) {
+			if (n == OSBORN_REQUEST_LIMIT) {
+				truncated = true;
+				break;
+			}
+			sample[n].length = req->request.length;
+			sample[n].status = req->request.status;
+			sample[n].num_sgs = req->request.num_sgs;
+			sample[n++].num_trbs = req->num_trbs;
+		}
+	}
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	seq_printf(s, "ep%u%s ", ep / 2, ep & 1 ? "in" : "out");
+	if (view == VIEW_TRBS) {
+		seq_printf(s, "trb pool: flags:0x%x freeslot:%u busyslot:%u\n",
+			   state, enqueue, dequeue);
+		for (i = 0; i < DWC3_TRB_NUM; i++)
+			seq_printf(s, "trb:%u size:0x%x ctrl:%x\n",
+				   i, trbs[i].size, trbs[i].ctrl);
+	} else {
+		seq_printf(s, "%s: flags:0x%x\n",
+			   view == VIEW_STARTED ? "queued reqs to HW" : "request list", state);
+		for (i = 0; i < n; i++)
+			seq_printf(s, "req:%u len:%u sts:%d num_sgs:%u trbs:%u\n",
+				   i, sample[i].length, sample[i].status,
+				   sample[i].num_sgs, sample[i].num_trbs);
+		if (truncated)
+			seq_puts(s, "truncated\n");
+	}
+	kvfree(data);
+	return 0;
+}
+
+#define DWC3_EP_VIEW(name, type)						\
+static int name##_show(struct seq_file *s, void *unused)			\
+{										\
+	return dwc3_ep_view_show(s, type);					\
+}										\
+static ssize_t name##_write(struct file *file, const char __user *buf,	\
+			    size_t count, loff_t *pos)				\
+{										\
+	return dwc3_select_ep(file, buf, count, pos);				\
+}										\
+DEFINE_SHOW_STORE_ATTRIBUTE(name)
+
+DWC3_EP_VIEW(dwc3_requests, VIEW_PENDING);
+DWC3_EP_VIEW(dwc3_queued_reqs, VIEW_STARTED);
+DWC3_EP_VIEW(dwc3_trbs, VIEW_TRBS);
+
+static void dwc3_free_osborn_debug(void *data)
+{
+	kvfree(data);
+}
+
+static void dwc3_init_osborn_debug(struct dwc3 *dwc, struct dentry *root)
+{
+	struct dwc3_osborn_debug *dbg;
+
+	if (!dwc->is_osborn)
+		return;
+	dbg = kvzalloc(sizeof(*dbg), GFP_KERNEL);
+	if (!dbg || devm_add_action_or_reset(dwc->dev, dwc3_free_osborn_debug, dbg))
+		return;
+
+	spin_lock_init(&dbg->lock);
+	dwc->int_stats->osborn = dbg;
+	debugfs_create_file("events", 0600, root, dwc, &dwc3_events_fops);
+	debugfs_create_file("requests", 0600, root, dwc, &dwc3_requests_fops);
+	debugfs_create_file("queued_reqs", 0600, root, dwc, &dwc3_queued_reqs_fops);
+	debugfs_create_file("trbs", 0600, root, dwc, &dwc3_trbs_fops);
+}
+
 void dwc3_debugfs_create_endpoint_dir(struct dwc3_ep *dep)
 {
 	struct dentry		*dir;
 	int			i;
 
+	if (dep->dwc->int_stats && dep->dwc->int_stats->osborn) {
+		guard(spinlock_irqsave)(&dep->dwc->lock);
+		dep->dwc->int_stats->osborn->active[dep->number] = dep;
+	}
 	dir = debugfs_create_dir(dep->name, dep->dwc->debug_root);
 	for (i = 0; i < ARRAY_SIZE(dwc3_ep_file_map); i++) {
 		const struct file_operations *fops = dwc3_ep_file_map[i].fops;
@@ -996,8 +1346,203 @@ void dwc3_debugfs_create_endpoint_dir(struct dwc3_ep *dep)
 
 void dwc3_debugfs_remove_endpoint_dir(struct dwc3_ep *dep)
 {
+	if (dep->dwc->int_stats && dep->dwc->int_stats->osborn) {
+		guard(spinlock_irqsave)(&dep->dwc->lock);
+		dep->dwc->int_stats->osborn->active[dep->number] = NULL;
+	}
 	debugfs_lookup_and_remove(dep->name, dep->dwc->debug_root);
 }
+
+struct dwc3_int_sample {
+	struct dwc3_irq_log log;
+	struct dwc3 *dwc;
+	struct dwc3_int_counts current_counts;
+	struct dwc3_int_counts previous;
+	u64 elapsed;
+};
+
+static const char * const dwc3_ep_names[] = {
+	[DWC3_DEPEVT_XFERCOMPLETE] = "xfercomplete",
+	[DWC3_DEPEVT_XFERINPROGRESS] = "xferinprogress",
+	[DWC3_DEPEVT_XFERNOTREADY] = "xfernotready",
+	[DWC3_DEPEVT_RXTXFIFOEVT] = "rxtxfifoevent",
+	[DWC3_DEPEVT_STREAMEVT] = "streamevent",
+	[DWC3_DEPEVT_EPCMDCMPLT] = "epcmdcomplt",
+	[16] = "control_data",
+	[17] = "control_status",
+};
+
+static const char * const dwc3_dev_names[16] = {
+	[DWC3_DEVICE_EVENT_DISCONNECT] = "disconnect",
+	[DWC3_DEVICE_EVENT_RESET] = "reset",
+	[DWC3_DEVICE_EVENT_CONNECT_DONE] = "connect",
+	[DWC3_DEVICE_EVENT_LINK_STATUS_CHANGE] = "link_status_change",
+	[DWC3_DEVICE_EVENT_WAKEUP] = "wakeup",
+	[DWC3_DEVICE_EVENT_HIBER_REQ] = "hiber_req",
+	[DWC3_DEVICE_EVENT_SUSPEND] = "suspend",
+	[DWC3_DEVICE_EVENT_SOF] = "sof",
+	[DWC3_DEVICE_EVENT_ERRATIC_ERROR] = "erratic_error",
+	[DWC3_DEVICE_EVENT_CMD_CMPL] = "cmdcmplt",
+	[DWC3_DEVICE_EVENT_OVERFLOW] = "overflow",
+};
+
+static void dwc3_print_rate(struct seq_file *s, const char *name,
+			    u64 count, u64 delta, u64 elapsed)
+{
+	seq_printf(s, "%s:%llu @ %lluHz\n", name, count,
+		   mul_u64_u64_div_u64(delta, NSEC_PER_SEC, elapsed));
+}
+
+static int dwc3_int_events_show(struct seq_file *s, void *unused)
+{
+	struct dwc3_int_sample *sample = s->private;
+	struct dwc3_int_stats *stats = sample->dwc->int_stats;
+	unsigned long flags;
+	u64 now, unknown = 0;
+	int i, j;
+
+	/* Keep one snapshot across seq_file retries and seeks. */
+	if (!sample->elapsed) {
+		spin_lock_irqsave(&sample->dwc->lock, flags);
+		now = ktime_get_ns();
+		sample->elapsed = max_t(u64, 1, now - stats->stamp);
+		sample->log = stats->log;
+		sample->current_counts = stats->counts;
+		sample->previous = stats->previous;
+		stats->previous = stats->counts;
+		stats->stamp = now;
+		spin_unlock_irqrestore(&sample->dwc->lock, flags);
+	}
+
+	for (i = 0; i < DWC3_ENDPOINTS_NUM; i++) {
+		u64 *a = sample->current_counts.ep[i];
+		u64 *b = sample->previous.ep[i];
+		u64 total = 0, delta = 0, other = 0, diff = 0;
+
+		for (j = 0; j < 16; j++) {
+			total += a[j];
+			delta += a[j] - b[j];
+		}
+		if (!total)
+			continue;
+		seq_printf(s, "\n===== dbg_ep_events for EP(%d) ep%d%s =====\n",
+			   i, i / 2, i & 1 ? "in" : "out");
+		for (j = 0; j < ARRAY_SIZE(dwc3_ep_names); j++) {
+			if (!dwc3_ep_names[j]) {
+				other += a[j];
+				diff += a[j] - b[j];
+				continue;
+			}
+			dwc3_print_rate(s, dwc3_ep_names[j], a[j], a[j] - b[j],
+					sample->elapsed);
+		}
+		/* Kept for the OEM reader. Only epcmdcomplt has an event ID. */
+		if (stats->osborn)
+			dwc3_print_rate(s, "cmdcmplt", 0, 0, sample->elapsed);
+		dwc3_print_rate(s, "unknown", other, diff, sample->elapsed);
+		dwc3_print_rate(s, "total", total, delta, sample->elapsed);
+	}
+	for (j = 0; j < ARRAY_SIZE(dwc3_dev_names); j++) {
+		const char *name = dwc3_dev_names[j];
+		u64 count = sample->current_counts.dev[j];
+
+		/* Event 6 changes meaning at 2.30a. Both keys exist on Osborn. */
+		if (j == DWC3_DEVICE_EVENT_SUSPEND) {
+			if (stats->osborn)
+				seq_printf(s, "%s:0\n", stats->eopf ? "suspend" : "eopf");
+			if (stats->eopf)
+				name = "eopf";
+		}
+		if (name)
+			seq_printf(s, "%s:%llu\n", name, count);
+		else
+			unknown += count;
+	}
+	seq_printf(s, "l1_remote_wakeup_cnt : %llu\n",
+		   sample->current_counts.l1_remote_wakeup_cnt);
+	if (stats->osborn) {
+		/* U3ProKernel declares but never increments this reserved field. */
+		seq_printf(s, "vendor_dev_test_lmp:0\n");
+		seq_printf(s, "ep_cmd_timeout_cnt : %llu\n",
+			   sample->current_counts.ep_cmd_timeout_cnt);
+	}
+	seq_printf(s, "unknown_event:%llu\n", unknown);
+	seq_printf(s, "\n== Last %d interrupts stats ==\n", DWC3_IRQ_HISTORY);
+	for (i = 0; i < 5; i++) {
+		static const char * const labels[] = {
+			"@ time (us)", "hard irq time (us)", "events count",
+			"bh handled count", "irq thread time (us)",
+		};
+
+		seq_printf(s, "%s:", labels[i]);
+		for (j = 0; j < DWC3_IRQ_HISTORY; j++) {
+			unsigned int index = (sample->log.next + j) % DWC3_IRQ_HISTORY;
+			const struct dwc3_irq_batch *b = &sample->log.batch[index];
+			u64 fields[] = { div_u64(b->start_ns, NSEC_PER_USEC),
+					 div_u64(b->hard_ns, NSEC_PER_USEC),
+					 b->queued, b->handled,
+					 div_u64(b->thread_ns, NSEC_PER_USEC) };
+
+			seq_printf(s, "\t%llu", fields[i]);
+		}
+		seq_printf(s, "\n");
+	}
+	return 0;
+}
+
+static int dwc3_int_events_open(struct inode *inode, struct file *file)
+{
+	struct dwc3_int_sample *sample;
+	int ret;
+
+	sample = kvzalloc(sizeof(*sample), GFP_KERNEL);
+	if (!sample)
+		return -ENOMEM;
+	sample->dwc = inode->i_private;
+	ret = single_open(file, dwc3_int_events_show, sample);
+	if (ret)
+		kvfree(sample);
+	return ret;
+}
+
+static int dwc3_int_events_release(struct inode *inode, struct file *file)
+{
+	struct seq_file *s = file->private_data;
+
+	kvfree(s->private);
+	return single_release(inode, file);
+}
+
+static ssize_t dwc3_int_events_write(struct file *file, const char __user *buf,
+				     size_t count, loff_t *pos)
+{
+	struct dwc3 *dwc = file_inode(file)->i_private;
+	struct dwc3_int_stats *stats = dwc->int_stats;
+	unsigned long flags;
+	u8 value;
+	int ret;
+
+	ret = kstrtou8_from_user(buf, count, 0, &value);
+	if (ret || value)
+		return ret ?: -EINVAL;
+	spin_lock_irqsave(&dwc->lock, flags);
+	memset(&stats->counts, 0, sizeof(stats->counts));
+	memset(&stats->previous, 0, sizeof(stats->previous));
+	memset(&stats->log, 0, sizeof(stats->log));
+	stats->stamp = ktime_get_ns();
+	stats->cleared_ns = stats->stamp;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+	return count;
+}
+
+static const struct file_operations dwc3_int_events_fops = {
+	.owner = THIS_MODULE,
+	.open = dwc3_int_events_open,
+	.read = seq_read,
+	.write = dwc3_int_events_write,
+	.llseek = seq_lseek,
+	.release = dwc3_int_events_release,
+};
 
 void dwc3_debugfs_init(struct dwc3 *dwc)
 {
@@ -1016,6 +1561,16 @@ void dwc3_debugfs_init(struct dwc3 *dwc)
 
 	root = debugfs_create_dir(dev_name(dwc->dev), usb_debug_root);
 	dwc->debug_root = root;
+	if (IS_ENABLED(CONFIG_USB_DWC3_GADGET) || IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)) {
+		dwc->int_stats = devm_kzalloc(dwc->dev, sizeof(*dwc->int_stats), GFP_KERNEL);
+		if (dwc->int_stats) {
+			dwc3_init_osborn_debug(dwc, root);
+			dwc->int_stats->stamp = ktime_get_ns();
+			dwc->int_stats->eopf = DWC3_VER_IS_PRIOR(DWC3, 230A);
+			debugfs_create_file("int_events", 0644, root, dwc,
+					    &dwc3_int_events_fops);
+		}
+	}
 	debugfs_create_regset32("regdump", 0444, root, dwc->regset);
 	debugfs_create_file("lsp_dump", 0644, root, dwc, &dwc3_lsp_fops);
 

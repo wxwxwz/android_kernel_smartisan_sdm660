@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pm_opp.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/nvmem-consumer.h>
@@ -1184,6 +1185,7 @@ int adreno_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	struct msm_gpu *gpu = &adreno_gpu->base;
 	const char *gpu_name;
 	u32 speedbin;
+	int inactive_period = config->info->inactive_period;
 	int ret;
 
 	adreno_gpu->funcs = funcs;
@@ -1228,8 +1230,30 @@ int adreno_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 	if (ret)
 		return ret;
 
-	pm_runtime_set_autosuspend_delay(dev,
-		adreno_gpu->info->inactive_period);
+	if ((adreno_is_a508(adreno_gpu) || adreno_is_a512(adreno_gpu)) &&
+	    device_property_present(dev, "smartisan,speed-bin-values")) {
+		/* Both factory KGSL tables use an 80 ms idle timeout. */
+		inactive_period = 80;
+
+		/*
+		 * The CPR table carries its own initial OPP. For the normal
+		 * board DT, translate initial-pwrlevel to Hz and stay within
+		 * the fuse-filtered table (unknown A508 bins stop at 240 MHz).
+		 */
+		if (!device_property_present(dev, "vdd-gfx-supply")) {
+			unsigned long hz = adreno_is_a508(adreno_gpu) ?
+					   370000000 : 266000000;
+			struct dev_pm_opp *opp;
+
+			opp = dev_pm_opp_find_freq_floor(dev, &hz);
+			if (IS_ERR(opp))
+				return PTR_ERR(opp);
+			gpu->osborn_boot_rate = hz;
+			dev_pm_opp_put(opp);
+		}
+	}
+
+	pm_runtime_set_autosuspend_delay(dev, inactive_period);
 	pm_runtime_use_autosuspend(dev);
 
 	return msm_gpu_init(drm, pdev, &adreno_gpu->base, &funcs->base,

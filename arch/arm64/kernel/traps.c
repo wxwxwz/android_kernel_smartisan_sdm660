@@ -50,6 +50,9 @@
 #include <asm/sysreg.h>
 
 #include <trace/hooks/traps.h>
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+#include <trace/events/exception.h>
+#endif
 
 static bool __kprobes __check_eq(unsigned long pstate)
 {
@@ -472,6 +475,9 @@ void do_el0_undef(struct pt_regs *regs, unsigned long esr)
 		return;
 
 out_err:
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	trace_undef_instr(regs, (void *)regs->pc);
+#endif
 	force_signal_inject(SIGILL, ILL_ILLOPC, regs->pc, 0);
 }
 
@@ -486,6 +492,9 @@ void do_el1_undef(struct pt_regs *regs, unsigned long esr)
 		return;
 
 out_err:
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	trace_undef_instr(regs, (void *)regs->pc);
+#endif
 	trace_android_rvh_do_el1_undef(regs, esr);
 	die("Oops - Undefined instruction", regs, esr);
 }
@@ -942,6 +951,11 @@ void __noreturn arm64_serror_panic(struct pt_regs *regs, unsigned long esr)
 
 	pr_crit("SError Interrupt on CPU%d, code 0x%016lx -- %s\n",
 		smp_processor_id(), esr, esr_get_class_string(esr));
+
+	/* Osborn factory logs use the low 24 bits, excluding the IDS bit. */
+	if (IS_ENABLED(CONFIG_OSBORN_DIAGNOSTICS))
+		pr_crit("System error detected. ESR.ISS = %08x\n",
+			(unsigned int)(esr & 0xffffff));
 
 	trace_android_rvh_arm64_serror_panic(regs, esr);
 	if (regs)

@@ -36,6 +36,7 @@
 #include <linux/usb/midi.h>
 
 #include "u_midi.h"
+#include "../android_configfs_uevent.h"
 
 MODULE_AUTHOR("Ben Williamson");
 MODULE_DESCRIPTION("USB MIDI class function driver");
@@ -78,6 +79,9 @@ struct gmidi_in_port {
 };
 
 struct f_midi {
+#if defined(CONFIG_USB_OSBORN_CONFIG_COMPAT) && defined(CONFIG_ANDROID_USB_CONFIGFS_UEVENT)
+	struct osborn_midi_binding binding;
+#endif
 	struct usb_function	func;
 	struct usb_gadget	*gadget;
 	struct usb_ep		*in_ep, *out_ep;
@@ -1063,7 +1067,10 @@ static int f_midi_bind(struct usb_configuration *c, struct usb_function *f)
 		goto fail_f_midi;
 
 	kfree(midi_function);
-
+#if defined(CONFIG_USB_OSBORN_CONFIG_COMPAT) && defined(CONFIG_ANDROID_USB_CONFIGFS_UEVENT)
+	osborn_midi_publish(&midi->binding, &cdev->android_opts,
+			    midi->card->number, midi->rmidi->device);
+#endif
 	return 0;
 
 fail_f_midi:
@@ -1284,7 +1291,7 @@ static struct usb_function_instance *f_midi_alloc_inst(void)
 	opts->func_inst.free_func_inst = f_midi_free_inst;
 	opts->index = SNDRV_DEFAULT_IDX1;
 	opts->id = SNDRV_DEFAULT_STR1;
-	opts->buflen = 512;
+	opts->buflen = IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) ? 1024 : 512;
 	opts->qlen = 32;
 	opts->in_ports = 1;
 	opts->out_ports = 1;
@@ -1329,6 +1336,9 @@ static void f_midi_unbind(struct usb_configuration *c, struct usb_function *f)
 	struct snd_card *card;
 
 	DBG(cdev, "unbind\n");
+#if defined(CONFIG_USB_OSBORN_CONFIG_COMPAT) && defined(CONFIG_ANDROID_USB_CONFIGFS_UEVENT)
+	osborn_midi_remove(&midi->binding);
+#endif
 
 	/* just to be sure */
 	f_midi_disable(f);

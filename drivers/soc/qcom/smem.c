@@ -4,6 +4,8 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 #include <linux/hwspinlock.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -270,6 +272,10 @@ struct smem_region {
  * @partitions: list of partitions of current processor/host
  * @item_count: max accepted item number
  * @socinfo:	platform device pointer
+ * @smem_debug: Osborn SMEM diagnostics directory
+ * @smsm_debug: Osborn SMSM diagnostics directory
+ * @smd_debug: Osborn channel diagnostic files
+ * @log_debug: Osborn peer log directory
  * @num_regions: number of @regions
  * @regions:	list of the memory regions defining the shared memory
  */
@@ -280,6 +286,10 @@ struct qcom_smem {
 
 	u32 item_count;
 	struct platform_device *socinfo;
+	struct dentry *smem_debug;
+	struct dentry *smsm_debug;
+	struct dentry *smd_debug;
+	struct dentry *log_debug;
 	struct smem_ptable *ptable;
 	struct smem_partition global_partition;
 	struct smem_partition partitions[SMEM_HOST_COUNT];
@@ -1118,6 +1128,380 @@ static int qcom_smem_resolve_mem(struct qcom_smem *smem, const char *name,
 	return 0;
 }
 
+/*
+ * Osborn boot firmware advertises the legacy heap and SMSM diagnostics
+ * independently of whether this board uses an SMSM interrupt controller.
+ * Read existing SMEM items only. Never allocate or alter peer state here.
+ */
+#define OSBORN_HEAP_INFO	1
+#define OSBORN_TOC		2
+#define OSBORN_VERSION_INFO	3
+#define OSBORN_SMSM_STATE	85
+#define OSBORN_SMSM_MASK	333
+#define OSBORN_SMSM_SIZE	419
+
+static void *osborn_smem_item(u32 item, size_t expected)
+{
+	size_t size;
+	void *ptr;
+
+	if (item >= __smem->item_count)
+		return NULL;
+	ptr = qcom_smem_get(QCOM_SMEM_HOST_ANY, item, &size);
+	if (IS_ERR_OR_NULL(ptr) || (size != expected && size != ALIGN(expected, 8)))
+		return NULL;
+	return ptr;
+}
+
+static int osborn_smem_mem_show(struct seq_file *s, void *unused)
+{
+	const struct smem_global_entry *toc;
+	const __le32 *heap;
+	unsigned int i;
+
+	heap = osborn_smem_item(OSBORN_HEAP_INFO, 4 * sizeof(*heap));
+	if (!heap) {
+		seq_puts(s, "SMEM_HEAP_INFO is NULL\n");
+		return 0;
+	}
+	toc = osborn_smem_item(OSBORN_TOC, SMEM_ITEM_COUNT * sizeof(*toc));
+	if (!toc) {
+		seq_puts(s, "SMEM_ALLOCATION_TABLE is NULL\n");
+		return 0;
+	}
+	seq_printf(s, "heap: init=%u free=%u remain=%u\n", le32_to_cpu(heap[0]),
+		   le32_to_cpu(heap[1]), le32_to_cpu(heap[2]));
+	for (i = 0; i < min_t(u32, SMEM_ITEM_COUNT, __smem->item_count); i++)
+		if (toc[i].allocated)
+			seq_printf(s, "%04u: offset %08x size %08x\n", i,
+				   le32_to_cpu(toc[i].offset), le32_to_cpu(toc[i].size));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smem_mem);
+
+static int osborn_smem_version_show(struct seq_file *s, void *unused)
+{
+	const __le32 *versions = NULL;
+	void __iomem *header_versions = (void __iomem __force *)s->private;
+	unsigned int i;
+	u32 v;
+
+	if (!header_versions)
+		versions = osborn_smem_item(OSBORN_VERSION_INFO,
+					    sizeof_field(struct smem_header, version));
+	for (i = 0; i < 32; i++) {
+		if (header_versions)
+			v = readl_relaxed(header_versions + i * sizeof(v));
+		else
+			v = versions ? le32_to_cpu(versions[i]) : 0;
+		seq_printf(s, "entry %u:%x smem = %u  proc_comm = %u\n",
+			   i, v, v >> 16, v & 0xffff);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smem_version);
+
+static int osborn_smem_build_show(struct seq_file *s, void *unused)
+{
+	size_t size;
+	void *build;
+
+	if (SMEM_HW_SW_BUILD_ID >= __smem->item_count)
+		return 0;
+	build = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR_OR_NULL(build))
+		return 0;
+	if (size > SZ_4K)
+		return -EOVERFLOW;
+	seq_write(s, build, size);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smem_build);
+
+static int osborn_smsm_show(struct seq_file *s, void *unused)
+{
+	bool mask = !!s->private;
+	const __le32 *dims, *data;
+	u32 hosts = 3, entries = 8;
+	unsigned int i, j;
+
+	dims = osborn_smem_item(OSBORN_SMSM_SIZE, 4 * sizeof(*dims));
+	if (dims) {
+		hosts = le32_to_cpu(dims[0]);
+		entries = le32_to_cpu(dims[1]);
+	}
+	if (!entries || entries > 256 || !hosts || hosts > 32)
+		return -EINVAL;
+
+	data = osborn_smem_item(mask ? OSBORN_SMSM_MASK : OSBORN_SMSM_STATE,
+				entries * (mask ? hosts : 1) * sizeof(*data));
+	if (!data)
+		return 0;
+	for (i = 0; i < entries; i++) {
+		if (!mask) {
+			seq_printf(s, "entry %u: 0x%08x\n", i, le32_to_cpu(data[i]));
+			continue;
+		}
+		seq_printf(s, "entry %u:", i);
+		for (j = 0; j < hosts; j++)
+			seq_printf(s, "   host %u: 0x%08x", j, le32_to_cpu(data[i * hosts + j]));
+		seq_putc(s, '\n');
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smsm);
+
+static void osborn_smem_debugfs(struct qcom_smem *smem)
+{
+	struct smem_header __iomem *hdr;
+	struct dentry *dir;
+	void *versions = NULL;
+
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) || !of_machine_is_compatible("smartisan,osborn"))
+		return;
+
+	dir = debugfs_create_dir("smem", NULL);
+	if (!IS_ERR_OR_NULL(dir)) {
+		smem->smem_debug = dir;
+		/* On partitioned heaps the early header mapping is gone. */
+		if (smem->global_partition.virt_base) {
+			hdr = devm_ioremap_wc(smem->dev, smem->regions[0].aux_base, SZ_4K);
+			if (hdr)
+				versions = (void __force *)hdr->version;
+		}
+		debugfs_create_file("version", 0400, dir, versions, &osborn_smem_version_fops);
+		debugfs_create_file("mem", 0400, dir, NULL, &osborn_smem_mem_fops);
+		debugfs_create_file("build", 0400, dir, NULL, &osborn_smem_build_fops);
+	}
+
+	dir = debugfs_create_dir("smsm", NULL);
+	if (!IS_ERR_OR_NULL(dir)) {
+		smem->smsm_debug = dir;
+		debugfs_create_file("state", 0400, dir, NULL, &osborn_smsm_fops);
+		debugfs_create_file("intr_mask", 0400, dir, smem, &osborn_smsm_fops);
+	}
+}
+
+/*
+ * Legacy global and per-host SMD tables. Only inspect APPS channels, never the payload
+ * FIFOs or control blocks belonging to a pair of remote processors.
+ */
+#define OSBORN_SMD_VERSION	107
+#define OSBORN_SMD_CHANNELS	64
+#define OSBORN_LOG_INDEX	78
+#define OSBORN_LOG_EVENTS	79
+#define OSBORN_LOG_COUNT	2000
+
+struct osborn_smd_alloc {
+	char name[20];
+	__le32 cid;
+	__le32 flags;
+	__le32 refs;
+};
+
+struct osborn_log_event {
+	__le32 id, tick, data1, data2, data3;
+};
+
+static int osborn_smd_version_show(struct seq_file *s, void *unused)
+{
+	const __le32 *versions;
+	unsigned int i;
+
+	versions = osborn_smem_item(OSBORN_SMD_VERSION, 32 * sizeof(*versions));
+	if (!versions)
+		return 0;
+	for (i = 0; i < 32; i++) {
+		u32 version = le32_to_cpu(READ_ONCE(versions[i]));
+
+		seq_printf(s, "entry %u: %u.%u\n", i, version >> 16, version & 0xffff);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smd_version);
+
+static void osborn_smd_half(struct seq_file *s, const char *owner,
+			    const __le32 *info, unsigned int words, u32 size)
+{
+	static const char * const states[] = {
+		"CLOSED", "OPENING", "OPENED", "FLUSHING", "CLOSING", "RESET", "ROPENING",
+	};
+	static const char flags[] = "dcciwrsb";
+	const u8 *byte_flags = (const u8 *)(info + 1);
+	char active[sizeof(flags)];
+	u32 head, tail, state;
+	int i;
+
+	state = le32_to_cpu(info[0]);
+	tail = le32_to_cpu(info[words - 2]);
+	head = le32_to_cpu(info[words - 1]);
+	for (i = 0; i < 8; i++) {
+		bool set = words == 11 ? !!info[1 + i] : !!byte_flags[i];
+
+		active[i] = set ? flags[i] - 'a' + 'A' : flags[i];
+	}
+	active[8] = '\0';
+	seq_printf(s, "%-5s|%-7s|0x%05X|0x%05X|0x%05X|%s|0x%05X",
+		   owner, state < ARRAY_SIZE(states) ? states[state] : "UNKNOWN",
+		   size, tail, head, active, (head - tail) & (size - 1));
+}
+
+static void osborn_smd_table(struct seq_file *s, const struct osborn_smd_alloc *table,
+			     unsigned int host, unsigned int base, unsigned int fifo)
+{
+	static const char * const remote[] = {
+		[0] = "MDMSW", [1] = "ADSP", [3] = "TZ", [6] = "WCNSS",
+		[10] = "MDMFW", [15] = "RPM",
+	};
+	unsigned int i;
+
+	seq_puts(s, "ID|CHANNEL NAME       |T|PROC |STATE  |FIFO SZ|RDPTR  |WRPTR  |FLAGS   |DATAPEN\n");
+	for (i = 0; i < OSBORN_SMD_CHANNELS; i++) {
+		struct osborn_smd_alloc entry;
+		unsigned int edge, type, words;
+		__le32 info[22];
+		void *ctrl, *buf;
+		size_t len, size;
+
+		memcpy_fromio(&entry, (const void __iomem *)&table[i], sizeof(entry));
+		if (!entry.name[0])
+			continue;
+		edge = le32_to_cpu(entry.flags) & 0xff;
+		type = (le32_to_cpu(entry.flags) >> 8) & 0xf;
+		seq_printf(s, "%2u|%-19.20s|%c|", le32_to_cpu(entry.cid), entry.name,
+			   type == 1 ? 'S' : type == 2 ? 'P' : 'L');
+		if (edge >= ARRAY_SIZE(remote) || !remote[edge]) {
+			seq_puts(s, " Access Restricted\n");
+			continue;
+		}
+		if (base + i >= __smem->item_count || fifo + i >= __smem->item_count)
+			goto missing;
+		ctrl = qcom_smem_get(host, base + i, &len);
+		if (IS_ERR_OR_NULL(ctrl) || (len != 40 && len != 88))
+			goto missing;
+		buf = qcom_smem_get(host, fifo + i, &size);
+		if (IS_ERR_OR_NULL(buf) || size < 2 || size > U32_MAX ||
+		    !is_power_of_2(size))
+			goto missing;
+
+		memcpy_fromio(info, (const void __iomem *)ctrl, len);
+		words = len / (2 * sizeof(*info));
+		osborn_smd_half(s, "APPS", info, words, size / 2);
+		seq_puts(s, "\n  |                   | |");
+		osborn_smd_half(s, remote[edge], info + words, words, size / 2);
+missing:
+		seq_putc(s, '\n');
+	}
+}
+
+static int osborn_smd_channels_show(struct seq_file *s, void *unused)
+{
+	static const char * const owners[] = {
+		"APPS", "MDMSW", "ADSP", "TZ", "WCNSS", "MDMFW", "RPM",
+	};
+	const struct osborn_smd_alloc *primary, *secondary, *table;
+	size_t bytes = sizeof(*table) * OSBORN_SMD_CHANNELS;
+	unsigned int host;
+	size_t len;
+
+	primary = osborn_smem_item(13, bytes);
+	if (primary) {
+		seq_puts(s, "Primary allocation table:\n");
+		osborn_smd_table(s, primary, QCOM_SMEM_HOST_ANY, 14, 338);
+	} else {
+		seq_puts(s, "Channel allocation table not found\n");
+	}
+	secondary = osborn_smem_item(266, bytes);
+	if (secondary) {
+		seq_puts(s, "\n\nSecondary allocation table:\n");
+		osborn_smd_table(s, secondary, QCOM_SMEM_HOST_ANY, 138, 202);
+	}
+
+	/* qcom_smem_get falls back to the global heap for absent partitions. */
+	for (host = 1; host < ARRAY_SIZE(owners); host++) {
+		if (13 < __smem->item_count) {
+			table = qcom_smem_get(host, 13, &len);
+			if (!IS_ERR_OR_NULL(table) && table != primary && len == bytes) {
+				seq_printf(s, "\n\nAPPS <-> %s Primary allocation table:\n",
+					   owners[host]);
+				osborn_smd_table(s, table, host, 14, 338);
+			}
+		}
+		if (266 < __smem->item_count) {
+			table = qcom_smem_get(host, 266, &len);
+			if (!IS_ERR_OR_NULL(table) && table != secondary && len == bytes) {
+				seq_printf(s, "\n\nAPPS <-> %s Secondary allocation table:\n",
+					   owners[host]);
+				osborn_smd_table(s, table, host, 138, 202);
+			}
+		}
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smd_channels);
+
+static int osborn_smem_log_show(struct seq_file *s, void *unused)
+{
+	struct osborn_log_event *log __free(kvfree) = NULL;
+	size_t bytes = OSBORN_LOG_COUNT * sizeof(*log);
+	const void __iomem *events;
+	const void __iomem *index;
+	u32 cursor, i;
+	int tries;
+
+	index = (const void __iomem *)osborn_smem_item(OSBORN_LOG_INDEX, sizeof(__le32));
+	events = (const void __iomem *)osborn_smem_item(OSBORN_LOG_EVENTS, bytes);
+	if (!index || !events)
+		return -ENODEV;
+	log = kvmalloc(bytes, GFP_KERNEL);
+	if (!log)
+		return -ENOMEM;
+
+	/* A peer owns the slot at cursor. Retry on movement, skipping that slot. */
+	for (tries = 0; tries < 3; tries++) {
+		cursor = readl(index);
+		if (cursor >= OSBORN_LOG_COUNT)
+			return -EIO;
+		memcpy_fromio(log, events, bytes);
+		rmb();
+		if (cursor == readl(index))
+			break;
+	}
+	if (tries == 3)
+		return -EAGAIN;
+	for (i = 1; i < OSBORN_LOG_COUNT; i++) {
+		const struct osborn_log_event *e = &log[(cursor + i) % OSBORN_LOG_COUNT];
+
+		if (e->id)
+			seq_printf(s, "%08x %08x %08x %08x %08x\n",
+				   le32_to_cpu(e->id), le32_to_cpu(e->tick),
+				   le32_to_cpu(e->data1), le32_to_cpu(e->data2),
+				   le32_to_cpu(e->data3));
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smem_log);
+
+static void osborn_smd_debugfs(struct qcom_smem *smem)
+{
+	struct dentry *dir;
+
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) || !of_machine_is_compatible("smartisan,osborn"))
+		return;
+
+	dir = debugfs_create_dir("smd", NULL);
+	if (!IS_ERR_OR_NULL(dir)) {
+		smem->smd_debug = dir;
+		debugfs_create_file("version", 0400, dir, NULL, &osborn_smd_version_fops);
+		debugfs_create_file("ch", 0400, dir, NULL, &osborn_smd_channels_fops);
+	}
+	dir = debugfs_create_dir("smem_log", NULL);
+	if (!IS_ERR_OR_NULL(dir)) {
+		smem->log_debug = dir;
+		debugfs_create_file("dump", 0400, dir, NULL, &osborn_smem_log_fops);
+	}
+}
+
 static int qcom_smem_probe(struct platform_device *pdev)
 {
 	struct smem_header *header;
@@ -1231,6 +1615,8 @@ static int qcom_smem_probe(struct platform_device *pdev)
 		return ret;
 
 	__smem = smem;
+	osborn_smem_debugfs(smem);
+	osborn_smd_debugfs(smem);
 
 	smem->socinfo = platform_device_register_data(&pdev->dev, "qcom-socinfo",
 						      PLATFORM_DEVID_NONE, NULL,
@@ -1243,7 +1629,12 @@ static int qcom_smem_probe(struct platform_device *pdev)
 
 static void qcom_smem_remove(struct platform_device *pdev)
 {
-	platform_device_unregister(__smem->socinfo);
+	debugfs_remove_recursive(__smem->log_debug);
+	debugfs_remove_recursive(__smem->smd_debug);
+	debugfs_remove_recursive(__smem->smsm_debug);
+	debugfs_remove_recursive(__smem->smem_debug);
+	if (!IS_ERR(__smem->socinfo))
+		platform_device_unregister(__smem->socinfo);
 
 	__smem = NULL;
 }

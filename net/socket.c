@@ -56,6 +56,7 @@
 #include <linux/ethtool.h>
 #include <linux/mm.h>
 #include <linux/socket.h>
+#include <linux/sockev.h>
 #include <linux/file.h>
 #include <linux/splice.h>
 #include <linux/net.h>
@@ -63,6 +64,7 @@
 #include <linux/thread_info.h>
 #include <linux/rcupdate.h>
 #include <linux/netdevice.h>
+#include <linux/osborn_seemp.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/mutex.h>
@@ -1757,6 +1759,7 @@ int __sys_socket(int family, int type, int protocol)
 	if (SOCK_NONBLOCK != O_NONBLOCK && (flags & SOCK_NONBLOCK))
 		flags = (flags & ~SOCK_NONBLOCK) | O_NONBLOCK;
 
+	sockev_notify(SOCKEV_SOCKET, sock);
 	return sock_map_fd(sock, flags & (O_CLOEXEC | O_NONBLOCK));
 }
 
@@ -1906,7 +1909,10 @@ int __sys_bind(int fd, struct sockaddr __user *umyaddr, int addrlen)
 	if (unlikely(err))
 		return err;
 
-	return __sys_bind_socket(sock, &address, addrlen);
+	err = __sys_bind_socket(sock, &address, addrlen);
+	if (!err)
+		sockev_notify(SOCKEV_BIND, sock);
+	return err;
 }
 
 SYSCALL_DEFINE3(bind, int, fd, struct sockaddr __user *, umyaddr, int, addrlen)
@@ -1937,6 +1943,7 @@ int __sys_listen(int fd, int backlog)
 {
 	CLASS(fd, f)(fd);
 	struct socket *sock;
+	int err;
 
 	if (fd_empty(f))
 		return -EBADF;
@@ -1944,7 +1951,10 @@ int __sys_listen(int fd, int backlog)
 	if (unlikely(!sock))
 		return -ENOTSOCK;
 
-	return __sys_listen_socket(sock, backlog);
+	err = __sys_listen_socket(sock, backlog);
+	if (!err)
+		sockev_notify(SOCKEV_LISTEN, sock);
+	return err;
 }
 
 SYSCALL_DEFINE2(listen, int, fd, int, backlog)
@@ -2036,6 +2046,9 @@ static int __sys_accept4_file(struct file *file, struct sockaddr __user *upeer_s
 		return PTR_ERR(newfile);
 	}
 	fd_install(newfd, newfile);
+	/* The factory ABI tests the installed descriptor for zero. */
+	if (!newfd)
+		sockev_notify(SOCKEV_ACCEPT, sock_from_file(file));
 	return newfd;
 }
 
@@ -2122,7 +2135,10 @@ int __sys_connect(int fd, struct sockaddr __user *uservaddr, int addrlen)
 	if (ret)
 		return ret;
 
-	return __sys_connect_file(fd_file(f), &address, addrlen, 0);
+	ret = __sys_connect_file(fd_file(f), &address, addrlen, 0);
+	if (!ret)
+		sockev_notify(SOCKEV_CONNECT, sock_from_file(fd_file(f)));
+	return ret;
 }
 
 SYSCALL_DEFINE3(connect, int, fd, struct sockaddr __user *, uservaddr,
@@ -2218,6 +2234,7 @@ int __sys_sendto(int fd, void __user *buff, size_t len, unsigned int flags,
 	int err;
 	struct msghdr msg;
 
+	osborn_seemp_sendto(fd, len);
 	err = import_ubuf(ITER_SOURCE, buff, len, &msg.msg_iter);
 	if (unlikely(err))
 		return err;
@@ -2487,6 +2504,7 @@ int __sys_shutdown(int fd, int how)
 	if (unlikely(!sock))
 		return -ENOTSOCK;
 
+	sockev_notify(SOCKEV_SHUTDOWN, sock);
 	return __sys_shutdown_sock(sock, how);
 }
 

@@ -10,6 +10,7 @@
 #include <linux/cpu_pm.h>
 #include <linux/module.h>
 #include <linux/notifier.h>
+#include <linux/of.h>
 #include <linux/spinlock.h>
 #include <linux/syscore_ops.h>
 
@@ -26,24 +27,25 @@ static struct {
 	.lock  = __RAW_SPIN_LOCK_UNLOCKED(cpu_pm_notifier.lock),
 };
 
-static int cpu_pm_notify(enum cpu_pm_event event)
+static int cpu_pm_notify(enum cpu_pm_event event, void *data)
 {
 	int ret;
 
 	rcu_read_lock();
-	ret = raw_notifier_call_chain(&cpu_pm_notifier.chain, event, NULL);
+	ret = raw_notifier_call_chain(&cpu_pm_notifier.chain, event, data);
 	rcu_read_unlock();
 
 	return notifier_to_errno(ret);
 }
 
-static int cpu_pm_notify_robust(enum cpu_pm_event event_up, enum cpu_pm_event event_down)
+static int cpu_pm_notify_robust(enum cpu_pm_event event_up,
+				enum cpu_pm_event event_down, void *data)
 {
 	unsigned long flags;
 	int ret;
 
 	raw_spin_lock_irqsave(&cpu_pm_notifier.lock, flags);
-	ret = raw_notifier_call_chain_robust(&cpu_pm_notifier.chain, event_up, event_down, NULL);
+	ret = raw_notifier_call_chain_robust(&cpu_pm_notifier.chain, event_up, event_down, data);
 	raw_spin_unlock_irqrestore(&cpu_pm_notifier.lock, flags);
 
 	return notifier_to_errno(ret);
@@ -107,7 +109,7 @@ EXPORT_SYMBOL_GPL(cpu_pm_unregister_notifier);
  */
 int cpu_pm_enter(void)
 {
-	return cpu_pm_notify_robust(CPU_PM_ENTER, CPU_PM_ENTER_FAILED);
+	return cpu_pm_notify_robust(CPU_PM_ENTER, CPU_PM_ENTER_FAILED, NULL);
 }
 EXPORT_SYMBOL_GPL(cpu_pm_enter);
 
@@ -125,7 +127,7 @@ EXPORT_SYMBOL_GPL(cpu_pm_enter);
  */
 int cpu_pm_exit(void)
 {
-	return cpu_pm_notify(CPU_PM_EXIT);
+	return cpu_pm_notify(CPU_PM_EXIT, NULL);
 }
 EXPORT_SYMBOL_GPL(cpu_pm_exit);
 
@@ -147,7 +149,7 @@ EXPORT_SYMBOL_GPL(cpu_pm_exit);
  */
 int cpu_cluster_pm_enter(void)
 {
-	return cpu_pm_notify_robust(CPU_CLUSTER_PM_ENTER, CPU_CLUSTER_PM_ENTER_FAILED);
+	return cpu_pm_notify_robust(CPU_CLUSTER_PM_ENTER, CPU_CLUSTER_PM_ENTER_FAILED, NULL);
 }
 EXPORT_SYMBOL_GPL(cpu_cluster_pm_enter);
 
@@ -168,15 +170,49 @@ EXPORT_SYMBOL_GPL(cpu_cluster_pm_enter);
  */
 int cpu_cluster_pm_exit(void)
 {
-	return cpu_pm_notify(CPU_CLUSTER_PM_EXIT);
+	return cpu_pm_notify(CPU_CLUSTER_PM_EXIT, NULL);
 }
 EXPORT_SYMBOL_GPL(cpu_cluster_pm_exit);
+
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+bool from_suspend;
+#ifdef CONFIG_PM
+static bool osborn_pm __ro_after_init;
+#endif
+
+int cpu_cluster_pm_enter_level(unsigned long aff_level)
+{
+	return cpu_pm_notify_robust(CPU_CLUSTER_PM_ENTER, CPU_CLUSTER_PM_ENTER_FAILED,
+				    (void *)aff_level);
+}
+EXPORT_SYMBOL_GPL(cpu_cluster_pm_enter_level);
+
+int cpu_cluster_pm_exit_level(unsigned long aff_level)
+{
+	return cpu_pm_notify(CPU_CLUSTER_PM_EXIT, (void *)aff_level);
+}
+EXPORT_SYMBOL_GPL(cpu_cluster_pm_exit_level);
+#endif
 
 #ifdef CONFIG_PM
 static int cpu_pm_suspend(void)
 {
 	int ret;
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	if (osborn_pm) {
+		WRITE_ONCE(from_suspend, true);
+		ret = cpu_pm_enter();
+		if (!ret) {
+			ret = cpu_cluster_pm_enter_level(0);
+			if (ret)
+				cpu_pm_exit();
+		}
+		if (ret)
+			WRITE_ONCE(from_suspend, false);
+		return ret;
+	}
+#endif
 	ret = cpu_pm_enter();
 	if (ret)
 		return ret;
@@ -187,7 +223,13 @@ static int cpu_pm_suspend(void)
 
 static void cpu_pm_resume(void)
 {
-	cpu_cluster_pm_exit();
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	if (osborn_pm) {
+		WRITE_ONCE(from_suspend, false);
+		cpu_cluster_pm_exit_level(0);
+	} else
+#endif
+		cpu_cluster_pm_exit();
 	cpu_pm_exit();
 }
 
@@ -198,6 +240,9 @@ static struct syscore_ops cpu_pm_syscore_ops = {
 
 static int cpu_pm_init(void)
 {
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	osborn_pm = of_machine_is_compatible("smartisan,osborn");
+#endif
 	register_syscore_ops(&cpu_pm_syscore_ops);
 	return 0;
 }

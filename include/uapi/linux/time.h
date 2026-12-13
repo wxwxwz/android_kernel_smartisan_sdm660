@@ -62,6 +62,8 @@ struct timezone {
  */
 #define CLOCK_SGI_CYCLE			10
 #define CLOCK_TAI			11
+/* Smartisan factory ABI; available only for the supported PMIC RTC. */
+#define CLOCK_POWEROFF_ALARM		12
 
 #define MAX_CLOCKS			16
 

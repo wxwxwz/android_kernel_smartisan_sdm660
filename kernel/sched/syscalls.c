@@ -15,6 +15,7 @@
 
 #include "sched.h"
 #include "autogroup.h"
+#include "osborn.h"
 
 #include <trace/hooks/sched.h>
 #undef TRACE_INCLUDE_PATH
@@ -1174,6 +1175,19 @@ int dl_task_check_affinity(struct task_struct *p, const struct cpumask *mask)
 	return 0;
 }
 
+/* A user affinity request must leave at least one non-isolated CPU. */
+static bool osborn_user_affinity_valid(const struct cpumask *mask)
+{
+	int cpu;
+
+	if (!osborn_sched_active())
+		return true;
+	for_each_cpu_and(cpu, mask, cpu_active_mask)
+		if (!osborn_sched_isolated(cpu))
+			return true;
+	return false;
+}
+
 int __sched_setaffinity(struct task_struct *p, struct affinity_context *ctx)
 {
 	int retval;
@@ -1196,6 +1210,11 @@ int __sched_setaffinity(struct task_struct *p, struct affinity_context *ctx)
 	retval = dl_task_check_affinity(p, new_mask);
 	if (retval)
 		goto out_free_new_mask;
+
+	if ((ctx->flags & SCA_USER) && !osborn_user_affinity_valid(new_mask)) {
+		retval = -EINVAL;
+		goto out_free_new_mask;
+	}
 
 	retval = __set_cpus_allowed_ptr(p, ctx);
 	if (retval)

@@ -78,3 +78,7 @@ obj-y				+= amd-sbi/
 obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
+obj-$(CONFIG_OSBORN_HWINFO) += osborn-hwinfo.o
+obj-$(CONFIG_OSBORN_SSC) += osborn-ssc.o
+obj-$(CONFIG_OSBORN_RF_CABLE) += osborn-rf-cable.o
+obj-$(CONFIG_OSBORN_SEEMP) += osborn-seemp.o

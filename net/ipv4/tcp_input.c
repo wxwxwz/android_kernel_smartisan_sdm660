@@ -73,6 +73,7 @@
 #include <linux/bitops.h>
 #include <net/dst.h>
 #include <net/tcp.h>
+#include "tcp_osborn.h"
 #include <net/tcp_ecn.h>
 #include <net/proto_memory.h>
 #include <net/inet_common.h>
@@ -726,6 +727,21 @@ static void tcp_init_buffer_space(struct sock *sk)
 	struct tcp_sock *tp = tcp_sk(sk);
 	int maxwin;
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	if (net_eq(sock_net(sk), &init_net) &&
+	    !(sk->sk_userlocks & SOCK_RCVBUF_LOCK)) {
+		const struct netns_ipv4 *ipv4 = &sock_net(sk)->ipv4;
+		u32 mss = tp->advmss;
+		u32 size = 2 * SKB_TRUESIZE(mss + MAX_TCP_HEADER) *
+			   osborn_init_rwnd(mss);
+
+		if (READ_ONCE(ipv4->sysctl_tcp_moderate_rcvbuf))
+			size <<= 2;
+		size = min_t(u32, size, READ_ONCE(ipv4->sysctl_tcp_rmem[2]));
+		if (READ_ONCE(sk->sk_rcvbuf) < size)
+			WRITE_ONCE(sk->sk_rcvbuf, size);
+	}
+#endif
 	if (!(sk->sk_userlocks & SOCK_SNDBUF_LOCK))
 		tcp_sndbuf_expand(sk);
 
@@ -5905,7 +5921,8 @@ static void __tcp_ack_snd_check(struct sock *sk, int ofo_possible)
 	unsigned long rtt, delay;
 
 	    /* More than one full frame received... */
-	if (((tp->rcv_nxt - tp->rcv_wup) > inet_csk(sk)->icsk_ack.rcv_mss &&
+	if (((tp->rcv_nxt - tp->rcv_wup) >
+	     osborn_ack_threshold(sk, inet_csk(sk)->icsk_ack.rcv_mss) &&
 	     /* ... and right edge of window advances far enough.
 	      * (tcp_recvmsg() will send ACK otherwise).
 	      * If application uses SO_RCVLOWAT, we want send ack now if

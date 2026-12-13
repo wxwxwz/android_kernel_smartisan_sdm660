@@ -60,6 +60,34 @@ config IP_FIB_TRIE_STATS
 	  Keep track of statistics on structure of FIB TRIE table.
 	  Useful for testing and measuring TRIE performance.
 
+config IP_OSBORN_COMPAT
+	bool "Smartisan Osborn network compatibility"
+	depends on SYSCTL
+	help
+	  Restore the factory reserved_port_bind switch and the transparent
+	  socket flag in /proc/net/tcp, tcp6, udp and IPv6 datagram tables.
+	  IPv4 UDP encapsulation retains its separate high-nibble marker.
+	  Explicit binds remain permitted by default. With SYSFS, expose
+	  tcp_rmem and tcp_wmem values of the initial network namespace
+	  through the six legacy /sys/kernel/ipv4 attributes. Restore
+	  initial receive window and delayed ACK controls in init_net.
+	  For IPv6 RAWIP in EUI-64 mode, reuse the link-local interface
+	  identifier or generate a random one if none is ready.
+
+	  Accept the extended PRIO flow-control option, reject ambiguous
+	  IPv6 fragment lookups and recognize completed wireless regulatory
+	  intersections when handling user hints.
+
+config IP_OSBORN_PARANOID_NETWORK
+	bool "Osborn legacy Android socket group checks"
+	depends on IP_OSBORN_COMPAT && MULTIUSER
+	help
+	  Require Android's inet group (GID 3003) or CAP_NET_RAW for IPv4
+	  and IPv6 socket creation. Require CAP_NET_RAW in the initial user
+	  namespace as well as the network owner's namespace for user raw
+	  sockets. Leave this off for userspace that no longer assigns the
+	  legacy supplemental group.
+
 config IP_MULTIPLE_TABLES
 	bool "IP: policy routing"
 	depends on IP_ADVANCED_ROUTER

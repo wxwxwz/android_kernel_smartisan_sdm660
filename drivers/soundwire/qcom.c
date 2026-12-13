@@ -427,6 +427,13 @@ static bool swrm_wait_for_wr_fifo_done(struct qcom_swrm_ctrl *ctrl)
 	return false;
 }
 
+/* The MSM controller in Osborn reports 0x01040000 as its version. */
+static bool swrm_osborn_legacy(struct qcom_swrm_ctrl *ctrl)
+{
+	return ctrl->version == 0x01040000 &&
+	       of_machine_is_compatible("smartisan,osborn");
+}
+
 static int qcom_swrm_cmd_fifo_wr_cmd(struct qcom_swrm_ctrl *ctrl, u8 cmd_data,
 				     u8 dev_addr, u16 reg_addr)
 {
@@ -450,18 +457,19 @@ static int qcom_swrm_cmd_fifo_wr_cmd(struct qcom_swrm_ctrl *ctrl, u8 cmd_data,
 	if (cmd_id == SWR_BROADCAST_CMD_ID)
 		reinit_completion(&ctrl->broadcast);
 
-	/* Its assumed that write is okay as we do not get any status back */
-	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_WR_CMD], val);
+	if (ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_WR_CMD],
+			    val) != SDW_CMD_OK)
+		return SDW_CMD_FAIL_OTHER;
 
 	if (ctrl->version <= SWRM_VERSION_1_3_0)
 		usleep_range(150, 155);
 
 	if (cmd_id == SWR_BROADCAST_CMD_ID) {
+		if (swrm_osborn_legacy(ctrl)) {
+			usleep_range(10000, 10100);
+			return SDW_CMD_OK;
+		}
 		swrm_wait_for_wr_fifo_done(ctrl);
-		/*
-		 * sleep for 10ms for MSM soundwire variant to allow broadcast
-		 * command to complete.
-		 */
 		ret = wait_for_completion_timeout(&ctrl->broadcast,
 						  msecs_to_jiffies(TIMEOUT_MS));
 		if (!ret)
@@ -487,11 +495,14 @@ static int qcom_swrm_cmd_fifo_rd_cmd(struct qcom_swrm_ctrl *ctrl,
 	 * Check for outstanding cmd wrt. write fifo depth to avoid
 	 * overflow as read will also increase write fifo cnt.
 	 */
-	swrm_wait_for_wr_fifo_avail(ctrl);
+	if (swrm_wait_for_wr_fifo_avail(ctrl))
+		return SDW_CMD_FAIL_OTHER;
 
 	/* wait for FIFO RD to complete to avoid overflow */
 	usleep_range(100, 105);
-	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_CMD], val);
+	if (ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_RD_CMD],
+			    val) != SDW_CMD_OK)
+		return SDW_CMD_FAIL_OTHER;
 	/* wait for FIFO RD CMD complete to avoid overflow */
 	usleep_range(250, 255);
 
@@ -871,7 +882,7 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
 				SWRM_CONTINUE_EXEC_ON_CMD_IGNORE);
 	} else {
 		ctrl->reg_write(ctrl, SWRM_CMD_FIFO_CFG_ADDR,
-				SWRM_RD_WR_CMD_RETRIES);
+				swrm_osborn_legacy(ctrl) ? 3 : SWRM_RD_WR_CMD_RETRIES);
 	}
 
 	/* COMP Enable */

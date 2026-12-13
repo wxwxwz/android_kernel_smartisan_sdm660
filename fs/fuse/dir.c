@@ -886,6 +886,8 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
 	outopenp = &ff->args->open_outarg;
 	args.out_args[1].size = sizeof(*outopenp);
 	args.out_args[1].value = outopenp;
+	if (fm->fc->osborn_fd && opcode == FUSE_CREATE)
+		args.osborn_open = ff;
 
 	err = get_create_ext(idmap, &args, dir, entry, mode);
 	if (err)

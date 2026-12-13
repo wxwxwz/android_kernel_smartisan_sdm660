@@ -48,14 +48,55 @@ static unsigned int get_reboot_mode_magic(struct reboot_mode_driver *reboot,
 	return 0;
 }
 
+/*
+ * U3 Pro firmware uses two independent reason words. Only IMEM has
+ * a normal reason and OEM codes. The PMIC encodes named modes only.
+ * Keep the factory distinction between a NULL command and an unknown
+ * string, and don't turn arbitrary punctuation into a control command.
+ */
+static unsigned int osborn_reboot_magic(struct reboot_mode_driver *reboot,
+					const char *cmd, bool imem)
+{
+	unsigned long code;
+
+	if (!cmd || !strncmp(cmd, "edl", 3))
+		return 0;
+	if (!strncmp(cmd, "bootloader", 10))
+		return get_reboot_mode_magic(reboot, "bootloader");
+	if (!strncmp(cmd, "recovery", 8))
+		return get_reboot_mode_magic(reboot, "recovery");
+	if (!strcmp(cmd, "rtc") || !strcmp(cmd, "dm-verity device corrupted") ||
+	    !strcmp(cmd, "dm-verity enforcing") || !strcmp(cmd, "keys clear"))
+		return get_reboot_mode_magic(reboot, cmd);
+	if (!imem)
+		return 0;
+	if (!strncmp(cmd, "oem-", 4)) {
+		if (kstrtoul(cmd + 4, 16, &code))
+			return 0;
+		return 0x6f656d00 | (code & 0xff);
+	}
+	return get_reboot_mode_magic(reboot, "normal");
+}
+
 static int reboot_mode_notify(struct notifier_block *this,
 			      unsigned long mode, void *cmd)
 {
 	struct reboot_mode_driver *reboot;
+	struct device_node *np;
 	unsigned int magic;
+	bool imem;
 
 	reboot = container_of(this, struct reboot_mode_driver, reboot_notifier);
-	magic = get_reboot_mode_magic(reboot, cmd);
+	np = reboot->dev->of_node;
+	imem = of_device_is_compatible(np, "syscon-reboot-mode");
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    (imem || of_device_is_compatible(np, "qcom,pm8998-pon"))) {
+		if (mode != SYS_RESTART)
+			return NOTIFY_DONE;
+		magic = osborn_reboot_magic(reboot, cmd, imem);
+	} else {
+		magic = get_reboot_mode_magic(reboot, cmd);
+	}
 	if (magic)
 		reboot->write(reboot, magic);
 

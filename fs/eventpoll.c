@@ -29,6 +29,7 @@
 #include <linux/mutex.h>
 #include <linux/anon_inodes.h>
 #include <linux/device.h>
+#include <linux/of.h>
 #include <linux/uaccess.h>
 #include <asm/io.h>
 #include <asm/mman.h>
@@ -1935,6 +1936,12 @@ static int ep_try_send_events(struct eventpoll *ep,
 	return res;
 }
 
+#ifdef CONFIG_OSBORN_FREEZABLE_EPOLL
+static unsigned int ep_sleep_state __ro_after_init = TASK_INTERRUPTIBLE;
+#else
+#define ep_sleep_state TASK_INTERRUPTIBLE
+#endif
+
 static int ep_schedule_timeout(ktime_t *to)
 {
 	if (to)
@@ -2035,7 +2042,7 @@ static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
 		 * the same lock on wakeup ep_poll_callback() side, so it
 		 * is safe to avoid an explicit barrier.
 		 */
-		__set_current_state(TASK_INTERRUPTIBLE);
+		__set_current_state(ep_sleep_state);
 
 		/*
 		 * Do the final check under the lock. ep_start/done_scan()
@@ -2627,6 +2634,11 @@ static int __init eventpoll_init(void)
 {
 	struct sysinfo si;
 
+#ifdef CONFIG_OSBORN_FREEZABLE_EPOLL
+	/* The freezer records wakeups against the original wait state. */
+	if (of_machine_is_compatible("smartisan,osborn"))
+		ep_sleep_state |= TASK_FREEZABLE;
+#endif
 	si_meminfo(&si);
 	/*
 	 * Allows top 4% of lomem to be allocated for epoll watches (per user).

@@ -4,9 +4,13 @@
  * Copyright (c) 2011 Unixphere
  */
 
+#include <drm/drm_panel.h>
+#include <drm/panel-osborn.h>
 #include <linux/i2c.h>
+#include <linux/input/mt.h>
 #include <linux/rmi.h>
 #include <linux/of.h>
+#include <linux/osborn_hwinfo.h>
 #include <linux/delay.h>
 #include <linux/regulator/consumer.h>
 #include "rmi_driver.h"
@@ -27,6 +31,8 @@
  *
  * @supplies: Array of voltage regulators
  * @startup_delay: Milliseconds to pause after powering up the regulators
+ * @follower: Panel controlling the shared reset/power sequence, if present
+ * @panel_powered: Regulator references held by the panel callbacks
  */
 struct rmi_i2c_xport {
 	struct rmi_transport_dev xport;
@@ -39,11 +45,52 @@ struct rmi_i2c_xport {
 	size_t tx_buf_size;
 
 	struct regulator_bulk_data supplies[2];
+	unsigned int num_supplies;
 	u32 startup_delay;
+	struct drm_panel_follower follower;
+	bool panel_powered;
+	bool osborn_dsx;
 };
 
 #define RMI_PAGE_SELECT_REGISTER 0xff
 #define RMI_I2C_PAGE(addr) (((addr) >> 8) & 0xff)
+
+/*
+ * The Osborn TDDI can NACK while coming out of reset. Retry the complete
+ * transaction, including the address phase of a combined read. The two
+ * production boards specify no alternate bootloader address.
+ */
+static int rmi_i2c_xfer(struct rmi_i2c_xport *rmi_i2c,
+			struct i2c_msg *msgs, int count)
+{
+	int i, ret;
+
+	for (i = 0; i < 10; i++) {
+		ret = i2c_transfer(rmi_i2c->client->adapter, msgs, count);
+		if (ret == count)
+			return 0;
+		if (!rmi_i2c->osborn_dsx)
+			return ret < 0 ? ret : -EIO;
+		msleep(20);
+	}
+
+	/* A failed page write may still have moved the sensor's cursor. */
+	rmi_i2c->page = -1;
+	return -EIO;
+}
+
+static int rmi_i2c_send(struct rmi_i2c_xport *rmi_i2c, u8 *buf, size_t len)
+{
+	struct i2c_client *client = rmi_i2c->client;
+	struct i2c_msg msg = {
+		.addr = client->addr,
+		.flags = client->flags & I2C_M_TEN,
+		.len = len,
+		.buf = buf,
+	};
+
+	return rmi_i2c_xfer(rmi_i2c, &msg, 1);
+}
 
 /*
  * rmi_set_page - Set RMI page
@@ -65,11 +112,11 @@ static int rmi_set_page(struct rmi_i2c_xport *rmi_i2c, u8 page)
 	u8 txbuf[2] = {RMI_PAGE_SELECT_REGISTER, page};
 	int retval;
 
-	retval = i2c_master_send(client, txbuf, sizeof(txbuf));
-	if (retval != sizeof(txbuf)) {
+	retval = rmi_i2c_send(rmi_i2c, txbuf, sizeof(txbuf));
+	if (retval) {
 		dev_err(&client->dev,
 			"%s: set page failed: %d.", __func__, retval);
-		return (retval < 0) ? retval : -EIO;
+		return retval;
 	}
 
 	rmi_i2c->page = page;
@@ -84,6 +131,9 @@ static int rmi_i2c_write_block(struct rmi_transport_dev *xport, u16 addr,
 	struct i2c_client *client = rmi_i2c->client;
 	size_t tx_size = len + 1;
 	int retval;
+
+	if (len >= U16_MAX)
+		return -EMSGSIZE;
 
 	mutex_lock(&rmi_i2c->page_mutex);
 
@@ -110,11 +160,7 @@ static int rmi_i2c_write_block(struct rmi_transport_dev *xport, u16 addr,
 			goto exit;
 	}
 
-	retval = i2c_master_send(client, rmi_i2c->tx_buf, tx_size);
-	if (retval == tx_size)
-		retval = 0;
-	else if (retval >= 0)
-		retval = -EIO;
+	retval = rmi_i2c_send(rmi_i2c, rmi_i2c->tx_buf, tx_size);
 
 exit:
 	rmi_dbg(RMI_DEBUG_XPORT, &client->dev,
@@ -147,6 +193,9 @@ static int rmi_i2c_read_block(struct rmi_transport_dev *xport, u16 addr,
 		},
 	};
 
+	if (len > U16_MAX)
+		return -EMSGSIZE;
+
 	mutex_lock(&rmi_i2c->page_mutex);
 
 	if (RMI_I2C_PAGE(addr) != rmi_i2c->page) {
@@ -155,11 +204,7 @@ static int rmi_i2c_read_block(struct rmi_transport_dev *xport, u16 addr,
 			goto exit;
 	}
 
-	retval = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
-	if (retval == ARRAY_SIZE(msgs))
-		retval = 0; /* success */
-	else if (retval >= 0)
-		retval = -EIO;
+	retval = rmi_i2c_xfer(rmi_i2c, msgs, ARRAY_SIZE(msgs));
 
 exit:
 	rmi_dbg(RMI_DEBUG_XPORT, &client->dev,
@@ -187,7 +232,7 @@ static void rmi_i2c_regulator_bulk_disable(void *data)
 {
 	struct rmi_i2c_xport *rmi_i2c = data;
 
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+	regulator_bulk_disable(rmi_i2c->num_supplies,
 			       rmi_i2c->supplies);
 }
 
@@ -195,8 +240,157 @@ static void rmi_i2c_unregister_transport(void *data)
 {
 	struct rmi_i2c_xport *rmi_i2c = data;
 
-	rmi_unregister_transport_device(&rmi_i2c->xport);
+	if (rmi_i2c->xport.rmi_dev)
+		rmi_unregister_transport_device(&rmi_i2c->xport);
 }
+
+static int rmi_i2c_register_sensor(struct rmi_i2c_xport *rmi_i2c)
+{
+	struct i2c_client *client = rmi_i2c->client;
+	int error;
+
+	/*
+	 * Setting the page to zero will (a) make sure the PSR is in a
+	 * known state, and (b) make sure we can talk to the device.
+	 */
+	error = rmi_set_page(rmi_i2c, 0);
+	if (error) {
+		dev_err(&client->dev, "Failed to set page select to 0\n");
+		return error;
+	}
+
+	dev_info(&client->dev, "registering I2C-connected sensor\n");
+
+	error = rmi_register_transport_device(&rmi_i2c->xport);
+	if (error) {
+		rmi_i2c->xport.rmi_dev = NULL;
+		dev_err(&client->dev, "failed to register sensor: %d\n", error);
+	}
+	return error;
+}
+
+/* Stock DSX glove control addresses depend on the display assembly. */
+static int osborn_rmi_set_glove(void *context, int lcd_id, bool enable)
+{
+	struct rmi_device *rmi_dev = context;
+	struct rmi_driver_data *data;
+	u16 addr;
+
+	switch (lcd_id) {
+	case 11: /* Tianma */
+		addr = 0x1b;
+		break;
+	case 12: /* TXD */
+		addr = 0x1c;
+		break;
+	case 13: /* BOE */
+		addr = 0x19;
+		break;
+	default:
+		return -ENODEV;
+	}
+
+	guard(device)(&rmi_dev->dev);
+	if (!device_is_bound(&rmi_dev->dev))
+		return -ENODEV;
+	data = dev_get_drvdata(&rmi_dev->dev);
+	if (!data || data->bootloader_mode)
+		return -EBUSY;
+	return rmi_write(rmi_dev, addr, enable ? 0x25 : 0x05);
+}
+
+static int rmi_i2c_panel_enabled(struct drm_panel_follower *follower)
+{
+	struct rmi_i2c_xport *rmi_i2c = container_of(follower, struct rmi_i2c_xport,
+						     follower);
+	struct rmi_device *rmi_dev = rmi_i2c->xport.rmi_dev;
+	int error;
+
+	if (!follower->panel->prepared)
+		return -EIO;
+
+	error = regulator_bulk_enable(rmi_i2c->num_supplies,
+				      rmi_i2c->supplies);
+	if (error)
+		return error;
+
+	msleep(rmi_i2c->startup_delay);
+	if (!rmi_dev) {
+		rmi_i2c->xport.pdata.panel_native_axes =
+			osborn_panel_native_touch_axes(follower->panel);
+		error = rmi_i2c_register_sensor(rmi_i2c);
+		if (!error) {
+			rmi_dev = rmi_i2c->xport.rmi_dev;
+			guard(device)(&rmi_dev->dev);
+			if (!device_is_bound(&rmi_dev->dev))
+				error = -ENODEV;
+		}
+		if (error && rmi_dev) {
+			rmi_unregister_transport_device(&rmi_i2c->xport);
+			rmi_i2c->xport.rmi_dev = NULL;
+		}
+	} else {
+		/* A panel reset also returns the I2C page selector to its default. */
+		scoped_guard(mutex, &rmi_i2c->page_mutex)
+			rmi_i2c->page = -1;
+
+		guard(device)(&rmi_dev->dev);
+		if (device_is_bound(&rmi_dev->dev))
+			error = rmi_driver_reset_resume(rmi_dev);
+		else
+			error = -ENODEV;
+	}
+
+	if (error) {
+		rmi_i2c_regulator_bulk_disable(rmi_i2c);
+		return error;
+	}
+	rmi_i2c->panel_powered = true;
+	if (rmi_i2c->osborn_dsx) {
+		error = osborn_td4310_glove_handler(follower->panel, rmi_dev,
+						    osborn_rmi_set_glove);
+		if (error)
+			dev_warn(&rmi_dev->dev, "Glove setup failed: %d\n", error);
+	}
+
+	return 0;
+}
+
+static int rmi_i2c_panel_disabling(struct drm_panel_follower *follower)
+{
+	struct rmi_i2c_xport *rmi_i2c = container_of(follower, struct rmi_i2c_xport,
+						     follower);
+	struct rmi_device *rmi_dev = rmi_i2c->xport.rmi_dev;
+	int error = 0;
+
+	if (!rmi_i2c->panel_powered)
+		return 0;
+
+	if (rmi_i2c->osborn_dsx)
+		osborn_td4310_glove_handler(follower->panel, rmi_dev, NULL);
+
+	scoped_guard(device, &rmi_dev->dev) {
+		if (device_is_bound(&rmi_dev->dev)) {
+			struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+
+			error = rmi_driver_suspend(rmi_dev, false);
+			if (data->input && data->input->mt) {
+				input_mt_drop_unused(data->input);
+				input_mt_sync_frame(data->input);
+				input_sync(data->input);
+			}
+		}
+	}
+	rmi_i2c_regulator_bulk_disable(rmi_i2c);
+	rmi_i2c->panel_powered = false;
+
+	return error;
+}
+
+static const struct drm_panel_follower_funcs rmi_i2c_panel_funcs = {
+	.panel_enabled = rmi_i2c_panel_enabled,
+	.panel_disabling = rmi_i2c_panel_disabling,
+};
 
 static int rmi_i2c_probe(struct i2c_client *client)
 {
@@ -227,15 +421,46 @@ static int rmi_i2c_probe(struct i2c_client *client)
 		return -ENODEV;
 	}
 
-	rmi_i2c->supplies[0].supply = "vdd";
-	rmi_i2c->supplies[1].supply = "vio";
-	error = devm_regulator_bulk_get(&client->dev,
-					 ARRAY_SIZE(rmi_i2c->supplies),
-					 rmi_i2c->supplies);
-	if (error < 0)
-		return error;
+	/* A TDDI panel follower can have no independently switched rails. */
+	if (!drm_is_panel_follower(&client->dev) ||
+	    of_property_present(client->dev.of_node, "vdd-supply") ||
+	    of_property_present(client->dev.of_node, "vio-supply")) {
+		rmi_i2c->supplies[0].supply = "vdd";
+		rmi_i2c->supplies[1].supply = "vio";
+		rmi_i2c->num_supplies = ARRAY_SIZE(rmi_i2c->supplies);
+		error = devm_regulator_bulk_get(&client->dev,
+					       rmi_i2c->num_supplies,
+					       rmi_i2c->supplies);
+		if (error < 0)
+			return error;
+	}
 
-	error = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+	of_property_read_u32(client->dev.of_node, "syna,startup-delay-ms",
+			     &rmi_i2c->startup_delay);
+
+	rmi_i2c->client = client;
+	rmi_i2c->osborn_dsx = of_machine_is_compatible("smartisan,osborn") &&
+		of_device_is_compatible(client->dev.of_node, "syna,rmi4-i2c");
+	mutex_init(&rmi_i2c->page_mutex);
+
+	rmi_i2c->xport.dev = &client->dev;
+	rmi_i2c->xport.proto_name = "i2c";
+	rmi_i2c->xport.ops = &rmi_i2c_ops;
+
+	i2c_set_clientdata(client, rmi_i2c);
+
+	if (drm_is_panel_follower(&client->dev)) {
+		/* Detach the follower before unregistering the RMI device. */
+		error = devm_add_action_or_reset(&client->dev, rmi_i2c_unregister_transport,
+						 rmi_i2c);
+		if (error)
+			return error;
+
+		rmi_i2c->follower.funcs = &rmi_i2c_panel_funcs;
+		return devm_drm_panel_add_follower(&client->dev, &rmi_i2c->follower);
+	}
+
+	error = regulator_bulk_enable(rmi_i2c->num_supplies,
 				       rmi_i2c->supplies);
 	if (error < 0)
 		return error;
@@ -246,37 +471,11 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	if (error)
 		return error;
 
-	of_property_read_u32(client->dev.of_node, "syna,startup-delay-ms",
-			     &rmi_i2c->startup_delay);
-
 	msleep(rmi_i2c->startup_delay);
 
-	rmi_i2c->client = client;
-	mutex_init(&rmi_i2c->page_mutex);
-
-	rmi_i2c->xport.dev = &client->dev;
-	rmi_i2c->xport.proto_name = "i2c";
-	rmi_i2c->xport.ops = &rmi_i2c_ops;
-
-	i2c_set_clientdata(client, rmi_i2c);
-
-	/*
-	 * Setting the page to zero will (a) make sure the PSR is in a
-	 * known state, and (b) make sure we can talk to the device.
-	 */
-	error = rmi_set_page(rmi_i2c, 0);
-	if (error) {
-		dev_err(&client->dev, "Failed to set page select to 0\n");
+	error = rmi_i2c_register_sensor(rmi_i2c);
+	if (error)
 		return error;
-	}
-
-	dev_info(&client->dev, "registering I2C-connected sensor\n");
-
-	error = rmi_register_transport_device(&rmi_i2c->xport);
-	if (error) {
-		dev_err(&client->dev, "failed to register sensor: %d\n", error);
-		return error;
-	}
 
 	error = devm_add_action_or_reset(&client->dev,
 					  rmi_i2c_unregister_transport,
@@ -293,11 +492,14 @@ static int rmi_i2c_suspend(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
+	if (rmi_i2c->follower.funcs)
+		return 0;
+
 	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, true);
 	if (ret)
 		dev_warn(dev, "Failed to resume device: %d\n", ret);
 
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+	regulator_bulk_disable(rmi_i2c->num_supplies,
 			       rmi_i2c->supplies);
 
 	return ret;
@@ -309,7 +511,10 @@ static int rmi_i2c_resume(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+	if (rmi_i2c->follower.funcs)
+		return 0;
+
+	ret = regulator_bulk_enable(rmi_i2c->num_supplies,
 				    rmi_i2c->supplies);
 	if (ret)
 		return ret;
@@ -329,11 +534,14 @@ static int rmi_i2c_runtime_suspend(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
+	if (rmi_i2c->follower.funcs)
+		return 0;
+
 	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, false);
 	if (ret)
 		dev_warn(dev, "Failed to resume device: %d\n", ret);
 
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+	regulator_bulk_disable(rmi_i2c->num_supplies,
 			       rmi_i2c->supplies);
 
 	return 0;
@@ -345,7 +553,10 @@ static int rmi_i2c_runtime_resume(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+	if (rmi_i2c->follower.funcs)
+		return 0;
+
+	ret = regulator_bulk_enable(rmi_i2c->num_supplies,
 				    rmi_i2c->supplies);
 	if (ret)
 		return ret;

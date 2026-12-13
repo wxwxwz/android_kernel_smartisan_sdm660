@@ -5,6 +5,7 @@
  */
 #include <linux/slab.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/blkdev.h>
 #include <linux/freezer.h>
 #include <linux/scatterlist.h>
@@ -175,15 +176,20 @@ static struct scatterlist *mmc_alloc_sg(unsigned short sg_len, gfp_t gfp)
 }
 
 static void mmc_queue_setup_discard(struct mmc_card *card,
-		struct queue_limits *lim)
+		struct queue_limits *lim, bool osborn)
 {
+	struct mmc_host *host = card->host;
 	unsigned max_discard;
+	bool full_discard = osborn &&
+		(!host->max_busy_timeout ||
+		 of_device_is_compatible(mmc_dev(host)->of_node, "qcom,sdhci-msm-v5"));
 
 	max_discard = mmc_calc_max_discard(card);
-	if (!max_discard)
+	if (!max_discard && !full_discard)
 		return;
 
-	lim->max_hw_discard_sectors = max_discard;
+	/* Legacy MAX_DISCARD_SIZE did not enlarge WRITE_ZEROES requests. */
+	lim->max_hw_discard_sectors = full_discard ? UINT_MAX : max_discard;
 	if (mmc_card_can_secure_erase_trim(card)) {
 		if (mmc_card_fixed_secure_erase_trim_time(card))
 			lim->max_secure_erase_sectors = UINT_MAX >> card->erase_shift;
@@ -195,7 +201,7 @@ static void mmc_queue_setup_discard(struct mmc_card *card,
 		lim->max_write_zeroes_sectors = max_discard;
 
 	/* granularity must not be greater than max. discard */
-	if (card->pref_erase > max_discard)
+	if (card->pref_erase > lim->max_hw_discard_sectors)
 		lim->discard_granularity = SECTOR_SIZE;
 	else
 		lim->discard_granularity = card->pref_erase << 9;
@@ -212,14 +218,22 @@ static int mmc_mq_init_request(struct blk_mq_tag_set *set, struct request *req,
 {
 	struct mmc_queue_req *mq_rq = req_to_mmc_queue_req(req);
 	struct mmc_queue *mq = set->driver_data;
-	struct mmc_card *card = mq->card;
-	struct mmc_host *host = card->host;
+	unsigned short limit = mq->sg_limit;
 
-	mq_rq->sg = mmc_alloc_sg(mmc_get_max_segments(host), GFP_KERNEL);
-	if (!mq_rq->sg)
-		return -ENOMEM;
-
-	return 0;
+	/*
+	 * Only the initial tag set is built serially, before queue limits
+	 * are published. Earlier requests have at least as many entries.
+	 * Never change the host or any already registered partition.
+	 */
+	for (;;) {
+		mq_rq->sg = mmc_alloc_sg(limit, GFP_KERNEL);
+		if (mq_rq->sg)
+			return 0;
+		if (!mq->sg_allocating || limit <= 1)
+			return -ENOMEM;
+		limit >>= 1;
+		mq->sg_limit = limit;
+	}
 }
 
 static void mmc_mq_exit_request(struct blk_mq_tag_set *set, struct request *req,
@@ -358,7 +372,7 @@ static struct gendisk *mmc_alloc_disk(struct mmc_queue *mq,
 	struct gendisk *disk;
 
 	if (mmc_card_can_erase(card))
-		mmc_queue_setup_discard(card, &lim);
+		mmc_queue_setup_discard(card, &lim, mq->osborn);
 
 	lim.max_hw_sectors = min(host->max_blk_count, host->max_req_size / 512);
 
@@ -376,11 +390,11 @@ static struct gendisk *mmc_alloc_disk(struct mmc_queue *mq,
 	 */
 	if (host->can_dma_map_merge) {
 		lim.virt_boundary_mask = dma_get_merge_boundary(mmc_dev(host));
-		lim.max_segments = MMC_DMA_MAP_MERGE_SEGMENTS;
+		lim.max_segments = mq->sg_limit;
 	} else {
 		lim.max_segment_size =
 			round_down(host->max_seg_size, lim.logical_block_size);
-		lim.max_segments = host->max_segs;
+		lim.max_segments = mq->sg_limit;
 	}
 
 	if (mmc_host_is_spi(host) && host->use_spi_crc)
@@ -463,7 +477,12 @@ struct gendisk *mmc_init_queue(struct mmc_queue *mq, struct mmc_card *card,
 	else
 		host->can_dma_map_merge = 0;
 
+	mq->sg_limit = mmc_get_max_segments(host);
+	mq->osborn = of_machine_is_compatible("smartisan,osborn");
+	mq->sg_allocating = mq->osborn && !host->can_dma_map_merge &&
+			    !host->cqe_enabled;
 	ret = blk_mq_alloc_tag_set(&mq->tag_set);
+	mq->sg_allocating = false;
 	if (ret)
 		return ERR_PTR(ret);
 		
@@ -474,9 +493,21 @@ struct gendisk *mmc_init_queue(struct mmc_queue *mq, struct mmc_card *card,
 	return disk;
 }
 
-void mmc_queue_suspend(struct mmc_queue *mq)
+int mmc_queue_suspend(struct mmc_queue *mq, bool wait)
 {
+	bool busy;
+
 	blk_mq_quiesce_queue(mq->queue);
+	if (!wait) {
+		spin_lock_irq(&mq->lock);
+		busy = mmc_tot_in_flight(mq) || mq->recovery_needed;
+		spin_unlock_irq(&mq->lock);
+		if (busy || blk_mq_queue_inflight(mq->queue)) {
+			blk_mq_unquiesce_queue(mq->queue);
+			return -EBUSY;
+		}
+		return 0;
+	}
 
 	/*
 	 * The host remains claimed while there are outstanding requests, so
@@ -484,6 +515,7 @@ void mmc_queue_suspend(struct mmc_queue *mq)
 	 */
 	mmc_claim_host(mq->card->host);
 	mmc_release_host(mq->card->host);
+	return 0;
 }
 
 void mmc_queue_resume(struct mmc_queue *mq)

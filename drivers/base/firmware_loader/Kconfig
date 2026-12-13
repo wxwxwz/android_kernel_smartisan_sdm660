@@ -25,6 +25,13 @@ config FW_LOADER
 	  You also want to be sure to enable this built-in if you are going to
 	  enable built-in firmware (CONFIG_EXTRA_FIRMWARE).
 
+config OSBORN_FW_BUFFER
+	bool "Osborn firmware mapping callbacks"
+	depends on FW_LOADER=y && ARCH_QCOM
+	help
+	  Support the physical destination callbacks used by the Osborn
+	  peripheral image loader. Only normal RAM mappings are supported.
+
 config FW_LOADER_DEBUG
 	bool "Log filenames and checksums for loaded firmware"
 	depends on DYNAMIC_DEBUG

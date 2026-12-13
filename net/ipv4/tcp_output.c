@@ -38,6 +38,7 @@
 #define pr_fmt(fmt) "TCP: " fmt
 
 #include <net/tcp.h>
+#include "tcp_osborn.h"
 #include <net/tcp_ecn.h>
 #include <net/mptcp.h>
 #include <net/proto_memory.h>
@@ -249,6 +250,12 @@ void tcp_select_initial_window(const struct sock *sk, int __space, __u32 mss,
 		*rcv_wscale = clamp_t(int, ilog2(space) - 15,
 				      0, TCP_MAX_WSCALE);
 	}
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	/* Route metrics and BPF take precedence over the factory default. */
+	if (!init_rcv_wnd && net_eq(sock_net(sk), &init_net) &&
+	    mss > (1U << *rcv_wscale))
+		*rcv_wnd = min_t(u64, *rcv_wnd, (u64)osborn_init_rwnd(mss) * mss);
+#endif
 	/* Set the clamp no higher than max representable value */
 	WRITE_ONCE(*__window_clamp,
 		   min_t(__u32, U16_MAX << (*rcv_wscale), window_clamp));

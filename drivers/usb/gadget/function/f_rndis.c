@@ -19,12 +19,14 @@
 #include <linux/etherdevice.h>
 
 #include <linux/atomic.h>
+#include <linux/hrtimer.h>
 
 #include <linux/usb/gadget.h>
 
 #include "u_ether.h"
 #include "u_ether_configfs.h"
 #include "u_rndis.h"
+#include <linux/unaligned.h>
 #include "rndis.h"
 #include "configfs.h"
 
@@ -70,6 +72,12 @@
  */
 
 struct f_rndis {
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	struct hrtimer			tx_timer;
+	struct sk_buff			*batch;
+	unsigned int			batch_count;
+	u32				batch_generation;
+#endif
 	struct gether			port;
 	u8				ctrl_id, data_id;
 	u8				ethaddr[ETH_ALEN];
@@ -357,18 +365,163 @@ static struct usb_gadget_strings *rndis_strings[] = {
 
 /*-------------------------------------------------------------------------*/
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+static int osborn_set_packets(const char *val, const struct kernel_param *kp)
+{
+	unsigned int n;
+	int ret = kstrtouint(val, 0, &n);
+
+	if (ret)
+		return ret;
+	if (!n || n > OSBORN_RNDIS_MAX_PACKETS)
+		return -ERANGE;
+	WRITE_ONCE(*(unsigned int *)kp->arg, n);
+	return 0;
+}
+
+static const struct kernel_param_ops osborn_packet_ops = {
+	.set = osborn_set_packets,
+	.get = param_get_uint,
+};
+
+static unsigned int rndis_ul_max_pkt_per_xfer = OSBORN_RNDIS_MAX_PACKETS;
+module_param_cb(rndis_ul_max_pkt_per_xfer, &osborn_packet_ops,
+		&rndis_ul_max_pkt_per_xfer, 0644);
+MODULE_PARM_DESC(rndis_ul_max_pkt_per_xfer,
+		 "Osborn uplink frames per transfer (1-3, sampled at bind)");
+
+#define RNDIS_FLUSH_NS (NSEC_PER_MSEC / 2)
+static unsigned int rndis_dl_max_pkt_per_xfer = OSBORN_RNDIS_MAX_PACKETS;
+module_param_cb(rndis_dl_max_pkt_per_xfer, &osborn_packet_ops,
+		&rndis_dl_max_pkt_per_xfer, 0644);
+MODULE_PARM_DESC(rndis_dl_max_pkt_per_xfer, "Osborn downlink frames per transfer (1-3)");
+
+static enum hrtimer_restart rndis_flush_timeout(struct hrtimer *timer)
+{
+	struct f_rndis *rndis = container_of(timer, struct f_rndis, tx_timer);
+
+	if (READ_ONCE(rndis->params->state) == RNDIS_UNINITIALIZED)
+		return HRTIMER_NORESTART;
+	if (READ_ONCE(rndis->batch) && !gether_flush_tx(&rndis->port) &&
+	    READ_ONCE(rndis->batch)) {
+		hrtimer_forward_now(timer, 5 * NSEC_PER_MSEC);
+		return HRTIMER_RESTART;
+	}
+	return HRTIMER_NORESTART;
+}
+
+static struct sk_buff *rndis_take_batch(struct f_rndis *rndis)
+{
+	struct sk_buff *out = rndis->batch;
+
+	if (out)
+		rndis->port.tx_frames = rndis->batch_count;
+	WRITE_ONCE(rndis->batch, NULL);
+	rndis->batch_count = 0;
+	return out;
+}
+
+static void rndis_drop_batch(struct f_rndis *rndis)
+{
+	hrtimer_try_to_cancel(&rndis->tx_timer);
+	dev_kfree_skb_any(rndis_take_batch(rndis));
+}
+
+/* Called under the gether link lock. Pad each message to a four-byte boundary. */
+static struct sk_buff *rndis_batch(struct f_rndis *rndis, struct sk_buff *skb, bool *bypass)
+{
+	struct rndis_packet_msg_type *hdr;
+	struct sk_buff *out = NULL, *batch = rndis->batch;
+	u32 max = clamp_t(u32, READ_ONCE(rndis_dl_max_pkt_per_xfer), 1,
+			  OSBORN_RNDIS_MAX_PACKETS);
+	u32 generation = smp_load_acquire(&rndis->params->tx_generation);
+	u32 limit = min_t(u32, rndis_get_dl_max_xfer_size(rndis->params), 16384);
+	u32 len, size;
+
+	/* Reserve a byte for controllers that terminate with padding. */
+	if (limit)
+		limit--;
+	if (batch && (batch->len > limit || generation != rndis->batch_generation)) {
+		/* A new INIT can reduce the host's receive limit. */
+		if (rndis->params->dev)
+			rndis->params->dev->stats.tx_dropped += rndis->batch_count;
+		dev_kfree_skb_any(rndis_take_batch(rndis));
+		rndis->port.tx_frames = 1;
+		batch = NULL;
+	}
+	if (!skb)
+		return rndis_take_batch(rndis);
+
+	len = skb->len;
+	size = ALIGN(sizeof(*hdr) + len, 4);
+	if (batch && (max <= rndis->batch_count ||
+		      size > limit - batch->len || size >= skb_tailroom(batch))) {
+		out = rndis_take_batch(rndis);
+		batch = NULL;
+	}
+	if (!batch) {
+		u32 capacity = min_t(u32, limit, max * max_t(u32, size, 1580));
+
+		if (!out && (!rndis->port.tx_batch || max == 1 ||
+			     limit < 2048 || capacity < size + sizeof(*hdr) + ETH_HLEN)) {
+			*bypass = true;
+			return skb;
+		}
+		if (size > capacity)
+			goto drop;
+		batch = alloc_skb(capacity + 1, GFP_ATOMIC);
+		if (!batch)
+			goto drop;
+		rndis->batch_generation = generation;
+		WRITE_ONCE(rndis->batch, batch);
+	}
+
+	hdr = skb_put_zero(batch, size);
+	hdr->MessageType = cpu_to_le32(RNDIS_MSG_PACKET);
+	hdr->MessageLength = cpu_to_le32(size);
+	hdr->DataOffset = cpu_to_le32(sizeof(*hdr) - 8);
+	hdr->DataLength = cpu_to_le32(len);
+	if (skb_copy_bits(skb, 0, hdr + 1, len)) {
+		skb_trim(batch, batch->len - size);
+		if (!rndis->batch_count)
+			dev_kfree_skb_any(rndis_take_batch(rndis));
+		goto drop;
+	}
+	dev_consume_skb_any(skb);
+	/* Some UDCs append a byte instead of sending a ZLP. */
+	*skb_tail_pointer(batch) = 0;
+	rndis->batch_count++;
+	if (!out && (!rndis->port.tx_batch || rndis->batch_count >= max))
+		return rndis_take_batch(rndis);
+	if (rndis->batch_count == 1)
+		hrtimer_start(&rndis->tx_timer, RNDIS_FLUSH_NS, HRTIMER_MODE_REL_SOFT);
+	return out;
+drop:
+	dev_kfree_skb_any(skb);
+	if (rndis->params->dev)
+		rndis->params->dev->stats.tx_dropped++;
+	return out;
+}
+#endif
+
 static struct sk_buff *rndis_add_header(struct gether *port,
 					struct sk_buff *skb)
 {
 	struct sk_buff *skb2;
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	bool bypass = false;
 
+	skb = rndis_batch(func_to_rndis(&port->func), skb, &bypass);
+	if (!bypass)
+		return skb;
+#endif
 	if (!skb)
 		return NULL;
 
 	skb2 = skb_realloc_headroom(skb, sizeof(struct rndis_packet_msg_type));
 	rndis_add_hdr(skb2);
 
-	dev_kfree_skb(skb);
+	dev_kfree_skb_any(skb);
 	return skb2;
 }
 
@@ -437,11 +590,45 @@ static void rndis_response_complete(struct usb_ep *ep, struct usb_request *req)
 	}
 }
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+static bool osborn_rndis_command(struct rndis_params *params, struct usb_request *req)
+{
+	const u8 *buf = req->buf;
+	u32 len;
+
+	if (req->status || req->actual < 8)
+		return false;
+	len = get_unaligned_le32(buf + 4);
+	if (len < 8 || len > req->actual)
+		return false;
+	if (get_unaligned_le32(buf) == RNDIS_MSG_INIT) {
+		if (len < sizeof(rndis_init_msg_type))
+			return false;
+		params->host_rndis_major_ver = get_unaligned_le32(buf + 12);
+		params->host_rndis_minor_ver = get_unaligned_le32(buf + 16);
+		WRITE_ONCE(params->dl_max_xfer_size, get_unaligned_le32(buf + 20));
+		smp_store_release(&params->tx_generation, params->tx_generation + 1);
+		pr_debug("RNDIS host %u.%u maximum transfer %u\n",
+			 params->host_rndis_major_ver, params->host_rndis_minor_ver,
+			 params->dl_max_xfer_size);
+	} else if (get_unaligned_le32(buf) == RNDIS_MSG_HALT &&
+		   params->state == RNDIS_DATA_INITIALIZED) {
+		WRITE_ONCE(params->dl_max_xfer_size, 0);
+		smp_store_release(&params->tx_generation, params->tx_generation + 1);
+	}
+	return true;
+}
+#endif
+
 static void rndis_command_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct f_rndis			*rndis = req->context;
 	int				status;
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	if (!osborn_rndis_command(rndis->params, req))
+		return;
+#endif
 	/* received RNDIS command from USB_CDC_SEND_ENCAPSULATED_COMMAND */
 //	spin_lock(&dev->lock);
 	status = rndis_msg_parser(rndis->params, (u8 *) req->buf);
@@ -550,6 +737,9 @@ static int rndis_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
 		if (rndis->port.in_ep->enabled) {
 			DBG(cdev, "reset rndis\n");
 			gether_disconnect(&rndis->port);
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+			rndis_drop_batch(rndis);
+#endif
 		}
 
 		if (!rndis->port.in_ep->desc || !rndis->port.out_ep->desc) {
@@ -608,6 +798,10 @@ static void rndis_disable(struct usb_function *f)
 
 	rndis_uninit(rndis->params);
 	gether_disconnect(&rndis->port);
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	rndis_drop_batch(rndis);
+	WRITE_ONCE(rndis->params->dl_max_xfer_size, 0);
+#endif
 
 	usb_ep_disable(rndis->notify);
 	rndis->notify->desc = NULL;
@@ -640,6 +834,9 @@ static void rndis_close(struct gether *geth)
 
 	DBG(geth->func.config->cdev, "%s\n", __func__);
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	rndis_drop_batch(rndis);
+#endif
 	rndis_set_param_medium(rndis->params, RNDIS_MEDIUM_802_3, 0);
 	rndis_signal_disconnect(rndis->params);
 }
@@ -669,6 +866,11 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 	struct net_device		*net __free(detach_gadget) = NULL;
 	struct usb_request		*request __free(free_usb_request) = NULL;
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	/* Keep INIT, RX allocation and packet validation on the same limit. */
+	rndis->port.ul_max_pkts_per_xfer = READ_ONCE(rndis_ul_max_pkt_per_xfer);
+	rndis_set_max_pkt_xfer(rndis->params, rndis->port.ul_max_pkts_per_xfer);
+#endif
 	if (!can_support_rndis(c))
 		return -EINVAL;
 
@@ -775,6 +977,9 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 	rndis->port.open = rndis_open;
 	rndis->port.close = rndis_close;
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	rndis_drop_batch(rndis);
+#endif
 	rndis_set_param_medium(rndis->params, RNDIS_MEDIUM_802_3, 0);
 	rndis_set_host_mac(rndis->params, rndis->ethaddr);
 
@@ -948,6 +1153,10 @@ static void rndis_unbind(struct usb_configuration *c, struct usb_function *f)
 
 	rndis_opts = container_of(f->fi, struct f_rndis_opts, func_inst);
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	hrtimer_cancel(&rndis->tx_timer);
+	rndis_drop_batch(rndis);
+#endif
 	kfree(f->os_desc_table);
 	f->os_desc_n = 0;
 	usb_free_all_descriptors(f);
@@ -986,6 +1195,11 @@ static struct usb_function *rndis_alloc(struct usb_function_instance *fi)
 
 	/* RNDIS has special (and complex) framing */
 	rndis->port.header_len = sizeof(struct rndis_packet_msg_type);
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	hrtimer_setup(&rndis->tx_timer, rndis_flush_timeout, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_SOFT);
+	rndis->port.supports_multi_frame = true;
+#endif
 	rndis->port.wrap = rndis_add_header;
 	rndis->port.unwrap = rndis_rm_hdr;
 

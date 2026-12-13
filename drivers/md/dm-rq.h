@@ -37,6 +37,11 @@ void dm_mq_cleanup_mapped_device(struct mapped_device *md);
 void dm_start_queue(struct request_queue *q);
 void dm_stop_queue(struct request_queue *q);
 
+/* Internal request-based targets must pass an original request to dispatch. */
+int dm_dispatch_request(struct request *rq);
+void dm_end_request(struct request *clone, blk_status_t error);
+void dm_kill_unmapped_request(struct request *rq, blk_status_t error);
+
 void dm_mq_kick_requeue_list(struct mapped_device *md);
 
 unsigned int dm_get_reserved_rq_based_ios(void);

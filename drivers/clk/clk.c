@@ -24,6 +24,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/stringhash.h>
+#include <linux/syscore_ops.h>
 
 #include "clk.h"
 
@@ -103,6 +104,7 @@ struct clk_core {
 	struct hlist_node	debug_node;
 #endif
 	struct kref		ref;
+	bool			osborn_rate_errors;
 };
 
 #define CREATE_TRACE_POINTS
@@ -839,6 +841,44 @@ void clk_hw_set_rate_range(struct clk_hw *hw, unsigned long min_rate,
 	hw->core->max_rate = max_rate;
 }
 EXPORT_SYMBOL_GPL(clk_hw_set_rate_range);
+
+/* Called from prepare, unprepare and rate changes on a voting clock. */
+unsigned long clk_aggregate_rate(struct clk_hw *hw, const struct clk_core *parent)
+{
+	unsigned long flags, rate = 0;
+	struct clk_core *child;
+
+	if (!hw || !parent)
+		return 0;
+
+	/* hw->init is cleared on registration. Identify the voter by core. */
+	clk_prepare_lock();
+	flags = clk_enable_lock();
+	hlist_for_each_entry(child, &parent->children, child_node)
+		if (child != hw->core && child->enable_count)
+			rate = max(rate, child->rate);
+	clk_enable_unlock(flags);
+	clk_prepare_unlock();
+	return rate;
+}
+EXPORT_SYMBOL_GPL(clk_aggregate_rate);
+
+int clk_set_flags(struct clk *clk, unsigned long flags)
+{
+	int ret = -EINVAL;
+
+	if (!clk)
+		return 0;
+	if (flags > UINT_MAX)
+		return -EINVAL;
+
+	clk_prepare_lock();
+	if (clk->core->ops->set_flags)
+		ret = clk->core->ops->set_flags(clk->core->hw, flags);
+	clk_prepare_unlock();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(clk_set_flags);
 
 /*
  * __clk_mux_determine_rate - clk_ops::determine_rate implementation for a mux type clk
@@ -2468,13 +2508,15 @@ static struct clk_core *clk_propagate_rate_change(struct clk_core *core,
  * walk down a subtree and set the new rates notifying the rate
  * change on the way
  */
-static void clk_change_rate(struct clk_core *core)
+static int clk_change_rate(struct clk_core *core)
 {
 	struct clk_core *child;
 	struct hlist_node *tmp;
 	unsigned long old_rate;
 	unsigned long best_parent_rate = 0;
 	bool skip_set_rate = false;
+	bool strict = core->osborn_rate_errors;
+	int ret, err = 0;
 	struct clk_core *old_parent;
 	struct clk_core *parent = NULL;
 
@@ -2488,12 +2530,22 @@ static void clk_change_rate(struct clk_core *core)
 		best_parent_rate = core->parent->rate;
 	}
 
-	if (clk_pm_runtime_get(core))
-		return;
+	ret = clk_pm_runtime_get(core);
+	if (ret) {
+		if (!strict)
+			return 0;
+		goto abort;
+	}
 
 	if (core->flags & CLK_SET_RATE_UNGATE) {
-		clk_core_prepare(core);
-		clk_core_enable_lock(core);
+		ret = clk_core_prepare(core);
+		if (strict && ret)
+			goto put;
+		ret = clk_core_enable_lock(core);
+		if (strict && ret) {
+			clk_core_unprepare(core);
+			goto put;
+		}
 	}
 
 	if (core->new_parent && core->new_parent != core->parent) {
@@ -2502,26 +2554,44 @@ static void clk_change_rate(struct clk_core *core)
 
 		if (core->ops->set_rate_and_parent) {
 			skip_set_rate = true;
-			core->ops->set_rate_and_parent(core->hw, core->new_rate,
-					best_parent_rate,
-					core->new_parent_index);
+			ret = core->ops->set_rate_and_parent(core->hw, core->new_rate,
+							     best_parent_rate,
+							     core->new_parent_index);
 		} else if (core->ops->set_parent) {
-			core->ops->set_parent(core->hw, core->new_parent_index);
+			ret = core->ops->set_parent(core->hw, core->new_parent_index);
 		}
 
 		trace_clk_set_parent_complete(core, core->new_parent);
+		if (strict && ret) {
+			/* Mirror __clk_set_parent() on a failed provider switch. */
+			unsigned long flags = clk_enable_lock();
+
+			clk_reparent(core, old_parent);
+			clk_enable_unlock(flags);
+			__clk_set_parent_after(core, old_parent, parent);
+			goto ungate;
+		}
 		__clk_set_parent_after(core, core->new_parent, old_parent);
 	}
 
-	if (core->flags & CLK_OPS_PARENT_ENABLE)
-		clk_core_prepare_enable(parent);
+	if (core->flags & CLK_OPS_PARENT_ENABLE) {
+		ret = clk_core_prepare_enable(parent);
+		if (strict && ret)
+			goto ungate;
+	}
 
 	trace_clk_set_rate(core, core->new_rate);
 
 	if (!skip_set_rate && core->ops->set_rate)
-		core->ops->set_rate(core->hw, core->new_rate, best_parent_rate);
+		ret = core->ops->set_rate(core->hw, core->new_rate, best_parent_rate);
 
 	trace_clk_set_rate_complete(core, core->new_rate);
+
+	if (strict && ret) {
+		if (core->flags & CLK_OPS_PARENT_ENABLE)
+			clk_core_disable_unprepare(parent);
+		goto ungate;
+	}
 
 	core->rate = clk_recalc(core, best_parent_rate);
 
@@ -2550,14 +2620,33 @@ static void clk_change_rate(struct clk_core *core)
 		/* Skip children who will be reparented to another clock */
 		if (child->new_parent && child->new_parent != core)
 			continue;
-		clk_change_rate(child);
+		ret = clk_change_rate(child);
+		if (!err)
+			err = ret;
 	}
 
 	/* handle the new child who might not be in core->children yet */
-	if (core->new_child)
-		clk_change_rate(core->new_child);
+	if (core->new_child) {
+		ret = clk_change_rate(core->new_child);
+		if (!err)
+			err = ret;
+	}
 
 	clk_pm_runtime_put(core);
+	return err;
+
+ungate:
+	if (core->flags & CLK_SET_RATE_UNGATE) {
+		clk_core_disable_lock(core);
+		clk_core_unprepare(core);
+	}
+put:
+	clk_pm_runtime_put(core);
+abort:
+	/* Siblings may have already committed. Abort only the failed subtree. */
+	pr_err_ratelimited("clk: failed to set %s rate: %d\n", core->name, ret);
+	clk_propagate_rate_change(core, ABORT_RATE_CHANGE);
+	return ret;
 }
 
 static unsigned long clk_core_req_round_rate_nolock(struct clk_core *core,
@@ -2630,7 +2719,9 @@ static int clk_core_set_rate_nolock(struct clk_core *core,
 	}
 
 	/* change the rates */
-	clk_change_rate(top);
+	ret = clk_change_rate(top);
+	if (ret)
+		goto err;
 
 	core->req_rate = req_rate;
 err:
@@ -3361,6 +3452,89 @@ static struct hlist_head *orphan_list[] = {
 	NULL,
 };
 
+/* The factory debug reader lists prepared clocks, including gated ones.
+ * Walk the real topology under the prepare lock and read cached rates only.
+ */
+static unsigned int osborn_clk_enabled_subtree(struct seq_file *s,
+					       struct clk_core *core)
+{
+	struct clk_core *child, *p;
+	unsigned int count = 0;
+
+	if (core->prepare_count) {
+		seq_putc(s, '\t');
+		for (p = core; p; p = p->parent)
+			seq_printf(s, "%s%s:%u:%u [%lu]", p == core ? "" : " -> ",
+				   p->name, p->prepare_count, READ_ONCE(p->enable_count),
+				   p->rate);
+		seq_putc(s, '\n');
+		count++;
+	}
+
+	hlist_for_each_entry(child, &core->children, child_node)
+		count += osborn_clk_enabled_subtree(s, child);
+
+	return count;
+}
+
+static int osborn_clk_enabled_show(struct seq_file *s, void *unused)
+{
+	const struct hlist_head **lists;
+	struct clk_core *core;
+	unsigned int count = 0;
+
+	seq_puts(s, "Enabled clocks:\n");
+	clk_prepare_lock();
+	for (lists = all_lists; *lists; lists++)
+		hlist_for_each_entry(core, *lists, child_node)
+			count += osborn_clk_enabled_subtree(s, core);
+	clk_prepare_unlock();
+
+	if (count)
+		seq_printf(s, "Enabled clock count: %u\n", count);
+	else
+		seq_puts(s, "No clocks enabled.\n");
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_clk_enabled);
+
+/* Read cached values only. Do not resume a provider or wait for an owner
+ * which may already be frozen when the last CPU enters suspend.
+ */
+static u32 osborn_debug_suspend;
+
+static int osborn_clk_suspend(void)
+{
+	struct clk_core *core;
+	unsigned int prepared, count = 0;
+
+	if (!READ_ONCE(osborn_debug_suspend) || !mutex_trylock(&clk_debug_lock))
+		return 0;
+
+	pr_info("Enabled clocks:\n");
+	hlist_for_each_entry(core, &clk_debug_list, debug_node) {
+		prepared = READ_ONCE(core->prepare_count);
+		if (!prepared)
+			continue;
+		pr_info(" %s:%u:%u [%lu]\n", core->name, prepared,
+			READ_ONCE(core->enable_count), READ_ONCE(core->rate));
+		count++;
+	}
+	mutex_unlock(&clk_debug_lock);
+
+	if (count)
+		pr_info("Enabled clock count: %u\n", count);
+	else
+		pr_info("No clocks enabled.\n");
+
+	return 0;
+}
+
+static struct syscore_ops osborn_clk_syscore_ops = {
+	.suspend = osborn_clk_suspend,
+};
+
 static void clk_summary_show_one(struct seq_file *s, struct clk_core *c,
 				 int level)
 {
@@ -3871,6 +4045,16 @@ static int __init clk_debug_init(void)
 	struct clk_core *core;
 
 	rootdir = debugfs_create_dir("clk", NULL);
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		debugfs_create_file("clk_enabled_list", 0444, rootdir, NULL,
+				    &osborn_clk_enabled_fops);
+		if (IS_ENABLED(CONFIG_PM_SLEEP)) {
+			debugfs_create_u32("debug_suspend", 0644, rootdir,
+					   &osborn_debug_suspend);
+			register_syscore_ops(&osborn_clk_syscore_ops);
+		}
+	}
 
 	debugfs_create_file("clk_summary", 0444, rootdir, &all_lists,
 			    &clk_summary_fops);
@@ -4416,6 +4600,14 @@ __clk_register(struct device *dev, struct device_node *np, struct clk_hw *hw)
 	core->dev = dev;
 	clk_pm_runtime_init(core);
 	core->of_node = np;
+	if (dev && dev->of_node && of_machine_is_compatible("smartisan,osborn"))
+		core->osborn_rate_errors =
+			of_device_is_compatible(dev->of_node, "qcom,gcc-sdm660") ||
+			of_device_is_compatible(dev->of_node, "qcom,gcc-sdm630") ||
+			of_device_is_compatible(dev->of_node, "qcom,mmcc-sdm660") ||
+			of_device_is_compatible(dev->of_node, "qcom,mmcc-sdm630") ||
+			of_device_is_compatible(dev->of_node, "qcom,gpucc-sdm660") ||
+			of_device_is_compatible(dev->of_node, "qcom,gpucc-sdm630");
 	if (dev && dev->driver)
 		core->owner = dev->driver->owner;
 	core->hw = hw;

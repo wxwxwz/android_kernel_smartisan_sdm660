@@ -11,6 +11,10 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/delay.h>
+#include <linux/debugfs.h>
+#include <linux/of.h>
+#include <linux/pm_runtime.h>
+#include <linux/seq_file.h>
 #include <linux/rational.h>
 #include <linux/regmap.h>
 #include <linux/math64.h>
@@ -64,6 +68,78 @@ enum freq_policy {
 	CEIL,
 };
 
+#ifdef CONFIG_DEBUG_FS
+static int osborn_rcg_regs_show(struct seq_file *s, void *unused)
+{
+	static const char * const names[] = {
+		"CMD_RCGR", "CFG_RCGR", "M_VAL", "N_VAL", "D_VAL",
+	};
+	struct clk_hw *hw = s->private;
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	struct device *dev = clk_hw_get_dev(hw);
+	unsigned int regs[] = {
+		rcg->cmd_rcgr + CMD_REG, RCG_CFG_OFFSET(rcg),
+		RCG_M_OFFSET(rcg), RCG_N_OFFSET(rcg), RCG_D_OFFSET(rcg),
+	};
+	unsigned int i, value, num = rcg->mnd_width ? ARRAY_SIZE(regs) : 2;
+	int ret, active = 0;
+
+	/* A diagnostic read must not wake a suspended display controller. */
+	if (pm_runtime_enabled(dev)) {
+		active = pm_runtime_get_if_active(dev);
+		if (active <= 0)
+			return active ?: -EAGAIN;
+	}
+
+	seq_printf(s, "%s\n", clk_hw_get_name(hw));
+	for (i = 0; i < num; i++) {
+		ret = regmap_read(rcg->clkr.regmap, regs[i], &value);
+		if (ret)
+			break;
+		seq_printf(s, "%20s: 0x%08x\n", names[i], value);
+	}
+
+	if (active)
+		pm_runtime_put(dev);
+	return ret;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_rcg_regs);
+
+static int osborn_rcg_rates_show(struct seq_file *s, void *unused)
+{
+	struct clk_hw *hw = s->private;
+	const struct freq_tbl *f;
+
+	/* Restrict the static table to rates still selectable by this consumer. */
+	for (f = to_clk_rcg2(hw)->freq_tbl; f && f->freq; f++) {
+		long rate = clk_round_rate(hw->clk, f->freq);
+
+		if (rate > 0 && rate == f->freq)
+			seq_printf(s, "%lu\n", f->freq);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_rcg_rates);
+
+static void osborn_rcg_debug_init(struct clk_hw *hw, struct dentry *dir)
+{
+	struct device *dev = clk_hw_get_dev(hw);
+
+	if (!dev || !of_machine_is_compatible("smartisan,osborn"))
+		return;
+	if (!of_device_is_compatible(dev->of_node, "qcom,mmcc-sdm660") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,mmcc-sdm630") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,gcc-sdm660") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,gcc-sdm630") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,gpucc-sdm660") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,gpucc-sdm630"))
+		return;
+	debugfs_create_file("clk_print_regs", 0444, dir, hw, &osborn_rcg_regs_fops);
+	if (to_clk_rcg2(hw)->freq_tbl)
+		debugfs_create_file("clk_list_rates", 0444, dir, hw, &osborn_rcg_rates_fops);
+}
+#endif
+
 static int clk_rcg2_is_enabled(struct clk_hw *hw)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
@@ -111,7 +187,7 @@ static u8 clk_rcg2_get_parent(struct clk_hw *hw)
 	return __clk_rcg2_get_parent(hw, cfg);
 }
 
-static int update_config(struct clk_rcg2 *rcg)
+static int rcg2_commit(struct clk_rcg2 *rcg, const u32 *old_cfg)
 {
 	int count, ret;
 	u32 cmd;
@@ -133,22 +209,33 @@ static int update_config(struct clk_rcg2 *rcg)
 		udelay(1);
 	}
 
+	if (old_cfg && of_machine_is_compatible("smartisan,osborn"))
+		pr_err("%s: CFG_RCGR old frequency configuration 0x%x\n", name, *old_cfg);
 	WARN(1, "%s: rcg didn't update its configuration.", name);
 	return -EBUSY;
+}
+
+static int update_config(struct clk_rcg2 *rcg)
+{
+	return rcg2_commit(rcg, NULL);
 }
 
 static int clk_rcg2_set_parent(struct clk_hw *hw, u8 index)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
 	int ret;
+	u32 old_cfg;
+	bool saved;
 	u32 cfg = rcg->parent_map[index].cfg << CFG_SRC_SEL_SHIFT;
 
+	saved = of_machine_is_compatible("smartisan,osborn") &&
+		!regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &old_cfg);
 	ret = regmap_update_bits(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg),
 				 CFG_SRC_SEL_MASK, cfg);
 	if (ret)
 		return ret;
 
-	return update_config(rcg);
+	return rcg2_commit(rcg, saved ? &old_cfg : NULL);
 }
 
 /**
@@ -579,13 +666,14 @@ static int __clk_rcg2_configure(struct clk_rcg2 *rcg, const struct freq_tbl *f,
 
 static int clk_rcg2_configure(struct clk_rcg2 *rcg, const struct freq_tbl *f)
 {
-	u32 cfg;
+	u32 cfg, old_cfg;
 	int ret;
 
 	ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
 	if (ret)
 		return ret;
 
+	old_cfg = cfg;
 	ret = __clk_rcg2_configure(rcg, f, &cfg);
 	if (ret)
 		return ret;
@@ -594,18 +682,19 @@ static int clk_rcg2_configure(struct clk_rcg2 *rcg, const struct freq_tbl *f)
 	if (ret)
 		return ret;
 
-	return update_config(rcg);
+	return rcg2_commit(rcg, &old_cfg);
 }
 
 static int clk_rcg2_configure_gp(struct clk_rcg2 *rcg, const struct freq_tbl *f)
 {
-	u32 cfg;
+	u32 cfg, old_cfg;
 	int ret;
 
 	ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
 	if (ret)
 		return ret;
 
+	old_cfg = cfg;
 	ret = __clk_rcg2_configure_mnd(rcg, f, &cfg);
 	if (ret)
 		return ret;
@@ -614,7 +703,7 @@ static int clk_rcg2_configure_gp(struct clk_rcg2 *rcg, const struct freq_tbl *f)
 	if (ret)
 		return ret;
 
-	return update_config(rcg);
+	return rcg2_commit(rcg, &old_cfg);
 }
 
 static int __clk_rcg2_set_rate(struct clk_hw *hw, unsigned long rate,
@@ -799,6 +888,9 @@ static int clk_rcg2_set_duty_cycle(struct clk_hw *hw, struct clk_duty *duty)
 }
 
 const struct clk_ops clk_rcg2_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
@@ -824,6 +916,9 @@ const struct clk_ops clk_rcg2_gp_ops = {
 EXPORT_SYMBOL_GPL(clk_rcg2_gp_ops);
 
 const struct clk_ops clk_rcg2_floor_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
@@ -973,6 +1068,9 @@ static int clk_edp_pixel_determine_rate(struct clk_hw *hw,
 }
 
 const struct clk_ops clk_edp_pixel_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
@@ -1031,6 +1129,9 @@ static int clk_byte_set_rate_and_parent(struct clk_hw *hw,
 }
 
 const struct clk_ops clk_byte_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
@@ -1101,6 +1202,9 @@ static int clk_byte2_set_rate_and_parent(struct clk_hw *hw,
 }
 
 const struct clk_ops clk_byte2_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
@@ -1192,6 +1296,9 @@ static int clk_pixel_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
 }
 
 const struct clk_ops clk_pixel_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,
@@ -1282,17 +1389,21 @@ static int clk_gfx3d_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
 	struct clk_rcg2 *rcg = &cgfx->rcg;
 	u32 cfg;
 	int ret;
+	u32 old_cfg;
+	bool saved;
 
 	cfg = rcg->parent_map[index].cfg << CFG_SRC_SEL_SHIFT;
 	/* On some targets, the GFX3D RCG may need to divide PLL frequency */
 	if (cgfx->div > 1)
 		cfg |= ((2 * cgfx->div) - 1) << CFG_SRC_DIV_SHIFT;
 
+	saved = of_machine_is_compatible("smartisan,osborn") &&
+		!regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &old_cfg);
 	ret = regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, cfg);
 	if (ret)
 		return ret;
 
-	return update_config(rcg);
+	return rcg2_commit(rcg, saved ? &old_cfg : NULL);
 }
 
 static int clk_gfx3d_set_rate(struct clk_hw *hw, unsigned long rate,
@@ -1330,7 +1441,10 @@ static int clk_rcg2_set_force_enable(struct clk_hw *hw)
 
 	/* wait for RCG to turn ON */
 	for (count = 500; count > 0; count--) {
-		if (clk_rcg2_is_enabled(hw))
+		ret = clk_rcg2_is_enabled(hw);
+		if (ret < 0 && of_machine_is_compatible("smartisan,osborn"))
+			return ret;
+		if (ret)
 			return 0;
 
 		udelay(1);
@@ -1595,6 +1709,151 @@ const struct clk_ops clk_rcg2_shared_no_init_park_ops = {
 };
 EXPORT_SYMBOL_GPL(clk_rcg2_shared_no_init_park_ops);
 
+/* Osborn MMCC and GPUCC require a settling delay after dropping ROOT_EN. */
+static int osborn_rcg_release(struct clk_hw *hw)
+{
+	int ret = clk_rcg2_clear_force_enable(hw);
+
+	if (!ret)
+		udelay(100);
+	return ret;
+}
+
+static int osborn_rcg_force(struct clk_hw *hw)
+{
+	int ret = clk_rcg2_set_force_enable(hw);
+
+	if (ret)
+		osborn_rcg_release(hw);
+	return ret;
+}
+
+static void osborn_rcg_unforce(struct clk_hw *hw)
+{
+	if (osborn_rcg_release(hw))
+		pr_err("%s: could not release ROOT_EN\n", clk_hw_get_name(hw));
+}
+
+/* AHB has no M/N counter. Cache the complete CFG while parked on CXO. */
+static int osborn_ahb_init(struct clk_hw *hw)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+
+	return regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &rcg->parked_cfg);
+}
+
+static int osborn_ahb_switch(struct clk_hw *hw, bool park)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	u32 old_cfg, cfg;
+	int ret, release;
+
+	ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &old_cfg);
+	if (ret)
+		return ret;
+	if (park) {
+		rcg->parked_cfg = old_cfg;
+		/* Port zero is CXO, HID=1 selects the undivided 19.2 MHz clock. */
+		cfg = old_cfg & ~(CFG_SRC_SEL_MASK | CFG_MODE_MASK |
+				   CFG_HW_CLK_CTRL_MASK | (BIT(rcg->hid_width) - 1));
+		cfg |= 1;
+	} else {
+		cfg = rcg->parked_cfg;
+	}
+
+	ret = osborn_rcg_force(hw);
+	if (ret)
+		return ret;
+	ret = regmap_write(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), cfg);
+	if (!ret)
+		ret = rcg2_commit(rcg, &old_cfg);
+	release = osborn_rcg_release(hw);
+	return ret ?: release;
+}
+
+static int osborn_ahb_enable(struct clk_hw *hw)
+{
+	return osborn_ahb_switch(hw, false);
+}
+
+static void osborn_ahb_disable(struct clk_hw *hw)
+{
+	if (osborn_ahb_switch(hw, true))
+		pr_err("%s: failed to park on CXO\n", clk_hw_get_name(hw));
+}
+
+static int osborn_mmcc_set_rate(struct clk_hw *hw, unsigned long rate,
+				unsigned long parent_rate)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	const struct freq_tbl *f = qcom_find_freq(rcg->freq_tbl, rate);
+	int ret, release;
+
+	if (!f)
+		return -EINVAL;
+	if (rcg->cmd_rcgr == 0x5000 && !clk_hw_is_enabled(hw))
+		return __clk_rcg2_configure(rcg, f, &rcg->parked_cfg);
+
+	ret = osborn_rcg_force(hw);
+	if (ret)
+		return ret;
+	ret = clk_rcg2_configure(rcg, f);
+	release = osborn_rcg_release(hw);
+	return ret ?: release;
+}
+
+static int osborn_mmcc_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
+					   unsigned long parent_rate, u8 index)
+{
+	return osborn_mmcc_set_rate(hw, rate, parent_rate);
+}
+
+const struct clk_ops clk_osborn_ahb_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
+	.init = osborn_ahb_init,
+	.enable = osborn_ahb_enable,
+	.disable = osborn_ahb_disable,
+	.get_parent = clk_rcg2_shared_get_parent,
+	.set_parent = clk_rcg2_shared_set_parent,
+	.recalc_rate = clk_rcg2_shared_recalc_rate,
+	.determine_rate = clk_rcg2_determine_rate,
+	.set_rate = osborn_mmcc_set_rate,
+	.set_rate_and_parent = osborn_mmcc_set_rate_and_parent,
+};
+EXPORT_SYMBOL_GPL(clk_osborn_ahb_ops);
+
+const struct clk_ops clk_osborn_video_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
+	.is_enabled = clk_rcg2_is_enabled,
+	.get_parent = clk_rcg2_get_parent,
+	.set_parent = clk_rcg2_set_parent,
+	.recalc_rate = clk_rcg2_recalc_rate,
+	.determine_rate = clk_rcg2_determine_rate,
+	.set_rate = osborn_mmcc_set_rate,
+	.set_rate_and_parent = osborn_mmcc_set_rate_and_parent,
+};
+EXPORT_SYMBOL_GPL(clk_osborn_video_ops);
+
+const struct clk_ops clk_osborn_gfx3d_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
+	.enable = osborn_rcg_force,
+	.disable = osborn_rcg_unforce,
+	.is_enabled = clk_rcg2_is_enabled,
+	.get_parent = clk_rcg2_get_parent,
+	.set_parent = clk_rcg2_set_parent,
+	.recalc_rate = clk_rcg2_recalc_rate,
+	.set_rate = clk_gfx3d_set_rate,
+	.set_rate_and_parent = clk_gfx3d_set_rate_and_parent,
+	.determine_rate = clk_gfx3d_determine_rate,
+};
+EXPORT_SYMBOL_GPL(clk_osborn_gfx3d_ops);
+
 /* Common APIs to be used for DFS based RCGR */
 static void clk_rcg2_dfs_populate_freq(struct clk_hw *hw, unsigned int l,
 				       struct freq_tbl *f)
@@ -1848,6 +2107,9 @@ static int clk_rcg2_dp_determine_rate(struct clk_hw *hw,
 }
 
 const struct clk_ops clk_dp_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,

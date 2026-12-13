@@ -163,11 +163,25 @@
 #include <net/page_pool/memory_provider.h>
 #include <net/rps.h>
 #include <linux/phy_link_topology.h>
+#include <linux/osborn_napi.h>
 #include <trace/hooks/net.h>
 
 #include "dev.h"
 #include "devmem.h"
 #include "net-sysfs.h"
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+#include <linux/of.h>
+#include <linux/tcp.h>
+#define CREATE_TRACE_POINTS
+#include "osborn_skb_trace.h"
+#undef CREATE_TRACE_POINTS
+#undef TRACE_INCLUDE_PATH
+#undef TRACE_INCLUDE_FILE
+#undef TRACE_SYSTEM_VAR
+
+static bool osborn_gso_trace __ro_after_init;
+#endif
 
 static DEFINE_SPINLOCK(ptype_lock);
 struct list_head ptype_base[PTYPE_HASH_SIZE] __read_mostly;
@@ -458,6 +472,22 @@ DEFINE_PER_CPU_ALIGNED(struct softnet_data, softnet_data) = {
 	.process_queue_bh_lock = INIT_LOCAL_LOCK(process_queue_bh_lock),
 };
 EXPORT_PER_CPU_SYMBOL(softnet_data);
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+/* Keep vendor-only fields out of the shared softnet_data layout. */
+bool osborn_softnet __ro_after_init;
+EXPORT_SYMBOL_GPL(osborn_softnet);
+static DEFINE_PER_CPU(struct napi_struct *, osborn_poll_napi);
+
+struct napi_struct *get_current_napi_context(void)
+{
+	if (!in_softirq() || in_hardirq() || in_nmi())
+		return NULL;
+
+	return this_cpu_read(osborn_poll_napi);
+}
+EXPORT_SYMBOL(get_current_napi_context);
+#endif
 
 /* Page_pool has a lockless array/stack to alloc/recycle pages.
  * PP consumers must pay attention to run APIs in the appropriate context
@@ -1830,8 +1860,14 @@ void netif_disable_lro(struct net_device *dev)
 	dev->wanted_features &= ~NETIF_F_LRO;
 	netdev_update_features(dev);
 
-	if (unlikely(dev->features & NETIF_F_LRO))
-		netdev_WARN(dev, "failed to disable LRO!\n");
+	if (unlikely(dev->features & NETIF_F_LRO)) {
+#ifdef CONFIG_IP_OSBORN_COMPAT
+		if (osborn_softnet)
+			netdev_vdbg(dev, "failed to disable LRO!\n");
+		else
+#endif
+			netdev_WARN(dev, "failed to disable LRO!\n");
+	}
 
 	netdev_for_each_lower_dev(dev, lower_dev, iter) {
 		netdev_lock_ops(lower_dev);
@@ -4013,6 +4049,28 @@ out_free:
 	return NULL;
 }
 
+static inline void osborn_trace_tcp_gso(struct sk_buff *skb)
+{
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	struct tcphdr buf;
+	const struct tcphdr *th;
+	int offset;
+
+	if (!trace_print_skb_gso_enabled() || !osborn_gso_trace ||
+	    !skb_is_gso_tcp(skb) || !skb_transport_header_was_set(skb))
+		return;
+
+	/* Probe TCP only. A tunnel carries its TCP header in the inner packet. */
+	offset = skb->encapsulation ? skb_inner_transport_offset(skb) :
+				     skb_transport_offset(skb);
+	if (offset < 0)
+		return;
+	th = skb_header_pointer(skb, offset, sizeof(buf), &buf);
+	if (th)
+		trace_print_skb_gso(skb, th->source, th->dest);
+#endif
+}
+
 static struct sk_buff *validate_xmit_skb(struct sk_buff *skb, struct net_device *dev, bool *again)
 {
 	netdev_features_t features;
@@ -4033,6 +4091,7 @@ static struct sk_buff *validate_xmit_skb(struct sk_buff *skb, struct net_device 
 	if (netif_needs_gso(skb, features)) {
 		struct sk_buff *segs;
 
+		osborn_trace_tcp_gso(skb);
 		segs = skb_gso_segment(skb, features);
 		if (IS_ERR(segs)) {
 			goto out_kfree_skb;
@@ -4074,7 +4133,7 @@ out_null:
 
 struct sk_buff *validate_xmit_skb_list(struct sk_buff *skb, struct net_device *dev, bool *again)
 {
-	struct sk_buff *next, *head = NULL, *tail;
+	struct sk_buff *next, *head = NULL, *tail = NULL;
 
 	for (; skb != NULL; skb = next) {
 		next = skb->next;
@@ -6529,8 +6588,26 @@ static void net_rps_send_ipi(struct softnet_data *remsd)
 	while (remsd) {
 		struct softnet_data *next = remsd->rps_ipi_next;
 
-		if (cpu_online(remsd->cpu))
+		if (cpu_online(remsd->cpu)) {
 			smp_call_function_single_async(remsd->cpu, &remsd->csd);
+		}
+#ifdef CONFIG_IP_OSBORN_COMPAT
+		else if (osborn_softnet) {
+			unsigned long flags;
+			bool online;
+
+			/* No IPI will consume this pending schedule. Pair with
+			 * enqueue_to_backlog() without clearing other NAPI bits.
+			 */
+			backlog_lock_irq_save(remsd, &flags);
+			online = cpu_online(remsd->cpu);
+			if (!online)
+				clear_bit(NAPI_STATE_SCHED, &remsd->backlog.state);
+			backlog_unlock_irq_restore(remsd, &flags);
+			if (online)
+				smp_call_function_single_async(remsd->cpu, &remsd->csd);
+		}
+#endif
 		remsd = next;
 	}
 #endif
@@ -6590,10 +6667,8 @@ static int process_backlog(struct napi_struct *napi, int quota)
 			rcu_read_lock();
 			__netif_receive_skb(skb);
 			rcu_read_unlock();
-			if (++work >= quota) {
-				rps_input_queue_head_add(sd, work);
-				return work;
-			}
+			if (++work >= quota)
+				goto complete_backlog;
 
 			local_lock_nested_bh(&softnet_data.process_queue_bh_lock);
 		}
@@ -6620,8 +6695,16 @@ static int process_backlog(struct napi_struct *napi, int quota)
 		backlog_unlock_irq_enable(sd);
 	}
 
+complete_backlog:
 	if (work)
 		rps_input_queue_head_add(sd, work);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	/* A backlog poll can receive GRO packets through the borrowed
+	 * NAPI context. Drain both GRO and normal lists before leaving it.
+	 */
+	if (osborn_softnet)
+		gro_flush_normal(&napi->gro, false);
+#endif
 	return work;
 }
 
@@ -6733,6 +6816,10 @@ bool napi_complete_done(struct napi_struct *n, int work_done)
 		list_del_init(&n->poll_list);
 		local_irq_restore(flags);
 	}
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	if (osborn_softnet)
+		this_cpu_cmpxchg(osborn_poll_napi, n, NULL);
+#endif
 	WRITE_ONCE(n->list_owner, -1);
 
 	val = READ_ONCE(n->state);
@@ -7641,7 +7728,19 @@ static int __napi_poll(struct napi_struct *n, bool *repoll)
 	 */
 	work = 0;
 	if (napi_is_scheduled(n)) {
+#ifdef CONFIG_IP_OSBORN_COMPAT
+		struct napi_struct *previous = NULL;
+
+		if (osborn_softnet) {
+			previous = this_cpu_read(osborn_poll_napi);
+			this_cpu_write(osborn_poll_napi, n);
+		}
+#endif
 		work = n->poll(n, weight);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+		if (osborn_softnet)
+			this_cpu_write(osborn_poll_napi, previous);
+#endif
 		trace_napi_poll(n, work, weight);
 
 		xdp_do_check_flushed(n);
@@ -13130,6 +13229,10 @@ static int __init net_dev_init(void)
 
 	BUG_ON(!dev_boot_phase);
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	osborn_gso_trace = of_machine_is_compatible("smartisan,osborn");
+	osborn_softnet = osborn_gso_trace;
+#endif
 	net_dev_struct_check();
 
 	if (dev_proc_init())

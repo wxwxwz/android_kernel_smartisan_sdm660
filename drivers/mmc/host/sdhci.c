@@ -32,7 +32,9 @@
 #include <linux/mmc/sdio.h>
 #include <linux/mmc/slot-gpio.h>
 
+#include "../sdhci-log.h"
 #include "sdhci.h"
+#include "../core/osborn-trace.h"
 
 #define DRIVER_NAME "sdhci"
 
@@ -51,6 +53,13 @@ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
 
 void sdhci_dumpregs(struct sdhci_host *host)
 {
+	sdhci_record(host, true, "dump: 04 06 0e 30 34 38",
+		     sdhci_readw(host, SDHCI_BLOCK_SIZE),
+		     sdhci_readw(host, SDHCI_BLOCK_COUNT),
+		     sdhci_readw(host, SDHCI_COMMAND),
+		     sdhci_readl(host, SDHCI_INT_STATUS),
+		     sdhci_readl(host, SDHCI_INT_ENABLE),
+		     sdhci_readl(host, SDHCI_SIGNAL_ENABLE));
 	SDHCI_DUMP("============ SDHCI REGISTER DUMP ===========\n");
 
 	SDHCI_DUMP("Sys addr:  0x%08x | Version:  0x%08x\n",
@@ -113,6 +122,17 @@ void sdhci_dumpregs(struct sdhci_host *host)
 
 	if (host->ops->dump_vendor_regs)
 		host->ops->dump_vendor_regs(host);
+
+	if (host->flags & SDHCI_OSBORN_SDCC) {
+		SDHCI_DUMP("Clock: %u Hz, power: %#x, IRQ: %d, suspended: %d\n",
+			   host->clock, host->pwr, host->irq, host->runtime_suspended);
+#ifdef CONFIG_PM
+		SDHCI_DUMP("Runtime PM active: %d, usage: %d, enabled: %d\n",
+			   pm_runtime_active(mmc_dev(host->mmc)),
+			   atomic_read(&mmc_dev(host->mmc)->power.usage_count),
+			   pm_runtime_enabled(mmc_dev(host->mmc)));
+#endif
+	}
 
 	SDHCI_DUMP("============================================\n");
 }
@@ -203,6 +223,7 @@ static void sdhci_runtime_pm_bus_off(struct sdhci_host *host)
 
 void sdhci_reset(struct sdhci_host *host, u8 mask)
 {
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
 	ktime_t timeout;
 
 	sdhci_writeb(host, mask, SDHCI_SOFTWARE_RESET);
@@ -224,13 +245,14 @@ void sdhci_reset(struct sdhci_host *host, u8 mask)
 		if (!(sdhci_readb(host, SDHCI_SOFTWARE_RESET) & mask))
 			break;
 		if (timedout) {
+			sdhci_record(host, false, "reset timeout: mask", mask);
 			pr_err("%s: Reset 0x%x never completed.\n",
 				mmc_hostname(host->mmc), (int)mask);
 			sdhci_err_stats_inc(host, CTRL_TIMEOUT);
 			sdhci_dumpregs(host);
 			return;
 		}
-		udelay(10);
+		udelay(osborn ? 1 : 10);
 	}
 }
 EXPORT_SYMBOL_GPL(sdhci_reset);
@@ -432,11 +454,15 @@ static void sdhci_led_control(struct led_classdev *led,
 			      enum led_brightness brightness)
 {
 	struct sdhci_host *host = container_of(led, struct sdhci_host, led);
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
 	unsigned long flags;
+
+	if (osborn && (host->quirks & SDHCI_QUIRK_BROKEN_CARD_DETECTION))
+		return;
 
 	spin_lock_irqsave(&host->lock, flags);
 
-	if (host->runtime_suspended)
+	if (host->runtime_suspended || (osborn && (!host->clock || !host->pwr)))
 		goto out;
 
 	if (brightness == LED_OFF)
@@ -966,12 +992,21 @@ static void sdhci_calc_sw_timeout(struct sdhci_host *host,
 		host->data_timeout += MMC_CMD_TRANSFER_TIME;
 }
 
+static unsigned int sdhci_timeout_khz(struct sdhci_host *host)
+{
+	/* SDCC counts one timeout cycle per four card clock cycles. */
+	if ((host->flags & SDHCI_OSBORN_SDCC) && host->clock >= 4000)
+		return host->clock / 4000;
+	return host->timeout_clk;
+}
+
 static u8 sdhci_calc_timeout(struct sdhci_host *host, struct mmc_command *cmd,
 			     bool *too_big)
 {
 	u8 count;
 	struct mmc_data *data;
-	unsigned target_timeout, current_timeout;
+	unsigned int target_timeout;
+	u64 current_timeout;
 
 	*too_big = false;
 
@@ -1007,7 +1042,7 @@ static u8 sdhci_calc_timeout(struct sdhci_host *host, struct mmc_command *cmd,
 	 *     (1) / (2) > 2^6
 	 */
 	count = 0;
-	current_timeout = (1 << 13) * 1000 / host->timeout_clk;
+	current_timeout = (1 << 13) * 1000 / sdhci_timeout_khz(host);
 	while (current_timeout < target_timeout) {
 		count++;
 		current_timeout <<= 1;
@@ -1113,11 +1148,23 @@ static inline void sdhci_set_block_info(struct sdhci_host *host,
 	} else {
 		sdhci_writew(host, data->blocks, SDHCI_BLOCK_COUNT);
 	}
+	sdhci_record(host, false, "block: 28 3e 06",
+		     sdhci_readb(host, SDHCI_HOST_CONTROL),
+		     sdhci_readw(host, SDHCI_HOST_CONTROL2),
+		     sdhci_readw(host, SDHCI_BLOCK_COUNT));
+}
+
+static bool sdhci_pio_tuning(struct sdhci_host *host, struct mmc_command *cmd)
+{
+	return (host->quirks2 & SDHCI_QUIRK2_USE_PIO_FOR_EMMC_TUNING) &&
+		cmd && cmd->opcode == MMC_SEND_TUNING_BLOCK_HS200;
 }
 
 void sdhci_prepare_dma(struct sdhci_host *host, struct mmc_data *data)
 {
-	if (host->flags & (SDHCI_USE_SDMA | SDHCI_USE_ADMA)) {
+	if (sdhci_pio_tuning(host, host->cmd)) {
+		host->flags &= ~SDHCI_REQ_USE_DMA;
+	} else if (host->flags & (SDHCI_USE_SDMA | SDHCI_USE_ADMA)) {
 		struct scatterlist *sg;
 		unsigned int length_mask, offset_mask;
 		int i;
@@ -1180,6 +1227,9 @@ void sdhci_prepare_dma(struct sdhci_host *host, struct mmc_data *data)
 			WARN_ON(1);
 			host->flags &= ~SDHCI_REQ_USE_DMA;
 		} else if (host->flags & SDHCI_USE_ADMA) {
+			if (data->mrq && data->mrq->cmd)
+				trace_mmc_adma_table_pre(data->mrq->cmd->opcode,
+							 data->sg_len);
 			sdhci_adma_table_pre(host, data, sg_cnt);
 			sdhci_set_adma_addr(host, host->adma_addr);
 		} else {
@@ -1496,6 +1546,8 @@ static void sdhci_set_transfer_mode(struct sdhci_host *host,
 		mode |= SDHCI_TRNS_DMA;
 
 	sdhci_writew(host, mode, SDHCI_TRANSFER_MODE);
+	sdhci_record(host, false, "transfer: 00 0c",
+		     sdhci_readl(host, SDHCI_ARGUMENT2), mode);
 }
 
 bool sdhci_needs_reset(struct sdhci_host *host, struct mmc_request *mrq)
@@ -1570,6 +1622,7 @@ void __sdhci_finish_data_common(struct sdhci_host *host, bool defer_reset)
 
 	host->data = NULL;
 	host->data_cmd = NULL;
+	sdhci_record(host, false, "data done: 24", sdhci_readl(host, SDHCI_PRESENT_STATE));
 
 	/*
 	 * The controller needs a reset of internal state machines upon error
@@ -1585,8 +1638,12 @@ void __sdhci_finish_data_common(struct sdhci_host *host, bool defer_reset)
 	}
 
 	if ((host->flags & (SDHCI_REQ_USE_DMA | SDHCI_USE_ADMA)) ==
-	    (SDHCI_REQ_USE_DMA | SDHCI_USE_ADMA))
+	    (SDHCI_REQ_USE_DMA | SDHCI_USE_ADMA)) {
+		if (trace_mmc_adma_table_post_enabled())
+			trace_mmc_adma_table_post(SDHCI_GET_CMD(sdhci_readw(host, SDHCI_COMMAND)),
+						  data->sg_len);
 		sdhci_adma_table_post(host, data);
+	}
 
 	/*
 	 * The specification states that the block count register must
@@ -1736,7 +1793,13 @@ static bool sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
 	if (host->use_external_dma)
 		sdhci_external_dma_pre_transfer(host, cmd);
 
+	if (cmd->data && (host->flags & SDHCI_OSBORN_SDCC))
+		host->osborn_data_start = ktime_get();
+	trace_mmc_cmd_rw_start(cmd->opcode, cmd->arg, cmd->flags);
 	sdhci_writew(host, SDHCI_MAKE_CMD(cmd->opcode, flags), SDHCI_COMMAND);
+	sdhci_record(host, false, "command: 08 0c 0e", cmd->arg,
+		     sdhci_readw(host, SDHCI_TRANSFER_MODE),
+		     SDHCI_MAKE_CMD(cmd->opcode, flags));
 
 	return true;
 }
@@ -1765,6 +1828,7 @@ static bool sdhci_send_command_retry(struct sdhci_host *host,
 
 	while (!sdhci_send_command(host, cmd)) {
 		if (!timeout--) {
+			sdhci_record(host, false, "inhibit timeout: opcode", cmd->opcode);
 			pr_err("%s: Controller never released inhibit bit(s).\n",
 			       mmc_hostname(host->mmc));
 			sdhci_err_stats_inc(host, CTRL_TIMEOUT);
@@ -1824,8 +1888,11 @@ static void sdhci_finish_command(struct sdhci_host *host)
 	if (cmd->flags & MMC_RSP_PRESENT) {
 		if (cmd->flags & MMC_RSP_136) {
 			sdhci_read_rsp_136(host, cmd);
+			sdhci_record(host, false, "response: 0 1 2 3", cmd->resp[0],
+				     cmd->resp[1], cmd->resp[2], cmd->resp[3]);
 		} else {
 			cmd->resp[0] = sdhci_readl(host, SDHCI_RESPONSE);
+			sdhci_record(host, false, "response: 0", cmd->resp[0]);
 		}
 	}
 
@@ -2007,13 +2074,14 @@ EXPORT_SYMBOL_GPL(sdhci_calc_clk);
 
 void sdhci_enable_clk(struct sdhci_host *host, u16 clk)
 {
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
 	ktime_t timeout;
 
 	clk |= SDHCI_CLOCK_INT_EN;
 	sdhci_writew(host, clk, SDHCI_CLOCK_CONTROL);
 
-	/* Wait max 150 ms */
-	timeout = ktime_add_ms(ktime_get(), 150);
+	/* Osborn uses a 20 ms internal clock deadline, independent of PLL lock. */
+	timeout = ktime_add_ms(ktime_get(), osborn ? 20 : 150);
 	while (1) {
 		bool timedout = ktime_after(ktime_get(), timeout);
 
@@ -2021,13 +2089,14 @@ void sdhci_enable_clk(struct sdhci_host *host, u16 clk)
 		if (clk & SDHCI_CLOCK_INT_STABLE)
 			break;
 		if (timedout) {
+			sdhci_record(host, false, "clock timeout: 2c", clk);
 			pr_err("%s: Internal clock never stabilised.\n",
 			       mmc_hostname(host->mmc));
 			sdhci_err_stats_inc(host, CTRL_TIMEOUT);
 			sdhci_dumpregs(host);
 			return;
 		}
-		udelay(10);
+		udelay(osborn ? 1 : 10);
 	}
 
 	if (host->version >= SDHCI_SPEC_410 && host->v4_mode) {
@@ -3010,6 +3079,9 @@ EXPORT_SYMBOL_GPL(sdhci_enable_preset_value);
 static void sdhci_post_req(struct mmc_host *mmc, struct mmc_request *mrq,
 				int err)
 {
+#ifdef CONFIG_OSBORN_CPU_QOS
+	struct sdhci_host *host = mmc_priv(mmc);
+#endif
 	struct mmc_data *data = mrq->data;
 
 	if (data->host_cookie != COOKIE_UNMAPPED)
@@ -3017,6 +3089,10 @@ static void sdhci_post_req(struct mmc_host *mmc, struct mmc_request *mrq,
 			     mmc_get_dma_dir(data));
 
 	data->host_cookie = COOKIE_UNMAPPED;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (host->ops->qos)
+		host->ops->qos->request(host, mrq, false);
+#endif
 }
 
 static void sdhci_pre_req(struct mmc_host *mmc, struct mmc_request *mrq)
@@ -3025,6 +3101,9 @@ static void sdhci_pre_req(struct mmc_host *mmc, struct mmc_request *mrq)
 
 	mrq->data->host_cookie = COOKIE_UNMAPPED;
 
+	if (sdhci_pio_tuning(host, mrq->cmd))
+		return;
+
 	/*
 	 * No pre-mapping in the pre hook if we're using the bounce buffer,
 	 * for that we would need two bounce buffers since one buffer is
@@ -3032,6 +3111,10 @@ static void sdhci_pre_req(struct mmc_host *mmc, struct mmc_request *mrq)
 	 */
 	if (host->flags & SDHCI_REQ_USE_DMA && !host->bounce_buffer)
 		sdhci_pre_dma_transfer(host, mrq->data, COOKIE_PRE_MAPPED);
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (host->ops->qos)
+		host->ops->qos->request(host, mrq, true);
+#endif
 }
 
 static void sdhci_error_out_mrqs(struct sdhci_host *host, int err)
@@ -3245,6 +3328,7 @@ static void sdhci_timeout_timer(struct timer_list *t)
 	spin_lock_irqsave(&host->lock, flags);
 
 	if (host->cmd && !sdhci_data_line_cmd(host->cmd)) {
+		sdhci_record(host, false, "command IRQ timeout", host->cmd->opcode);
 		pr_err("%s: Timeout waiting for hardware cmd interrupt.\n",
 		       mmc_hostname(host->mmc));
 		sdhci_err_stats_inc(host, REQ_TIMEOUT);
@@ -3268,12 +3352,23 @@ static void sdhci_timeout_data_timer(struct timer_list *t)
 
 	if (host->data || host->data_cmd ||
 	    (host->cmd && sdhci_data_line_cmd(host->cmd))) {
+		sdhci_record(host, false, "data IRQ timeout: requested bytes",
+			     host->data ? host->data->blksz * host->data->blocks : 0);
 		pr_err("%s: Timeout waiting for hardware interrupt.\n",
 		       mmc_hostname(host->mmc));
 		sdhci_err_stats_inc(host, REQ_TIMEOUT);
 		sdhci_dumpregs(host);
 
 		if (host->data) {
+			/* The count register is a snapshot, not proof of completion. */
+			if (host->version < SDHCI_SPEC_410 || !host->v4_mode ||
+			    !(host->quirks2 & SDHCI_QUIRK2_USE_32BIT_BLK_CNT)) {
+				u32 size = sdhci_readw(host, SDHCI_BLOCK_SIZE) & 0xfff;
+				u32 count = sdhci_readw(host, SDHCI_BLOCK_COUNT);
+
+				SDHCI_DUMP("Requested bytes: %u, block registers: %u bytes\n",
+					   host->data->blksz * host->data->blocks, size * count);
+			}
 			host->data->error = -ETIMEDOUT;
 			__sdhci_finish_data(host, true);
 			queue_work(host->complete_wq, &host->complete_work);
@@ -3295,19 +3390,44 @@ static void sdhci_timeout_data_timer(struct timer_list *t)
  *                                                                           *
 \*****************************************************************************/
 
-static void sdhci_cmd_irq(struct sdhci_host *host, u32 intmask, u32 *intmask_p)
+static int sdhci_auto_cmd_error(struct sdhci_host *host, u16 status)
 {
+	if ((host->flags & SDHCI_OSBORN_SDCC) &&
+	    (status & (SDHCI_AUTO_CMD12_NOT_EXEC | SDHCI_AUTO_CMD_INDEX |
+		       SDHCI_AUTO_CMD_END_BIT)))
+		return -EIO;
+
+	return status & SDHCI_AUTO_CMD_TIMEOUT ? -ETIMEDOUT : -EILSEQ;
+}
+
+static void sdhci_cmd_irq(struct sdhci_host *host, u32 intmask, u32 *intmask_p,
+			  u16 auto_cmd_status)
+{
+	if ((intmask & SDHCI_INT_AUTO_CMD_ERR) &&
+	    (host->flags & SDHCI_OSBORN_SDCC))
+		pr_err_ratelimited("%s: AUTO CMD status %#x\n",
+				   mmc_hostname(host->mmc), auto_cmd_status);
+
 	/* Handle auto-CMD12 error */
 	if (intmask & SDHCI_INT_AUTO_CMD_ERR && host->data_cmd) {
 		struct mmc_request *mrq = host->data_cmd->mrq;
-		u16 auto_cmd_status = sdhci_readw(host, SDHCI_AUTO_CMD_STATUS);
-		int data_err_bit = (auto_cmd_status & SDHCI_AUTO_CMD_TIMEOUT) ?
-				   SDHCI_INT_DATA_TIMEOUT :
-				   SDHCI_INT_DATA_CRC;
+		int err;
 
-		/* Treat auto-CMD12 error the same as data error */
+		if (!(host->flags & SDHCI_OSBORN_SDCC))
+			auto_cmd_status = sdhci_readw(host, SDHCI_AUTO_CMD_STATUS);
+
+		/* Treat auto-CMD12 error the same as data error. */
 		if (!mrq->sbc && (host->flags & SDHCI_AUTO_CMD12)) {
-			*intmask_p |= data_err_bit;
+			err = sdhci_auto_cmd_error(host, auto_cmd_status);
+			if (err == -EIO && host->data) {
+				/* Finish through data_irq without fabricating a CRC. */
+				host->data->error = err;
+				*intmask_p |= SDHCI_INT_DATA_END;
+				sdhci_err_stats_inc(host, AUTO_CMD);
+			} else {
+				*intmask_p |= err == -ETIMEDOUT ?
+					SDHCI_INT_DATA_TIMEOUT : SDHCI_INT_DATA_CRC;
+			}
 			return;
 		}
 	}
@@ -3320,12 +3440,17 @@ static void sdhci_cmd_irq(struct sdhci_host *host, u32 intmask, u32 *intmask_p)
 		 */
 		if (host->pending_reset)
 			return;
+		sdhci_record(host, false, "unexpected command IRQ", intmask);
 		pr_err("%s: Got command interrupt 0x%08x even though no command operation was in progress.\n",
 		       mmc_hostname(host->mmc), (unsigned)intmask);
 		sdhci_err_stats_inc(host, UNEXPECTED_IRQ);
 		sdhci_dumpregs(host);
 		return;
 	}
+
+	if (trace_mmc_cmd_rw_end_enabled())
+		trace_mmc_cmd_rw_end(host->cmd->opcode, intmask,
+				     sdhci_readl(host, SDHCI_RESPONSE));
 
 	if (intmask & (SDHCI_INT_TIMEOUT | SDHCI_INT_CRC |
 		       SDHCI_INT_END_BIT | SDHCI_INT_INDEX)) {
@@ -3353,11 +3478,11 @@ static void sdhci_cmd_irq(struct sdhci_host *host, u32 intmask, u32 *intmask_p)
 	/* Handle auto-CMD23 error */
 	if (intmask & SDHCI_INT_AUTO_CMD_ERR) {
 		struct mmc_request *mrq = host->cmd->mrq;
-		u16 auto_cmd_status = sdhci_readw(host, SDHCI_AUTO_CMD_STATUS);
-		int err = (auto_cmd_status & SDHCI_AUTO_CMD_TIMEOUT) ?
-			  -ETIMEDOUT :
-			  -EILSEQ;
+		int err;
 
+		if (!(host->flags & SDHCI_OSBORN_SDCC))
+			auto_cmd_status = sdhci_readw(host, SDHCI_AUTO_CMD_STATUS);
+		err = sdhci_auto_cmd_error(host, auto_cmd_status);
 		sdhci_err_stats_inc(host, AUTO_CMD);
 
 		if (sdhci_auto_cmd23(host, mrq)) {
@@ -3403,8 +3528,20 @@ static void sdhci_adma_show_error(struct sdhci_host *host)
 	}
 }
 
+static bool sdhci_osborn_report_error(u32 intmask, unsigned int opcode)
+{
+	u32 expected = SDHCI_INT_DATA_CRC | SDHCI_INT_DATA_TIMEOUT |
+		       SDHCI_INT_DATA_END_BIT;
+
+	return !(intmask & expected) || !mmc_op_tuning(opcode);
+}
+
 static void sdhci_data_irq(struct sdhci_host *host, u32 intmask)
 {
+	if (trace_mmc_data_rw_end_enabled())
+		trace_mmc_data_rw_end(SDHCI_GET_CMD(sdhci_readw(host, SDHCI_COMMAND)),
+				      intmask);
+
 	/*
 	 * CMD19 generates _only_ Buffer Read Ready interrupt if
 	 * use sdhci_send_tuning.
@@ -3449,6 +3586,9 @@ static void sdhci_data_irq(struct sdhci_host *host, u32 intmask)
 				__sdhci_finish_mrq(host, data_cmd->mrq);
 				return;
 			}
+			/* Only unrelated IRQs, never mask a real busy timeout. */
+			if (host->flags & SDHCI_OSBORN_SDCC)
+				return;
 		}
 
 		/*
@@ -3459,6 +3599,7 @@ static void sdhci_data_irq(struct sdhci_host *host, u32 intmask)
 		if (host->pending_reset)
 			return;
 
+		sdhci_record(host, false, "unexpected data IRQ", intmask);
 		pr_err("%s: Got data interrupt 0x%08x even though no data operation was in progress.\n",
 		       mmc_hostname(host->mmc), (unsigned)intmask);
 		sdhci_err_stats_inc(host, UNEXPECTED_IRQ);
@@ -3496,9 +3637,22 @@ static void sdhci_data_irq(struct sdhci_host *host, u32 intmask)
 			host->ops->adma_workaround(host, intmask);
 	}
 
-	if (host->data->error)
+	if (host->data->error) {
+		s64 elapsed = 0;
+
+		if (host->flags & SDHCI_OSBORN_SDCC) {
+			unsigned int opcode = host->data->mrq->cmd->opcode;
+
+			elapsed = ktime_ms_delta(ktime_get(), host->osborn_data_start);
+			if (sdhci_osborn_report_error(intmask, opcode))
+				pr_err_ratelimited("%s: CMD%u data error %#x: %d after %lld ms\n",
+						   mmc_hostname(host->mmc), opcode,
+						   intmask, host->data->error, elapsed);
+		}
+		sdhci_record(host, false, "data error: mask errno ms",
+			     intmask, host->data->error, (u32)elapsed);
 		sdhci_finish_data(host);
-	else {
+	} else {
 		if (intmask & (SDHCI_INT_DATA_AVAIL | SDHCI_INT_SPACE_AVAIL))
 			sdhci_transfer_pio(host);
 
@@ -3576,13 +3730,21 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
 	}
 
 	do {
+		u16 auto_cmd_status = 0;
+
 		DBG("IRQ status 0x%08x\n", intmask);
+		sdhci_record(host, false, "IRQ: 30", intmask);
 
 		if (host->ops->irq) {
 			intmask = host->ops->irq(host, intmask);
 			if (!intmask)
 				goto cont;
 		}
+
+		/* SDCC can lose the AUTO CMD status on the W1C below. */
+		if ((host->flags & SDHCI_OSBORN_SDCC) &&
+		    (intmask & SDHCI_INT_AUTO_CMD_ERR))
+			auto_cmd_status = sdhci_readw(host, SDHCI_AUTO_CMD_STATUS);
 
 		/* Clear selected interrupts. */
 		mask = intmask & (SDHCI_INT_CMD_MASK | SDHCI_INT_DATA_MASK |
@@ -3619,11 +3781,18 @@ static irqreturn_t sdhci_irq(int irq, void *dev_id)
 			result = IRQ_WAKE_THREAD;
 		}
 
-		if (intmask & SDHCI_INT_CMD_MASK)
-			sdhci_cmd_irq(host, intmask & SDHCI_INT_CMD_MASK, &intmask);
+		if (intmask & SDHCI_INT_CMD_MASK) {
+			if ((host->flags & SDHCI_OSBORN_SLOW_INT_CLR) && host->clock <= 400000)
+				udelay(40);
+			sdhci_cmd_irq(host, intmask & SDHCI_INT_CMD_MASK,
+				      &intmask, auto_cmd_status);
+		}
 
-		if (intmask & SDHCI_INT_DATA_MASK)
+		if (intmask & SDHCI_INT_DATA_MASK) {
+			if ((host->flags & SDHCI_OSBORN_SLOW_INT_CLR) && host->clock <= 400000)
+				udelay(40);
 			sdhci_data_irq(host, intmask & SDHCI_INT_DATA_MASK);
+		}
 
 		if (intmask & SDHCI_INT_BUS_POWER)
 			pr_err("%s: Card is consuming too much power!\n",
@@ -3686,6 +3855,7 @@ out:
 	}
 
 	if (unexpected) {
+		sdhci_record(host, false, "unexpected IRQ", unexpected);
 		pr_err("%s: Unexpected interrupt 0x%08x.\n",
 			   mmc_hostname(host->mmc), unexpected);
 		sdhci_err_stats_inc(host, UNEXPECTED_IRQ);
@@ -4165,6 +4335,9 @@ void __sdhci_read_caps(struct sdhci_host *host, const u16 *ver,
 
 	v = ver ? *ver : sdhci_readw(host, SDHCI_HOST_VERSION);
 	host->version = (v & SDHCI_SPEC_VER_MASK) >> SDHCI_SPEC_VER_SHIFT;
+	if ((host->flags & SDHCI_OSBORN_SDCC) &&
+	    FIELD_GET(SDHCI_VENDOR_VER_MASK, v) == 0x2b)
+		host->flags |= SDHCI_OSBORN_SLOW_INT_CLR;
 
 	if (caps) {
 		host->caps = *caps;
@@ -4895,6 +5068,11 @@ int __sdhci_add_host(struct sdhci_host *host)
 		goto unirq;
 	}
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+	/* IRQ affinity is available here, before enumeration can submit I/O. */
+	if (host->ops->qos)
+		host->ops->qos->init(host);
+#endif
 	ret = mmc_add_host(mmc);
 	if (ret)
 		goto unled;
@@ -4911,6 +5089,10 @@ int __sdhci_add_host(struct sdhci_host *host)
 	return 0;
 
 unled:
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (host->ops->qos)
+		host->ops->qos->exit(host);
+#endif
 	sdhci_led_unregister(host);
 unirq:
 	sdhci_reset_for_all(host);
@@ -4967,6 +5149,10 @@ void sdhci_remove_host(struct sdhci_host *host, int dead)
 	sdhci_disable_card_detection(host);
 
 	mmc_remove_host(mmc);
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (host->ops->qos)
+		host->ops->qos->exit(host);
+#endif
 
 	sdhci_led_unregister(host);
 

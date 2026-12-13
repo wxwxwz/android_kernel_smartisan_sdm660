@@ -306,7 +306,10 @@ struct binder_extended_error {
 };
 
 enum {
+	/* Input: client TID (0 for main), output: server TID or 0 if pending. */
+	BINDER_GET_SERVER_THREAD_TID	= _IOR('b', 30, __s32),
 	BINDER_WRITE_READ		= _IOWR('b', 1, struct binder_write_read),
+	BINDER_WRITE_READ_BG		= _IOWR('b', 20, struct binder_write_read),
 	BINDER_SET_IDLE_TIMEOUT		= _IOW('b', 3, __s64),
 	BINDER_SET_MAX_THREADS		= _IOW('b', 5, __u32),
 	BINDER_SET_IDLE_PRIORITY	= _IOW('b', 6, __s32),

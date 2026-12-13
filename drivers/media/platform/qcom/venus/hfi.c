@@ -15,8 +15,6 @@
 #include "hfi_cmds.h"
 #include "hfi_venus.h"
 
-#define TIMEOUT		msecs_to_jiffies(1000)
-
 static u32 to_codec_type(u32 pixfmt)
 {
 	switch (pixfmt) {
@@ -62,7 +60,7 @@ int hfi_core_init(struct venus_core *core)
 	if (ret)
 		goto unlock;
 
-	ret = wait_for_completion_timeout(&core->done, TIMEOUT);
+	ret = wait_for_completion_timeout(&core->done, venus_response_timeout(core));
 	if (!ret) {
 		ret = -ETIMEDOUT;
 		goto unlock;
@@ -75,8 +73,11 @@ int hfi_core_init(struct venus_core *core)
 		goto unlock;
 	}
 
-	core->state = CORE_INIT;
+	WRITE_ONCE(core->state, CORE_INIT);
 unlock:
+	/* A failed SYS_INIT can still have installed the IRQ latency vote. */
+	if (ret && core->is_osborn)
+		core->ops->core_deinit(core);
 	mutex_unlock(&core->lock);
 	return ret;
 }
@@ -142,7 +143,7 @@ static int wait_session_msg(struct venus_inst *inst)
 {
 	int ret;
 
-	ret = wait_for_completion_timeout(&inst->done, TIMEOUT);
+	ret = wait_for_completion_timeout(&inst->done, venus_response_timeout(inst->core));
 	if (!ret)
 		return -ETIMEDOUT;
 
@@ -166,6 +167,11 @@ int hfi_session_create(struct venus_inst *inst, const struct hfi_inst_ops *ops)
 	inst->ops = ops;
 
 	mutex_lock(&core->lock);
+
+	if (READ_ONCE(core->stopping)) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	if (test_bit(0, &inst->core->sys_error)) {
 		ret = -EIO;

@@ -308,6 +308,9 @@ struct prctl_mm_map {
 
 #define PR_GET_MDWE			66
 
+/* Smartisan Osborn: arg2 is slack in ns (zero resets), arg3 is a TID. */
+#define PR_SET_TIMERSLACK_PID	127
+
 #define PR_SET_VMA		0x53564d41
 # define PR_SET_VMA_ANON_NAME		0
 

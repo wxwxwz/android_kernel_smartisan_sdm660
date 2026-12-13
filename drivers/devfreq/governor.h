@@ -82,6 +82,8 @@ struct devfreq_cpu_data {
  *			Basically, get_target_freq will run
  *			devfreq_dev_profile.get_dev_status() to get the
  *			status of the device (load = busy_time / total_time).
+ * @get_target_freq_flags: Optional variant returning target flags as well.
+ *			Takes precedence over get_target_freq when present.
  * @event_handler:      Callback for devfreq core framework to notify events
  *                      to governors. Events include per device governor
  *                      init and exit, opp changes out of devfreq, suspend
@@ -98,8 +100,11 @@ struct devfreq_governor {
 	int (*get_target_freq)(struct devfreq *this, unsigned long *freq);
 	int (*event_handler)(struct devfreq *devfreq,
 				unsigned int event, void *data);
+	int (*get_target_freq_flags)(struct devfreq *devfreq,
+				     unsigned long *freq, u32 *flags);
 };
 
+int devfreq_get_freq_level(struct devfreq *devfreq, unsigned long freq);
 void devfreq_monitor_start(struct devfreq *devfreq);
 void devfreq_monitor_stop(struct devfreq *devfreq);
 void devfreq_monitor_suspend(struct devfreq *devfreq);

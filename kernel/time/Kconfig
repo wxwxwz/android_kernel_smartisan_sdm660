@@ -222,3 +222,11 @@ config POSIX_AUX_CLOCKS
 	  notion of time.
 
 endmenu
+
+config OSBORN_RQ_STATS
+	bool "Smartisan Osborn run queue statistics"
+	depends on ARM64 && ARCH_QCOM && OF && SYSFS && SMP && CPU_FREQ && HIGH_RES_TIMERS
+	help
+	  Provide the factory cpu0/rq-stats load and timer attributes.
+	  Only enable this on the Osborn cpufreq configuration. Like other
+	  transition notifier users it precludes fast frequency switching.

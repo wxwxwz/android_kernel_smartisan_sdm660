@@ -18,6 +18,8 @@
 #include <linux/cache.h>
 #include <linux/profile.h>
 #include <linux/errno.h>
+#include <linux/osborn_idle.h>
+#include <linux/topology.h>
 #include <linux/mm.h>
 #include <linux/err.h>
 #include <linux/cpu.h>
@@ -58,6 +60,8 @@
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/debug.h>
 
+#include "osborn_ipi.h"
+
 EXPORT_TRACEPOINT_SYMBOL_GPL(ipi_raise);
 EXPORT_TRACEPOINT_SYMBOL_GPL(ipi_entry);
 EXPORT_TRACEPOINT_SYMBOL_GPL(ipi_exit);
@@ -85,6 +89,68 @@ static DEFINE_PER_CPU_READ_MOSTLY(struct ipi_descs, pcpu_ipi_desc);
 static bool percpu_ipi_descs __ro_after_init;
 
 static bool crash_stop;
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+/* Coalesce equal SGIs, but never clear a different outstanding IPI. */
+static DEFINE_PER_CPU(unsigned long, osborn_pending_ipis);
+
+static void osborn_note_ipi(const struct cpumask *target, unsigned int nr)
+{
+	unsigned int cpu;
+
+	BUILD_BUG_ON(NR_IPI > BITS_PER_LONG);
+	if (!osborn_track_idle || nr >= NR_IPI)
+		return;
+
+	for_each_cpu(cpu, target)
+		set_bit(nr, per_cpu_ptr(&osborn_pending_ipis, cpu));
+}
+
+bool osborn_cluster_ipi_pending(unsigned long state)
+{
+	unsigned int cpu;
+
+	if (!osborn_track_idle)
+		return false;
+
+	/* Only the three cluster states in sdm630.dtsi (also used by SDM660). */
+	switch (state) {
+	case 0x400000f2:
+	case 0x400000f3:
+	case 0x400000f4:
+		break;
+	default:
+		return false;
+	}
+
+	for_each_cpu_and(cpu, topology_cluster_cpumask(smp_processor_id()),
+			 cpu_online_mask) {
+		if (READ_ONCE(per_cpu(osborn_pending_ipis, cpu)))
+			return true;
+	}
+	return false;
+}
+#endif
+
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+/* Preserve the original per-CPU symbol for post-mortem RAM dump readers. */
+static bool osborn_stop_snapshot __ro_after_init;
+static DEFINE_PER_CPU(struct pt_regs, regs_before_stop);
+
+static void osborn_save_stop_regs(unsigned int cpu, const struct pt_regs *regs)
+{
+	struct pt_regs *saved;
+
+	if (!osborn_stop_snapshot || !regs || system_state > SYSTEM_RUNNING)
+		return;
+
+	/* Don't allow the stop NMI fallback to interrupt a partial copy. */
+	local_daif_mask();
+	saved = per_cpu_ptr(&regs_before_stop, cpu);
+	*saved = *regs;
+	dcache_clean_poc((unsigned long)saved, (unsigned long)(saved + 1));
+}
+#endif
 
 static void ipi_setup(int cpu);
 
@@ -796,6 +862,9 @@ void __init smp_prepare_cpus(unsigned int max_cpus)
 	unsigned int cpu;
 	unsigned int this_cpu;
 
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	osborn_stop_snapshot = of_machine_is_compatible("smartisan,osborn");
+#endif
 	init_cpu_topology();
 
 	this_cpu = smp_processor_id();
@@ -979,8 +1048,14 @@ static void do_handle_IPI(int ipinr)
 {
 	unsigned int cpu = smp_processor_id();
 
-	if ((unsigned)ipinr < NR_IPI)
+	if ((unsigned)ipinr < NR_IPI) {
+#ifdef CONFIG_OSBORN_CPU_QOS
+		/* Ack before dispatch so a second send during handling survives. */
+		if (osborn_track_idle)
+			clear_bit(ipinr, per_cpu_ptr(&osborn_pending_ipis, cpu));
+#endif
 		trace_ipi_entry(ipi_types[ipinr]);
+	}
 
 	switch (ipinr) {
 	case IPI_RESCHEDULE:
@@ -998,6 +1073,9 @@ static void do_handle_IPI(int ipinr)
 			unreachable();
 		} else {
 			trace_android_vh_ipi_stop(get_irq_regs());
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+			osborn_save_stop_regs(cpu, get_irq_regs());
+#endif
 			local_cpu_stop(cpu);
 		}
 		break;
@@ -1045,6 +1123,9 @@ static irqreturn_t ipi_handler(int irq, void *data)
 
 static void smp_cross_call(const struct cpumask *target, unsigned int ipinr)
 {
+#ifdef CONFIG_OSBORN_CPU_QOS
+	osborn_note_ipi(target, ipinr);
+#endif
 	trace_ipi_raise(target, ipi_types[ipinr]);
 	arm64_send_ipi(target, ipinr);
 }
@@ -1071,6 +1152,10 @@ static void ipi_setup(int cpu)
 	if (WARN_ON_ONCE(!ipi_irq_base))
 		return;
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+	/* A CPU coming back online must not inherit a stale pending hint. */
+	WRITE_ONCE(per_cpu(osborn_pending_ipis, cpu), 0);
+#endif
 	for (i = 0; i < nr_ipi; i++) {
 		if (!percpu_ipi_descs) {
 			if (ipi_should_be_nmi(i)) {

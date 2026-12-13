@@ -156,7 +156,18 @@ typedef struct rndis_resp_t {
 	int			send;
 } rndis_resp_t;
 
+#define OSBORN_RNDIS_MAX_PACKETS 3
+
 typedef struct rndis_params {
+	u8			max_pkt_per_xfer;
+	u8			pkt_alignment_factor;
+	void			(*flow_ctrl_enable)(bool enable,
+						    struct rndis_params *params);
+	u32			ul_max_xfer_size;
+	u32			host_rndis_major_ver;
+	u32			host_rndis_minor_ver;
+	u32			dl_max_xfer_size;
+	u32			tx_generation;
 	int			confignr;
 	u8			used;
 	u16			saved_filter;
@@ -180,6 +191,13 @@ typedef struct rndis_params {
 /* RNDIS Message parser and other useless functions */
 int  rndis_msg_parser(struct rndis_params *params, u8 *buf);
 struct rndis_params *rndis_register(void (*resp_avail)(void *v), void *v);
+struct rndis_params *rndis_register_with_flow_ctrl(void (*resp_avail)(void *v), void *v,
+		void (*flow_ctrl_enable)(bool enable, struct rndis_params *params));
+void rndis_flow_control(struct rndis_params *params, bool enable);
+void rndis_set_pkt_alignment_factor(struct rndis_params *params, u8 factor);
+void rndis_set_max_pkt_xfer(struct rndis_params *params, u8 count);
+u32 rndis_get_dl_max_xfer_size(struct rndis_params *params);
+u32 rndis_get_ul_max_xfer_size(struct rndis_params *params);
 void rndis_deregister(struct rndis_params *params);
 int  rndis_set_param_dev(struct rndis_params *params, struct net_device *dev,
 			 u16 *cdc_filter);

@@ -9,6 +9,7 @@
 #include "dm-core.h"
 #include "dm-ima.h"
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/vmalloc.h>
 #include <linux/miscdevice.h>
 #include <linux/sched/mm.h>
@@ -2342,6 +2343,10 @@ int __init dm_early_create(struct dm_ioctl *dmi,
 	r = dm_resume(md);
 	if (r)
 		goto err_destroy_table;
+
+	/* Publish the boot mapping only after all targets are live. */
+	if (of_machine_is_compatible("smartisan,osborn"))
+		dm_kobject_uevent(md, KOBJ_CHANGE, dm_get_event_nr(md), false);
 
 	DMINFO("%s (%s) is ready", md->disk->disk_name, dmi->name);
 	dm_put(md);

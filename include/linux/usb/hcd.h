@@ -155,12 +155,20 @@ struct usb_hcd {
 	/* The next flag is a stopgap, to be removed when all the HCDs
 	 * support the new root-hub polling mechanism. */
 	unsigned		uses_new_polling:1;
+
 	unsigned		has_tt:1;	/* Integrated TT in root hub */
 	unsigned		amd_resume_bug:1; /* AMD remote wakeup quirk */
 	unsigned		can_do_streams:1; /* HC supports streams */
 	unsigned		tpl_support:1; /* OTG & EH TPL support */
 	unsigned		cant_recv_wakeups:1;
 			/* wakeup requests from downstream aren't received */
+
+	/* Platform policies carried over from the factory USB hub changes. */
+	unsigned		skip_extended_resume_delay:1;
+	unsigned		skip_initial_usb2_lpm:1;
+
+	/* Per-port proof that the HCD completed the synchronous resume wait. */
+	unsigned long		resume_wait_done;
 
 	unsigned int		irq;		/* irq allocated */
 	void __iomem		*regs;		/* device memory/io */

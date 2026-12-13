@@ -95,6 +95,10 @@
 #include <linux/netfilter_netdev.h>
 
 #include "internal.h"
+#ifdef CONFIG_IP_OSBORN_COMPAT
+#include <linux/of.h>
+static bool osborn_packet_ring __ro_after_init;
+#endif
 
 /*
    Assumptions:
@@ -4476,6 +4480,12 @@ static int packet_set_ring(struct sock *sk, union tpacket_req_u *req_u,
 		rb->frames_per_block = req->tp_block_size / req->tp_frame_size;
 		if (unlikely(rb->frames_per_block == 0))
 			goto out;
+#ifdef CONFIG_IP_OSBORN_COMPAT
+		/* Preserve the legacy 32-bit byte limit as well as the frame limit. */
+		if (osborn_packet_ring &&
+		    unlikely(req->tp_block_size > UINT_MAX / req->tp_block_nr))
+			goto out;
+#endif
 		if (unlikely(rb->frames_per_block > UINT_MAX / req->tp_block_nr))
 			goto out;
 		if (unlikely((rb->frames_per_block * req->tp_block_nr) !=
@@ -4787,6 +4797,9 @@ static int __init packet_init(void)
 {
 	int rc;
 
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	osborn_packet_ring = of_machine_is_compatible("smartisan,osborn");
+#endif
 	rc = register_pernet_subsys(&packet_net_ops);
 	if (rc)
 		goto out;

@@ -33,6 +33,7 @@
 #include <sound/compress_params.h>
 #include <sound/compress_offload.h>
 #include <sound/compress_driver.h>
+#include <uapi/sound/osborn_compress_offload.h>
 
 /* struct snd_compr_codec_caps overflows the ioctl bit size for some
  * architectures, so we need to disable the relevant ioctls.
@@ -44,6 +45,7 @@
 struct snd_compr_file {
 	unsigned long caps;
 	struct snd_compr_stream stream;
+	struct osborn44_snd_compr_params legacy;
 };
 
 static void error_delayed_work(struct work_struct *work);
@@ -132,8 +134,15 @@ static int snd_compr_open(struct inode *inode, struct file *f)
 #endif
 	data->stream.runtime = runtime;
 	f->private_data = (void *)data;
-	scoped_guard(mutex, &compr->lock)
-		ret = compr->ops->open(&data->stream);
+	scoped_guard(mutex, &compr->lock) {
+		if (compr->osborn && (compr->osborn->playback || compr->osborn->closing)) {
+			ret = -EBUSY;
+		} else {
+			ret = compr->ops->open(&data->stream);
+			if (!ret && compr->osborn)
+				compr->osborn->playback = &data->stream;
+		}
+	}
 	if (ret) {
 		kfree(runtime);
 		kfree(data);
@@ -146,7 +155,14 @@ static int snd_compr_free(struct inode *inode, struct file *f)
 {
 	struct snd_compr_file *data = f->private_data;
 	struct snd_compr_runtime *runtime = data->stream.runtime;
+	struct snd_compr *compr = data->stream.device;
 
+	/* Keep the slot busy while teardown can still touch the DSP session. */
+	if (compr->osborn) {
+		guard(mutex)(&compr->lock);
+		compr->osborn->playback = NULL;
+		compr->osborn->closing = true;
+	}
 	cancel_delayed_work_sync(&data->stream.error_work);
 
 	switch (runtime->state) {
@@ -162,6 +178,10 @@ static int snd_compr_free(struct inode *inode, struct file *f)
 	snd_compr_task_free_all(&data->stream);
 
 	data->stream.ops->free(&data->stream);
+	if (compr->osborn) {
+		guard(mutex)(&compr->lock);
+		compr->osborn->closing = false;
+	}
 	if (!data->stream.runtime->dma_buffer_p)
 		kfree(data->stream.runtime->buffer);
 	kfree(data->stream.runtime);
@@ -183,9 +203,13 @@ snd_compr_tstamp32_from_64(struct snd_compr_tstamp *tstamp32,
 static int snd_compr_update_tstamp(struct snd_compr_stream *stream,
 				   struct snd_compr_tstamp64 *tstamp)
 {
+	int ret;
+
 	if (!stream->ops->pointer)
 		return -ENOTSUPP;
-	stream->ops->pointer(stream, tstamp);
+	ret = stream->ops->pointer(stream, tstamp);
+	if (ret)
+		return ret;
 	pr_debug("dsp consumed till %u total %llu bytes\n", tstamp->byte_offset,
 		 tstamp->copied_total);
 	if (stream->direction == SND_COMPRESS_PLAYBACK)
@@ -464,6 +488,9 @@ static __poll_t snd_compr_poll(struct file *f, poll_table *wait)
 	/* check if we have at least one fragment to fill */
 	switch (runtime->state) {
 	case SNDRV_PCM_STATE_DRAINING:
+		/* Only the DSP completion may finish an armed Osborn drain. */
+		if (data->legacy.codec.id && stream->osborn_next_options)
+			return 0;
 		/* stream has been woken up after drain is complete
 		 * draining done so set stream state to stopped
 		 */
@@ -610,7 +637,8 @@ params:
 }
 
 static int
-snd_compress_check_input(struct snd_compr_stream *stream, struct snd_compr_params *params)
+snd_compress_check_input(struct snd_compr_stream *stream, struct snd_compr_params *params,
+			 bool osborn_converted)
 {
 	u32 max_fragments;
 
@@ -628,7 +656,8 @@ snd_compress_check_input(struct snd_compr_stream *stream, struct snd_compr_param
 		return -EINVAL;
 
 	/* now codec parameters */
-	if (params->codec.id == 0 || params->codec.id > SND_AUDIOCODEC_MAX)
+	/* The legacy converter has its own whitelist, including ids above MAX. */
+	if (!params->codec.id || (!osborn_converted && params->codec.id > SND_AUDIOCODEC_MAX))
 		return -EINVAL;
 
 	if (params->codec.ch_in == 0 || params->codec.ch_out == 0)
@@ -637,9 +666,50 @@ snd_compress_check_input(struct snd_compr_stream *stream, struct snd_compr_param
 	return 0;
 }
 
-static int
-snd_compr_set_params(struct snd_compr_stream *stream, unsigned long arg)
+#include "osborn_compress.h"
+
+static_assert(OSBORN_COMPR_SET_PARAMS == OSBORN44_SNDRV_COMPRESS_SET_PARAMS);
+static_assert(OSBORN_COMPR_AVAIL == OSBORN44_SNDRV_COMPRESS_AVAIL);
+static_assert(OSBORN_COMPR_TSTAMP == OSBORN44_SNDRV_COMPRESS_TSTAMP);
+static_assert(offsetof(struct osborn_compr_params, options) ==
+	      offsetof(struct osborn44_snd_compr_params, codec.options));
+
+/* The device lock serializes the saved SET_PARAMS frame with next-track updates. */
+static int osborn_next_options(struct snd_compr_file *data, void __user *arg)
 {
+	struct snd_compr_stream *stream = &data->stream;
+	struct osborn_compr_params wire;
+	struct snd_compr_params params = {};
+	int ret;
+
+	if (!osborn_compr_playback(stream))
+		return -ENOTTY;
+	if (stream->runtime->state != SNDRV_PCM_STATE_SETUP &&
+	    stream->runtime->state != SNDRV_PCM_STATE_RUNNING)
+		return -EPERM;
+	memcpy(&wire, &data->legacy, sizeof(wire));
+	static_assert(sizeof(wire.options) == sizeof(union osborn44_snd_codec_options));
+	if (copy_from_user(&wire.options, arg, sizeof(wire.options)))
+		return -EFAULT;
+	/* The stock ASoC wrapper silently accepts a missing platform hook. */
+	if (!stream->osborn_next_options)
+		return 0;
+	if (!data->legacy.codec.id)
+		return -EOPNOTSUPP;
+	ret = osborn_compr_convert(&params, &wire);
+	if (ret)
+		return ret;
+	ret = stream->osborn_next_options(stream, &params.codec);
+	if (!ret)
+		memcpy(&data->legacy, &wire, sizeof(wire));
+	return ret;
+}
+
+static int
+snd_compr_set_params(struct snd_compr_file *data, unsigned int cmd, unsigned long arg)
+{
+	struct snd_compr_stream *stream = &data->stream;
+	struct osborn_compr_params legacy = {};
 	struct snd_compr_params *params __free(kfree) = NULL;
 	int retval;
 
@@ -648,11 +718,14 @@ snd_compr_set_params(struct snd_compr_stream *stream, unsigned long arg)
 		 * we should allow parameter change only when stream has been
 		 * opened not in other cases
 		 */
-		params = memdup_user((void __user *)arg, sizeof(*params));
+		if (cmd == OSBORN_COMPR_SET_PARAMS)
+			params = osborn_compr_get_params((void __user *)arg, &legacy);
+		else
+			params = memdup_user((void __user *)arg, sizeof(*params));
 		if (IS_ERR(params))
 			return PTR_ERR(params);
 
-		retval = snd_compress_check_input(stream, params);
+		retval = snd_compress_check_input(stream, params, cmd == OSBORN_COMPR_SET_PARAMS);
 		if (retval)
 			return retval;
 
@@ -664,6 +737,8 @@ snd_compr_set_params(struct snd_compr_stream *stream, unsigned long arg)
 		if (retval)
 			return retval;
 
+		/* A successful native SET_PARAMS invalidates the old wire image. */
+		memcpy(&data->legacy, &legacy, sizeof(legacy));
 		if (stream->next_track)
 			return retval;
 
@@ -895,7 +970,7 @@ int snd_compr_stop_error(struct snd_compr_stream *stream,
 }
 EXPORT_SYMBOL_GPL(snd_compr_stop_error);
 
-static int snd_compress_wait_for_drain(struct snd_compr_stream *stream)
+static int snd_compress_wait_for_drain(struct snd_compr_stream *stream, bool armed)
 {
 	int ret;
 
@@ -907,7 +982,8 @@ static int snd_compress_wait_for_drain(struct snd_compr_stream *stream)
 	 * stream will be moved to SETUP state, even if draining resulted in an
 	 * error. We can trigger next track after this.
 	 */
-	stream->runtime->state = SNDRV_PCM_STATE_DRAINING;
+	if (!armed)
+		stream->runtime->state = SNDRV_PCM_STATE_DRAINING;
 	mutex_unlock(&stream->device->lock);
 
 	/* we wait for drain to complete here, drain can return when
@@ -917,7 +993,7 @@ static int snd_compress_wait_for_drain(struct snd_compr_stream *stream)
 	 */
 
 	ret = wait_event_interruptible(stream->runtime->sleep,
-			(stream->runtime->state != SNDRV_PCM_STATE_DRAINING));
+			READ_ONCE(stream->runtime->state) != SNDRV_PCM_STATE_DRAINING);
 	if (ret == -ERESTARTSYS)
 		pr_debug("wait aborted by a signal\n");
 	else if (ret)
@@ -953,7 +1029,7 @@ static int snd_compr_drain(struct snd_compr_stream *stream)
 		return retval;
 	}
 
-	return snd_compress_wait_for_drain(stream);
+	return snd_compress_wait_for_drain(stream, false);
 }
 
 static int snd_compr_next_track(struct snd_compr_stream *stream)
@@ -980,6 +1056,43 @@ static int snd_compr_next_track(struct snd_compr_stream *stream)
 	stream->metadata_set = false;
 	stream->next_track = true;
 	return 0;
+}
+
+/*
+ * The original MSM trigger waited for the DSP. The current Q6ASM trigger
+ * completes asynchronously via snd_compr_drain_notify(). Arm both drains
+ * before submitting so a completion during trigger cannot be overwritten.
+ */
+static int osborn_compr_drain(struct snd_compr_stream *stream, bool partial)
+{
+	struct snd_compr_runtime *runtime = stream->runtime;
+	int ret;
+
+	if (runtime->state == SNDRV_PCM_STATE_XRUN)
+		return -EPIPE;
+	if (runtime->state != SNDRV_PCM_STATE_RUNNING || stream->partial_drain ||
+	    (partial && !stream->next_track))
+		return -EPERM;
+
+	stream->partial_drain = partial;
+	runtime->state = SNDRV_PCM_STATE_DRAINING;
+
+	ret = stream->ops->trigger(stream, partial ?
+				   SND_COMPR_TRIGGER_PARTIAL_DRAIN :
+				   SND_COMPR_TRIGGER_DRAIN);
+	if (partial)
+		stream->next_track = false;
+	if (ret) {
+		stream->partial_drain = false;
+		if (runtime->state == SNDRV_PCM_STATE_DRAINING)
+			runtime->state = SNDRV_PCM_STATE_RUNNING;
+		wake_up(&runtime->sleep);
+		return ret;
+	}
+	ret = snd_compress_wait_for_drain(stream, true);
+	if (!ret && runtime->state == SNDRV_PCM_STATE_XRUN)
+		return -EPIPE;
+	return ret;
 }
 
 static int snd_compr_partial_drain(struct snd_compr_stream *stream)
@@ -1015,7 +1128,7 @@ static int snd_compr_partial_drain(struct snd_compr_stream *stream)
 	}
 
 	stream->next_track = false;
-	return snd_compress_wait_for_drain(stream);
+	return snd_compress_wait_for_drain(stream, false);
 }
 
 #if IS_ENABLED(CONFIG_SND_COMPRESS_ACCEL)
@@ -1311,8 +1424,14 @@ static long snd_compr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case SNDRV_COMPRESS_GET_CODEC_CAPS:
 		return snd_compr_get_codec_caps(stream, arg);
 #endif
+	case OSBORN_COMPR_SET_PARAMS:
+		if (!osborn_compr_playback(stream))
+			return -ENOTTY;
+		fallthrough;
 	case SNDRV_COMPRESS_SET_PARAMS:
-		return snd_compr_set_params(stream, arg);
+		return snd_compr_set_params(data, cmd, arg);
+	case OSBORN44_SNDRV_COMPRESS_SET_NEXT_TRACK_PARAM:
+		return osborn_next_options(data, (void __user *)arg);
 	case SNDRV_COMPRESS_GET_PARAMS:
 		return snd_compr_get_params(stream, arg);
 	case SNDRV_COMPRESS_SET_METADATA:
@@ -1340,6 +1459,9 @@ static long snd_compr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	}
 
 	switch (cmd) {
+	case OSBORN_COMPR_TSTAMP:
+	case OSBORN_COMPR_AVAIL:
+		return osborn_compr_status(stream, cmd, (void __user *)arg);
 	case SNDRV_COMPRESS_TSTAMP:
 		return snd_compr_tstamp(stream, arg, true);
 	case SNDRV_COMPRESS_TSTAMP64:
@@ -1357,8 +1479,14 @@ static long snd_compr_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case SNDRV_COMPRESS_STOP:
 		return snd_compr_stop(stream);
 	case SNDRV_COMPRESS_DRAIN:
+		if (data->legacy.codec.id && stream->osborn_next_options &&
+		    osborn_compr_playback(stream))
+			return osborn_compr_drain(stream, false);
 		return snd_compr_drain(stream);
 	case SNDRV_COMPRESS_PARTIAL_DRAIN:
+		if (data->legacy.codec.id && stream->osborn_next_options &&
+		    osborn_compr_playback(stream))
+			return osborn_compr_drain(stream, true);
 		return snd_compr_partial_drain(stream);
 	case SNDRV_COMPRESS_NEXT_TRACK:
 		return snd_compr_next_track(stream);
@@ -1523,6 +1651,7 @@ int snd_compress_new(struct snd_card *card, int device,
 
 	compr->card = card;
 	compr->device = device;
+	compr->osborn = NULL;
 	compr->direction = dirn;
 	mutex_init(&compr->lock);
 

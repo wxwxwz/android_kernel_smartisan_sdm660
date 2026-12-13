@@ -11,6 +11,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interconnect.h>
 #include <linux/module.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
@@ -355,6 +356,9 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 {
 	int err;
 
+	if (host->osborn && host->is_lane_clks_enabled)
+		return 0;
+
 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
 	if (err)
 		return err;
@@ -371,6 +375,31 @@ static int ufs_qcom_init_lane_clks(struct ufs_qcom_host *host)
 
 	if (has_acpi_companion(dev))
 		return 0;
+
+	if (host->osborn) {
+		static const char * const ids[] = {
+			"rx_lane0_sync_clk", "tx_lane0_sync_clk",
+			"rx_lane1_sync_clk", "tx_lane1_sync_clk",
+		};
+		unsigned int n = host->hba->lanes_per_direction;
+		unsigned int i;
+
+		if (!n || n > 2)
+			return -EINVAL;
+		host->num_clks = 2 * n;
+		host->clks = devm_kcalloc(dev, host->num_clks,
+					  sizeof(*host->clks), GFP_KERNEL);
+		if (!host->clks)
+			return -ENOMEM;
+		for (i = 0; i < host->num_clks; i++)
+			host->clks[i].id = ids[i];
+
+		/* TX1 can be muxed. RX0/TX0 and a configured RX1 are required. */
+		err = devm_clk_bulk_get(dev, n == 1 ? 2 : 3, host->clks);
+		if (err || n == 1)
+			return err;
+		return devm_clk_bulk_get_optional(dev, 1, &host->clks[3]);
+	}
 
 	err = devm_clk_bulk_get_all(dev, &host->clks);
 	if (err <= 0)
@@ -413,9 +442,9 @@ static int ufs_qcom_check_hibern8(struct ufs_hba *hba)
 		dev_err(hba->dev, "%s: unable to get TX_FSM_STATE, err %d\n",
 				__func__, err);
 	} else if (tx_fsm_val != TX_FSM_HIBERN8) {
-		err = tx_fsm_val;
-		dev_err(hba->dev, "%s: invalid TX_FSM_STATE = %d\n",
-				__func__, err);
+		err = of_machine_is_compatible("smartisan,osborn") ? -EIO : tx_fsm_val;
+		dev_err(hba->dev, "%s: invalid TX_FSM_STATE = %u\n",
+			__func__, tx_fsm_val);
 	}
 
 	return err;
@@ -555,7 +584,7 @@ out_disable_phy:
  * this function enables them (after every UFS link startup) to save some power
  * leakage.
  */
-static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
+static int ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 {
 	int err;
 
@@ -583,6 +612,7 @@ static void ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 out:
 	if (err)
 		dev_err(hba->dev, "hw clk gating enabled failed\n");
+	return err;
 }
 
 static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
@@ -607,7 +637,9 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 	case POST_CHANGE:
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
-		ufs_qcom_enable_hw_clk_gating(hba);
+		/* Osborn gates Qunipro only after the link timer is programmed. */
+		if (!host->osborn)
+			ufs_qcom_enable_hw_clk_gating(hba);
 		ufs_qcom_ice_enable(host);
 		ufs_qcom_config_ice_allocator(host);
 		break;
@@ -640,7 +672,10 @@ static int ufs_qcom_cfg_timers(struct ufs_hba *hba, bool is_pre_scale_up, unsign
 	 * It is mandatory to write SYS1CLK_1US_REG register on UFS host
 	 * controller V4.0.0 onwards.
 	 */
-	if (host->hw_ver.major < 4 && !ufshcd_is_intr_aggr_allowed(hba))
+	/* Osborn also uses the 1 us timer for automatic Hibern8. */
+	if (host->hw_ver.major < 4 && !ufshcd_is_intr_aggr_allowed(hba) &&
+	    !(of_machine_is_compatible("smartisan,osborn") &&
+	      ufshcd_is_auto_hibern8_supported(hba)))
 		return 0;
 
 	if (hba->use_pm_opp && freq != ULONG_MAX) {
@@ -686,6 +721,7 @@ cfg_timers:
 static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 					enum ufs_notify_change_status status)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err = 0;
 
 	switch (status) {
@@ -697,8 +733,16 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 		}
 
 		err = ufs_qcom_set_core_clk_ctrl(hba, true, ULONG_MAX);
-		if (err)
+		if (err) {
 			dev_err(hba->dev, "cfg core clk ctrl failed\n");
+			if (host->osborn)
+				return err;
+		}
+		if (host->osborn) {
+			err = ufs_qcom_enable_hw_clk_gating(hba);
+			if (err)
+				return err;
+		}
 		/*
 		 * Some UFS devices (and may be host) have issues if LCC is
 		 * enabled. So we are setting PA_Local_TX_LCC_Enable to 0
@@ -707,7 +751,16 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 		 * completed.
 		 */
 		err = ufshcd_disable_host_tx_lcc(hba);
-
+		if (!err && host->osborn)
+			err = ufshcd_dme_rmw(hba, OSBORN_SAVECONFIGTIME_MODE,
+					     OSBORN_SAVECONFIGTIME_MODE, PA_VS_CONFIG_REG1);
+		break;
+	case POST_CHANGE:
+		if (host->osborn && ufshcd_is_auto_hibern8_supported(hba)) {
+			ufshcd_rmwl(hba, OSBORN_AH8_CLK_REQ, OSBORN_AH8_CLK_REQ,
+				    UFS_AH8_CFG);
+			ufshcd_readl(hba, UFS_AH8_CFG);
+		}
 		break;
 	default:
 		break;
@@ -716,21 +769,24 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 	return err;
 }
 
-static void ufs_qcom_device_reset_ctrl(struct ufs_hba *hba, bool asserted)
+static int ufs_qcom_device_reset_ctrl(struct ufs_hba *hba, bool asserted)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	/* reset gpio is optional */
+	/* Some SDM660 boards use the dedicated output, not ordinary GPIO. */
+	if (host->osborn_reset_pins)
+		return pinctrl_select_state(host->osborn_reset_pins,
+			asserted ? host->osborn_reset_assert : host->osborn_reset_deassert);
 	if (!host->device_reset)
-		return;
-
-	gpiod_set_value_cansleep(host->device_reset, asserted);
+		return 0;
+	return gpiod_set_value_cansleep(host->device_reset, asserted);
 }
 
 static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	int ret;
 
 	if (status == PRE_CHANGE)
 		return 0;
@@ -740,8 +796,10 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 
 
 	/* reset the connected UFS device during power down */
-	if (ufs_qcom_is_link_off(hba) && host->device_reset) {
-		ufs_qcom_device_reset_ctrl(hba, true);
+	if (ufs_qcom_is_link_off(hba) && (host->device_reset || host->osborn_reset_pins)) {
+		ret = ufs_qcom_device_reset_ctrl(hba, true);
+		if (ret)
+			return ret;
 		/*
 		 * After sending the SSU command, asserting the rst_n
 		 * line causes the device firmware to wake up and
@@ -882,6 +940,9 @@ static struct __ufs_qcom_bw_table ufs_qcom_get_bw_table(struct ufs_qcom_host *ho
 		lane = QCOM_UFS_MAX_LANE;
 
 	if (ufshcd_is_hs_mode(p)) {
+		/* Both G3 rates share the same one-lane factory bus vector. */
+		if (host->osborn && gear == UFS_HS_G3 && lane == UFS_LANE_1)
+			return (struct __ufs_qcom_bw_table) { 2097152, 102400 };
 		if (p->hs_rate == PA_HS_MODE_B)
 			return ufs_qcom_bw_table[MODE_HS_RB][gear][lane];
 		else
@@ -1200,6 +1261,19 @@ static int ufs_qcom_apply_dev_quirks(struct ufs_hba *hba)
 {
 	int err = 0;
 
+	/* Factory UFS2.0 device detection disabled automatic Hibern8.
+	 * This hook runs after descriptor discovery and before the core
+	 * configures AHIT. Do not remove clock-gating/scaling capabilities
+	 * after the core has already initialized their workqueues.
+	 */
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    hba->dev_info.wspecversion == 0x200) {
+		if (hba->capabilities & MASK_AUTO_HIBERN8_SUPPORT)
+			ufshcd_writel(hba, 0, REG_AUTO_HIBERNATE_IDLE_TIMER);
+		hba->ahit = 0;
+		hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
+	}
+
 	ufs_qcom_fixup_tx_adapt_l0l1l2l3(hba);
 
 	if (hba->dev_quirks & UFS_DEVICE_QUIRK_HOST_PA_SAVECONFIGTIME)
@@ -1250,7 +1324,8 @@ static void ufs_qcom_advertise_quirks(struct ufs_hba *hba)
 	const struct ufs_qcom_drvdata *drvdata = of_device_get_match_data(hba->dev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	if (host->hw_ver.major == 0x2)
+	/* Osborn v3.1.1 reports the same UFSHCI 2.0 as the v2 controller. */
+	if (host->hw_ver.major == 0x2 || host->osborn)
 		hba->quirks |= UFSHCD_QUIRK_BROKEN_UFS_HCI_VERSION;
 
 	if (host->hw_ver.major > 0x3)
@@ -1326,6 +1401,10 @@ static void ufs_qcom_set_host_params(struct ufs_hba *hba)
 
 	/* This driver only supports symmetic gear setting i.e., hs_tx_gear == hs_rx_gear */
 	host_params->hs_tx_gear = host_params->hs_rx_gear = ufs_qcom_get_hs_gear(hba);
+	if (host->osborn) {
+		host_params->tx_lanes = hba->lanes_per_direction;
+		host_params->rx_lanes = hba->lanes_per_direction;
+	}
 }
 
 static void ufs_qcom_set_host_caps(struct ufs_hba *hba)
@@ -1346,6 +1425,18 @@ static void ufs_qcom_set_caps(struct ufs_hba *hba)
 	hba->caps |= UFSHCD_CAP_WB_EN;
 	hba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
 	hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
+
+	if (host->osborn_disable_lpm) {
+		hba->caps &= ~(UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |
+			       UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_WB_WITH_CLK_SCALING |
+			       UFSHCD_CAP_AGGR_POWER_COLLAPSE | UFSHCD_CAP_RPM_AUTOSUSPEND);
+		hba->quirks |= UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
+	}
+
+	/* Match the Osborn SCSI LUN idle delay before ufshcd sets its default. */
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    !hba->host->rpm_autosuspend_delay)
+		hba->host->rpm_autosuspend_delay = 3000;
 
 	if (host->hw_ver.major >= 0x7)
 		hba->caps |= UFSHCD_CAP_TX_EQUALIZATION;
@@ -1387,8 +1478,10 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	switch (status) {
 	case PRE_CHANGE:
 		if (on) {
-			ufs_qcom_icc_update_bw(host);
-			if (ufs_qcom_is_link_hibern8(hba)) {
+			err = ufs_qcom_icc_update_bw(host);
+			if (err && host->osborn)
+				return err;
+			if (!host->osborn && ufs_qcom_is_link_hibern8(hba)) {
 				err = ufs_qcom_enable_lane_clks(host);
 				if (err) {
 					dev_err(hba->dev, "enable lane clks failed, ret=%d\n", err);
@@ -1401,8 +1494,12 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				ufs_qcom_dev_ref_clk_ctrl(host, false);
 			}
 
+			if (host->osborn && ufs_qcom_is_link_hibern8(hba))
+				ufs_qcom_disable_lane_clks(host);
 			err = phy_power_off(phy);
 			if (err) {
+				if (host->osborn && ufs_qcom_is_link_hibern8(hba))
+					ufs_qcom_enable_lane_clks(host);
 				dev_err(hba->dev, "phy power off failed, ret=%d\n", err);
 				return err;
 			}
@@ -1416,15 +1513,26 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				return err;
 			}
 
+			if (host->osborn && ufs_qcom_is_link_hibern8(hba)) {
+				err = ufs_qcom_enable_lane_clks(host);
+				if (err) {
+					phy_power_off(phy);
+					return err;
+				}
+			}
+
 			/* enable the device ref clock for HS mode*/
 			if (ufshcd_is_hs_mode(&hba->pwr_info))
 				ufs_qcom_dev_ref_clk_ctrl(host, true);
 		} else {
-			if (ufs_qcom_is_link_hibern8(hba))
+			if (!host->osborn && ufs_qcom_is_link_hibern8(hba))
 				ufs_qcom_disable_lane_clks(host);
 
-			ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
-					    ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
+			err = ufs_qcom_icc_set_bw(host,
+					ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
+					ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
+			if (host->osborn)
+				return err;
 		}
 		break;
 	}
@@ -1484,7 +1592,7 @@ static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 	 * initialization, but a max vote would allow faster initialization.
 	 */
 	ret = ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MAX][0][0].mem_bw,
-				  ufs_qcom_bw_table[MODE_MAX][0][0].cfg_bw);
+				  host->osborn ? 307200 : ufs_qcom_bw_table[MODE_MAX][0][0].cfg_bw);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to set bandwidth request\n");
 
@@ -1515,6 +1623,18 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	/* Make a two way bind between the qcom host and the hba */
 	host->hba = hba;
+	host->osborn = of_machine_is_compatible("smartisan,osborn") &&
+		       of_device_is_compatible(dev->of_node, "qcom,sdm660-ufshc");
+	if (host->osborn) {
+		u32 level;
+
+		host->osborn_disable_lpm = device_property_read_bool(dev, "qcom,disable-lpm");
+		/* Only the first six levels have a legacy representation. */
+		if (!device_property_read_u32(dev, "rpm-level", &level) && level <= UFS_PM_LVL_5)
+			hba->rpm_lvl = level;
+		if (!device_property_read_u32(dev, "spm-level", &level) && level <= UFS_PM_LVL_5)
+			hba->spm_lvl = level;
+	}
 	ufshcd_set_variant(hba, host);
 
 	/* Setup the optional reset control of HCI */
@@ -1556,6 +1676,28 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 
 	ufs_qcom_get_controller_revision(hba, &host->hw_ver.major,
 		&host->hw_ver.minor, &host->hw_ver.step);
+	if (of_device_is_compatible(dev->of_node, "qcom,sdm660-ufshc")) {
+		/* The original v3-660 PHY only has a 3.1.1 calibration. */
+		if (host->hw_ver.major != 3 || host->hw_ver.minor != 1 ||
+		    host->hw_ver.step != 1) {
+			err = -ENODEV;
+			goto out_variant_clear;
+		}
+		host->osborn_reset_pins = devm_pinctrl_get(dev);
+		if (IS_ERR(host->osborn_reset_pins)) {
+			err = PTR_ERR(host->osborn_reset_pins);
+			goto out_variant_clear;
+		}
+		host->osborn_reset_assert = pinctrl_lookup_state(host->osborn_reset_pins,
+								"dev-reset-assert");
+		host->osborn_reset_deassert = pinctrl_lookup_state(host->osborn_reset_pins,
+								  "dev-reset-deassert");
+		if (IS_ERR(host->osborn_reset_assert) || IS_ERR(host->osborn_reset_deassert)) {
+			err = -EINVAL;
+			goto out_variant_clear;
+		}
+	}
+
 
 	host->dev_ref_clk_ctrl_mmio = hba->mmio_base + REG_UFS_CFG1;
 	host->dev_ref_clk_en_mask = BIT(26);
@@ -1579,7 +1721,9 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	if (err)
 		goto out_variant_clear;
 
-	ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	err = ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	if (err && host->osborn)
+		goto out_variant_clear;
 
 	ufs_qcom_get_default_testbus_cfg(host);
 	err = ufs_qcom_testbus_config(host);
@@ -1679,6 +1823,15 @@ static int ufs_qcom_set_clk_40ns_cycles(struct ufs_hba *hba,
 	return ufshcd_dme_set(hba, UIC_ARG_MIB(PA_VS_CORE_CLK_40NS_CYCLES), reg);
 }
 
+static u32 ufs_qcom_core_cycles(struct ufs_qcom_host *host, unsigned long rate)
+{
+	/* The v3.1.1 SVS2 setting is 37 cycles, not a rounded-up 38. */
+	if (host->osborn && rate == 37500000)
+		return 37;
+
+	return ceil(rate, HZ_PER_MHZ);
+}
+
 static int ufs_qcom_set_core_clk_ctrl(struct ufs_hba *hba, bool is_scale_up, unsigned long freq)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
@@ -1692,7 +1845,7 @@ static int ufs_qcom_set_core_clk_ctrl(struct ufs_hba *hba, bool is_scale_up, uns
 	if (hba->use_pm_opp && freq != ULONG_MAX) {
 		clk_freq = ufs_qcom_opp_freq_to_clk_freq(hba, freq, "core_clk_unipro");
 		if (clk_freq) {
-			cycles_in_1us = ceil(clk_freq, HZ_PER_MHZ);
+			cycles_in_1us = ufs_qcom_core_cycles(host, clk_freq);
 			goto set_core_clk_ctrl;
 		}
 	}
@@ -1706,14 +1859,14 @@ static int ufs_qcom_set_core_clk_ctrl(struct ufs_hba *hba, bool is_scale_up, uns
 			}
 
 			if (freq == ULONG_MAX) {
-				cycles_in_1us = ceil(clki->max_freq, HZ_PER_MHZ);
+				cycles_in_1us = ufs_qcom_core_cycles(host, clki->max_freq);
 				break;
 			}
 
 			if (is_scale_up)
-				cycles_in_1us = ceil(clki->max_freq, HZ_PER_MHZ);
+				cycles_in_1us = ufs_qcom_core_cycles(host, clki->max_freq);
 			else
-				cycles_in_1us = ceil(clk_get_rate(clki->clk), HZ_PER_MHZ);
+				cycles_in_1us = ufs_qcom_core_cycles(host, clk_get_rate(clki->clk));
 			break;
 		}
 	}
@@ -1948,6 +2101,9 @@ int ufs_qcom_testbus_config(struct ufs_qcom_host *host)
 		    (u32)host->testbus.select_minor << offset,
 		    reg);
 	ufs_qcom_enable_test_bus(host);
+	/* Order the test bus selection before sampling its output. */
+	if (of_machine_is_compatible("smartisan,osborn"))
+		mb();
 
 	return 0;
 }
@@ -1955,6 +2111,7 @@ int ufs_qcom_testbus_config(struct ufs_qcom_host *host)
 static void ufs_qcom_dump_testbus(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct ufs_qcom_testbus saved = host->testbus;
 	int i, j, nminor = 0, testbus_len = 0;
 	u32 *testbus __free(kfree) = NULL;
 	char *prefix;
@@ -1964,6 +2121,9 @@ static void ufs_qcom_dump_testbus(struct ufs_hba *hba)
 		return;
 
 	for (j = 0; j < TSTBUS_MAX; j++) {
+		/* Factory dumps walk all 256 UniPro selectors only. */
+		if (host->osborn && j != TSTBUS_UNIPRO)
+			continue;
 		nminor = testbus_info[j].nminor;
 		prefix = testbus_info[j].prefix;
 		host->testbus.select_major = j;
@@ -1975,6 +2135,10 @@ static void ufs_qcom_dump_testbus(struct ufs_hba *hba)
 		}
 		print_hex_dump(KERN_ERR, prefix, DUMP_PREFIX_OFFSET,
 			       16, 4, testbus, testbus_len, false);
+	}
+	if (host->osborn) {
+		host->testbus = saved;
+		ufs_qcom_testbus_config(host);
 	}
 }
 
@@ -2121,19 +2285,24 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 static int ufs_qcom_device_reset(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	int ret;
 
 	/* reset gpio is optional */
-	if (!host->device_reset)
+	if (!host->device_reset && !host->osborn_reset_pins)
 		return -EOPNOTSUPP;
 
 	/*
 	 * The UFS device shall detect reset pulses of 1us, sleep for 10us to
 	 * be on the safe side.
 	 */
-	ufs_qcom_device_reset_ctrl(hba, true);
+	ret = ufs_qcom_device_reset_ctrl(hba, true);
+	if (ret)
+		return ret;
 	usleep_range(10, 15);
 
-	ufs_qcom_device_reset_ctrl(hba, false);
+	ret = ufs_qcom_device_reset_ctrl(hba, false);
+	if (ret)
+		return ret;
 	usleep_range(10, 15);
 
 	return 0;
@@ -2147,6 +2316,14 @@ static void ufs_qcom_config_scaling_param(struct ufs_hba *hba,
 	p->timer = DEVFREQ_TIMER_DELAYED;
 	d->upthreshold = 70;
 	d->downdifferential = 5;
+
+	/* Match the stock two-state simple_scaling policy on Osborn UFS. */
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    of_device_is_compatible(hba->dev->of_node, "qcom,sdm660-ufshc")) {
+		p->polling_ms = 40;
+		d->upthreshold = 35;
+		d->downdifferential = 30;
+	}
 
 	hba->clk_scaling.suspend_on_no_request = true;
 }
@@ -2810,13 +2987,18 @@ static const struct ufs_hba_variant_ops ufs_hba_qcom_vops = {
  */
 static int ufs_qcom_probe(struct platform_device *pdev)
 {
-	int err;
 	struct device *dev = &pdev->dev;
+	struct ufs_qcom_host *host;
+	int err;
 
 	/* Perform generic probe */
 	err = ufshcd_pltfrm_init(pdev, &ufs_hba_qcom_vops);
 	if (err)
 		return dev_err_probe(dev, err, "ufshcd_pltfrm_init() failed\n");
+
+	host = ufshcd_get_variant(platform_get_drvdata(pdev));
+	if (host->osborn_disable_lpm)
+		pm_runtime_forbid(dev);
 
 	return 0;
 }
@@ -2833,6 +3015,8 @@ static void ufs_qcom_remove(struct platform_device *pdev)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	ufshcd_pltfrm_remove(pdev);
+	if (host->osborn_disable_lpm)
+		pm_runtime_allow(&pdev->dev);
 	if (host->esi_enabled)
 		platform_device_msi_free_irqs_all(hba->dev);
 }

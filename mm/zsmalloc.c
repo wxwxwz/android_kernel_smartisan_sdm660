@@ -134,14 +134,19 @@
 enum fullness_group {
 	ZS_INUSE_RATIO_0,
 	ZS_INUSE_RATIO_10,
+#ifdef CONFIG_ZRAM_OSBORN
+	/* U3ProKernel has two partial lists, separated at 75% occupancy. */
+	ZS_INUSE_RATIO_99,
+#else
 	/* NOTE: 8 more fullness groups here */
 	ZS_INUSE_RATIO_99       = 10,
+#endif
 	ZS_INUSE_RATIO_100,
 	NR_FULLNESS_GROUPS,
 };
 
 enum class_stat_type {
-	/* NOTE: stats for 12 fullness groups here: from inuse 0 to 100 */
+	/* Counters follow the fullness groups, from empty to full. */
 	ZS_OBJS_ALLOCATED       = NR_FULLNESS_GROUPS,
 	ZS_OBJS_INUSE,
 	NR_CLASS_STAT_TYPES,
@@ -556,11 +561,17 @@ static int zs_stats_size_show(struct seq_file *s, void *v)
 	unsigned long total_freeable = 0;
 	unsigned long inuse_totals[NR_FULLNESS_GROUPS] = {0, };
 
+#ifdef CONFIG_ZRAM_OSBORN
+	seq_printf(s, " %5s %5s %9s %9s %9s %13s %10s %10s %16s %8s\n",
+		   "class", "size", "<=75%", ">75%", "100%", "obj_allocated",
+		   "obj_used", "pages_used", "pages_per_zspage", "freeable");
+#else
 	seq_printf(s, " %5s %5s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s %13s %10s %10s %16s %8s\n",
 			"class", "size", "10%", "20%", "30%", "40%",
 			"50%", "60%", "70%", "80%", "90%", "99%", "100%",
 			"obj_allocated", "obj_used", "pages_used",
 			"pages_per_zspage", "freeable");
+#endif
 
 	for (i = 0; i < ZS_SIZE_CLASSES; i++) {
 
@@ -664,6 +675,10 @@ static int get_fullness_group(struct size_class *class, struct zspage *zspage)
 	if (inuse == objs_per_zspage)
 		return ZS_INUSE_RATIO_100;
 
+	if (IS_ENABLED(CONFIG_ZRAM_OSBORN))
+		return inuse <= 3 * objs_per_zspage / 4 ?
+			ZS_INUSE_RATIO_10 : ZS_INUSE_RATIO_99;
+
 	ratio = 100 * inuse / objs_per_zspage;
 	/*
 	 * Take integer division into consideration: a page with one inuse
@@ -683,8 +698,16 @@ static void insert_zspage(struct size_class *class,
 				struct zspage *zspage,
 				int fullness)
 {
+	struct list_head *at = &class->fullness_list[fullness];
+
+	if (IS_ENABLED(CONFIG_ZRAM_OSBORN) && !list_empty(at)) {
+		struct zspage *head = list_first_entry(at, struct zspage, list);
+
+		if (get_zspage_inuse(zspage) < get_zspage_inuse(head))
+			at = &head->list;
+	}
 	class_stat_add(class, fullness, 1);
-	list_add(&zspage->list, &class->fullness_list[fullness]);
+	list_add(&zspage->list, at);
 	zspage->fullness = fullness;
 }
 
@@ -2004,6 +2027,7 @@ static int calculate_zspage_chain_size(int class_size)
 {
 	int i, min_waste = INT_MAX;
 	int chain_size = 1;
+	int best_used = 0;
 
 	if (is_power_of_2(class_size))
 		return chain_size;
@@ -2012,7 +2036,15 @@ static int calculate_zspage_chain_size(int class_size)
 		int waste;
 
 		waste = (i * PAGE_SIZE) % class_size;
-		if (waste < min_waste) {
+		if (IS_ENABLED(CONFIG_ZRAM_OSBORN)) {
+			/* Compare whole percentages and keep the first tie. */
+			int used = (i * PAGE_SIZE - waste) * 100 / (i * PAGE_SIZE);
+
+			if (used > best_used) {
+				best_used = used;
+				chain_size = i;
+			}
+		} else if (waste < min_waste) {
 			min_waste = waste;
 			chain_size = i;
 		}

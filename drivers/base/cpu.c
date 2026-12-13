@@ -189,9 +189,37 @@ static const struct attribute_group crash_note_cpu_attr_group = {
 };
 #endif
 
+#if defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_ARCH_QCOM)
+static ssize_t isolate_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	return sysfs_emit(buf, "%u\n", (unsigned int)cpu_is_isolated(dev->id));
+}
+static DEVICE_ATTR_RO(isolate);
+
+static umode_t osborn_cpu_visible(struct kobject *kobj, struct attribute *attr,
+				  int index)
+{
+	return of_machine_is_compatible("smartisan,osborn") ? attr->mode : 0;
+}
+
+static struct attribute *osborn_cpu_attrs[] = {
+	&dev_attr_isolate.attr,
+	NULL
+};
+
+static const struct attribute_group osborn_cpu_group = {
+	.attrs = osborn_cpu_attrs,
+	.is_visible = osborn_cpu_visible,
+};
+#endif
+
 static const struct attribute_group *common_cpu_attr_groups[] = {
 #ifdef CONFIG_CRASH_DUMP
 	&crash_note_cpu_attr_group,
+#endif
+#if defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_ARCH_QCOM)
+	&osborn_cpu_group,
 #endif
 	NULL
 };
@@ -199,6 +227,9 @@ static const struct attribute_group *common_cpu_attr_groups[] = {
 static const struct attribute_group *hotplugable_cpu_attr_groups[] = {
 #ifdef CONFIG_CRASH_DUMP
 	&crash_note_cpu_attr_group,
+#endif
+#if defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_ARCH_QCOM)
+	&osborn_cpu_group,
 #endif
 	NULL
 };

@@ -791,6 +791,11 @@ properties:
           - const: qcom,sdm450
 
       - items:
+          - const: smartisan,osborn-sdm630
+          - const: smartisan,osborn
+          - const: qcom,sdm630
+
+      - items:
           - enum:
               - sony,discovery-row
               - sony,kirin-row
@@ -813,6 +818,11 @@ properties:
           - enum:
               - sony,mermaid-row
           - const: qcom,sdm636
+
+      - items:
+          - const: smartisan,osborn-sdm660
+          - const: smartisan,osborn
+          - const: qcom,sdm660
 
       - items:
           - enum:
@@ -1178,6 +1188,7 @@ allOf:
               - qcom,sdm630
               - qcom,sdm632
               - qcom,sdm636
+              - qcom,sdm660
               - qcom,sdm845
               - qcom,sdx55
               - qcom,sdx65

@@ -84,6 +84,8 @@ xhci_sideband_get_endpoint_buffer(struct xhci_sideband *sb,
 				  struct usb_host_endpoint *host_ep);
 struct sg_table *
 xhci_sideband_get_event_buffer(struct xhci_sideband *sb);
+struct sg_table *
+xhci_sideband_get_dcba_buffer(struct xhci_sideband *sb);
 
 #if IS_ENABLED(CONFIG_USB_XHCI_SIDEBAND)
 bool xhci_sideband_check(struct usb_hcd *hcd);

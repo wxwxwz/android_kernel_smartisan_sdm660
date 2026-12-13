@@ -21,6 +21,7 @@
 
 #include <linux/time.h>
 #include <linux/fs.h>
+#include "../osborn_write_log.h"
 #include <linux/iomap.h>
 #include <linux/mount.h>
 #include <linux/path.h>
@@ -695,6 +696,12 @@ ext4_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	int ret;
 	struct inode *inode = file_inode(iocb->ki_filp);
+
+	if (unlikely(osborn_log_write(iocb->ki_filp, FS_LOG_EXT4_WRITE)))
+		printk_ratelimited(KERN_DEBUG
+			"osborn_ext4 pid=%d inode=%lu len=%zu pos=%lld direct=%d\n",
+			task_pid_nr(current), inode->i_ino, iov_iter_count(from),
+			(long long)iocb->ki_pos, !!(iocb->ki_flags & IOCB_DIRECT));
 
 	ret = ext4_emergency_state(inode->i_sb);
 	if (unlikely(ret))

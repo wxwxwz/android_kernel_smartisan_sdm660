@@ -24,6 +24,7 @@
 #include <linux/device.h>
 #include <linux/cdev.h>
 #include "input-compat.h"
+#include "osborn-jack.h"
 
 struct evdev {
 	int open;
@@ -53,7 +54,8 @@ struct evdev_client {
 	struct input_event buffer[] __counted_by(bufsize);
 };
 
-static size_t evdev_get_mask_cnt(unsigned int type)
+static size_t evdev_get_mask_cnt(const struct evdev_client *client,
+				 unsigned int type)
 {
 	static const size_t counts[EV_CNT] = {
 		/* EV_SYN==0 is EV_CNT, _not_ SYN_CNT, see EVIOCGBIT */
@@ -62,12 +64,13 @@ static size_t evdev_get_mask_cnt(unsigned int type)
 		[EV_REL]	= REL_CNT,
 		[EV_ABS]	= ABS_CNT,
 		[EV_MSC]	= MSC_CNT,
-		[EV_SW]		= SW_CNT,
 		[EV_LED]	= LED_CNT,
 		[EV_SND]	= SND_CNT,
 		[EV_FF]		= FF_CNT,
 	};
 
+	if (type == EV_SW)
+		return osborn_switch_max(client->evdev->handle.dev) + 1;
 	return (type < EV_CNT) ? counts[type] : 0;
 }
 
@@ -89,7 +92,7 @@ static bool __evdev_is_filtered(struct evdev_client *client,
 		return true;
 
 	/* unknown values are never filtered */
-	cnt = evdev_get_mask_cnt(type);
+	cnt = evdev_get_mask_cnt(client, type);
 	if (!cnt || code >= cnt)
 		return false;
 
@@ -790,7 +793,7 @@ static int handle_eviocgbit(struct input_dev *dev,
 	case EV_LED: bits = dev->ledbit; len = LED_MAX; break;
 	case EV_SND: bits = dev->sndbit; len = SND_MAX; break;
 	case EV_FF:  bits = dev->ffbit;  len = FF_MAX;  break;
-	case EV_SW:  bits = dev->swbit;  len = SW_MAX;  break;
+	case EV_SW:  bits = dev->swbit;  len = osborn_switch_max(dev);  break;
 	default: return -EINVAL;
 	}
 
@@ -961,7 +964,7 @@ static int evdev_set_mask(struct evdev_client *client,
 	int error;
 
 	/* we allow unknown types and 'codes_size > size' for forward-compat */
-	cnt = evdev_get_mask_cnt(type);
+	cnt = evdev_get_mask_cnt(client, type);
 	if (!cnt)
 		return 0;
 
@@ -998,7 +1001,7 @@ static int evdev_get_mask(struct evdev_client *client,
 	int error;
 
 	/* we allow unknown types and 'codes_size > size' for forward-compat */
-	cnt = evdev_get_mask_cnt(type);
+	cnt = evdev_get_mask_cnt(client, type);
 	size = sizeof(unsigned long) * BITS_TO_LONGS(cnt);
 	xfer_size = min_t(size_t, codes_size, size);
 
@@ -1163,7 +1166,7 @@ static long evdev_do_ioctl(struct file *file, unsigned int cmd,
 
 	case EVIOCGSW(0):
 		return evdev_handle_get_val(client, dev, EV_SW, dev->sw,
-					    SW_MAX, size, p, compat_mode);
+					    osborn_switch_max(dev), size, p, compat_mode);
 
 	case EVIOCGNAME(0):
 		return str_to_user(dev->name, size, p);

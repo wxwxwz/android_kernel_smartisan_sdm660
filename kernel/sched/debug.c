@@ -9,6 +9,7 @@
 #include <linux/debugfs.h>
 #include <linux/nmi.h>
 #include "sched.h"
+#include "osborn.h"
 
 /*
  * This allows printing both to /sys/kernel/debug/sched/debug and
@@ -602,6 +603,14 @@ static __init int sched_init_debug(void)
 {
 	struct dentry __maybe_unused *numa;
 
+	/* Board detection runs after scheduler startup, before this initcall. */
+	if (osborn_sched_active()) {
+		cpus_read_lock();
+		sched_feat_set("NO_TTWU_QUEUE");
+		update_max_interval();
+		cpus_read_unlock();
+	}
+
 	debugfs_sched = debugfs_create_dir("sched", NULL);
 
 	debugfs_create_file("features", 0644, debugfs_sched, NULL, &sched_feat_fops);
@@ -979,6 +988,9 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 			cfs_rq->throttled);
 	SEQ_printf(m, "  .%-30s: %d\n", "throttle_count",
 			cfs_rq->throttle_count);
+	if (osborn_sched_active())
+		SEQ_printf(m, "  .%-30s: %d\n", "runtime_enabled",
+			   cfs_rq->runtime_enabled);
 #endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -1061,6 +1073,8 @@ do {									\
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", #x, SPLIT_NS(rq->x))
 
 	P(nr_running);
+	if (osborn_sched_active())
+		P(cpu_capacity);
 	P(nr_switches);
 	P(nr_uninterruptible);
 	PN(next_balance);
@@ -1139,6 +1153,19 @@ static void sched_debug_header(struct seq_file *m)
 	PN(sysctl_sched_base_slice);
 	P(sysctl_sched_child_runs_first);
 	P(sysctl_sched_features);
+	if (osborn_sched_active()) {
+		unsigned long min_capacity = ULONG_MAX, max_capacity = 0;
+		int cpu;
+
+		for_each_possible_cpu(cpu) {
+			unsigned long capacity = arch_scale_cpu_capacity(cpu);
+
+			min_capacity = min(min_capacity, capacity);
+			max_capacity = max(max_capacity, capacity);
+		}
+		P(min_capacity);
+		P(max_capacity);
+	}
 #undef PN
 #undef P
 
@@ -1346,6 +1373,17 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 	P(se.avg.load_avg);
 	P(se.avg.runnable_avg);
 	P(se.avg.util_avg);
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	if (osborn_sched_active()) {
+		/* Use the normalized PELT signal in place of the 4.4 WALT window. */
+		unsigned long load_avg_pct_pelt;
+
+		load_avg_pct_pelt = div_u64((u64)READ_ONCE(p->se.avg.util_avg) * 100,
+					    SCHED_CAPACITY_SCALE);
+
+		__P(load_avg_pct_pelt);
+	}
+#endif
 	P(se.avg.last_update_time);
 	PM(se.avg.util_est, ~UTIL_AVG_UNCHANGED);
 #ifdef CONFIG_UCLAMP_TASK

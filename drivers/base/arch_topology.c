@@ -7,6 +7,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/osborn_topology.h>
 #include <linux/cacheinfo.h>
 #include <linux/cleanup.h>
 #include <linux/cpu.h>
@@ -278,6 +279,16 @@ void topology_normalize_cpu_scale(void)
 	}
 }
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+static DEFINE_PER_CPU(unsigned long, osborn_efficiency) = SCHED_CAPACITY_SCALE;
+
+unsigned long arch_get_cpu_efficiency(int cpu)
+{
+	return per_cpu(osborn_efficiency, cpu);
+}
+EXPORT_SYMBOL(arch_get_cpu_efficiency);
+#endif
+
 bool __init topology_parse_cpu_capacity(struct device_node *cpu_node, int cpu)
 {
 	struct clk *cpu_clk;
@@ -301,6 +312,9 @@ bool __init topology_parse_cpu_capacity(struct device_node *cpu_node, int cpu)
 			}
 		}
 		raw_capacity[cpu] = cpu_capacity;
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+		per_cpu(osborn_efficiency, cpu) = cpu_capacity;
+#endif
 		pr_debug("cpu_capacity: %pOF cpu_capacity=%u (raw)\n",
 			cpu_node, raw_capacity[cpu]);
 

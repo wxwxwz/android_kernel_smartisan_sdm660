@@ -20,6 +20,8 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string_choices.h>
+#include <linux/syscore_ops.h>
+#include "../../irqchip/osborn-resume.h"
 
 #include <linux/pinctrl/machine.h>
 #include <linux/pinctrl/pinconf-generic.h>
@@ -475,6 +477,9 @@ static int msm_config_group_set(struct pinctrl_dev *pctldev,
 			msm_writel_io(val, pctrl, g);
 			raw_spin_unlock_irqrestore(&pctrl->lock, flags);
 
+			/* Dedicated outputs (such as UFS reset) have no OE bit. */
+			if (g->oe_bit == 31 && g->io_reg && g->out_bit != 31)
+				continue;
 			/* enable output */
 			arg = 1;
 			break;
@@ -1525,6 +1530,51 @@ SIMPLE_DEV_PM_OPS(msm_pinctrl_dev_pm_ops, msm_pinctrl_suspend,
 
 EXPORT_SYMBOL(msm_pinctrl_dev_pm_ops);
 
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+/* Osborn has a single TLMM controller. Snapshot before normal IRQ delivery. */
+static struct msm_pinctrl *osborn_tlmm;
+
+static void osborn_tlmm_resume(void)
+{
+	struct msm_pinctrl *pctrl = osborn_tlmm;
+	unsigned int i;
+
+	if (!osborn_show_resume_irq())
+		return;
+
+	/* syscore_resume runs with the other CPUs offline and IRQs disabled. */
+	for_each_set_bit(i, pctrl->enabled_irqs, pctrl->chip.ngpio) {
+		const struct msm_pingroup *g = &pctrl->soc->groups[i];
+		struct irq_desc *desc;
+		char name[64] = "stray irq";
+		unsigned int irq;
+
+		if (!(msm_readl_intr_status(pctrl, g) & BIT(g->intr_status_bit)))
+			continue;
+		irq = irq_find_mapping(pctrl->chip.irq.domain, i);
+		desc = irq ? irq_to_desc(irq) : NULL;
+		if (desc) {
+			raw_spin_lock(&desc->lock);
+			strscpy(name, desc->action && desc->action->name ?
+				desc->action->name : "null");
+			raw_spin_unlock(&desc->lock);
+		}
+		pr_warn("msm_pinctrl_resume: %u triggered %s (GPIO %u)\n",
+			irq, name, i);
+	}
+}
+
+static struct syscore_ops osborn_tlmm_ops = {
+	.resume = osborn_tlmm_resume,
+};
+
+static void osborn_tlmm_unregister(void *data)
+{
+	unregister_syscore_ops(&osborn_tlmm_ops);
+	WRITE_ONCE(osborn_tlmm, NULL);
+}
+#endif
+
 int msm_pinctrl_probe(struct platform_device *pdev,
 		      const struct msm_pinctrl_soc_data *soc_data)
 {
@@ -1594,6 +1644,19 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	ret = msm_gpio_init(pctrl);
 	if (ret)
 		return ret;
+
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    (of_device_is_compatible(pdev->dev.of_node, "qcom,sdm630-pinctrl") ||
+	     of_device_is_compatible(pdev->dev.of_node, "qcom,sdm660-pinctrl")) &&
+	    !cmpxchg(&osborn_tlmm, NULL, pctrl)) {
+		register_syscore_ops(&osborn_tlmm_ops);
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       osborn_tlmm_unregister, pctrl);
+		if (ret)
+			return ret;
+	}
+#endif
 
 	platform_set_drvdata(pdev, pctrl);
 

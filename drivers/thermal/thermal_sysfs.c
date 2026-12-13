@@ -19,6 +19,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/jiffies.h>
+#include <linux/of.h>
 
 #include "thermal_core.h"
 
@@ -354,8 +355,53 @@ static struct attribute *thermal_zone_dev_attrs[] = {
 	&dev_attr_k_d.attr,
 	&dev_attr_integral_cutoff.attr,
 	&dev_attr_slope.attr,
+	NULL,
+};
+
+/*
+ * Osborn exposes one shared write-only offset, not a calibration value.
+ * Keep writes separate from the sensor parameters used for thermal trips.
+ */
+static long osborn_offset;
+
+static ssize_t osborn_offset_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%ld\n", READ_ONCE(osborn_offset));
+}
+
+static ssize_t osborn_offset_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	long value;
+
+	if (kstrtol(buf, 10, &value))
+		return -EINVAL;
+
+	WRITE_ONCE(osborn_offset, value);
+	return count;
+}
+
+static struct device_attribute dev_attr_osborn_offset =
+	__ATTR(offset, 0200, osborn_offset_show, osborn_offset_store);
+
+static struct attribute *thermal_offset_attrs[] = {
 	&dev_attr_offset.attr,
 	NULL,
+};
+
+static struct attribute *osborn_offset_attrs[] = {
+	&dev_attr_osborn_offset.attr,
+	NULL,
+};
+
+static const struct attribute_group thermal_offset_group = {
+	.attrs = thermal_offset_attrs,
+};
+
+static const struct attribute_group osborn_offset_group = {
+	.attrs = osborn_offset_attrs,
 };
 
 static const struct attribute_group thermal_zone_attribute_group = {
@@ -377,6 +423,110 @@ static const struct attribute_group *thermal_zone_attribute_groups[] = {
 	/* This is not NULL terminated as we create the group dynamically */
 };
 
+/*
+ * Keep DT trip indices (in particular critical trips) unchanged. Append
+ * two one-shot thresholds only on sensors with a hardware trip window.
+ */
+struct osborn_user_trip {
+	struct sensor_threshold threshold;
+	struct thermal_attr type;
+	struct thermal_attr temp;
+	bool configured;
+};
+
+static ssize_t osborn_type_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct osborn_user_trip *ut = container_of(attr, struct osborn_user_trip, type.attr);
+
+	return sysfs_emit(buf, "%s\n", ut->threshold.trip == THERMAL_TRIP_CONFIGURABLE_HI ?
+			  "configurable_hi" : "configurable_low");
+}
+
+static ssize_t osborn_type_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct thermal_zone_device *tz = to_thermal_zone(dev);
+	struct osborn_user_trip *ut = container_of(attr, struct osborn_user_trip, type.attr);
+	bool enable;
+
+	if (sysfs_streq(buf, "enabled"))
+		enable = true;
+	else if (sysfs_streq(buf, "disabled"))
+		enable = false;
+	else
+		return -EINVAL;
+
+	guard(thermal_zone)(tz);
+	if (tz->state & TZ_STATE_FLAG_EXIT)
+		return -ENODEV;
+	scoped_guard(spinlock_irqsave, &tz->osborn_sensor_lock) {
+		if (enable && !ut->configured)
+			return -EINVAL;
+		if (enable && ut->threshold.pending)
+			return -EBUSY;
+		ut->threshold.active = enable;
+	}
+	__thermal_zone_device_update(tz, THERMAL_TRIP_CHANGED);
+	return count;
+}
+
+static ssize_t osborn_temp_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct osborn_user_trip *ut = container_of(attr, struct osborn_user_trip, temp.attr);
+
+	return sysfs_emit(buf, "%ld\n", READ_ONCE(ut->threshold.temp));
+}
+
+static ssize_t osborn_temp_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct thermal_zone_device *tz = to_thermal_zone(dev);
+	struct osborn_user_trip *ut = container_of(attr, struct osborn_user_trip, temp.attr);
+	int temp;
+
+	if (kstrtoint(buf, 10, &temp) || temp <= THERMAL_TEMP_INVALID)
+		return -EINVAL;
+
+	guard(thermal_zone)(tz);
+	if (tz->state & TZ_STATE_FLAG_EXIT)
+		return -ENODEV;
+	scoped_guard(spinlock_irqsave, &tz->osborn_sensor_lock) {
+		if (ut->threshold.pending)
+			return -EBUSY;
+		WRITE_ONCE(ut->threshold.temp, temp);
+		ut->configured = true;
+		ut->threshold.active = 0;
+	}
+	__thermal_zone_device_update(tz, THERMAL_TRIP_CHANGED);
+	return count;
+}
+
+static void osborn_trip_init(struct thermal_zone_device *tz, struct attribute **attrs,
+			     unsigned int index)
+{
+	struct osborn_user_trip *ut = &tz->osborn_user_trips[index];
+	unsigned int id = tz->num_trips + index;
+
+	ut->threshold.trip = index ? THERMAL_TRIP_CONFIGURABLE_LOW :
+				     THERMAL_TRIP_CONFIGURABLE_HI;
+	/* A NULL callback denotes an internal sysfs threshold. */
+	list_add_tail(&ut->threshold.list, &tz->osborn_thresholds);
+	snprintf(ut->type.name, sizeof(ut->type.name), "trip_point_%u_type", id);
+	sysfs_attr_init(&ut->type.attr.attr);
+	ut->type.attr.attr.name = ut->type.name;
+	ut->type.attr.attr.mode = 0644;
+	ut->type.attr.show = osborn_type_show;
+	ut->type.attr.store = osborn_type_store;
+	attrs[0] = &ut->type.attr.attr;
+	snprintf(ut->temp.name, sizeof(ut->temp.name), "trip_point_%u_temp", id);
+	sysfs_attr_init(&ut->temp.attr.attr);
+	ut->temp.attr.attr.name = ut->temp.name;
+	ut->temp.attr.attr.mode = 0644;
+	ut->temp.attr.show = osborn_temp_show;
+	ut->temp.attr.store = osborn_temp_store;
+	attrs[1] = &ut->temp.attr.attr;
+}
+
 /**
  * create_trip_attrs() - create attributes for trip points
  * @tz:		the thermal zone device
@@ -390,9 +540,10 @@ static int create_trip_attrs(struct thermal_zone_device *tz)
 {
 	struct thermal_trip_desc *td;
 	struct attribute **attrs;
+	bool extra = tz->osborn_sensor && tz->ops.set_trips && tz->num_trips < 999;
 	int i;
 
-	attrs = kcalloc(tz->num_trips * 3 + 1, sizeof(*attrs), GFP_KERNEL);
+	attrs = kcalloc((size_t)tz->num_trips * 3 + (extra ? 5 : 1), sizeof(*attrs), GFP_KERNEL);
 	if (!attrs)
 		return -ENOMEM;
 
@@ -438,7 +589,15 @@ static int create_trip_attrs(struct thermal_zone_device *tz)
 		attrs[i + 2 * tz->num_trips] = &trip_attrs->hyst.attr.attr;
 		i++;
 	}
-	attrs[tz->num_trips * 3] = NULL;
+	if (extra) {
+		tz->osborn_user_trips = kcalloc(2, sizeof(*tz->osborn_user_trips), GFP_KERNEL);
+		if (!tz->osborn_user_trips) {
+			kfree(attrs);
+			return -ENOMEM;
+		}
+		for (i = 0; i < 2; i++)
+			osborn_trip_init(tz, &attrs[tz->num_trips * 3 + 2 * i], i);
+	}
 
 	tz->trips_attribute_group.attrs = attrs;
 
@@ -462,17 +621,19 @@ int thermal_zone_create_device_groups(struct thermal_zone_device *tz)
 	const struct attribute_group **groups;
 	int i, size, result;
 
-	/* we need one extra for trips and the NULL to terminate the array */
-	size = ARRAY_SIZE(thermal_zone_attribute_groups) + 2;
+	/* Reserve slots for the offset, optional trips and NULL. */
+	size = ARRAY_SIZE(thermal_zone_attribute_groups) + 3;
 	/* This also takes care of API requirement to be NULL terminated */
 	groups = kcalloc(size, sizeof(*groups), GFP_KERNEL);
 	if (!groups)
 		return -ENOMEM;
 
-	for (i = 0; i < size - 2; i++)
+	for (i = 0; i < size - 3; i++)
 		groups[i] = thermal_zone_attribute_groups[i];
+	groups[i] = of_machine_is_compatible("smartisan,osborn") ?
+		    &osborn_offset_group : &thermal_offset_group;
 
-	if (tz->num_trips) {
+	if (tz->num_trips || (tz->osborn_sensor && tz->ops.set_trips)) {
 		result = create_trip_attrs(tz);
 		if (result) {
 			kfree(groups);
@@ -493,8 +654,8 @@ void thermal_zone_destroy_device_groups(struct thermal_zone_device *tz)
 	if (!tz)
 		return;
 
-	if (tz->num_trips)
-		destroy_trip_attrs(tz);
+	destroy_trip_attrs(tz);
+	kfree(tz->osborn_user_trips);
 
 	kfree(tz->device.groups);
 }

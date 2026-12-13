@@ -9,6 +9,8 @@
 #include <linux/module.h>
 #include <linux/mm.h>
 #include <linux/smp.h>
+#include <linux/of.h>
+#include <linux/topology.h>
 #include <linux/cpu.h>
 #include <linux/group_cpus.h>
 #include <linux/device/bus.h>
@@ -56,10 +58,38 @@ unsigned int blk_mq_num_online_queues(unsigned int max_queues)
 }
 EXPORT_SYMBOL_GPL(blk_mq_num_online_queues);
 
+/*
+ * Osborn used possible CPUs even during hotplug. Keep the original
+ * proportional numbering, relative to this ACK hardware context map.
+ */
+static void blk_mq_map_osborn(struct blk_mq_queue_map *qmap)
+{
+	unsigned int cpu, index = 0;
+
+	for_each_possible_cpu(cpu) {
+		if (qmap->nr_queues < nr_cpu_ids) {
+			unsigned int first;
+
+			first = cpumask_first(topology_sibling_cpumask(cpu));
+			if (first < cpu && cpu_possible(first)) {
+				qmap->mq_map[cpu] = qmap->mq_map[first];
+				continue;
+			}
+		}
+		qmap->mq_map[cpu] = qmap->queue_offset +
+			index++ * qmap->nr_queues / nr_cpu_ids;
+	}
+}
+
 void blk_mq_map_queues(struct blk_mq_queue_map *qmap)
 {
 	const struct cpumask *masks;
 	unsigned int queue, cpu, nr_masks;
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		blk_mq_map_osborn(qmap);
+		return;
+	}
 
 	masks = group_cpus_evenly(qmap->nr_queues, &nr_masks);
 	if (!masks) {

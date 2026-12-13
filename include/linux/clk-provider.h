@@ -228,6 +228,8 @@ struct clk_duty {
  *		requirements that were needed while the clock and its tree
  *		was changing states. Returns 0 on success, -EERROR otherwise.
  *
+ * @set_flags: Apply provider-specific flags with prepare_lock held.
+ *
  * The clk_enable/clk_disable and clk_prepare/clk_unprepare pairs allow
  * implementations to split any work between atomic (enable) and sleepable
  * (prepare) contexts.  If enabling a clock requires code that might sleep,
@@ -280,6 +282,7 @@ struct clk_ops {
 	int		(*post_rate_change)(struct clk_hw *hw,
 					    unsigned long old_rate,
 					    unsigned long rate);
+	int		(*set_flags)(struct clk_hw *hw, unsigned int flags);
 };
 
 /**
@@ -1443,6 +1446,8 @@ int clk_hw_determine_rate_no_reparent(struct clk_hw *hw,
 void clk_hw_reparent(struct clk_hw *hw, struct clk_hw *new_parent);
 void clk_hw_get_rate_range(struct clk_hw *hw, unsigned long *min_rate,
 			   unsigned long *max_rate);
+unsigned long clk_aggregate_rate(struct clk_hw *hw, const struct clk_core *parent);
+int clk_set_flags(struct clk *clk, unsigned long flags);
 void clk_hw_set_rate_range(struct clk_hw *hw, unsigned long min_rate,
 			   unsigned long max_rate);
 

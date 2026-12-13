@@ -9,8 +9,10 @@
 #include <linux/clk-provider.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
@@ -100,6 +102,14 @@ static const struct clk_parent_data gpucc_parent_data_1[] = {
 	{ .fw_name = "gcc_gpu_gpll0_clk" },
 };
 
+static struct clk_init_data gfx3d_clk_src_init = {
+	.name = "gfx3d_clk_src",
+	.parent_data = gpucc_parent_data_1,
+	.num_parents = ARRAY_SIZE(gpucc_parent_data_1),
+	.ops = &clk_gfx3d_ops,
+	.flags = CLK_SET_RATE_PARENT | CLK_OPS_PARENT_ENABLE,
+};
+
 static struct clk_rcg2_gfx3d gfx3d_clk_src = {
 	.div = 2,
 	.rcg = {
@@ -107,13 +117,7 @@ static struct clk_rcg2_gfx3d gfx3d_clk_src = {
 		.mnd_width = 0,
 		.hid_width = 5,
 		.parent_map = gpucc_parent_map_1,
-		.clkr.hw.init = &(struct clk_init_data){
-			.name = "gfx3d_clk_src",
-			.parent_data = gpucc_parent_data_1,
-			.num_parents = ARRAY_SIZE(gpucc_parent_data_1),
-			.ops = &clk_gfx3d_ops,
-			.flags = CLK_SET_RATE_PARENT | CLK_OPS_PARENT_ENABLE,
-		},
+		.clkr.hw.init = &gfx3d_clk_src_init,
 	},
 	.hws = (struct clk_hw*[]){
 		&gpucc_cxo_clk.clkr.hw,
@@ -315,9 +319,21 @@ static int gpucc_sdm660_probe(struct platform_device *pdev)
 		.main_output_mask = 0x1,
 	};
 
+	/* Factory GX has its CPR4 regulator as parent supply; resolve it
+	 * lazily because CPR4 itself consumes GPUCC's RBCPR clock.
+	 */
+	if (device_property_present(&pdev->dev, "smartisan,gx-late-cpr-supply")) {
+		gpu_gx_gdsc.supply = "vdd-gfx";
+		gpu_gx_gdsc.late_supply = true;
+	}
+
 	regmap = qcom_cc_map(pdev, &gpucc_sdm660_desc);
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
+
+	if (of_machine_is_compatible("smartisan,osborn"))
+		gfx3d_clk_src_init.ops = &clk_osborn_gfx3d_ops;
+
 
 	/* 800MHz configuration for GPU PLL0 */
 	gpu_pll_config.l = 0x29;

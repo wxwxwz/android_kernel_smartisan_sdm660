@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+#include "sdm660.dtsi"
+#include "sdm6xx-smartisan-osborn.dtsi"
+#include "sdm660-smartisan-osborn-osm.dtsi"
+#include "sdm660-smartisan-osborn-cpr.dtsi"
+
+/ {
+	model = "Smartisan Nut Pro 2 (SDM660)";
+	compatible = "smartisan,osborn-sdm660", "smartisan,osborn", "qcom,sdm660";
+
+	qcom,msm-id = <317 0x0>;
+	qcom,board-id = <0x1000b 0>;
+	qcom,pmic-id = <0x0001001b 0x0101011a 0x0 0x0>,
+			<0x0001001b 0x0201011a 0x0 0x0>;
+
+	reserved-memory {
+		/delete-node/ tzbuffer@94a00000;
+		osborn_cdsp_mem: cdsp@94a00000 {
+			reg = <0 0x94a00000 0 0x600000>;
+			no-map;
+		};
+	};
+};
+
+/ {
+	osborn_ufs_vccq2: regulator-ufs-vccq2 {
+		compatible = "regulator-fixed";
+		regulator-name = "ufs-vccq2";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+/*
+ * Factory blue LPG, 1 ms carrier. QPNP uses 9-bit percentages, even
+ * for table entries above 100, and saturates at the largest duty.
+ * Use the standard brightness/duration pairs in native LPG units.
+ */
+#define OSBORN_BLUE_STEP(pct) <(((pct) >= 100) ? 511 : ((pct) * 512 / 100)) 34>
+&pm660l_lpg {
+	led@1 {
+		led-pattern =
+			OSBORN_BLUE_STEP(0x00), OSBORN_BLUE_STEP(0x00), OSBORN_BLUE_STEP(0x00),
+			OSBORN_BLUE_STEP(0x00), OSBORN_BLUE_STEP(0x00), OSBORN_BLUE_STEP(0x00),
+			OSBORN_BLUE_STEP(0x00), OSBORN_BLUE_STEP(0x01), OSBORN_BLUE_STEP(0x02),
+			OSBORN_BLUE_STEP(0x03), OSBORN_BLUE_STEP(0x04), OSBORN_BLUE_STEP(0x05),
+			OSBORN_BLUE_STEP(0x06), OSBORN_BLUE_STEP(0x08), OSBORN_BLUE_STEP(0x0a),
+			OSBORN_BLUE_STEP(0x0c), OSBORN_BLUE_STEP(0x0d), OSBORN_BLUE_STEP(0x0f),
+			OSBORN_BLUE_STEP(0x14), OSBORN_BLUE_STEP(0x18), OSBORN_BLUE_STEP(0x1c),
+			OSBORN_BLUE_STEP(0x1f), OSBORN_BLUE_STEP(0x24), OSBORN_BLUE_STEP(0x28),
+			OSBORN_BLUE_STEP(0x2c), OSBORN_BLUE_STEP(0x2f), OSBORN_BLUE_STEP(0x34),
+			OSBORN_BLUE_STEP(0x38), OSBORN_BLUE_STEP(0x3c), OSBORN_BLUE_STEP(0x3f),
+			OSBORN_BLUE_STEP(0x45), OSBORN_BLUE_STEP(0x4a), OSBORN_BLUE_STEP(0x4f),
+			OSBORN_BLUE_STEP(0x55), OSBORN_BLUE_STEP(0x5a), OSBORN_BLUE_STEP(0x5f),
+			OSBORN_BLUE_STEP(0x67), OSBORN_BLUE_STEP(0x6f), OSBORN_BLUE_STEP(0x77),
+			OSBORN_BLUE_STEP(0x7f), OSBORN_BLUE_STEP(0x8f), OSBORN_BLUE_STEP(0x9f),
+			OSBORN_BLUE_STEP(0xaf), OSBORN_BLUE_STEP(0xbf), OSBORN_BLUE_STEP(0xcf),
+			OSBORN_BLUE_STEP(0xdf), OSBORN_BLUE_STEP(0xef), OSBORN_BLUE_STEP(0xff);
+	};
+};
+#undef OSBORN_BLUE_STEP
+
+&tlmm {
+	osborn_ufs_reset_assert: ufs-reset-assert-state {
+		pins = "ufs_reset";
+		bias-pull-down;
+		drive-strength = <8>;
+		output-low;
+	};
+	osborn_ufs_reset_deassert: ufs-reset-deassert-state {
+		pins = "ufs_reset";
+		bias-pull-down;
+		drive-strength = <8>;
+		output-high;
+	};
+};
+
+&{/soc@0} {
+	osborn_ufs_phy: phy@1da7000 {
+		compatible = "qcom,sdm660-qmp-ufs-phy";
+		reg = <0x1da7000 0xdb8>;
+		#phy-cells = <0>;
+		#clock-cells = <1>;
+		clocks = <&rpmcc RPM_SMD_LN_BB_CLK>, <&gcc GCC_UFS_PHY_AUX_CLK>,
+			 <&gcc GCC_UFS_CLKREF_CLK>;
+		clock-names = "ref", "ref_aux", "qref";
+		power-domains = <&gcc UFS_GDSC>;
+		resets = <&osborn_ufs 0>;
+		reset-names = "ufsphy";
+		vdda-phy-supply = <&vreg_l1b_0p925>;
+		vdda-pll-supply = <&vreg_l10a_1p8>;
+		vddp-ref-clk-supply = <&vreg_l1a_1p2>;
+	};
+
+	osborn_ufs: ufshc@1da4000 {
+		compatible = "qcom,sdm660-ufshc", "qcom,ufshc", "jedec,ufs-2.0";
+		reg = <0x1da4000 0x3000>, <0x1db0000 0x8000>;
+		reg-names = "std", "ice";
+		interrupts = <GIC_SPI 265 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&osborn_ufs_phy>;
+		phy-names = "ufsphy";
+		lanes-per-direction = <1>;
+		qcom,pm-qos-cpu-groups = <0x0f 0xf0>;
+		qcom,pm-qos-cpu-group-latency-us = <26 26>;
+		qcom,pm-qos-default-cpu = <0>;
+		interconnects = <&a2noc MASTER_UFS &bimc SLAVE_EBI>,
+			<&gnoc MASTER_APSS_PROC &cnoc SLAVE_UFS_CFG>;
+		interconnect-names = "ufs-ddr", "cpu-ufs";
+		power-domains = <&gcc UFS_GDSC>;
+		#reset-cells = <1>;
+		resets = <&gcc GCC_UFS_BCR>;
+		reset-names = "rst";
+		clock-names = "core_clk", "bus_aggr_clk", "iface_clk",
+			"core_clk_unipro", "ice_core_clk", "ref_clk",
+			"tx_lane0_sync_clk", "rx_lane0_sync_clk";
+		clocks = <&gcc GCC_UFS_AXI_CLK>, <&gcc GCC_AGGRE2_UFS_AXI_CLK>,
+			<&gcc GCC_UFS_AHB_CLK>, <&gcc GCC_UFS_UNIPRO_CORE_CLK>,
+			<&gcc GCC_UFS_ICE_CORE_CLK>, <&rpmcc RPM_SMD_LN_BB_CLK>,
+			<&gcc GCC_UFS_TX_SYMBOL_0_CLK>, <&gcc GCC_UFS_RX_SYMBOL_0_CLK>;
+		freq-table-hz = <50000000 200000000>, <0 0>, <0 0>,
+			<37500000 150000000>, <75000000 300000000>,
+			<0 0>, <0 0>, <0 0>;
+		vcc-supply = <&vreg_l5b>;
+		vcc-max-microamp = <500000>;
+		vccq2-supply = <&osborn_ufs_vccq2>;
+		vccq2-max-microamp = <600000>;
+		pinctrl-names = "dev-reset-assert", "dev-reset-deassert";
+		pinctrl-0 = <&osborn_ufs_reset_assert>;
+		pinctrl-1 = <&osborn_ufs_reset_deassert>;
+		/* Do not probe an unverified storage variant automatically. */
+		status = "disabled";
+	};
+};
+
+/ {
+	osborn_cdsp_smp2p: smp2p-cdsp {
+		compatible = "qcom,smp2p";
+		qcom,smem = <94>, <432>;
+		interrupts = <GIC_SPI 514 IRQ_TYPE_EDGE_RISING>;
+		mboxes = <&apcs_glb 30>;
+		qcom,local-pid = <0>;
+		qcom,remote-pid = <5>;
+		osborn_cdsp_out: master-kernel {
+			qcom,entry-name = "master-kernel";
+			#qcom,smem-state-cells = <1>;
+		};
+		osborn_cdsp_in: slave-kernel {
+			qcom,entry-name = "slave-kernel";
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+	};
+};
+
+&{/soc@0} {
+	osborn_cdsp: remoteproc@1a300000 {
+		compatible = "qcom,sdm660-cdsp-pas";
+		reg = <0x1a300000 0x100>;
+		interrupts-extended = <&intc GIC_SPI 518 IRQ_TYPE_EDGE_RISING>,
+			<&osborn_cdsp_in 0 IRQ_TYPE_EDGE_RISING>,
+			<&osborn_cdsp_in 1 IRQ_TYPE_EDGE_RISING>,
+			<&osborn_cdsp_in 2 IRQ_TYPE_EDGE_RISING>,
+			<&osborn_cdsp_in 3 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
+		clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>;
+		clock-names = "xo";
+		power-domains = <&rpmpd SDM660_VDDCX>;
+		power-domain-names = "cx";
+		memory-region = <&osborn_cdsp_mem>;
+		firmware-name = "cdsp.mdt";
+		qcom,smem-states = <&osborn_cdsp_out 0>;
+		qcom,smem-state-names = "stop";
+		/* PAS boot is still unverified against the shipping firmware. */
+		status = "disabled";
+		glink-edge {
+			interrupts = <GIC_SPI 513 IRQ_TYPE_EDGE_RISING>;
+			label = "cdsp";
+			qcom,remote-pid = <5>;
+			mboxes = <&apcs_glb 29>;
+		};
+	};
+};
+
+&adreno_gpu_zap {
+	firmware-name = "a512_zap.mdt";
+};
+
+&adreno_gpu {
+	qcom,pm-qos-active-latency = <518>;
+	qcom,pm-qos-wakeup-latency = <518>;
+	smartisan,speed-bin-values = <0 157 146 135 78>;
+};
+
+&gpu_sdm660_opp_table {
+	opp-160000000 { opp-supported-hw = <0x8000001f>; };
+	opp-266000000 { opp-supported-hw = <0x8000001f>; };
+};
+
+
+&{/soc@0/memshare/client-1} {
+	qcom,allocate-boot-time;
+};
+
+&{/soc@0} {
+	/*
+	 * CDSP FastRPC streams 3..11 share this firmware-managed SMMU.
+	 * Do not reset its live context banks before the firmware handoff
+	 * and the CDSP consumers are supported.
+	 */
+	turing_q6_smmu: iommu@5180000 {
+		compatible = "qcom,sdm630-smmu-v2", "qcom,smmu-v2";
+		reg = <0x05180000 0x40000>;
+		#iommu-cells = <1>;
+		#global-interrupts = <2>;
+		interrupts = <GIC_SPI 229 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 231 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 533 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 534 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 535 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 536 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 537 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 538 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 539 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 540 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 541 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 542 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 543 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 544 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 545 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 546 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 547 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 548 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 549 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&gcc GCC_HLOS1_VOTE_TURING_ADSP_SMMU_CLK>;
+		clock-names = "turing_q6_smmu_clk";
+		power-domains = <&gcc HLOS1_VOTE_TURING_ADSP_GDSC>;
+		status = "disabled";
+	};
+};
+
+/* Factory efficiency by MPIDR, cluster 1 precedes cluster 0 in ACK. */
+&cpu0 { capacity-dmips-mhz = <1638>; };
+&cpu1 { capacity-dmips-mhz = <1638>; };
+&cpu2 { capacity-dmips-mhz = <1638>; };
+&cpu3 { capacity-dmips-mhz = <1638>; };
+&cpu4 { capacity-dmips-mhz = <1024>; };
+&cpu5 { capacity-dmips-mhz = <1024>; };
+&cpu6 { capacity-dmips-mhz = <1024>; };
+&cpu7 { capacity-dmips-mhz = <1024>; };
+
+&{/soc@0} {
+	osborn_cx_ipeak: current-limit@1fe5040 {
+		compatible = "qcom,cx-ipeak-sdm660";
+		reg = <0x1fe5040 0x28>;
+	};
+};
+
+&adreno_gpu {
+	qcom,gpu-cx-ipeak = <&osborn_cx_ipeak 1>;
+	qcom,gpu-cx-ipeak-clk = <700000000>;
+};

@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Lab-only; legacy DSP/DCBA interoperability not yet verified on hardware. */
+#include "sdm630-smartisan-osborn.dts"
+#include "sdm6xx-smartisan-osborn-usb-audio.dtsi"

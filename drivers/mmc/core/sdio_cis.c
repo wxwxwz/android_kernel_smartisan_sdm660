@@ -56,13 +56,12 @@ static int cistpl_vers_1(struct mmc_card *card, struct sdio_func *func,
 	if (!buffer)
 		return -ENOMEM;
 
-	string = (char*)(buffer + nr_strings);
+	string = (char *)(buffer + nr_strings);
+	memcpy(string, buf, size);
 
 	for (i = 0; i < nr_strings; i++) {
 		buffer[i] = string;
-		strcpy(string, buf);
 		string += strlen(string) + 1;
-		buf += strlen(buf) + 1;
 	}
 
 	if (func) {
@@ -288,8 +287,16 @@ static int sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
 			break;
 
 		/* null entries have no link field or data */
-		if (tpl_code == 0x00)
+		if (tpl_code == 0x00) {
+			/* These devices terminate the CIS with a null tuple. */
+			if (card->cis.vendor == 0x70 &&
+			    (card->cis.device == 0x2460 ||
+			     card->cis.device == 0x0460 ||
+			     card->cis.device == 0x23f1 ||
+			     card->cis.device == 0x23f0))
+				break;
 			continue;
+		}
 
 		ret = mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_link);
 		if (ret)

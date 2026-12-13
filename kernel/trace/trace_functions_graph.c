@@ -12,6 +12,7 @@
 #include <linux/interrupt.h>
 #include <linux/slab.h>
 #include <linux/fs.h>
+#include <linux/of.h>
 
 #include "trace.h"
 #include "trace_output.h"
@@ -48,6 +49,9 @@ struct fgraph_data {
 };
 
 #define TRACE_GRAPH_INDENT	2
+
+/* 0x80 is TRACE_GRAPH_PRINT_IRQS on the current kernel. */
+#define TRACE_GRAPH_PRINT_FLAT	BIT(15)
 
 unsigned int fgraph_max_depth;
 
@@ -90,6 +94,7 @@ static struct tracer_opt trace_opts[] = {
 	{ TRACER_OPT(graph-time, TRACE_GRAPH_GRAPH_TIME) },
 #endif
 
+	{ }, /* Filled at init for Osborn only. */
 	{ } /* Empty entry */
 };
 
@@ -1410,6 +1415,9 @@ print_graph_function_flags(struct trace_iterator *iter, u32 flags)
 	int cpu = iter->cpu;
 	int ret;
 
+	if (flags & TRACE_GRAPH_PRINT_FLAT)
+		return TRACE_TYPE_UNHANDLED;
+
 	if (data && per_cpu_ptr(data->cpu_data, cpu)->ignore) {
 		per_cpu_ptr(data->cpu_data, cpu)->ignore = 0;
 		return TRACE_TYPE_HANDLED;
@@ -1469,10 +1477,108 @@ print_graph_function(struct trace_iterator *iter)
 	return print_graph_function_flags(iter, tracer_flags.val);
 }
 
+/* Keep Osborn's old field order independently of ACK's packed event layout. */
+enum osborn_graph_format {
+	OSBORN_GRAPH_TEXT,
+	OSBORN_GRAPH_RAW,
+	OSBORN_GRAPH_HEX,
+	OSBORN_GRAPH_BINARY,
+};
+
+static enum print_line_t osborn_graph_flat(struct trace_iterator *iter, int flags,
+					   enum osborn_graph_format fmt)
+{
+	struct trace_seq *s = &iter->seq;
+	bool ret = iter->ent->type == TRACE_GRAPH_RET;
+	unsigned long func, overrun = 0;
+	u64 calltime = 0, rettime = 0;
+	int depth;
+
+	if (ret) {
+		struct ftrace_graph_ret_entry *r;
+
+		trace_assign_type(r, iter->ent);
+		func = r->ret.func;
+		depth = r->ret.depth;
+		overrun = r->ret.overrun;
+		calltime = r->calltime;
+		rettime = r->rettime;
+#ifdef CONFIG_FUNCTION_GRAPH_RETADDR
+	} else if (iter->ent->type == TRACE_GRAPH_RETADDR_ENT) {
+		struct fgraph_retaddr_ent_entry *r;
+
+		trace_assign_type(r, iter->ent);
+		func = r->graph_ent.func;
+		depth = r->graph_ent.depth;
+#endif
+	} else {
+		struct ftrace_graph_ent_entry *e;
+
+		trace_assign_type(e, iter->ent);
+		func = e->graph_ent.func;
+		depth = e->graph_ent.depth;
+	}
+
+	func = trace_adjust_address(iter->tr, func);
+	switch (fmt) {
+	case OSBORN_GRAPH_TEXT:
+		trace_seq_puts(s, ret ? "graph_ret: func=" : "graph_ent: func=");
+		seq_print_ip_sym(s, func, flags);
+		trace_seq_putc(s, '\n');
+		break;
+	case OSBORN_GRAPH_RAW:
+		if (ret)
+			trace_seq_printf(s, "%lx %lld %lld %ld %d\n", func,
+					 calltime, rettime, overrun, depth);
+		else
+			trace_seq_printf(s, "%lx %d\n", func, depth);
+		break;
+	case OSBORN_GRAPH_HEX:
+		SEQ_PUT_HEX_FIELD(s, func);
+		if (ret) {
+			SEQ_PUT_HEX_FIELD(s, calltime);
+			SEQ_PUT_HEX_FIELD(s, rettime);
+			SEQ_PUT_HEX_FIELD(s, overrun);
+		}
+		SEQ_PUT_HEX_FIELD(s, depth);
+		break;
+	case OSBORN_GRAPH_BINARY:
+		SEQ_PUT_FIELD(s, func);
+		if (ret) {
+			SEQ_PUT_FIELD(s, calltime);
+			SEQ_PUT_FIELD(s, rettime);
+			SEQ_PUT_FIELD(s, overrun);
+		}
+		SEQ_PUT_FIELD(s, depth);
+		break;
+	}
+	return trace_handle_return(s);
+}
+
+static enum print_line_t osborn_graph_raw(struct trace_iterator *iter, int flags,
+					  struct trace_event *event)
+{
+	return osborn_graph_flat(iter, flags, OSBORN_GRAPH_RAW);
+}
+
+static enum print_line_t osborn_graph_hex(struct trace_iterator *iter, int flags,
+					  struct trace_event *event)
+{
+	return osborn_graph_flat(iter, flags, OSBORN_GRAPH_HEX);
+}
+
+static enum print_line_t osborn_graph_binary(struct trace_iterator *iter, int flags,
+					     struct trace_event *event)
+{
+	return osborn_graph_flat(iter, flags, OSBORN_GRAPH_BINARY);
+}
+
 static enum print_line_t
 print_graph_function_event(struct trace_iterator *iter, int flags,
 			   struct trace_event *event)
 {
+	if (tracer_flags.val & TRACE_GRAPH_PRINT_FLAT)
+		return osborn_graph_flat(iter, flags, OSBORN_GRAPH_TEXT);
 	return print_graph_function(iter);
 }
 
@@ -1549,6 +1655,11 @@ void print_graph_headers_flags(struct seq_file *s, u32 flags)
 {
 	struct trace_iterator *iter = s->private;
 	struct trace_array *tr = iter->tr;
+
+	if (flags & TRACE_GRAPH_PRINT_FLAT) {
+		trace_default_header(s);
+		return;
+	}
 
 	if (!(tr->trace_flags & TRACE_ITER_CONTEXT_INFO))
 		return;
@@ -1731,6 +1842,15 @@ fs_initcall(init_graph_tracefs);
 static __init int init_graph_trace(void)
 {
 	max_bytes_for_cpu = snprintf(NULL, 0, "%u", nr_cpu_ids - 1);
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		trace_opts[ARRAY_SIZE(trace_opts) - 2] = (struct tracer_opt) {
+			TRACER_OPT(funcgraph-flat, TRACE_GRAPH_PRINT_FLAT)
+		};
+		graph_functions.raw = osborn_graph_raw;
+		graph_functions.hex = osborn_graph_hex;
+		graph_functions.binary = osborn_graph_binary;
+	}
 
 	if (!register_trace_event(&graph_trace_entry_event)) {
 		pr_warn("Warning: could not register graph trace events\n");

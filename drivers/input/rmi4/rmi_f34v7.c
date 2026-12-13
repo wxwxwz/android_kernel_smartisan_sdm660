@@ -586,18 +586,35 @@ static int rmi_f34v7_read_queries(struct f34_data *f34)
 	return 0;
 }
 
-static int rmi_f34v7_check_bl_config_size(struct f34_data *f34)
+/* Count the same blocks as the write path, excluding the BL backup read. */
+static int rmi_f34v7_prepare_update(struct f34_data *f34)
 {
-	u16 block_count;
+	const struct f34v7_data *v7 = &f34->v7;
+	const struct image_metadata *img = &v7->img;
+	const int sizes[] = {
+		img->fl_config.size, img->bl_config.size,
+		img->ui_firmware.size, img->ui_config.size,
+		v7->has_display_cfg && img->contains_display_cfg ? img->dp_config.size : 0,
+		v7->has_guest_code && img->contains_guest_code ? img->guest_code.size : 0,
+	};
+	unsigned int i, total = 0;
 
-	block_count = f34->v7.img.bl_config.size / f34->v7.block_size;
-	f34->update_size += block_count;
-
-	if (block_count != f34->v7.blkcount.bl_config) {
-		dev_err(&f34->fn->dev, "Bootloader config size mismatch\n");
+	if (!v7->block_size || v7->block_size > PAGE_SIZE || !v7->payload_length)
 		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(sizes); i++) {
+		if (sizes[i] < 0 || sizes[i] % v7->block_size ||
+		    sizes[i] / v7->block_size > U16_MAX)
+			return -EINVAL;
+		total += sizes[i] / v7->block_size;
 	}
 
+	/* Check the partition table before issuing the erase command. */
+	if (!total || img->bl_config.size / v7->block_size != v7->blkcount.bl_config ||
+	    img->fl_config.size / v7->block_size != v7->blkcount.fl_config)
+		return -EINVAL;
+
+	f34->update_size = total;
 	return 0;
 }
 
@@ -761,8 +778,7 @@ static int rmi_f34v7_write_f34v7_blocks(struct f34_data *f34,
 		block_ptr += (transfer * f34->v7.block_size);
 		remaining -= transfer;
 		f34->update_progress += transfer;
-		f34->update_status = (f34->update_progress * 100) /
-				     f34->update_size;
+		rmi_f34_report_progress(f34);
 	} while (remaining);
 
 	return 0;
@@ -834,7 +850,7 @@ static int rmi_f34v7_write_partition_table(struct f34_data *f34)
 
 	block_count = f34->v7.blkcount.bl_config;
 	f34->v7.config_area = v7_BL_CONFIG_AREA;
-	f34->v7.config_size = f34->v7.block_size * block_count;
+	f34->v7.config_size = (unsigned int)f34->v7.block_size * block_count;
 	devm_kfree(&f34->fn->dev, f34->v7.read_config_buf);
 	f34->v7.read_config_buf = devm_kzalloc(&f34->fn->dev,
 					       f34->v7.config_size, GFP_KERNEL);
@@ -1031,7 +1047,9 @@ int rmi_f34v7_do_reflash(struct f34_data *f34, const struct firmware *fw)
 	f34->fn->rmi_dev->driver->set_irq_bits(f34->fn->rmi_dev,
 					       f34->fn->irq_mask);
 
-	rmi_f34v7_read_queries_bl_version(f34);
+	ret = rmi_f34v7_read_queries_bl_version(f34);
+	if (ret < 0)
+		return ret;
 
 	f34->v7.image = fw->data;
 	f34->update_progress = 0;
@@ -1041,7 +1059,7 @@ int rmi_f34v7_do_reflash(struct f34_data *f34, const struct firmware *fw)
 	if (ret < 0)
 		return ret;
 
-	ret = rmi_f34v7_check_bl_config_size(f34);
+	ret = rmi_f34v7_prepare_update(f34);
 	if (ret < 0)
 		return ret;
 

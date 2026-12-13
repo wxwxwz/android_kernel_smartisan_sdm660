@@ -325,3 +325,12 @@ config PER_VMA_LOCK_STATS
 	  overhead in the page fault path.
 
 	  If in doubt, say N.
+
+config SLUB_DEBUG_PANIC_ON
+	bool "Panic on confirmed slab corruption"
+	depends on SLUB_DEBUG && OSBORN_CORE_COMPAT
+
+config PAGE_OWNER_ENABLE_DEFAULT
+	bool "Enable page owner at boot unless page_owner=off"
+	depends on PAGE_OWNER && OSBORN_CORE_COMPAT
+	select STACKDEPOT_ALWAYS_INIT

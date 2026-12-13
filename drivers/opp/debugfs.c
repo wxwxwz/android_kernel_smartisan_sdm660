@@ -123,6 +123,21 @@ static void opp_debug_create_supplies(struct dev_pm_opp *opp,
 
 		debugfs_create_ulong("u_watt", S_IRUGO, d,
 				     &opp->supplies[i].u_watt);
+
+		/* Osborn's original OPP debugfs kept the sole supply at
+		 * the OPP root. Share the same read-only backing values.
+		 */
+		if (opp_table->regulator_count == 1 &&
+		    of_machine_is_compatible("smartisan,osborn")) {
+			debugfs_create_ulong("u_volt_target", 0444, pdentry,
+					     &opp->supplies[i].u_volt);
+			debugfs_create_ulong("u_volt_min", 0444, pdentry,
+					     &opp->supplies[i].u_volt_min);
+			debugfs_create_ulong("u_volt_max", 0444, pdentry,
+					     &opp->supplies[i].u_volt_max);
+			debugfs_create_ulong("u_amp", 0444, pdentry,
+					     &opp->supplies[i].u_amp);
+		}
 	}
 }
 

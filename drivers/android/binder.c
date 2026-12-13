@@ -77,6 +77,7 @@
 
 #include "binder_pick.h"
 #include "binder_netlink.h"
+#include <linux/osborn_binder.h>
 #include "binder_internal.h"
 #include "binder_trace.h"
 #include <trace/hooks/binder.h>
@@ -118,6 +119,10 @@ enum {
 	BINDER_DEBUG_INTERNAL_REFS          = 1U << 12,
 	BINDER_DEBUG_PRIORITY_CAP           = 1U << 13,
 	BINDER_DEBUG_SPINLOCKS              = 1U << 14,
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	BINDER_DEBUG_BG                     = 1U << 16,
+	BINDER_DEBUG_PERF                   = 1U << 17,
+#endif
 };
 static uint32_t binder_debug_mask = BINDER_DEBUG_USER_ERROR |
 	BINDER_DEBUG_FAILED_TRANSACTION | BINDER_DEBUG_DEAD_TRANSACTION;
@@ -556,23 +561,38 @@ static void binder_free_thread(struct binder_thread *thread);
 static void binder_free_proc(struct binder_proc *proc);
 static void binder_inc_node_tmpref_ilocked(struct binder_node *node);
 
+/* Called with inner_lock held. Thread-local work is always checked first. */
+static struct list_head *binder_proc_queue_ilocked(struct binder_proc *proc,
+						    bool bg)
+{
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	if (bg)
+		return list_empty(&proc->bg_todo) ? NULL : &proc->bg_todo;
+	if (proc->bg_enabled && list_empty(&proc->todo) &&
+	    !list_empty(&proc->bg_todo) &&
+	    (list_count_nodes(&proc->waiting_threads) + 1) * 3 >
+	    (size_t)proc->requested_threads_started * 2)
+		return &proc->bg_todo;
+#endif
+	return list_empty(&proc->todo) ? NULL : &proc->todo;
+}
+
 static bool binder_has_work_ilocked(struct binder_thread *thread,
-				    bool do_proc_work)
+				    bool do_proc_work, bool bg)
 {
 	bool has_work = thread->process_todo ||
 		thread->looper_need_return ||
-		(do_proc_work &&
-		!binder_worklist_empty_ilocked(&thread->proc->todo));
+		(do_proc_work && binder_proc_queue_ilocked(thread->proc, bg));
 	trace_android_vh_binder_has_special_work_ilocked(thread, do_proc_work, &has_work);
 	return has_work;
 }
 
-static bool binder_has_work(struct binder_thread *thread, bool do_proc_work)
+static bool binder_has_work(struct binder_thread *thread, bool do_proc_work, bool bg)
 {
 	bool has_work;
 
 	binder_inner_proc_lock(thread->proc);
-	has_work = binder_has_work_ilocked(thread, do_proc_work);
+	has_work = binder_has_work_ilocked(thread, do_proc_work, bg);
 	binder_inner_proc_unlock(thread->proc);
 
 	return has_work;
@@ -682,6 +702,115 @@ static void binder_wakeup_proc_ilocked(struct binder_proc *proc)
 
 	binder_wakeup_thread_ilocked(proc, thread, /* sync = */false);
 }
+
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+static void binder_wake_bg_ilocked(struct binder_proc *proc, bool sync)
+{
+	struct binder_thread *thread;
+
+	thread = list_first_entry_or_null(&proc->bg_waiters,
+					  struct binder_thread, waiting_thread_node);
+	if (thread) {
+		list_del_init(&thread->waiting_thread_node);
+		binder_wakeup_thread_ilocked(proc, thread, sync);
+	}
+}
+
+static bool binder_bg_promoted(struct binder_transaction *t,
+			       struct pid **released, unsigned int count,
+			       unsigned int *comparisons)
+{
+	struct pid *sender;
+	unsigned int i;
+	bool found = false;
+
+	/* A one-way transaction has no reply stack or from thread. */
+	spin_lock(&t->lock);
+	if (t->from) {
+		sender = task_tgid(t->from->proc->tsk);
+		for (i = 0; i < count; i++) {
+			if (sender == released[i]) {
+				found = true;
+				break;
+			}
+		}
+		/* A match breaks before the loop increment. */
+		*comparisons += i + found;
+	}
+	spin_unlock(&t->lock);
+	return found;
+}
+
+/* Drain the cgroup notification queue before taking any Binder locks. */
+static void binder_bg_before_read(struct binder_proc *reader, bool bg)
+{
+	struct pid *released[OSBORN_RELEASED_PIDS];
+	struct binder_proc *proc;
+	unsigned int count, moved_count = 0;
+	unsigned int scanned = 0, enabled = 0, servers = 0, comparisons = 0;
+	u64 start = 0, taken = 0;
+
+	if (bg) {
+		binder_inner_proc_lock(reader);
+		reader->bg_enabled = true;
+		binder_inner_proc_unlock(reader);
+		binder_debug(BINDER_DEBUG_BG, "bg thread, pid:%d, priority:%d\n",
+			     current->pid, task_nice(current));
+	}
+
+	if (unlikely(READ_ONCE(binder_debug_mask) & BINDER_DEBUG_PERF))
+		start = ktime_get_ns();
+	count = osborn_binder_take_released(released, bg);
+	if (!count)
+		return;
+
+	if (start)
+		taken = ktime_get_ns();
+
+	mutex_lock(&binder_procs_lock);
+	hlist_for_each_entry(proc, &binder_procs, proc_node) {
+		struct binder_work *work, *tmp;
+		bool moved = false;
+
+		scanned++;
+		binder_inner_proc_lock(proc);
+		/* Only processes that opted in can have work on bg_todo. */
+		if (!proc->bg_enabled) {
+			binder_inner_proc_unlock(proc);
+			continue;
+		}
+		enabled++;
+		list_for_each_entry_safe(work, tmp, &proc->bg_todo, entry) {
+			struct binder_transaction *t;
+
+			if (work->type != BINDER_WORK_TRANSACTION)
+				continue;
+			t = container_of(work, struct binder_transaction, work);
+			if (binder_bg_promoted(t, released, count, &comparisons)) {
+				list_move(&work->entry, &proc->todo);
+				moved_count++;
+				moved = true;
+			}
+		}
+		if (moved) {
+			servers++;
+			binder_wakeup_proc_ilocked(proc);
+		}
+		binder_inner_proc_unlock(proc);
+	}
+	mutex_unlock(&binder_procs_lock);
+
+	if (start)
+		binder_debug(BINDER_DEBUG_PERF,
+			     "move from bg, count:%u:%u:%u, time_us:%llu:%llu, count:%u:%u:%u\n",
+			     moved_count, servers, count,
+			     div_u64(ktime_get_ns() - taken, NSEC_PER_USEC),
+			     div_u64(taken - start, NSEC_PER_USEC),
+			     scanned, enabled, comparisons);
+	while (count)
+		put_pid(released[--count]);
+}
+#endif
 
 static bool is_rt_policy(int policy)
 {
@@ -3056,6 +3185,8 @@ static int binder_proc_transaction(struct binder_transaction *t,
 	struct binder_transaction *t_outdated = NULL;
 	bool frozen = false;
 	bool enqueue_task = true;
+	bool bg = false;
+	struct list_head *todo = &proc->todo;
 
 	BUG_ON(!node);
 	binder_node_lock(node);
@@ -3082,7 +3213,17 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		return frozen ? BR_FROZEN_REPLY : BR_DEAD_REPLY;
 	}
 
-	if (!thread && !pending_async)
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	/* Do not redirect a nested call or bypass node async serialization. */
+	if (!thread && !pending_async && proc->bg_enabled &&
+	    osborn_binder_bg_current()) {
+		bg = true;
+		todo = &proc->bg_todo;
+		binder_debug(BINDER_DEBUG_BG, "put to bg, %d:%d\n",
+			     proc->pid, current->pid);
+	}
+#endif
+	if (!thread && !pending_async && !bg)
 		thread = binder_select_thread_ilocked(proc);
 
 	trace_android_vh_binder_proc_transaction(current, proc->tsk,
@@ -3094,9 +3235,9 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		binder_enqueue_thread_work_ilocked(thread, &t->work);
 	} else if (!pending_async) {
 		trace_android_vh_binder_special_task(t, proc, thread,
-			&t->work, &proc->todo, !oneway, &enqueue_task);
+			&t->work, todo, !oneway, &enqueue_task);
 		if (enqueue_task)
-			binder_enqueue_work_ilocked(&t->work, &proc->todo);
+			binder_enqueue_work_ilocked(&t->work, todo);
 	} else {
 		if ((t->flags & TF_UPDATE_TXN) && frozen) {
 			t_outdated = binder_find_outdated_transaction_ilocked(t,
@@ -3117,7 +3258,11 @@ static int binder_proc_transaction(struct binder_transaction *t,
 
 	trace_android_vh_binder_proc_transaction_finish(proc, t,
 		thread ? thread->task : NULL, pending_async, !oneway);
-	if (!pending_async)
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	if (bg)
+		binder_wake_bg_ilocked(proc, !oneway);
+#endif
+	if (!pending_async && !bg)
 		binder_wakeup_thread_ilocked(proc, thread, !oneway /* sync */);
 
 	proc->outstanding_txns++;
@@ -4896,7 +5041,7 @@ static int binder_put_node_cmd(struct binder_proc *proc,
 }
 
 static int binder_wait_for_work(struct binder_thread *thread,
-				bool do_proc_work)
+				bool do_proc_work, bool bg)
 {
 	DEFINE_WAIT(wait);
 	struct binder_proc *proc = thread->proc;
@@ -4905,11 +5050,17 @@ static int binder_wait_for_work(struct binder_thread *thread,
 	binder_inner_proc_lock(proc);
 	for (;;) {
 		prepare_to_wait(&thread->wait, &wait, TASK_INTERRUPTIBLE|TASK_FREEZABLE);
-		if (binder_has_work_ilocked(thread, do_proc_work))
+		if (binder_has_work_ilocked(thread, do_proc_work, bg))
 			break;
-		if (do_proc_work)
-			list_add(&thread->waiting_thread_node,
-				 &proc->waiting_threads);
+		if (do_proc_work) {
+			struct list_head *waiters = &proc->waiting_threads;
+
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+			if (bg)
+				waiters = &proc->bg_waiters;
+#endif
+			list_add(&thread->waiting_thread_node, waiters);
+		}
 		trace_android_vh_binder_wait_for_work(do_proc_work, thread, proc);
 		binder_inner_proc_unlock(proc);
 		schedule();
@@ -4983,7 +5134,7 @@ err:
 static int binder_thread_read(struct binder_proc *proc,
 			      struct binder_thread *thread,
 			      binder_uintptr_t binder_buffer, size_t size,
-			      binder_size_t *consumed, int non_block)
+			      binder_size_t *consumed, int non_block, bool bg)
 {
 	void __user *buffer = (void __user *)(uintptr_t)binder_buffer;
 	void __user *ptr = buffer + *consumed;
@@ -4994,6 +5145,9 @@ static int binder_thread_read(struct binder_proc *proc,
 	bool force_spawn = false;
 	int wait_for_proc_work;
 
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	binder_bg_before_read(proc, bg);
+#endif
 	if (*consumed == 0) {
 		if (put_user(BR_NOOP, (uint32_t __user *)ptr))
 			return -EFAULT;
@@ -5023,10 +5177,10 @@ retry:
 	}
 
 	if (non_block) {
-		if (!binder_has_work(thread, wait_for_proc_work))
+		if (!binder_has_work(thread, wait_for_proc_work, bg))
 			ret = -EAGAIN;
 	} else {
-		ret = binder_wait_for_work(thread, wait_for_proc_work);
+		ret = binder_wait_for_work(thread, wait_for_proc_work, bg);
 	}
 
 	thread->looper &= ~BINDER_LOOPER_STATE_WAITING;
@@ -5054,10 +5208,9 @@ retry:
 
 		if (!binder_worklist_empty_ilocked(&thread->todo))
 			list = &thread->todo;
-		else if (!binder_worklist_empty_ilocked(&proc->todo) &&
-			   wait_for_proc_work)
-			list = &proc->todo;
-		else {
+		else if (wait_for_proc_work)
+			list = binder_proc_queue_ilocked(proc, bg);
+		if (!list) {
 no_work:
 			binder_inner_proc_unlock(proc);
 
@@ -5404,7 +5557,11 @@ skip:
 		if (cmd != BR_REPLY && !(t->flags & TF_ONE_WAY)) {
 			binder_inner_proc_lock(thread->proc);
 			t->to_parent = thread->transaction_stack;
+			if (IS_ENABLED(CONFIG_ANDROID_BINDER_OSBORN_TID))
+				spin_lock(&t->lock);
 			t->to_thread = thread;
+			if (IS_ENABLED(CONFIG_ANDROID_BINDER_OSBORN_TID))
+				spin_unlock(&t->lock);
 			thread->transaction_stack = t;
 			binder_inner_proc_unlock(thread->proc);
 		} else {
@@ -5578,6 +5735,10 @@ static void binder_free_proc(struct binder_proc *proc)
 	struct binder_device *device;
 
 	BUG_ON(!list_empty(&proc->todo));
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	WARN_ON_ONCE(!list_empty(&proc->bg_todo));
+	WARN_ON_ONCE(!list_empty(&proc->bg_waiters));
+#endif
 	BUG_ON(!list_empty(&proc->delivered_death));
 	if (proc->outstanding_txns)
 		pr_warn("%s: Unexpected outstanding_txns %d\n",
@@ -5715,14 +5876,14 @@ static __poll_t binder_poll(struct file *filp,
 
 	poll_wait(filp, &thread->wait, wait);
 
-	if (binder_has_work(thread, wait_for_proc_work))
+	if (binder_has_work(thread, wait_for_proc_work, false))
 		return EPOLLIN;
 
 	return 0;
 }
 
 static int binder_ioctl_write_read(struct file *filp, unsigned long arg,
-				struct binder_thread *thread)
+				struct binder_thread *thread, bool bg)
 {
 	int ret = 0;
 	struct binder_proc *proc = filp->private_data;
@@ -5734,10 +5895,10 @@ static int binder_ioctl_write_read(struct file *filp, unsigned long arg,
 		return -EFAULT;
 
 	binder_debug(BINDER_DEBUG_READ_WRITE,
-		     "%d:%d write %lld at %016llx, read %lld at %016llx\n",
+		     "%d:%d write %lld at %016llx, read %lld at %016llx, bg_trans:%d\n",
 		     proc->pid, thread->pid,
 		     (u64)bwr.write_size, (u64)bwr.write_buffer,
-		     (u64)bwr.read_size, (u64)bwr.read_buffer);
+		     (u64)bwr.read_size, (u64)bwr.read_buffer, bg);
 
 	if (bwr.write_size > 0) {
 		ret = binder_thread_write(proc, thread,
@@ -5754,13 +5915,17 @@ static int binder_ioctl_write_read(struct file *filp, unsigned long arg,
 		ret = binder_thread_read(proc, thread, bwr.read_buffer,
 					 bwr.read_size,
 					 &bwr.read_consumed,
-					 filp->f_flags & O_NONBLOCK);
+					 filp->f_flags & O_NONBLOCK, bg);
 		trace_binder_read_done(ret);
 		binder_inner_proc_lock(proc);
 		trace_android_vh_binder_has_proc_work_ilocked(
 			thread, true, &has_special_work);
 		if (!binder_worklist_empty_ilocked(&proc->todo) || has_special_work)
 			binder_wakeup_proc_ilocked(proc);
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+		if (!list_empty(&proc->bg_todo))
+			binder_wake_bg_ilocked(proc, false);
+#endif
 		binder_inner_proc_unlock(proc);
 		if (ret < 0)
 			goto out;
@@ -6043,6 +6208,48 @@ static int binder_ioctl_get_extended_error(struct binder_thread *thread,
 	return 0;
 }
 
+/* The factory command uses the same s32 for the client and server TIDs. */
+static int binder_server_tid(struct binder_proc *proc, __s32 __user *arg)
+{
+	struct rb_node *node;
+	__s32 tid, server = 0;
+	int ret = -EINVAL;
+
+	if (get_user(tid, arg))
+		return -EFAULT;
+	if (!tid)
+		tid = current->tgid;
+
+	binder_inner_proc_lock(proc);
+	node = proc->threads.rb_node;
+	while (node) {
+		struct binder_thread *client = rb_entry(node, struct binder_thread, rb_node);
+		struct binder_transaction *t;
+
+		if (tid < client->pid) {
+			node = node->rb_left;
+			continue;
+		}
+		if (tid > client->pid) {
+			node = node->rb_right;
+			continue;
+		}
+		t = client->transaction_stack;
+		if (!t)
+			break;
+		spin_lock(&t->lock);
+		if (t->to_thread)
+			server = t->to_thread->pid;
+		spin_unlock(&t->lock);
+		ret = 0;
+		break;
+	}
+	binder_inner_proc_unlock(proc);
+	if (ret)
+		return ret;
+	return put_user(server, arg);
+}
+
 static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret;
@@ -6063,8 +6270,21 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 
 	switch (cmd) {
+	case BINDER_GET_SERVER_THREAD_TID:
+		if (!IS_ENABLED(CONFIG_ANDROID_BINDER_OSBORN_TID)) {
+			ret = -EINVAL;
+			goto err;
+		}
+		ret = binder_server_tid(proc, ubuf);
+		if (ret)
+			goto err;
+		break;
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	case BINDER_WRITE_READ_BG:
+#endif
 	case BINDER_WRITE_READ:
-		ret = binder_ioctl_write_read(filp, arg, thread);
+		ret = binder_ioctl_write_read(filp, arg, thread,
+					     cmd == BINDER_WRITE_READ_BG);
 		if (ret)
 			goto err;
 		break;
@@ -6346,6 +6566,10 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	proc->tsk = current->group_leader;
 	proc->cred = get_cred(filp->f_cred);
 	INIT_LIST_HEAD(&proc->todo);
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	INIT_LIST_HEAD(&proc->bg_todo);
+	INIT_LIST_HEAD(&proc->bg_waiters);
+#endif
 	init_waitqueue_head(&proc->freeze_wait);
 	if (binder_supported_policy(current->policy)) {
 		proc->default_priority.sched_policy = current->policy;
@@ -6618,6 +6842,9 @@ static void binder_deferred_release(struct binder_proc *proc)
 	binder_proc_unlock(proc);
 
 	binder_release_work(proc, &proc->todo);
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	binder_release_work(proc, &proc->bg_todo);
+#endif
 	trace_android_vh_binder_check_special_work(proc, &special_list);
 	if (special_list)
 		binder_release_work(proc, special_list);
@@ -6953,6 +7180,11 @@ static void print_binder_proc(struct seq_file *m, struct binder_proc *proc,
 		print_binder_work_ilocked(m, proc, "  ",
 					  "  pending transaction", w,
 					  hash_ptrs);
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	list_for_each_entry(w, &proc->bg_todo, entry)
+		print_binder_work_ilocked(m, proc, "  ",
+					  "  background transaction", w, hash_ptrs);
+#endif
 	trace_android_vh_binder_check_special_work(proc, &special_list);
 	if (special_list) {
 		list_for_each_entry(w, special_list, entry)
@@ -7084,6 +7316,10 @@ static void print_binder_proc_stats(struct seq_file *m,
 	struct binder_thread *thread;
 	struct rb_node *n;
 	int count, strong, weak, ready_threads;
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	int bg_count = 0;
+	bool bg_enabled;
+#endif
 	size_t free_async_space =
 		binder_alloc_get_free_async_space(&proc->alloc);
 
@@ -7135,8 +7371,19 @@ static void print_binder_proc_stats(struct seq_file *m,
 		if (w->type == BINDER_WORK_TRANSACTION)
 			count++;
 	}
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	bg_enabled = proc->bg_enabled;
+	list_for_each_entry(w, &proc->bg_todo, entry) {
+		if (w->type == BINDER_WORK_TRANSACTION)
+			bg_count++;
+	}
+#endif
 	binder_inner_proc_unlock(proc);
 	seq_printf(m, "  pending transactions: %d\n", count);
+#ifdef CONFIG_ANDROID_BINDER_OSBORN_BG
+	if (bg_enabled)
+		seq_printf(m, "  pending bg transactions: %d\n", bg_count);
+#endif
 
 	print_binder_stats(m, "  ", &proc->stats);
 }

@@ -94,6 +94,7 @@
 #include <linux/netdevice.h>
 #include <net/checksum.h>
 #include <net/ip.h>
+#include "osborn_compat.h"
 #include <net/protocol.h>
 #include <net/arp.h>
 #include <net/route.h>
@@ -119,6 +120,7 @@
 #include <linux/mroute.h>
 #endif
 #include <net/l3mdev.h>
+#include "../osborn_inet.h"
 #include <net/compat.h>
 #include <net/rps.h>
 
@@ -130,6 +132,10 @@
  */
 static struct list_head inetsw[SOCK_MAX];
 static DEFINE_SPINLOCK(inetsw_lock);
+
+#ifdef CONFIG_IP_OSBORN_COMPAT
+int sysctl_reserved_port_bind __read_mostly = 1;
+#endif
 
 /* New destruction routine */
 
@@ -265,6 +271,8 @@ static int inet_create(struct net *net, struct socket *sock, int protocol,
 
 	if (protocol < 0 || protocol >= IPPROTO_MAX)
 		return -EINVAL;
+	if (!osborn_inet_allowed())
+		return -EACCES;
 
 	sock->state = SS_UNCONNECTED;
 
@@ -315,7 +323,7 @@ lookup_protocol:
 
 	err = -EPERM;
 	if (sock->type == SOCK_RAW && !kern &&
-	    !ns_capable(net->user_ns, CAP_NET_RAW))
+	    (!ns_capable(net->user_ns, CAP_NET_RAW) || !osborn_raw_allowed()))
 		goto out_rcu_unlock;
 
 	sock->ops = answer->ops;

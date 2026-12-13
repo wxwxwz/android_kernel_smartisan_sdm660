@@ -90,6 +90,12 @@
 #define  WLED4_SINK_REG_CURR_SINK_MASK			GENMASK(7, 4)
 #define  WLED4_SINK_REG_CURR_SINK_SHFT			4
 
+#define WLED4_SINK_REG_MODULATION			0x4a
+#define WLED4_SINK_REG_HYBRID_THRESHOLD			0x4b
+#define WLED4_SINK_REG_TEST5				0xe6
+#define WLED4_SINK_REG_STR_SYNC_DELAY(n)		(0x51 + (n * 0x10))
+#define WLED4_SINK_REG_STR_GATE_DRIVE			BIT(0)
+
 /* WLED4 specific per-'string' registers below */
 #define WLED4_SINK_REG_STR_MOD_EN(n)			(0x50 + (n * 0x10))
 #define  WLED4_SINK_REG_STR_MOD_MASK			BIT(7)
@@ -246,13 +252,22 @@ static int wled3_set_brightness(struct wled *wled, u16 brightness)
 	return 0;
 }
 
+static bool wled4_is_osborn(struct wled *wled)
+{
+	return of_machine_is_compatible("smartisan,osborn") &&
+	       of_device_is_compatible(wled->dev->of_node, "qcom,pm660l-wled");
+}
+
 static int wled4_set_brightness(struct wled *wled, u16 brightness)
 {
 	int rc, i;
 	u16 low_limit = wled->max_brightness * 4 / 1000;
 	__le16 v;
 
-	/* WLED4's lower limit of operation is 0.4% */
+	/* Osborn's minimum nonzero gamma knot interpolates to 12/4095. */
+	if (wled4_is_osborn(wled))
+		low_limit = 12;
+
 	if (brightness > 0 && brightness < low_limit)
 		brightness = low_limit;
 
@@ -953,6 +968,67 @@ static const struct wled_config wled3_config_defaults = {
 	.enabled_strings = {0, 1, 2},
 };
 
+/* PM660L factory timing: latch all four sync bits for 1 ms, then release. */
+static int wled4_osborn_sync_toggle(struct wled *wled)
+{
+	u16 addr = wled->sink_addr + WLED3_SINK_REG_SYNC;
+	int rc;
+
+	rc = regmap_write(wled->regmap, addr, GENMASK(3, 0));
+	if (rc)
+		return rc;
+
+	usleep_range(1000, 1001);
+	return regmap_write(wled->regmap, addr, WLED3_SINK_REG_SYNC_CLEAR);
+}
+
+static int wled4_osborn_hybrid_setup(struct wled *wled)
+{
+	u16 base = wled->sink_addr;
+	int i, rc;
+
+	/* 9.6 MHz modulation and accumulator clocks, 12-bit hybrid mode.
+	 * Bit 0 selects analog/digital in non-hybrid mode and is preserved.
+	 */
+	rc = regmap_update_bits(wled->regmap, base + WLED4_SINK_REG_MODULATION,
+				GENMASK(7, 1), BIT(6) | BIT(3) | BIT(2));
+	if (rc)
+		return rc;
+
+	/* The factory threshold is 625, encoded as ilog2(625 / 78). */
+	rc = regmap_update_bits(wled->regmap, base + WLED4_SINK_REG_HYBRID_THRESHOLD,
+				GENMASK(2, 0), 3);
+	if (rc)
+		return rc;
+
+	rc = regmap_write(wled->regmap, base + WLED4_CTRL_REG_SEC_ACCESS,
+			  WLED4_CTRL_REG_SEC_UNLOCK);
+	if (rc)
+		return rc;
+
+	/* Hybrid TEST5 value 0x14 plus the PM660L HVG pull strength bit. */
+	rc = regmap_write(wled->regmap, base + WLED4_SINK_REG_TEST5, 0x14 | BIT(3));
+	if (rc)
+		return rc;
+
+	for (i = 0; i < wled->cfg.num_strings; i++) {
+		u8 j = wled->cfg.enabled_strings[i];
+
+		rc = regmap_update_bits(wled->regmap, base + WLED4_SINK_REG_STR_MOD_EN(j),
+					WLED4_SINK_REG_STR_GATE_DRIVE, 0);
+		if (rc)
+			return rc;
+
+		/* 800 us in 200 us steps. */
+		rc = regmap_update_bits(wled->regmap, base + WLED4_SINK_REG_STR_SYNC_DELAY(j),
+					GENMASK(2, 0), 4);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
+}
+
 static int wled4_setup(struct wled *wled)
 {
 	int rc, temp, i, j;
@@ -1006,22 +1082,32 @@ static int wled4_setup(struct wled *wled)
 		sink_en |= 1 << temp;
 	}
 
-	if (sink_cfg == sink_en) {
+	/* A bootloader may enable the right sinks without programming the
+	 * board modulation, full-scale current or CABC. Reapply all three.
+	 */
+	if (wled4_is_osborn(wled)) {
+		wled->wled_sync_toggle = wled4_osborn_sync_toggle;
+		rc = wled4_osborn_hybrid_setup(wled);
+		if (rc)
+			return rc;
+	} else if (sink_cfg == sink_en) {
 		rc = wled_auto_detection_at_init(wled);
 		return rc;
 	}
 
-	rc = regmap_update_bits(wled->regmap,
-				wled->sink_addr + WLED4_SINK_REG_CURR_SINK,
-				WLED4_SINK_REG_CURR_SINK_MASK, 0);
-	if (rc < 0)
-		return rc;
+	if (sink_cfg != sink_en) {
+		rc = regmap_update_bits(wled->regmap,
+					wled->sink_addr + WLED4_SINK_REG_CURR_SINK,
+					WLED4_SINK_REG_CURR_SINK_MASK, 0);
+		if (rc < 0)
+			return rc;
 
-	rc = regmap_update_bits(wled->regmap, wled->ctrl_addr +
-				WLED3_CTRL_REG_MOD_EN,
-				WLED3_CTRL_REG_MOD_EN_MASK, 0);
-	if (rc < 0)
-		return rc;
+		rc = regmap_update_bits(wled->regmap, wled->ctrl_addr +
+					WLED3_CTRL_REG_MOD_EN,
+					WLED3_CTRL_REG_MOD_EN_MASK, 0);
+		if (rc < 0)
+			return rc;
+	}
 
 	/* Per sink/string configuration */
 	for (i = 0; i < wled->cfg.num_strings; i++) {
@@ -1048,18 +1134,20 @@ static int wled4_setup(struct wled *wled)
 	if (rc < 0)
 		return rc;
 
-	rc = regmap_update_bits(wled->regmap, wled->ctrl_addr +
-				WLED3_CTRL_REG_MOD_EN,
-				WLED3_CTRL_REG_MOD_EN_MASK,
-				WLED3_CTRL_REG_MOD_EN_MASK);
-	if (rc < 0)
-		return rc;
+	if (sink_cfg != sink_en) {
+		rc = regmap_update_bits(wled->regmap, wled->ctrl_addr +
+					WLED3_CTRL_REG_MOD_EN,
+					WLED3_CTRL_REG_MOD_EN_MASK,
+					WLED3_CTRL_REG_MOD_EN_MASK);
+		if (rc < 0)
+			return rc;
 
-	rc = regmap_update_bits(wled->regmap,
-				wled->sink_addr + WLED4_SINK_REG_CURR_SINK,
-				WLED4_SINK_REG_CURR_SINK_MASK, sink_en);
-	if (rc < 0)
-		return rc;
+		rc = regmap_update_bits(wled->regmap,
+					wled->sink_addr + WLED4_SINK_REG_CURR_SINK,
+					WLED4_SINK_REG_CURR_SINK_MASK, sink_en);
+		if (rc < 0)
+			return rc;
+	}
 
 	rc = wled->wled_sync_toggle(wled);
 	if (rc < 0) {

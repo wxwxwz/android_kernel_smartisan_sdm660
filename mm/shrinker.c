@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/memcontrol.h>
+#include <linux/of.h>
+#include <linux/swap.h>
 #include <linux/rwsem.h>
 #include <linux/shrinker.h>
 #include <linux/rculist.h>
@@ -9,6 +11,15 @@
 #include <trace/hooks/vmscan.h>
 
 #include "internal.h"
+
+static bool osborn_slab_policy __ro_after_init;
+
+static int __init osborn_slab_policy_init(void)
+{
+	osborn_slab_policy = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+early_initcall(osborn_slab_policy_init);
 
 LIST_HEAD(shrinker_list);
 DEFINE_MUTEX(shrinker_mutex);
@@ -392,6 +403,13 @@ static unsigned long do_shrink_slab(struct shrink_control *shrinkctl,
 	long batch_size = shrinker->batch ? shrinker->batch
 					  : SHRINK_BATCH;
 	long scanned = 0, next_deferred;
+	long min_cache_size = batch_size - 1;
+
+	/* The Osborn kswapd path can reclaim a partial batch. Direct
+	 * reclaim only starts above one batch unless the cache is tiny.
+	 */
+	if (osborn_slab_policy)
+		min_cache_size = current_is_kswapd() ? 0 : batch_size;
 
 	freeable = shrinker->count_objects(shrinker, shrinkctl);
 	trace_android_vh_do_shrink_slab(shrinker, &freeable);
@@ -440,7 +458,7 @@ static unsigned long do_shrink_slab(struct shrink_control *shrinkctl,
 	 * scanning at high prio and therefore should try to reclaim as much as
 	 * possible.
 	 */
-	while (total_scan >= batch_size ||
+	while (total_scan > min_cache_size ||
 	       total_scan >= freeable) {
 		unsigned long ret;
 		unsigned long nr_to_scan = min(batch_size, total_scan);

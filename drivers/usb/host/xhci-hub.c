@@ -10,6 +10,7 @@
 
 
 #include <linux/slab.h>
+#include <linux/of.h>
 #include <linux/unaligned.h>
 #include <linux/bitfield.h>
 #include <linux/pci.h>
@@ -20,6 +21,14 @@
 #define	PORT_WAKE_BITS	(PORT_WKOC_E | PORT_WKDISC_E | PORT_WKCONN_E)
 #define	PORT_RWC_BITS	(PORT_CSC | PORT_PEC | PORT_WRC | PORT_OCC | \
 			 PORT_RC | PORT_PLC | PORT_PE)
+
+static void xhci_usb2_resume_delay(void)
+{
+	if (of_machine_is_compatible("smartisan,osborn"))
+		usleep_range(21000, 21500);
+	else
+		msleep(USB_RESUME_TIMEOUT);
+}
 
 /* Default sublink speed attribute of each lane */
 static u32 ssp_cap_default_ssa[] = {
@@ -463,18 +472,20 @@ static int xhci_stop_device(struct xhci_hcd *xhci, int slot_id, int suspend)
 	int ret;
 	int i;
 
-	ret = 0;
-	virt_dev = xhci->devs[slot_id];
-	if (!virt_dev)
-		return -ENODEV;
-
-	trace_xhci_stop_device(virt_dev);
-
 	cmd = xhci_alloc_command(xhci, true, GFP_NOIO);
 	if (!cmd)
 		return -ENOMEM;
 
 	spin_lock_irqsave(&xhci->lock, flags);
+	/* The slot may have disappeared while allocating the command. */
+	virt_dev = xhci->devs[slot_id];
+	if (!virt_dev) {
+		spin_unlock_irqrestore(&xhci->lock, flags);
+		ret = -ENODEV;
+		goto cmd_cleanup;
+	}
+	trace_xhci_stop_device(virt_dev);
+
 	for (i = LAST_EP_INDEX; i > 0; i--) {
 		if (virt_dev->eps[i].ring && virt_dev->eps[i].ring->dequeue) {
 			struct xhci_ep_ctx *ep_ctx;
@@ -1567,6 +1578,7 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 		switch (wValue) {
 		case USB_PORT_FEAT_SUSPEND:
 			temp = readl(port->addr);
+			clear_bit(wIndex, &hcd->resume_wait_done);
 			xhci_dbg(xhci, "clear USB_PORT_FEAT_SUSPEND\n");
 			xhci_dbg(xhci, "PORTSC %04x\n", temp);
 			if (temp & PORT_RESET)
@@ -1579,11 +1591,13 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 				usb_hcd_start_port_resume(&hcd->self, wIndex);
 				xhci_set_link_state(xhci, port, XDEV_RESUME);
 				spin_unlock_irqrestore(&xhci->lock, flags);
-				msleep(USB_RESUME_TIMEOUT);
+				xhci_usb2_resume_delay();
 				spin_lock_irqsave(&xhci->lock, flags);
 				xhci_set_link_state(xhci, port, XDEV_U0);
 				clear_bit(wIndex, &bus_state->resuming_ports);
 				usb_hcd_end_port_resume(&hcd->self, wIndex);
+				if (hcd->skip_extended_resume_delay)
+					set_bit(wIndex, &hcd->resume_wait_done);
 			}
 			bus_state->port_c_suspend |= 1 << wIndex;
 
@@ -1949,7 +1963,7 @@ int xhci_bus_resume(struct usb_hcd *hcd)
 	if (hcd->speed < HCD_USB3) {
 		if (bus_state->bus_suspended) {
 			spin_unlock_irqrestore(&xhci->lock, flags);
-			msleep(USB_RESUME_TIMEOUT);
+			xhci_usb2_resume_delay();
 			spin_lock_irqsave(&xhci->lock, flags);
 		}
 		for_each_set_bit(port_index, &bus_state->bus_suspended,

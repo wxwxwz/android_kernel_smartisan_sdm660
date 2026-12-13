@@ -39,6 +39,11 @@
 
 #include "rndis.h"
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+static int rndis_ul_max_pkt_per_xfer_rcvd;
+static int rndis_ul_max_xfer_size_rcvd;
+#endif
+
 
 /* The driver for your USB chip needs to support ep0 OUT to work with
  * RNDIS, plus all three CDC Ethernet endpoints (interrupt not optional).
@@ -522,7 +527,9 @@ static int gen_ndis_set_resp(struct rndis_params *params, u32 OID,
 		 * activating the CDC Ethernet altsetting.
 		 */
 		retval = 0;
-		if (*params->filter) {
+		if (IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) || params->flow_ctrl_enable) {
+			rndis_flow_control(params, !*params->filter);
+		} else if (*params->filter) {
 			params->state = RNDIS_DATA_INITIALIZED;
 			netif_carrier_on(params->dev);
 			if (netif_running(params->dev))
@@ -574,13 +581,14 @@ static int rndis_init_response(struct rndis_params *params,
 	resp->MinorVersion = cpu_to_le32(RNDIS_MINOR_VERSION);
 	resp->DeviceFlags = cpu_to_le32(RNDIS_DF_CONNECTIONLESS);
 	resp->Medium = cpu_to_le32(RNDIS_MEDIUM_802_3);
-	resp->MaxPacketsPerTransfer = cpu_to_le32(1);
-	resp->MaxTransferSize = cpu_to_le32(
-		  params->dev->mtu
+	resp->MaxPacketsPerTransfer = cpu_to_le32(params->max_pkt_per_xfer);
+	params->ul_max_xfer_size = params->max_pkt_per_xfer *
+		(params->dev->mtu
 		+ sizeof(struct ethhdr)
 		+ sizeof(struct rndis_packet_msg_type)
 		+ 22);
-	resp->PacketAlignmentFactor = cpu_to_le32(0);
+	resp->MaxTransferSize = cpu_to_le32(rndis_get_ul_max_xfer_size(params));
+	resp->PacketAlignmentFactor = cpu_to_le32(params->pkt_alignment_factor);
 	resp->AFListOffset = cpu_to_le32(0);
 	resp->AFListSize = cpu_to_le32(0);
 
@@ -825,11 +833,17 @@ int rndis_msg_parser(struct rndis_params *params, u8 *buf)
 	case RNDIS_MSG_HALT:
 		pr_debug("%s: RNDIS_MSG_HALT\n",
 			__func__);
-		params->state = RNDIS_UNINITIALIZED;
-		if (params->dev) {
+		if (IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) &&
+		    params->state != RNDIS_DATA_INITIALIZED)
+			return 0;
+		if (IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) || params->flow_ctrl_enable) {
+			if (params->state == RNDIS_DATA_INITIALIZED)
+				rndis_flow_control(params, true);
+		} else if (params->dev) {
 			netif_carrier_off(params->dev);
 			netif_stop_queue(params->dev);
 		}
+		params->state = RNDIS_UNINITIALIZED;
 		return 0;
 
 	case RNDIS_MSG_QUERY:
@@ -883,7 +897,54 @@ static inline void rndis_put_nr(int nr)
 	ida_free(&rndis_ida, nr);
 }
 
-struct rndis_params *rndis_register(void (*resp_avail)(void *v), void *v)
+/* Only notify the backend when the packet filter changes the data state. */
+void rndis_flow_control(struct rndis_params *params, bool enable)
+{
+	bool active;
+
+	if (!params)
+		return;
+	active = params->state == RNDIS_DATA_INITIALIZED;
+	if (active == enable) {
+		if (params->flow_ctrl_enable) {
+			params->flow_ctrl_enable(enable, params);
+		} else if (params->dev) {
+			if (enable) {
+				netif_carrier_off(params->dev);
+				netif_stop_queue(params->dev);
+			} else {
+				netif_carrier_on(params->dev);
+				if (netif_running(params->dev))
+					netif_wake_queue(params->dev);
+			}
+		}
+	}
+	params->state = enable ? RNDIS_INITIALIZED : RNDIS_DATA_INITIALIZED;
+}
+
+void rndis_set_pkt_alignment_factor(struct rndis_params *params, u8 factor)
+{
+	if (params)
+		params->pkt_alignment_factor = factor;
+}
+
+void rndis_set_max_pkt_xfer(struct rndis_params *params, u8 count)
+{
+	params->max_pkt_per_xfer = count;
+}
+
+u32 rndis_get_dl_max_xfer_size(struct rndis_params *params)
+{
+	return READ_ONCE(params->dl_max_xfer_size);
+}
+
+u32 rndis_get_ul_max_xfer_size(struct rndis_params *params)
+{
+	return READ_ONCE(params->ul_max_xfer_size);
+}
+
+struct rndis_params *rndis_register_with_flow_ctrl(void (*resp_avail)(void *v), void *v,
+		void (*flow_ctrl_enable)(bool enable, struct rndis_params *params))
 {
 	struct rndis_params *params;
 	int i;
@@ -926,6 +987,8 @@ struct rndis_params *rndis_register(void (*resp_avail)(void *v), void *v)
 	params->used = 1;
 	params->state = RNDIS_UNINITIALIZED;
 	params->media_state = RNDIS_MEDIA_STATE_DISCONNECTED;
+	rndis_set_max_pkt_xfer(params, 1);
+	params->flow_ctrl_enable = flow_ctrl_enable;
 	params->resp_avail = resp_avail;
 	params->v = v;
 	INIT_LIST_HEAD(&params->resp_queue);
@@ -933,6 +996,12 @@ struct rndis_params *rndis_register(void (*resp_avail)(void *v), void *v)
 	pr_debug("%s: configNr = %d\n", __func__, i);
 
 	return params;
+}
+
+/* Preserve the exported two-argument ABI for existing gadget users. */
+struct rndis_params *rndis_register(void (*resp_avail)(void *v), void *v)
+{
+	return rndis_register_with_flow_ctrl(resp_avail, v, NULL);
 }
 EXPORT_SYMBOL_GPL(rndis_register);
 
@@ -971,6 +1040,10 @@ int rndis_set_param_dev(struct rndis_params *params, struct net_device *dev,
 
 	params->dev = dev;
 	params->filter = cdc_filter;
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	WRITE_ONCE(rndis_ul_max_pkt_per_xfer_rcvd, 0);
+	WRITE_ONCE(rndis_ul_max_xfer_size_rcvd, 0);
+#endif
 
 	return 0;
 }
@@ -1073,6 +1146,90 @@ static rndis_resp_t *rndis_add_response(struct rndis_params *params, u32 length)
 	return r;
 }
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+module_param(rndis_ul_max_pkt_per_xfer_rcvd, int, 0444);
+module_param(rndis_ul_max_xfer_size_rcvd, int, 0444);
+
+static void rndis_record_peak(int *peak, int value)
+{
+	int prev = READ_ONCE(*peak);
+
+	while (prev < value && !try_cmpxchg(peak, &prev, value))
+		;
+}
+
+struct osborn_frame {
+	u32 offset;
+	u32 length;
+};
+
+static int osborn_parse_frames(const u8 *data, u32 len, struct osborn_frame *frames)
+{
+	u32 pos = 0, count = 0;
+
+	while (pos < len) {
+		const u8 *p = data + pos;
+		u32 msg, off, bytes;
+
+		/* A host may append a single byte instead of a ZLP. */
+		if (count && len - pos == 1)
+			break;
+		if (count == OSBORN_RNDIS_MAX_PACKETS ||
+		    len - pos < sizeof(struct rndis_packet_msg_type) ||
+		    get_unaligned_le32(p) != RNDIS_MSG_PACKET)
+			return -EINVAL;
+		msg = get_unaligned_le32(p + 4);
+		off = get_unaligned_le32(p + 8);
+		bytes = get_unaligned_le32(p + 12);
+		if (msg < sizeof(struct rndis_packet_msg_type) || msg > len - pos ||
+		    off < sizeof(struct rndis_packet_msg_type) - 8 || off > msg - 8 ||
+		    bytes < ETH_HLEN || bytes > msg - 8 - off)
+			return -EOVERFLOW;
+		frames[count].offset = pos + 8 + off;
+		frames[count++].length = bytes;
+		pos += msg;
+	}
+	return count ? (int)count : -EINVAL;
+}
+
+static int osborn_rndis_rx(struct sk_buff *skb, struct sk_buff_head *list,
+			   unsigned int max_packets)
+{
+	struct osborn_frame frames[OSBORN_RNDIS_MAX_PACKETS];
+	struct sk_buff *parts[OSBORN_RNDIS_MAX_PACKETS];
+	int i, count;
+	unsigned int size = skb->len;
+
+	count = osborn_parse_frames(skb->data, size, frames);
+	if (count > (int)max_packets)
+		count = -EOVERFLOW;
+	if (count < 0) {
+		dev_kfree_skb_any(skb);
+		return count;
+	}
+
+	/* Publish only after all frames are validated and allocated. */
+	parts[0] = skb;
+	for (i = 1; i < count; i++) {
+		parts[i] = alloc_skb(frames[i].length + NET_IP_ALIGN, GFP_ATOMIC);
+		if (!parts[i]) {
+			while (i)
+				dev_kfree_skb_any(parts[--i]);
+			return -ENOMEM;
+		}
+		skb_reserve(parts[i], NET_IP_ALIGN);
+		skb_put_data(parts[i], skb->data + frames[i].offset, frames[i].length);
+	}
+	skb_pull(skb, frames[0].offset);
+	skb_trim(skb, frames[0].length);
+	for (i = 0; i < count; i++)
+		skb_queue_tail(list, parts[i]);
+	rndis_record_peak(&rndis_ul_max_pkt_per_xfer_rcvd, count);
+	rndis_record_peak(&rndis_ul_max_xfer_size_rcvd, size);
+	return 0;
+}
+#endif
+
 int rndis_rm_hdr(struct gether *port,
 			struct sk_buff *skb,
 			struct sk_buff_head *list)
@@ -1080,6 +1237,10 @@ int rndis_rm_hdr(struct gether *port,
 	/* tmp points to a struct rndis_packet_msg_type */
 	__le32 *tmp = (void *)skb->data;
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	if (port->ul_max_pkts_per_xfer)
+		return osborn_rndis_rx(skb, list, port->ul_max_pkts_per_xfer);
+#endif
 	/* Need at least MessageType, MessageLength, DataOffset, DataLength */
 	if (skb->len < 16) {
 		dev_kfree_skb_any(skb);

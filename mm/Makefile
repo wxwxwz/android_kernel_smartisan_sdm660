@@ -103,7 +103,9 @@ obj-$(CONFIG_DEVICE_MIGRATION) += migrate_device.o
 obj-$(CONFIG_TRANSPARENT_HUGEPAGE) += huge_memory.o khugepaged.o
 obj-$(CONFIG_PAGE_COUNTER) += page_counter.o
 obj-$(CONFIG_MEMCG_V1) += memcontrol-v1.o
-obj-$(CONFIG_MEMCG) += memcontrol.o vmpressure.o
+obj-y += vmpressure.o
+obj-$(CONFIG_PROCESS_RECLAIM) += process_reclaim.o
+obj-$(CONFIG_MEMCG) += memcontrol.o
 ifdef CONFIG_SWAP
 obj-$(CONFIG_MEMCG) += swap_cgroup.o
 endif

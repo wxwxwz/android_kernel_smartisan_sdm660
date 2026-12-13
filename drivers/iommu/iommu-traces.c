@@ -11,6 +11,7 @@
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/iommu.h>
+#include "osborn-iommu-trace.h"
 
 /* iommu_group_event */
 EXPORT_TRACEPOINT_SYMBOL_GPL(add_device_to_group);

@@ -40,6 +40,12 @@
 #include <trace/events/error_report.h>
 #include <asm/sections.h>
 
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+#define CREATE_TRACE_POINTS
+#include <trace/events/exception.h>
+#undef CREATE_TRACE_POINTS
+#endif
+
 #define PANIC_TIMER_STEP 100
 #define PANIC_BLINK_SPD 18
 
@@ -433,6 +439,10 @@ void vpanic(const char *fmt, va_list args)
 	int state = 0;
 	bool _crash_kexec_post_notifiers = crash_kexec_post_notifiers;
 
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	trace_kernel_panic(0);
+#endif
+
 	if (panic_on_warn) {
 		/*
 		 * This thread may hit another WARN() in the panic path.
@@ -571,6 +581,9 @@ void vpanic(const char *fmt, va_list args)
 			mdelay(PANIC_TIMER_STEP);
 		}
 	}
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+	trace_kernel_panic_late(0);
+#endif
 	if (panic_timeout != 0) {
 		/*
 		 * This will not be a clean reboot, with everything

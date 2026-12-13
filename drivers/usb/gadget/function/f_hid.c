@@ -7,6 +7,7 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/hid.h>
 #include <linux/idr.h>
 #include <linux/cdev.h>
@@ -1590,10 +1591,23 @@ static void hidg_unbind(struct usb_configuration *c, struct usb_function *f)
 	usb_free_all_descriptors(f);
 }
 
+/* U3ProKernel's fixed keyboard report. Keep configfs-owned buffers intact. */
+static const u8 osborn_keyboard_report[] = {
+	0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07,
+	0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
+	0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01,
+	0x75, 0x08, 0x81, 0x03, 0x95, 0x05, 0x75, 0x01,
+	0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,
+	0x95, 0x01, 0x75, 0x03, 0x91, 0x03, 0x95, 0x06,
+	0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07,
+	0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xc0,
+};
+
 static struct usb_function *hidg_alloc(struct usb_function_instance *fi)
 {
 	struct f_hidg *hidg;
 	struct f_hid_opts *opts;
+	const void *report;
 	int ret;
 
 	/* allocate and initialize one new instance */
@@ -1629,9 +1643,18 @@ static struct usb_function *hidg_alloc(struct usb_function_instance *fi)
 	hidg->report_desc_length = opts->report_desc_length;
 	hidg->interval = opts->interval;
 	hidg->interval_user_set = opts->interval_user_set;
-	if (opts->report_desc) {
-		hidg->report_desc = kmemdup(opts->report_desc,
-					    opts->report_desc_length,
+	report = opts->report_desc;
+	if (IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) &&
+	    (of_machine_is_compatible("smartisan,osborn") ||
+	     (!report && !opts->report_length && !opts->subclass && !opts->protocol))) {
+		hidg->bInterfaceSubClass = 0;
+		hidg->bInterfaceProtocol = 1;
+		hidg->report_length = 8;
+		hidg->report_desc_length = sizeof(osborn_keyboard_report);
+		report = osborn_keyboard_report;
+	}
+	if (report) {
+		hidg->report_desc = kmemdup(report, hidg->report_desc_length,
 					    GFP_KERNEL);
 		if (!hidg->report_desc) {
 			ret = -ENOMEM;

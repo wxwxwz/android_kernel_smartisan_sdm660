@@ -7,6 +7,7 @@
 #define __QCOM_GDSC_H__
 
 #include <linux/err.h>
+#include <linux/mutex.h>
 #include <linux/pm_domain.h>
 
 struct regmap;
@@ -74,6 +75,15 @@ struct gdsc {
 
 	const char 			*supply;
 	struct regulator		*rsupply;
+	/* Optional late-bound supply: its regulator consumes this CC's
+	 * clocks, so it cannot be resolved during CC registration.
+	 */
+	bool				late_supply;
+	bool				late_supply_on;
+	u16				osborn_poll_us;
+	bool				osborn_skip_off;
+	struct device			*late_supply_dev;
+	struct mutex			late_supply_lock;
 };
 
 struct gdsc_desc {

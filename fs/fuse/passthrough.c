@@ -11,6 +11,78 @@
 #include <linux/backing-file.h>
 #include <linux/splice.h>
 #include <linux/pagemap.h>
+#include <uapi/linux/magic.h>
+
+/*
+ * Only the legacy OPEN/CREATE reply embeds a daemon fd in backing_id.
+ * No global ID is published. Until finish_open(), ff owns this reference
+ * and the replying credentials. Invalid descriptors fall back to FUSE.
+ */
+void fuse_osborn_capture_fd(struct fuse_args *args)
+{
+	struct fuse_file *ff = args->osborn_open;
+	struct fuse_open_out *out;
+	struct file *lower;
+	unsigned int idx = args->opcode == FUSE_CREATE ? 1 : 0;
+
+	static_assert(sizeof(struct fuse_osborn_open_out) == sizeof(*out));
+	static_assert(offsetof(struct fuse_osborn_open_out, passthrough_fd) ==
+		      offsetof(struct fuse_open_out, backing_id));
+
+	if (!ff || !ff->args || ff->passthrough ||
+	    args->out_numargs != idx + 1 ||
+	    args->out_args[idx].size != sizeof(*out))
+		return;
+
+	out = args->out_args[idx].value;
+	if (out != &ff->args->open_outarg || out->backing_id < 0 ||
+	    (out->open_flags & FOPEN_DIRECT_IO))
+		return;
+
+	/* Unprivileged replies always use normal daemon I/O. */
+	if (!capable(CAP_SYS_ADMIN))
+		return;
+	lower = fget(out->backing_id);
+	if (!lower)
+		return;
+	if (!d_is_reg(lower->f_path.dentry) ||
+	    file_inode(lower)->i_sb->s_stack_depth >= FILESYSTEM_MAX_STACK_DEPTH ||
+	    file_inode(lower)->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+		fput(lower);
+		return;
+	}
+	ff->passthrough = lower;
+	ff->cred = get_current_cred();
+}
+
+void fuse_osborn_finish_fd(struct file *file)
+{
+	struct fuse_file *ff = file->private_data;
+	struct file *lower = ff->passthrough;
+	struct file *backing;
+	fmode_t access = file->f_mode & (FMODE_READ | FMODE_WRITE);
+
+	/* The 7.23 protocol never uses the backing-ID map. */
+	ff->open_flags &= ~FOPEN_PASSTHROUGH;
+	if (!lower)
+		return;
+	if ((lower->f_mode & access) != access ||
+	    ((access & FMODE_WRITE) && (lower->f_flags & O_APPEND) &&
+	     !(file->f_flags & O_APPEND)))
+		goto fallback;
+
+	/* Use the ACK iter helpers, which require a private FMODE_BACKING file. */
+	backing = backing_file_open(&file->f_path, file->f_flags,
+				    &lower->f_path, ff->cred);
+	if (IS_ERR(backing))
+		goto fallback;
+	ff->passthrough = backing;
+	fput(lower);
+	return;
+
+fallback:
+	fuse_passthrough_release(ff, NULL);
+}
 
 static void fuse_file_accessed(struct file *file)
 {

@@ -4,6 +4,7 @@
  * counters to full 64-bit ns values.
  */
 #include <linux/clocksource.h>
+#include <linux/of.h>
 #include <linux/init.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
@@ -288,6 +289,8 @@ static u64 notrace suspended_sched_clock_read(void)
 	return cd.read_data[seq & 1].epoch_cyc;
 }
 
+static bool osborn_show_epoch __ro_after_init;
+
 int sched_clock_suspend(void)
 {
 	struct clock_read_data *rd = &cd.read_data[0];
@@ -296,6 +299,9 @@ int sched_clock_suspend(void)
 	hrtimer_cancel(&sched_clock_timer);
 	rd->read_sched_clock = suspended_sched_clock_read;
 	trace_android_vh_show_suspend_epoch_val(rd->epoch_ns, rd->epoch_cyc);
+	if (IS_ENABLED(CONFIG_OSBORN_PM_DIAGNOSTICS) && osborn_show_epoch)
+		pr_info("suspend ns:%17llu\tsuspend cycles:%17llu\n",
+			rd->epoch_ns, rd->epoch_cyc);
 
 	return 0;
 }
@@ -308,6 +314,8 @@ void sched_clock_resume(void)
 	hrtimer_start(&sched_clock_timer, cd.wrap_kt, HRTIMER_MODE_REL_HARD);
 	rd->read_sched_clock = cd.actual_read_sched_clock;
 	trace_android_vh_show_resume_epoch_val(rd->epoch_cyc);
+	if (IS_ENABLED(CONFIG_OSBORN_PM_DIAGNOSTICS) && osborn_show_epoch)
+		pr_info("resume cycles:%17llu\n", rd->epoch_cyc);
 }
 
 static struct syscore_ops sched_clock_ops = {
@@ -317,6 +325,8 @@ static struct syscore_ops sched_clock_ops = {
 
 static int __init sched_clock_syscore_init(void)
 {
+	if (IS_ENABLED(CONFIG_OSBORN_PM_DIAGNOSTICS))
+		osborn_show_epoch = of_machine_is_compatible("smartisan,osborn");
 	register_syscore_ops(&sched_clock_ops);
 
 	return 0;

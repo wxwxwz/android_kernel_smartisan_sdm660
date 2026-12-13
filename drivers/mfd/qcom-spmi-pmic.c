@@ -16,11 +16,13 @@
 #include <linux/regmap.h>
 #include <soc/qcom/qcom-spmi-pmic.h>
 
+#define PMIC_REV1		0x100
 #define PMIC_REV2		0x101
 #define PMIC_REV3		0x102
 #define PMIC_REV4		0x103
 #define PMIC_TYPE		0x104
 #define PMIC_SUBTYPE		0x105
+#define PMIC_STATUS1		0x108
 #define PMIC_FAB_ID		0x1f2
 
 #define PMIC_TYPE_VALUE		0x51
@@ -161,6 +163,35 @@ out_unlock:
 	return ret;
 }
 
+static void osborn_pmic_report(struct regmap *map, struct device *dev,
+			       const struct qcom_spmi_pmic *pmic)
+{
+	unsigned int rev1, status;
+	const char *name;
+	char suffix[24] = {};
+
+	if (pmic->subtype == PM660_SUBTYPE)
+		name = "PM660";
+	else if (pmic->subtype == PM660L_SUBTYPE)
+		name = "PM660L";
+	else
+		return;
+
+	if (regmap_read(map, PMIC_REV1, &rev1) || regmap_read(map, PMIC_STATUS1, &status)) {
+		dev_warn(dev, "unable to read PMIC revision options\n");
+		return;
+	}
+
+	if (rev1)
+		scnprintf(suffix, sizeof(suffix), ".%u.%u", pmic->rev2, rev1);
+	else if (pmic->rev2)
+		scnprintf(suffix, sizeof(suffix), ".%u", pmic->rev2);
+
+	dev_info(dev, "PMIC@SID%u: %s v%u.%u%s options: %u, %u, %u, %u\n",
+		 to_spmi_device(dev)->usid, name, pmic->major, pmic->minor, suffix,
+		 status & 3, (status >> 2) & 3, (status >> 4) & 3, (status >> 6) & 3);
+}
+
 static int pmic_spmi_load_revid(struct regmap *map, struct device *dev,
 				 struct qcom_spmi_pmic *pmic)
 {
@@ -209,6 +240,9 @@ static int pmic_spmi_load_revid(struct regmap *map, struct device *dev,
 
 	if (pmic->subtype == PM8110_SUBTYPE)
 		pmic->minor = pmic->rev2;
+
+	if (of_machine_is_compatible("smartisan,osborn"))
+		osborn_pmic_report(map, dev, pmic);
 
 	dev_dbg(dev, "%x: %s v%d.%d\n",
 		pmic->subtype, pmic->name, pmic->major, pmic->minor);
@@ -301,7 +335,29 @@ static struct spmi_driver pmic_spmi_driver = {
 		.of_match_table = pmic_spmi_id_table,
 	},
 };
+
+#ifdef MODULE
 module_spmi_driver(pmic_spmi_driver);
+#else
+/* Osborn registers the PMIC after SPMI postcore, before the arbiter. */
+static int __init pmic_spmi_osborn_init(void)
+{
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+
+	return spmi_driver_register(&pmic_spmi_driver);
+}
+arch_initcall(pmic_spmi_osborn_init);
+
+static int __init pmic_spmi_init(void)
+{
+	if (of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+
+	return spmi_driver_register(&pmic_spmi_driver);
+}
+device_initcall(pmic_spmi_init);
+#endif
 
 MODULE_DESCRIPTION("Qualcomm SPMI PMIC driver");
 MODULE_ALIAS("spmi:spmi-pmic");

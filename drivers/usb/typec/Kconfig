@@ -52,6 +52,13 @@ source "drivers/usb/typec/ucsi/Kconfig"
 
 source "drivers/usb/typec/tipd/Kconfig"
 
+config TYPEC_PM660_CC
+	tristate "Qualcomm PM660 Type-C cable detection"
+	depends on MFD_SPMI_PMIC && EXTCON
+	help
+	  Report the attachment, CC orientation and current advertisement
+	  on phones with a PM660 Type-C port.
+
 config TYPEC_ANX7411
 	tristate "Analogix ANX7411 Type-C DRP Port controller driver"
 	depends on I2C

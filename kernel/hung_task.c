@@ -10,6 +10,7 @@
 #include <linux/cpu.h>
 #include <linux/nmi.h>
 #include <linux/init.h>
+#include <linux/of.h>
 #include <linux/delay.h>
 #include <linux/freezer.h>
 #include <linux/kthread.h>
@@ -64,6 +65,14 @@ static int __read_mostly sysctl_hung_task_warnings = 10;
 static int __read_mostly did_panic;
 static bool hung_task_show_lock;
 static bool hung_task_call_panic;
+static bool osborn_gc_only __ro_after_init;
+
+static bool osborn_gc_match(struct task_struct *t)
+{
+	/* A relaxed read is sufficient for the factory command-name filter. */
+	return READ_ONCE(t->__state) == TASK_UNINTERRUPTIBLE &&
+	       !strncmp(t->comm, "f2fs_gc", sizeof("f2fs_gc") - 1);
+}
 static bool hung_task_show_all_bt;
 
 static struct task_struct *watchdog_task;
@@ -324,7 +333,7 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 		}
 
 		trace_android_vh_check_uninterruptible_tasks(t, timeout, &need_check);
-		if (need_check)
+		if (need_check && (!osborn_gc_only || osborn_gc_match(t)))
 			check_hung_task(t, timeout);
 	}
 	trace_android_vh_check_uninterruptible_tasks_dn(NULL);
@@ -510,6 +519,12 @@ static int watchdog(void *dummy)
 
 static int __init hung_task_init(void)
 {
+	if (IS_ENABLED(CONFIG_OSBORN_DIAGNOSTICS) &&
+	    of_machine_is_compatible("smartisan,osborn")) {
+		osborn_gc_only = true;
+		sysctl_hung_task_panic = 1;
+	}
+
 	atomic_notifier_chain_register(&panic_notifier_list, &panic_block);
 
 	/* Disable hung task detector on suspend */

@@ -766,7 +766,7 @@ static const struct id_mapping h264_levels[] = {
 	{ HFI_H264_LEVEL_42, V4L2_MPEG_VIDEO_H264_LEVEL_4_2 },
 	{ HFI_H264_LEVEL_5, V4L2_MPEG_VIDEO_H264_LEVEL_5_0 },
 	{ HFI_H264_LEVEL_51, V4L2_MPEG_VIDEO_H264_LEVEL_5_1 },
-	{ HFI_H264_LEVEL_52, V4L2_MPEG_VIDEO_H264_LEVEL_5_1 },
+	{ HFI_H264_LEVEL_52, V4L2_MPEG_VIDEO_H264_LEVEL_5_2 },
 };
 
 static const struct id_mapping hevc_profiles[] = {
@@ -926,6 +926,10 @@ int venus_helper_get_profile_level(struct venus_inst *inst, u32 *profile, u32 *l
 		return ret;
 
 	v4l2_id_profile_level(inst->hfi_codec, &hprop.profile_level, profile, level);
+	/* Devices that still expose a 5.1 menu must not report an invalid index. */
+	if (!inst->core->is_osborn && inst->hfi_codec == HFI_VIDEO_CODEC_H264 &&
+	    *level == V4L2_MPEG_VIDEO_H264_LEVEL_5_2)
+		*level = V4L2_MPEG_VIDEO_H264_LEVEL_5_1;
 
 	return 0;
 }

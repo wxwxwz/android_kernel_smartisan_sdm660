@@ -20,8 +20,10 @@
 
 #include <soc/qcom/ice.h>
 
+#include "../sdhci-log.h"
 #include "sdhci-cqhci.h"
 #include "sdhci-pltfm.h"
+#include "../core/osborn-trace.h"
 #include "cqhci.h"
 
 #define CORE_MCI_VERSION		0x50
@@ -267,6 +269,9 @@ struct sdhci_msm_variant_info {
 };
 
 struct sdhci_msm_host {
+#ifdef CONFIG_OSBORN_CPU_QOS
+	struct msm_io_qos *io_qos;
+#endif
 	struct platform_device *pdev;
 	void __iomem *core_mem;	/* MSM SDCC mapped address */
 	int pwr_irq;		/* power irq */
@@ -1634,10 +1639,12 @@ static void sdhci_msm_check_power_status(struct sdhci_host *host, u32 req_type)
 	if (!done) {
 		if (!wait_event_timeout(msm_host->pwr_irq_wait,
 				msm_host->pwr_irq_flag,
-				msecs_to_jiffies(MSM_PWR_IRQ_TIMEOUT_MS)))
+				msecs_to_jiffies(MSM_PWR_IRQ_TIMEOUT_MS))) {
+			sdhci_record(host, false, "power IRQ timeout: request", req_type);
 			dev_warn(&msm_host->pdev->dev,
 				 "%s: pwr_irq for req: (%d) timed out\n",
 				 mmc_hostname(host->mmc), req_type);
+		}
 	}
 
 	if ((req_type & REQ_BUS_ON) && mmc->card && !mmc->ops->get_cd(mmc)) {
@@ -2118,7 +2125,14 @@ static void sdhci_msm_set_timeout(struct sdhci_host *host, struct mmc_command *c
 		host->data_timeout = 22LL * NSEC_PER_SEC;
 }
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+#include "sdhci-msm-osborn-qos.h"
+#endif
+
 static const struct cqhci_host_ops sdhci_msm_cqhci_ops = {
+#ifdef CONFIG_OSBORN_CPU_QOS
+	.qos = msm_qos_cqe_request,
+#endif
 	.enable		= sdhci_msm_cqe_enable,
 	.disable	= sdhci_msm_cqe_disable,
 #ifdef CONFIG_MMC_CRYPTO
@@ -2453,6 +2467,9 @@ static const struct of_device_id sdhci_msm_dt_match[] = {
 MODULE_DEVICE_TABLE(of, sdhci_msm_dt_match);
 
 static const struct sdhci_ops sdhci_msm_ops = {
+#ifdef CONFIG_OSBORN_CPU_QOS
+	.qos = &msm_qos_ops,
+#endif
 	.reset = sdhci_and_cqhci_reset,
 	.set_clock = sdhci_msm_set_clock,
 	.get_min_clock = sdhci_msm_get_min_clock,
@@ -2492,6 +2509,11 @@ static inline void sdhci_msm_get_of_property(struct platform_device *pdev,
 
 	if (of_device_is_compatible(node, "qcom,msm8916-sdhci"))
 		host->quirks2 |= SDHCI_QUIRK2_BROKEN_64_BIT_DMA;
+
+	/* Match the factory SDCC1 tuning path on both Osborn variants. */
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    (host->mmc->caps & MMC_CAP_NONREMOVABLE))
+		host->quirks2 |= SDHCI_QUIRK2_USE_PIO_FOR_EMMC_TUNING;
 }
 
 static int sdhci_msm_gcc_reset(struct device *dev, struct sdhci_host *host)
@@ -2575,6 +2597,12 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 
 	sdhci_get_of_property(pdev);
 	sdhci_msm_get_of_property(pdev, host);
+	if (of_machine_is_compatible("smartisan,osborn"))
+		host->flags |= SDHCI_OSBORN_SDCC;
+#ifdef CONFIG_MMC_RING_BUFFER
+	if (host->mmc->osborn_log && of_machine_is_compatible("smartisan,osborn"))
+		host->flags |= SDHCI_OSBORN_TRACE;
+#endif
 
 	msm_host->saved_tuning_phase = INVALID_TUNING_PHASE;
 
@@ -2769,7 +2797,8 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
 	pm_runtime_set_autosuspend_delay(&pdev->dev,
-					 MSM_MMC_AUTOSUSPEND_DELAY_MS);
+					 of_machine_is_compatible("smartisan,osborn") ?
+					 200 : MSM_MMC_AUTOSUSPEND_DELAY_MS);
 	pm_runtime_use_autosuspend(&pdev->dev);
 
 	host->mmc_host_ops.start_signal_voltage_switch =
@@ -2819,7 +2848,7 @@ static void sdhci_msm_remove(struct platform_device *pdev)
 		clk_disable_unprepare(msm_host->bus_clk);
 }
 
-static int sdhci_msm_runtime_suspend(struct device *dev)
+static int __sdhci_msm_runtime_suspend(struct device *dev)
 {
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
@@ -2838,7 +2867,7 @@ static int sdhci_msm_runtime_suspend(struct device *dev)
 	return sdhci_msm_ice_suspend(msm_host);
 }
 
-static int sdhci_msm_runtime_resume(struct device *dev)
+static int __sdhci_msm_runtime_resume(struct device *dev)
 {
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
@@ -2873,8 +2902,52 @@ static int sdhci_msm_runtime_resume(struct device *dev)
 	return ret;
 }
 
+static int sdhci_msm_runtime_suspend(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	ktime_t start = ktime_get();
+	int ret = __sdhci_msm_runtime_suspend(dev);
+
+	trace_sdhci_msm_runtime_suspend(mmc_hostname(host->mmc), ret,
+					ktime_us_delta(ktime_get(), start));
+	return ret;
+}
+
+static int sdhci_msm_runtime_resume(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	ktime_t start = ktime_get();
+	int ret = __sdhci_msm_runtime_resume(dev);
+
+	trace_sdhci_msm_runtime_resume(mmc_hostname(host->mmc), ret,
+				       ktime_us_delta(ktime_get(), start));
+	return ret;
+}
+
+static int sdhci_msm_suspend(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	ktime_t start = ktime_get();
+	int ret = pm_runtime_force_suspend(dev);
+
+	trace_sdhci_msm_suspend(mmc_hostname(host->mmc), ret,
+				ktime_us_delta(ktime_get(), start));
+	return ret;
+}
+
+static int sdhci_msm_resume(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	ktime_t start = ktime_get();
+	int ret = pm_runtime_force_resume(dev);
+
+	trace_sdhci_msm_resume(mmc_hostname(host->mmc), ret,
+			       ktime_us_delta(ktime_get(), start));
+	return ret;
+}
+
 static const struct dev_pm_ops sdhci_msm_pm_ops = {
-	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	SYSTEM_SLEEP_PM_OPS(sdhci_msm_suspend, sdhci_msm_resume)
 	RUNTIME_PM_OPS(sdhci_msm_runtime_suspend, sdhci_msm_runtime_resume, NULL)
 };
 

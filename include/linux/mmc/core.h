@@ -172,6 +172,11 @@ struct mmc_request {
 	const struct bio_crypt_ctx *crypto_ctx;
 	int			crypto_key_slot;
 #endif
+#ifdef CONFIG_MMC_PERF_PROFILING
+	u32			factory_perf_epoch;
+	u32			latency_epoch;
+	u64			factory_perf_start_ns;
+#endif
 	struct uhs2_command	uhs2_cmd;
 };
 

@@ -156,6 +156,77 @@ static const struct of_device_id usb_xhci_of_match[] = {
 MODULE_DEVICE_TABLE(of, usb_xhci_of_match);
 #endif
 
+/*
+ * Factory config_imod ABI: decimal interrupt moderation in 250 ns units.
+ * Do not touch registers while suspended or after the HCD is removed.
+ */
+static int xhci_osborn_imod(struct device *dev, u32 *value, bool write)
+{
+	struct usb_hcd *hcd = dev_get_drvdata(dev);
+	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+	struct xhci_interrupter *ir;
+	unsigned long flags;
+	int ret;
+
+	ret = pm_runtime_get_if_active(dev);
+	if (ret <= 0)
+		return ret < 0 ? ret : -EACCES;
+
+	spin_lock_irqsave(&xhci->lock, flags);
+	if (!HCD_HW_ACCESSIBLE(hcd) ||
+	    xhci->xhc_state & (XHCI_STATE_DYING | XHCI_STATE_HALTED |
+			       XHCI_STATE_REMOVING) ||
+	    (hcd->state == HC_STATE_SUSPENDED &&
+	     (!xhci->shared_hcd ||
+	      xhci->shared_hcd->state == HC_STATE_SUSPENDED))) {
+		ret = -EACCES;
+		goto unlock;
+	}
+	ir = xhci->interrupters ? xhci->interrupters[0] : NULL;
+	if (!ir || !ir->ir_set) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	if (write) {
+		ret = xhci_set_interrupter_moderation(ir, *value * 250);
+		if (!ret)
+			xhci->imod_interval = *value * 250;
+	} else {
+		*value = readl(&ir->ir_set->imod) & IMODI_MASK;
+		ret = 0;
+	}
+unlock:
+	spin_unlock_irqrestore(&xhci->lock, flags);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+	return ret;
+}
+
+static ssize_t config_imod_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	u32 value;
+	int ret = xhci_osborn_imod(dev, &value, false);
+
+	return ret ? ret : sysfs_emit(buf, "%08u\n", value);
+}
+
+static ssize_t config_imod_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	u32 value;
+	int ret = kstrtou32(buf, 10, &value);
+
+	if (ret)
+		return ret;
+	if (value > IMODI_MASK)
+		return -ERANGE;
+	ret = xhci_osborn_imod(dev, &value, true);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(config_imod);
+
 int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const struct xhci_plat_priv *priv_match)
 {
 	const struct hc_driver	*driver;
@@ -253,8 +324,32 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 
 	xhci->main_hcd = hcd;
 
+	/*
+	 * Factory Osborn disables automatic USB2 LPM and avoids a second
+	 * resume wait in usbcore. xhci_hub_control() already drives a USB2
+	 * root port resume for USB_RESUME_TIMEOUT before returning.
+	 */
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    pdev->dev.parent &&
+	    of_device_is_compatible(pdev->dev.parent->of_node, "snps,dwc3")) {
+		hcd->skip_extended_resume_delay = 1;
+		hcd->skip_initial_usb2_lpm = 1;
+		pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
+	}
+
 	/* imod_interval is the interrupt moderation value in nanoseconds. */
 	xhci->imod_interval = 40000;
+
+	/* Original dwc3 host.c used xhci-imod-value in 250 ns units. */
+	if (hcd->skip_initial_usb2_lpm) {
+		u32 legacy_imod;
+
+		if (!device_property_read_u32(pdev->dev.parent,
+					      "xhci-imod-value", &legacy_imod) &&
+		    legacy_imod && legacy_imod <= IMODI_MASK)
+			xhci->imod_interval = legacy_imod * 250;
+	}
+	/* Any explicit modern imod-interval-ns property below takes priority. */
 
 	/* Iterate over all parent nodes for finding quirks */
 	for (tmpdev = &pdev->dev; tmpdev; tmpdev = tmpdev->parent) {
@@ -356,6 +451,18 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 	}
 
 	device_enable_async_suspend(&pdev->dev);
+	if (hcd->skip_initial_usb2_lpm) {
+		/* Factory xHCI platform policy: root hubs may wake the host. */
+		device_wakeup_enable(&hcd->self.root_hub->dev);
+		if (xhci->shared_hcd)
+			device_wakeup_enable(&xhci->shared_hcd->self.root_hub->dev);
+		ret = device_create_file(&pdev->dev, &dev_attr_config_imod);
+		if (ret)
+			dev_warn(&pdev->dev, "failed to create config_imod: %d\n", ret);
+		pm_runtime_mark_last_busy(&pdev->dev);
+		pm_runtime_put_autosuspend(&pdev->dev);
+		return 0;
+	}
 	pm_runtime_put_noidle(&pdev->dev);
 
 	/*
@@ -443,6 +550,9 @@ void xhci_plat_remove(struct platform_device *dev)
 	struct clk *reg_clk = xhci->reg_clk;
 	struct usb_hcd *shared_hcd = xhci->shared_hcd;
 
+	/* Drain sysfs accesses before destroying interrupters or disabling clocks. */
+	if (hcd->skip_initial_usb2_lpm)
+		device_remove_file(&dev->dev, &dev_attr_config_imod);
 	xhci->xhc_state |= XHCI_STATE_REMOVING;
 	pm_runtime_get_sync(&dev->dev);
 
@@ -617,6 +727,19 @@ static int __maybe_unused xhci_plat_runtime_resume(struct device *dev)
 	return xhci_resume(xhci, false, true);
 }
 
+static int __maybe_unused xhci_plat_runtime_idle(struct device *dev)
+{
+	struct usb_hcd *hcd = dev_get_drvdata(dev);
+
+	if (!hcd || !hcd->skip_initial_usb2_lpm)
+		return 0;
+
+	/* Match the factory delay even when the last runtime child sleeps. */
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_autosuspend(dev);
+	return -EBUSY;
+}
+
 const struct dev_pm_ops xhci_plat_pm_ops = {
 	.suspend = pm_sleep_ptr(xhci_plat_suspend),
 	.resume = pm_sleep_ptr(xhci_plat_resume),
@@ -627,7 +750,7 @@ const struct dev_pm_ops xhci_plat_pm_ops = {
 
 	SET_RUNTIME_PM_OPS(xhci_plat_runtime_suspend,
 			   xhci_plat_runtime_resume,
-			   NULL)
+			   xhci_plat_runtime_idle)
 };
 EXPORT_SYMBOL_GPL(xhci_plat_pm_ops);
 

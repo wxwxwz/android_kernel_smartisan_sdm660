@@ -11,6 +11,7 @@
 #include <linux/completion.h>
 #include <linux/err.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/key.h>
@@ -3262,6 +3263,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	int key_size, wq_id;
 	unsigned int align_mask;
 	unsigned int common_wq_flags;
+	bool osborn;
 	unsigned long long tmpll;
 	int ret;
 	size_t iv_size_padding, additional_req_size;
@@ -3437,8 +3439,10 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->workqueue_id = wq_id;
 
 	ret = -ENOMEM;
+	/* Osborn prioritizes both queues without boosting the write thread. */
+	osborn = of_machine_is_compatible("smartisan,osborn");
 	common_wq_flags = WQ_MEM_RECLAIM | WQ_SYSFS;
-	if (test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags))
+	if (osborn || test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags))
 		common_wq_flags |= WQ_HIGHPRI;
 
 	cc->io_queue = alloc_workqueue("kcryptd_io-%s-%d",
@@ -3450,8 +3454,10 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 
 	if (test_bit(DM_CRYPT_SAME_CPU, &cc->flags)) {
+		if (!osborn)
+			common_wq_flags |= WQ_CPU_INTENSIVE;
 		cc->crypt_queue = alloc_workqueue("kcryptd-%s-%d",
-						  common_wq_flags | WQ_CPU_INTENSIVE | WQ_PERCPU,
+						  common_wq_flags | WQ_PERCPU,
 						  1, devname, wq_id);
 	} else {
 		/*

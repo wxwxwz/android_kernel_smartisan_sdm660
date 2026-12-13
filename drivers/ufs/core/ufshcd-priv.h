@@ -3,11 +3,64 @@
 #ifndef _UFSHCD_PRIV_H_
 #define _UFSHCD_PRIV_H_
 
+#include <linux/blk-latency.h>
+#include <linux/hrtimer.h>
 #include <linux/pm_runtime.h>
 #include <ufs/ufshcd.h>
 
+/* Bit assignments of the Osborn dbg_print_en control. */
+#define OSB_DBG_CLOCKS		BIT(0)
+#define OSB_DBG_UIC		BIT(1)
+#define OSB_DBG_REGS		BIT(2)
+#define OSB_DBG_XFER		BIT(3)
+#define OSB_DBG_TM		BIT(4)
+#define OSB_DBG_POWER		BIT(5)
+#define OSB_DBG_HOST		BIT(6)
+#define OSB_DBG_ALL		GENMASK(6, 0)
+
+#ifdef CONFIG_DEBUG_FS
+void osborn_ufs_stats_init(struct ufs_hba *hba);
+void osborn_ufs_stats_issue(struct ufs_hba *hba, unsigned int tag);
+void osborn_ufs_stats_complete(struct ufs_hba *hba, struct ufshcd_lrb *lrb);
+void osborn_ufs_stats_debugfs(struct ufs_hba *hba);
+#else
+static inline void osborn_ufs_stats_issue(struct ufs_hba *hba, unsigned int tag) {}
+static inline void osborn_ufs_stats_complete(struct ufs_hba *hba,
+					     struct ufshcd_lrb *lrb) {}
+#endif
+
+enum osborn_ufs_error {
+	OSB_H8_EXIT, OSB_VOPS_SUSPEND, OSB_CLEAR_PENDING, OSB_FATAL,
+	OSB_UIC, OSB_CRYPTO, OSB_H8_ENTER, OSB_RESUME, OSB_SUSPEND,
+	OSB_LINK_STARTUP, OSB_POWER_CHANGE, OSB_ABORT, OSB_ERR_COUNT
+};
+
 struct ufs_hba_priv {
 	struct ufs_hba hba;
+	/* Per-controller Osborn policy; active delay protected by clk_gating.lock. */
+	bool osborn;
+	bool latency_hist_enabled;
+	spinlock_t latency_hist_lock;
+	struct io_latency_state io_lat_s;
+	bool osborn_scaled_up;
+	unsigned int osborn_gate_ms[2];
+	struct hrtimer osborn_gate_timer;
+	/* Last hold and scheduled gate, sampled locklessly in error dumps. */
+	bool osborn_clear_ua;
+	bool osborn_no_vccq;
+	spinlock_t osborn_irq_lock;
+	ktime_t osborn_irq_ts;
+	u32 osborn_irq_status;
+	ktime_t osborn_hold_ts, osborn_release_ts;
+	unsigned long osborn_hold_ip, osborn_release_ip;
+#ifdef CONFIG_DEBUG_FS
+	struct osborn_ufs_stats *osborn_stats;
+	u32 osborn_dbg_mask;
+	bool osborn_err_state;
+	atomic_t osborn_err_stats[OSB_ERR_COUNT];
+	/* 4.4 query opcodes and IDNs, protected by dev_cmd.lock. */
+	u32 osborn_queries[UPIU_QUERY_OPCODE_TOGGLE_FLAG + 1][0x12];
+#endif
 	/* Serializes AHIT register access between sysfs and the host driver */
 	struct mutex ahit_mutex;
 	/*
@@ -16,12 +69,38 @@ struct ufs_hba_priv {
 	 * the last disabler drops it back to zero. Guarded by ahit_mutex.
 	 */
 	int ahit_disable_depth;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	struct ufs_osborn_qos *osborn_qos;
+#endif
 };
 
 static inline struct ufs_hba_priv *to_hba_priv(struct ufs_hba *hba)
 {
 	return container_of(hba, struct ufs_hba_priv, hba);
 }
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+static inline bool ufs_osborn_qos_present(struct ufs_hba *hba)
+{
+	return to_hba_priv(hba)->osborn_qos != NULL;
+}
+
+void ufs_osborn_qos_prepare(struct ufs_hba *hba);
+void ufs_osborn_qos_enable(struct ufs_hba *hba, bool enable);
+void ufs_osborn_qos_start(struct ufs_hba *hba, unsigned int tag, struct request *rq);
+void ufs_osborn_qos_end(struct ufs_hba *hba, unsigned int tag);
+void ufs_osborn_qos_suspend(struct ufs_hba *hba);
+void ufs_osborn_qos_remove_sysfs(struct ufs_hba *hba);
+#else
+static inline bool ufs_osborn_qos_present(struct ufs_hba *hba) { return false; }
+static inline void ufs_osborn_qos_prepare(struct ufs_hba *hba) {}
+static inline void ufs_osborn_qos_enable(struct ufs_hba *hba, bool enable) {}
+static inline void ufs_osborn_qos_start(struct ufs_hba *hba, unsigned int tag,
+					struct request *rq) {}
+static inline void ufs_osborn_qos_end(struct ufs_hba *hba, unsigned int tag) {}
+static inline void ufs_osborn_qos_suspend(struct ufs_hba *hba) {}
+static inline void ufs_osborn_qos_remove_sysfs(struct ufs_hba *hba) {}
+#endif
 
 void ufshcd_enable_intr(struct ufs_hba *hba, u32 intrs);
 

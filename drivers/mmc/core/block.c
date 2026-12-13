@@ -18,6 +18,8 @@
  * Author:  Andrew Christian
  *          28 May 2002
  */
+#include <linux/osborn_hwinfo.h>
+#include <linux/of.h>
 #include <linux/moduleparam.h>
 #include <linux/module.h>
 #include <linux/init.h>
@@ -60,6 +62,7 @@
 #include "host.h"
 #include "bus.h"
 #include "mmc_ops.h"
+#include "osborn.h"
 #include "quirks.h"
 #include "sd_ops.h"
 
@@ -76,6 +79,7 @@ MODULE_ALIAS("mmc:block");
  * ample.
  */
 #define MMC_BLK_TIMEOUT_MS  (10 * 1000)
+#define MMC_BLK_WRITE_BUSY_TIMEOUT_MS 30000
 #define MMC_EXTRACT_INDEX_FROM_ARG(x) ((x & 0x00FF0000) >> 16)
 #define MMC_EXTRACT_VALUE_FROM_ARG(x) ((x & 0x0000FF00) >> 8)
 
@@ -126,12 +130,16 @@ struct mmc_blk_data {
 	unsigned int	read_only;
 	unsigned int	part_type;
 	unsigned int	reset_done;
+	u8		pack_threshold;
+	bool		no_pack_for_random;
 #define MMC_BLK_READ		BIT(0)
 #define MMC_BLK_WRITE		BIT(1)
 #define MMC_BLK_DISCARD		BIT(2)
 #define MMC_BLK_SECDISCARD	BIT(3)
 #define MMC_BLK_CQE_RECOVERY	BIT(4)
 #define MMC_BLK_TRIM		BIT(5)
+#define MMC_BLK_FLUSH		BIT(6)
+#define MMC_BLK_PARTSWITCH	BIT(7)
 
 	/*
 	 * Only set in main mmc_blk_data associated
@@ -235,8 +243,12 @@ static ssize_t power_ro_lock_show(struct device *dev,
 {
 	int ret;
 	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
-	struct mmc_card *card = md->queue.card;
+	struct mmc_card *card;
 	int locked = 0;
+
+	if (!md)
+		return -EINVAL;
+	card = md->queue.card;
 
 	if (card->ext_csd.boot_ro_lock & EXT_CSD_BOOT_WP_B_PERM_WP_EN)
 		locked = 2;
@@ -266,6 +278,8 @@ static ssize_t power_ro_lock_store(struct device *dev,
 		return count;
 
 	md = mmc_blk_get(dev_to_disk(dev));
+	if (!md)
+		return -EINVAL;
 	mq = &md->queue;
 
 	/* Dispatch locking to the block layer */
@@ -305,6 +319,8 @@ static ssize_t force_ro_show(struct device *dev, struct device_attribute *attr,
 	int ret;
 	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
 
+	if (!md)
+		return -EINVAL;
 	ret = sysfs_emit(buf, "%d\n",
 			 get_disk_ro(dev_to_disk(dev)) ^
 			 md->read_only);
@@ -319,6 +335,8 @@ static ssize_t force_ro_store(struct device *dev, struct device_attribute *attr,
 	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
 	unsigned long set;
 
+	if (!md)
+		return -EINVAL;
 	if (kstrtoul(buf, 0, &set)) {
 		ret = -EINVAL;
 		goto out;
@@ -333,7 +351,51 @@ out:
 
 static DEVICE_ATTR(force_ro, 0644, force_ro_show, force_ro_store);
 
+static ssize_t mmc_pack_show(struct device *dev, struct device_attribute *attr,
+			     char *buf);
+static ssize_t mmc_pack_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count);
+static DEVICE_ATTR(num_wr_reqs_to_start_packing, 0644, mmc_pack_show, mmc_pack_store);
+static DEVICE_ATTR(no_pack_for_random, 0644, mmc_pack_show, mmc_pack_store);
+
+static ssize_t mmc_pack_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
+	unsigned int value;
+
+	if (!md)
+		return -ENODEV;
+	value = attr == &dev_attr_no_pack_for_random ?
+		READ_ONCE(md->no_pack_for_random) : READ_ONCE(md->pack_threshold);
+	mmc_blk_put(md);
+	return sysfs_emit(buf, "%u\n", value);
+}
+
+static ssize_t mmc_pack_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct mmc_blk_data *md;
+	unsigned int value;
+
+	if (kstrtouint(buf, 0, &value))
+		return -EINVAL;
+	md = mmc_blk_get(dev_to_disk(dev));
+	if (!md)
+		return -ENODEV;
+	if (attr == &dev_attr_no_pack_for_random)
+		WRITE_ONCE(md->no_pack_for_random, !!value);
+	else
+		WRITE_ONCE(md->pack_threshold,
+			   min_t(unsigned int, md->queue.card->osborn->max_packed_writes,
+				 value));
+	mmc_blk_put(md);
+	return count;
+}
+
 static struct attribute *mmc_disk_attrs[] = {
+	&dev_attr_num_wr_reqs_to_start_packing.attr,
+	&dev_attr_no_pack_for_random.attr,
 	&dev_attr_force_ro.attr,
 	&dev_attr_ro_lock_until_next_power_on.attr,
 	NULL,
@@ -345,6 +407,14 @@ static umode_t mmc_disk_attrs_is_visible(struct kobject *kobj,
 	struct device *dev = kobj_to_dev(kobj);
 	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
 	umode_t mode = a->mode;
+
+	if (!md)
+		return 0;
+
+	if ((a == &dev_attr_no_pack_for_random.attr ||
+	     a == &dev_attr_num_wr_reqs_to_start_packing.attr) &&
+	    (!md->queue.card->osborn || md->area_type != MMC_BLK_DATA_AREA_MAIN))
+		mode = 0;
 
 	if (a == &dev_attr_ro_lock_until_next_power_on.attr &&
 	    (md->area_type & MMC_BLK_DATA_AREA_BOOT) &&
@@ -410,6 +480,8 @@ struct mmc_blk_ioc_data {
 	unsigned char *buf;
 	u64 buf_bytes;
 	unsigned int flags;
+#define MMC_BLK_IOC_OSBORN_RPMB	BIT(2)
+#define MMC_BLK_IOC_OSBORN_DONE	BIT(3)
 #define MMC_BLK_IOC_DROP	BIT(0)	/* drop this mrq */
 #define MMC_BLK_IOC_SBC	BIT(1)	/* use mrq.sbc */
 
@@ -430,6 +502,12 @@ static struct mmc_blk_ioc_data *mmc_blk_ioctl_copy_from_user(
 
 	if (copy_from_user(&idata->ic, user, sizeof(idata->ic))) {
 		err = -EFAULT;
+		goto idata_err;
+	}
+
+	/* Reject inverted delay ranges before issuing any command in the batch. */
+	if (idata->ic.postsleep_max_us < idata->ic.postsleep_min_us) {
+		err = -EPERM;
 		goto idata_err;
 	}
 
@@ -475,6 +553,49 @@ static int mmc_blk_ioctl_copy_to_user(struct mmc_ioc_cmd __user *ic_ptr,
 	}
 
 	return 0;
+}
+
+/*
+ * A zero opcode terminates the fixed three-command Osborn ABI. Snapshot
+ * each descriptor once, before looking at any of its user data pointers.
+ */
+static struct mmc_blk_ioc_data *
+mmc_osborn_rpmb_copy(struct mmc_ioc_cmd __user *user)
+{
+	struct mmc_blk_ioc_data *idata;
+	struct mmc_ioc_cmd ic;
+	unsigned int bytes;
+	void *buf;
+
+	if (copy_from_user(&ic, user, sizeof(ic)))
+		return ERR_PTR(-EFAULT);
+	if (!ic.opcode)
+		return NULL;
+	if (ic.opcode != (ic.write_flag ? MMC_WRITE_MULTIPLE_BLOCK :
+					  MMC_READ_MULTIPLE_BLOCK) ||
+	    ic.blksz != RPMB_FRAME_SIZE || !ic.blocks)
+		return ERR_PTR(-EINVAL);
+	/* Original limit was 256 RPMB frames per transfer. */
+	if (ic.blocks > 256)
+		return ERR_PTR(-EOVERFLOW);
+	bytes = ic.blocks * RPMB_FRAME_SIZE;
+	idata = kzalloc(sizeof(*idata), GFP_KERNEL);
+	if (!idata)
+		return ERR_PTR(-ENOMEM);
+	buf = memdup_user(u64_to_user_ptr(ic.data_ptr), bytes);
+	if (IS_ERR(buf)) {
+		kfree(idata);
+		return ERR_CAST(buf);
+	}
+	/* Only the RPMB sequence is permitted, with no preceding CMD55. */
+	ic.is_acmd = 0;
+	ic.postsleep_min_us = 0;
+	ic.postsleep_max_us = 0;
+	idata->ic = ic;
+	idata->buf = buf;
+	idata->buf_bytes = bytes;
+	idata->flags = MMC_BLK_IOC_OSBORN_RPMB;
+	return idata;
 }
 
 static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
@@ -580,6 +701,8 @@ static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
 	mmc_wait_for_req(card->host, &mrq);
 	memcpy(&idata->ic.response, cmd.resp, sizeof(cmd.resp));
 
+	if ((idata->flags & MMC_BLK_IOC_OSBORN_RPMB) && sbc.error)
+		return sbc.error;
 	if (prev_idata) {
 		memcpy(&prev_idata->ic.response, sbc.resp, sizeof(sbc.resp));
 		if (sbc.error) {
@@ -657,7 +780,11 @@ static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
 		err = __mmc_poll_for_busy(card->host, 0, busy_timeout_ms,
 					  &mmc_blk_busy_cb, &cb_data);
 
-		idata->ic.response[0] = cb_data.status;
+		/* The legacy ABI returns CMD18/25 response, not CMD13 status. */
+		if (idata->flags & MMC_BLK_IOC_OSBORN_RPMB)
+			idata->flags |= MMC_BLK_IOC_OSBORN_DONE;
+		else
+			idata->ic.response[0] = cb_data.status;
 	}
 
 	return err;
@@ -713,36 +840,30 @@ cmd_done:
 	return ioc_err ? ioc_err : err;
 }
 
-static int mmc_blk_ioctl_multi_cmd(struct mmc_blk_data *md,
-				   struct mmc_ioc_multi_cmd __user *user,
-				   struct mmc_rpmb_data *rpmb)
+static int mmc_blk_ioctl_batch(struct mmc_blk_data *md,
+				struct mmc_ioc_cmd __user *cmds, unsigned int n,
+				struct mmc_rpmb_data *rpmb, bool legacy)
 {
-	struct mmc_blk_ioc_data **idata = NULL;
-	struct mmc_ioc_cmd __user *cmds = user->cmds;
+	struct mmc_blk_ioc_data **idata;
 	struct mmc_card *card;
 	struct mmc_queue *mq;
 	int err = 0, ioc_err = 0;
-	__u64 num_of_cmds;
-	unsigned int i, n;
+	unsigned int i;
 	struct request *req;
 
-	if (copy_from_user(&num_of_cmds, &user->num_of_cmds,
-			   sizeof(num_of_cmds)))
-		return -EFAULT;
-
-	if (!num_of_cmds)
-		return 0;
-
-	if (num_of_cmds > MMC_IOC_MAX_CMDS)
-		return -EINVAL;
-
-	n = num_of_cmds;
 	idata = kcalloc(n, sizeof(*idata), GFP_KERNEL);
 	if (!idata)
 		return -ENOMEM;
 
 	for (i = 0; i < n; i++) {
-		idata[i] = mmc_blk_ioctl_copy_from_user(&cmds[i]);
+		idata[i] = legacy ? mmc_osborn_rpmb_copy(&cmds[i]) :
+				    mmc_blk_ioctl_copy_from_user(&cmds[i]);
+		if (!idata[i]) {
+			n = i;
+			if (!n)
+				goto cmd_err;
+			break;
+		}
 		if (IS_ERR(idata[i])) {
 			err = PTR_ERR(idata[i]);
 			n = i;
@@ -778,18 +899,43 @@ static int mmc_blk_ioctl_multi_cmd(struct mmc_blk_data *md,
 	ioc_err = req_to_mmc_queue_req(req)->drv_op_result;
 
 	/* copy to user if data and response */
-	for (i = 0; i < n && !err; i++)
+	for (i = 0; i < n && !err; i++) {
+		if (legacy && !(idata[i]->flags & MMC_BLK_IOC_OSBORN_DONE))
+			break;
 		err = mmc_blk_ioctl_copy_to_user(&cmds[i], idata[i]);
+	}
 
 	blk_mq_free_request(req);
 
 cmd_err:
 	for (i = 0; i < n; i++) {
-		kfree(idata[i]->buf);
+		if (legacy)
+			kfree_sensitive(idata[i]->buf);
+		else
+			kfree(idata[i]->buf);
 		kfree(idata[i]);
 	}
 	kfree(idata);
 	return ioc_err ? ioc_err : err;
+}
+
+static int mmc_blk_ioctl_multi_cmd(struct mmc_blk_data *md,
+				   struct mmc_ioc_multi_cmd __user *user,
+				   struct mmc_rpmb_data *rpmb)
+{
+	__u64 num_of_cmds;
+
+	if (copy_from_user(&num_of_cmds, &user->num_of_cmds,
+			   sizeof(num_of_cmds)))
+		return -EFAULT;
+
+	if (!num_of_cmds)
+		return 0;
+
+	if (num_of_cmds > MMC_IOC_MAX_CMDS)
+		return -EINVAL;
+
+	return mmc_blk_ioctl_batch(md, user->cmds, num_of_cmds, rpmb, false);
 }
 
 static int mmc_blk_check_blkdev(struct block_device *bdev)
@@ -1066,8 +1212,21 @@ static int mmc_blk_reset(struct mmc_blk_data *md, struct mmc_host *host,
 	 * in that case.
 	 */
 	main_md->part_curr = err ? MMC_BLK_PART_INVALID : main_md->part_type;
-	if (err)
-		return err;
+	if (err) {
+		if (!of_machine_is_compatible("smartisan,osborn"))
+			return err;
+		if (err != -EOPNOTSUPP) {
+			pr_err_ratelimited("%s: %s: failed to reset %d\n",
+					   mmc_hostname(host), __func__, err);
+			return -ENODEV;
+		}
+		/*
+		 * An unsupported reset did not select the user partition.
+		 * Leave the cache invalid so even that partition is reselected.
+		 */
+		if (!host->card)
+			return err;
+	}
 	/* Ensure we switch back to the correct partition */
 	if (mmc_blk_part_switch(host->card, md->part_type))
 		/*
@@ -1075,7 +1234,7 @@ static int mmc_blk_reset(struct mmc_blk_data *md, struct mmc_host *host,
 		 * partition, so we need to abort the whole request.
 		 */
 		return -ENODEV;
-	return 0;
+	return err;
 }
 
 static inline void mmc_blk_reset_success(struct mmc_blk_data *md, int type)
@@ -1306,6 +1465,16 @@ static void mmc_blk_issue_flush(struct mmc_queue *mq, struct request *req)
 	int ret = 0;
 
 	ret = mmc_flush_cache(card->host);
+	/*
+	 * HPI failure leaves the device state unknown. Never turn the
+	 * failed flush into success, even when the reset works.
+	 */
+	if (mq->osborn && ret == -ENODEV) {
+		if (!mmc_blk_reset(md, card->host, MMC_BLK_FLUSH))
+			mmc_blk_reset_success(md, MMC_BLK_FLUSH);
+	} else if (mq->osborn && !ret) {
+		mmc_blk_reset_success(md, MMC_BLK_FLUSH);
+	}
 	blk_mq_end_request(req, ret ? BLK_STS_IOERR : BLK_STS_OK);
 }
 
@@ -1672,13 +1841,23 @@ static int mmc_blk_cqe_issue_rw_rq(struct mmc_queue *mq, struct request *req)
 {
 	struct mmc_queue_req *mqrq = req_to_mmc_queue_req(req);
 	struct mmc_host *host = mq->card->host;
+	bool small_read;
+	int ret;
 
 	if (host->hsq_enabled)
 		return mmc_blk_hsq_issue_rw_rq(mq, req);
 
 	mmc_blk_data_prep(mq, mqrq, 0, NULL, NULL);
 
-	return mmc_blk_cqe_start_req(mq->card->host, &mqrq->brq.mrq);
+	/* Capture request fields before handing ownership to CQE. */
+	small_read = mmc_card_mmc(mq->card) &&
+		     mq->card->cid.manfid == CID_MANFID_TOSHIBA &&
+		     req_op(req) == REQ_OP_READ && blk_rq_sectors(req) &&
+		     blk_rq_sectors(req) < 8;
+	ret = mmc_blk_cqe_start_req(host, &mqrq->brq.mrq);
+	if (!ret && small_read)
+		mq->small_read_pending = true;
+	return ret;
 }
 
 static void mmc_blk_rw_rq_prep(struct mmc_queue_req *mqrq,
@@ -1912,6 +2091,11 @@ static void mmc_blk_mq_rw_recovery(struct mmc_queue *mq, struct request *req)
 	 * bytes transferred to zero in that case.
 	 */
 	err = __mmc_send_status(card, &status, 0);
+	if (card->osborn && (brq->cmd.error || brq->sbc.error))
+		pr_err_ratelimited("%s: command error %d, status err=%d resp=%#x retries=%d\n",
+				   req->q->disk->disk_name,
+				   brq->sbc.error ?: brq->cmd.error,
+				   err, err ? 0 : status, mqrq->retries);
 	if (err || mmc_blk_status_error(req, status))
 		brq->data.bytes_xfered = 0;
 
@@ -2054,7 +2238,8 @@ static int mmc_blk_card_busy(struct mmc_card *card, struct request *req)
 
 	cb_data.card = card;
 	cb_data.status = 0;
-	err = __mmc_poll_for_busy(card->host, 0, MMC_BLK_TIMEOUT_MS,
+	err = __mmc_poll_for_busy(card->host, 0,
+				  MMC_BLK_WRITE_BUSY_TIMEOUT_MS,
 				  &mmc_blk_busy_cb, &cb_data);
 
 	/*
@@ -2225,6 +2410,21 @@ static void mmc_blk_mq_post_req(struct mmc_queue *mq, struct request *req,
 	mmc_blk_mq_dec_in_flight(mq, issue_type);
 }
 
+/* Pair the completion flag with mmc_blk_rw_wait_cond() on every path. */
+static void mmc_blk_set_rw_wait(struct mmc_queue *mq, bool wait)
+{
+	unsigned long flags;
+
+	if (!mq->osborn) {
+		mq->rw_wait = wait;
+		return;
+	}
+
+	spin_lock_irqsave(&mq->lock, flags);
+	mq->rw_wait = wait;
+	spin_unlock_irqrestore(&mq->lock, flags);
+}
+
 void mmc_blk_mq_recovery(struct mmc_queue *mq)
 {
 	struct request *req = mq->recovery_req;
@@ -2232,7 +2432,7 @@ void mmc_blk_mq_recovery(struct mmc_queue *mq)
 	struct mmc_queue_req *mqrq = req_to_mmc_queue_req(req);
 
 	mq->recovery_req = NULL;
-	mq->rw_wait = false;
+	mmc_blk_set_rw_wait(mq, false);
 
 	if (mmc_blk_rq_error(&mqrq->brq)) {
 		mmc_retune_hold_now(host);
@@ -2329,7 +2529,7 @@ static void mmc_blk_mq_req_done(struct mmc_request *mrq)
 
 	mmc_blk_rw_reset_success(mq, req);
 
-	mq->rw_wait = false;
+	mmc_blk_set_rw_wait(mq, false);
 	wake_up(&mq->wait);
 
 	/* context unknown */
@@ -2388,7 +2588,7 @@ static int mmc_blk_mq_issue_rw_rq(struct mmc_queue *mq,
 	if (err)
 		goto out_post_req;
 
-	mq->rw_wait = true;
+	mmc_blk_set_rw_wait(mq, true);
 
 	err = mmc_start_request(host, &mqrq->brq.mrq);
 
@@ -2396,7 +2596,7 @@ static int mmc_blk_mq_issue_rw_rq(struct mmc_queue *mq,
 		mmc_blk_mq_post_req(mq, prev_req, true);
 
 	if (err)
-		mq->rw_wait = false;
+		mmc_blk_set_rw_wait(mq, false);
 
 	/* Release re-tuning here where there is no synchronization required */
 	if (err || mmc_host_can_done_complete(host))
@@ -2417,6 +2617,79 @@ static int mmc_blk_wait_for_idle(struct mmc_queue *mq, struct mmc_host *host)
 	return mmc_blk_rw_wait(mq, NULL);
 }
 
+/* Serialized by mq->busy. Preserve the pending flag on recovery. */
+static int mmc_blk_drain_small_reads(struct mmc_queue *mq, struct request *req)
+{
+	struct mmc_host *host = mq->card->host;
+	int ret;
+
+	if (!mq->small_read_pending || !host->cqe_enabled ||
+	    (req_op(req) != REQ_OP_FLUSH && req_op(req) != REQ_OP_DISCARD &&
+	     req_op(req) != REQ_OP_SECURE_ERASE && req_op(req) != REQ_OP_WRITE_ZEROES))
+		return 0;
+
+	ret = mmc_blk_wait_for_idle(mq, host);
+	if (ret)
+		return ret;
+	udelay(6);
+	mq->small_read_pending = false;
+	return 0;
+}
+
+/*
+ * Count legacy packing candidates at dispatch, never issue packed CMD23 or
+ * combine bios here. CQE, integrity and flush ordering remain owned by blk-mq.
+ * Requeued requests can be observed more than once.
+ */
+static void mmc_osborn_pack_dispatch(struct mmc_blk_data *md, struct request *rq)
+{
+	struct mmc_card *card = md->queue.card;
+	struct mmc_osborn_card *p = card->osborn;
+	struct mmc_osborn_pack_stats *s;
+	unsigned long flags;
+
+	if (!p || !READ_ONCE(p->enabled))
+		return;
+
+	spin_lock_irqsave(&p->lock, flags);
+	if (!p->enabled)
+		goto out;
+	s = &p->stats;
+	if (md->area_type != MMC_BLK_DATA_AREA_MAIN || req_op(rq) != REQ_OP_WRITE) {
+		if (req_op(rq) == REQ_OP_READ)
+			s->reads++;
+		else
+			s->other++;
+		goto stop;
+	}
+	s->writes++;
+	if (card->host->cqe_enabled) {
+		s->cqe++;
+		goto stop;
+	}
+	if (!(md->flags & MMC_BLK_CMD23) || p->max_packed_writes < 3 ||
+	    p->max_packed_reads < 5 || (rq->cmd_flags & (REQ_FUA | REQ_PREFLUSH)) ||
+	    (mmc_large_sector(card) && ((blk_rq_pos(rq) | blk_rq_sectors(rq)) & 7))) {
+		s->excluded++;
+		goto stop;
+	}
+	if (READ_ONCE(md->no_pack_for_random) && s->consecutive &&
+	    blk_rq_pos(rq) != s->next) {
+		s->random++;
+		s->consecutive = 0;
+	}
+	s->next = blk_rq_pos(rq) + blk_rq_sectors(rq);
+	if (s->consecutive < UINT_MAX)
+		s->consecutive++;
+	if (s->consecutive > READ_ONCE(md->pack_threshold))
+		s->eligible++;
+	goto out;
+stop:
+	s->consecutive = 0;
+out:
+	spin_unlock_irqrestore(&p->lock, flags);
+}
+
 enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req)
 {
 	struct mmc_blk_data *md = mq->blkdata;
@@ -2425,8 +2698,19 @@ enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req)
 	int ret;
 
 	ret = mmc_blk_part_switch(card, md->part_type);
-	if (ret)
+	if (ret) {
+		/* The failed request cannot be replayed across partitions. */
+		if (mq->osborn && !mmc_blk_reset(md, host, MMC_BLK_PARTSWITCH))
+			mmc_blk_reset_success(md, MMC_BLK_PARTSWITCH);
 		return MMC_REQ_FAILED_TO_START;
+	}
+	if (mq->osborn && (md->reset_done & MMC_BLK_PARTSWITCH))
+		mmc_blk_reset_success(md, MMC_BLK_PARTSWITCH);
+
+	if (mmc_blk_drain_small_reads(mq, req))
+		return MMC_REQ_BUSY;
+
+	mmc_osborn_pack_dispatch(md, req);
 
 	switch (mmc_issue_type(mq, req)) {
 	case MMC_ISSUE_SYNC:
@@ -2580,6 +2864,8 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	}
 
 	md->area_type = area_type;
+	if (card->osborn)
+		md->pack_threshold = min_t(u8, card->osborn->max_packed_writes, 17);
 
 	/*
 	 * Set the read-only status based on the supported commands
@@ -2723,6 +3009,16 @@ static long mmc_rpmb_ioctl(struct file *filp, unsigned int cmd,
 	int ret;
 
 	switch (cmd) {
+	case MMC_IOC_RPMB_CMD: {
+		struct mmc_ioc_rpmb __user *user = (void __user *)arg;
+
+		if (!rpmb->md->queue.osborn)
+			return -EINVAL;
+		if (!capable(CAP_SYS_RAWIO))
+			return -EPERM;
+		return mmc_blk_ioctl_batch(rpmb->md, user->cmds,
+					   MMC_IOC_MAX_RPMB_CMD, rpmb, true);
+	}
 	case MMC_IOC_CMD:
 		ret = mmc_blk_ioctl_cmd(rpmb->md,
 					(struct mmc_ioc_cmd __user *)arg,
@@ -3316,6 +3612,9 @@ static int mmc_blk_probe(struct mmc_card *card)
 
 	mmc_blk_rpmb_add(card);
 
+	if (mmc_card_mmc(card) && (card->host->caps & MMC_CAP_NONREMOVABLE))
+		osborn_hwinfo_set_emmc(card->cid.manfid, get_capacity(md->disk));
+
 	return 0;
 
 out:
@@ -3345,23 +3644,36 @@ static void mmc_blk_remove(struct mmc_card *card)
 	destroy_workqueue(card->complete_wq);
 }
 
-static int _mmc_blk_suspend(struct mmc_card *card)
+static int _mmc_blk_suspend(struct mmc_card *card, bool wait)
 {
 	struct mmc_blk_data *part_md;
 	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
+	int ret;
 
-	if (md) {
-		mmc_queue_suspend(&md->queue);
-		list_for_each_entry(part_md, &md->part, part) {
-			mmc_queue_suspend(&part_md->queue);
-		}
+	if (!md)
+		return 0;
+
+	ret = mmc_queue_suspend(&md->queue, wait);
+	if (ret)
+		return ret;
+	list_for_each_entry(part_md, &md->part, part) {
+		ret = mmc_queue_suspend(&part_md->queue, wait);
+		if (ret)
+			goto rollback;
 	}
 	return 0;
+
+rollback:
+	/* The failed queue undoes its own quiesce. Only undo predecessors. */
+	list_for_each_entry_continue_reverse(part_md, &md->part, part)
+		mmc_queue_resume(&part_md->queue);
+	mmc_queue_resume(&md->queue);
+	return ret;
 }
 
 static void mmc_blk_shutdown(struct mmc_card *card)
 {
-	_mmc_blk_suspend(card);
+	_mmc_blk_suspend(card, true);
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -3369,7 +3681,7 @@ static int mmc_blk_suspend(struct device *dev)
 {
 	struct mmc_card *card = mmc_dev_to_card(dev);
 
-	return _mmc_blk_suspend(card);
+	return _mmc_blk_suspend(card, !of_machine_is_compatible("smartisan,osborn"));
 }
 
 static int mmc_blk_resume(struct device *dev)

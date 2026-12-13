@@ -91,6 +91,12 @@ static void hub_event(struct work_struct *work);
 /* synchronize hub-port add/remove and peering operations */
 DEFINE_MUTEX(usb_port_peer_mutex);
 
+/* Skip only a redundant wait on a host that guarantees resume signalling. */
+static bool skip_extended_resume_delay = true;
+module_param(skip_extended_resume_delay, bool, 0644);
+MODULE_PARM_DESC(skip_extended_resume_delay,
+		"Skip extra USB2 root port resume delay on opted-in HCDs");
+
 /* cycle leds on hubs that aren't blinking for attention */
 static bool blinkenlights;
 module_param(blinkenlights, bool, S_IRUGO);
@@ -739,6 +745,33 @@ static void kick_hub_wq(struct usb_hub *hub)
 	/* the work has already been scheduled */
 	usb_autopm_put_interface_async(intf);
 	hub_put(hub);
+}
+
+/*
+ * usb_for_each_dev() pins the device, not its hub interface. Take a
+ * separate hub reference under the device lock, then drop that lock
+ * before waiting for hub_event(), which takes it too.
+ */
+int usb_flush_root_hub_events(struct usb_device *hdev, void *root)
+{
+	struct usb_device *rhdev = root;
+	struct usb_hub *hub;
+
+	if (hdev->bus != rhdev->bus || !READ_ONCE(hdev->maxchild))
+		return 0;
+
+	usb_lock_device(hdev);
+	hub = usb_hub_to_struct_hub(hdev);
+	if (hub)
+		hub_get(hub);
+	usb_unlock_device(hdev);
+
+	if (hub) {
+		if (current_work() != &hub->events)
+			flush_work(&hub->events);
+		hub_put(hub);
+	}
+	return 0;
 }
 
 void usb_kick_hub_wq(struct usb_device *hdev)
@@ -3838,7 +3871,13 @@ int usb_port_resume(struct usb_device *udev, pm_message_t msg)
 		/* drive resume for USB_RESUME_TIMEOUT msec */
 		dev_dbg(&udev->dev, "usb %sresume\n",
 				(PMSG_IS_AUTO(msg) ? "auto-" : ""));
-		msleep(USB_RESUME_TIMEOUT);
+		if (!skip_extended_resume_delay || hub->hdev->parent ||
+		    hub_is_superspeed(hub->hdev) ||
+		    !bus_to_hcd(udev->bus)->skip_extended_resume_delay ||
+		    !test_and_clear_bit(port1 - 1,
+				&bus_to_hcd(udev->bus)->resume_wait_done))
+			usleep_range(USB_RESUME_TIMEOUT * 1000,
+				     (USB_RESUME_TIMEOUT + 1) * 1000);
 
 		/* Virtual root hubs can trigger on GET_PORT_STATUS to
 		 * stop resume signaling.  Then finish the resume
@@ -3861,7 +3900,7 @@ int usb_port_resume(struct usb_device *udev, pm_message_t msg)
 		}
 
 		/* TRSMRCY = 10 msec */
-		msleep(10);
+		usleep_range(10000, 10500);
 	}
 
 	if (udev->persist_enabled)
@@ -4802,7 +4841,9 @@ static void hub_set_initial_usb2_lpm_policy(struct usb_device *udev)
 	struct usb_hub *hub = usb_hub_to_struct_hub(udev->parent);
 	int connect_type = USB_PORT_CONNECT_TYPE_UNKNOWN;
 
-	if (!udev->usb2_hw_lpm_capable || !udev->bos)
+	/* Stock hub_port_init did not activate the initial USB2 LPM policy. */
+	if (bus_to_hcd(udev->bus)->skip_initial_usb2_lpm ||
+	    !udev->usb2_hw_lpm_capable || !udev->bos)
 		return;
 
 	if (hub)

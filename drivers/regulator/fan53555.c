@@ -142,6 +142,7 @@ struct fan53555_device_info {
 	unsigned int mode_mask;
 	/* Sleep voltage cache */
 	unsigned int sleep_vol_cache;
+	bool disable_suspend;
 	/* Slew rate */
 	unsigned int slew_reg;
 	unsigned int slew_mask;
@@ -156,6 +157,8 @@ static int fan53555_set_suspend_voltage(struct regulator_dev *rdev, int uV)
 	struct fan53555_device_info *di = rdev_get_drvdata(rdev);
 	int ret;
 
+	if (di->disable_suspend)
+		return 0;
 	if (di->sleep_vol_cache == uV)
 		return 0;
 	ret = regulator_map_voltage_linear(rdev, uV, uV);
@@ -649,6 +652,10 @@ static const struct of_device_id __maybe_unused fan53555_dt_ids[] = {
 		.compatible = "fcs,fan53555",
 		.data = (void *)FAN53555_VENDOR_FAIRCHILD
 	}, {
+		/* Factory HL7509 uses the same FAN53555 voltage setup. */
+		.compatible = "halo,hl7509",
+		.data = (void *)FAN53555_VENDOR_FAIRCHILD,
+	}, {
 		.compatible = "rockchip,rk8600",
 		.data = (void *)FAN53555_VENDOR_ROCKCHIP
 	}, {
@@ -695,6 +702,8 @@ static int fan53555_regulator_probe(struct i2c_client *client)
 				     "Platform data not found!\n");
 
 	di->regulator = pdata->regulator;
+	di->disable_suspend = device_property_read_bool(&client->dev,
+						       "fcs,disable-suspend");
 	di->vendor = (uintptr_t)i2c_get_match_data(client);
 	if (!dev_fwnode(&client->dev)) {
 		/* if no ramp constraint set, get the pdata ramp_delay */
@@ -754,6 +763,9 @@ static const struct i2c_device_id fan53555_id[] = {
 		.driver_data = FAN53526_VENDOR_FAIRCHILD
 	}, {
 		.name = "fan53555",
+		.driver_data = FAN53555_VENDOR_FAIRCHILD
+	}, {
+		.name = "hl7509",
 		.driver_data = FAN53555_VENDOR_FAIRCHILD
 	}, {
 		.name = "rk8600",

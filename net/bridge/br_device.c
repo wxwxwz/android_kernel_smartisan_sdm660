@@ -56,7 +56,8 @@ netdev_tx_t br_dev_xmit(struct sk_buff *skb, struct net_device *dev)
 		return NETDEV_TX_OK;
 	}
 
-	dev_sw_netstats_tx_add(dev, 1, skb->len);
+	if (!IS_ENABLED(CONFIG_IP_OSBORN_COMPAT))
+		dev_sw_netstats_tx_add(dev, 1, skb->len);
 
 	br_switchdev_frame_unmark(skb);
 	BR_INPUT_SKB_CB(skb)->brdev = dev;
@@ -64,6 +65,10 @@ netdev_tx_t br_dev_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	skb_reset_mac_header(skb);
 	skb_pull(skb, ETH_HLEN);
+
+	/* Osborn counts TX and RX bytes without the Ethernet header. */
+	if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT))
+		dev_sw_netstats_tx_add(dev, 1, skb->len);
 
 	if (!br_allowed_ingress(br, br_vlan_group_rcu(br), skb, &vid,
 				&state, &vlan))

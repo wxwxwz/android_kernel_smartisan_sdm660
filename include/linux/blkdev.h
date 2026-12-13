@@ -656,7 +656,12 @@ struct request_queue {
 	 */
 	struct mutex		debugfs_mutex;
 
+#if defined(CONFIG_OSBORN_CORE_COMPAT) && defined(CONFIG_PM)
+	/* Runtime PM owner for SCSI queues without request-based PM. */
+	ANDROID_KABI_USE(1, struct device *osborn_pm_dev);
+#else
 	ANDROID_KABI_RESERVE(1);
+#endif
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);

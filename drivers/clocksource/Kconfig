@@ -342,6 +342,14 @@ config ARM_ARCH_TIMER_EVTSTREAM
 	  This must be disabled for hardware validation purposes to detect any
 	  hardware anomalies of missing events.
 
+config MSM_TIMER_LEAP
+	bool "Qualcomm virtual timer counter rollover workaround"
+	depends on ARM_ARCH_TIMER && ARM64 && ARCH_QCOM
+	help
+	  Retry virtual counter reads while all low 32 bits are set on
+	  affected Qualcomm systems, including the arm64 vDSO fast path.
+	  Keep the CPU-specific counter accessors and ordering barriers.
+
 config ARM_ARCH_TIMER_OOL_WORKAROUND
 	bool
 

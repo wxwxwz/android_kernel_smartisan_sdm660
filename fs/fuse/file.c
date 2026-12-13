@@ -27,7 +27,7 @@
 
 static int fuse_send_open(struct fuse_mount *fm, u64 nodeid,
 			  unsigned int open_flags, int opcode,
-			  struct fuse_open_out *outargp)
+			  struct fuse_open_out *outargp, struct fuse_file *ff)
 {
 	struct fuse_open_in inarg;
 	FUSE_ARGS(args);
@@ -50,6 +50,8 @@ static int fuse_send_open(struct fuse_mount *fm, u64 nodeid,
 	args.out_numargs = 1;
 	args.out_args[0].size = sizeof(*outargp);
 	args.out_args[0].value = outargp;
+	if (fm->fc->osborn_fd && opcode == FUSE_OPEN)
+		args.osborn_open = ff;
 
 	return fuse_simple_request(fm, &args);
 }
@@ -83,6 +85,9 @@ struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release)
 
 void fuse_file_free(struct fuse_file *ff)
 {
+	/* CREATE may fail validation after the daemon supplied a descriptor. */
+	if (ff->fm->fc->osborn_fd && fuse_file_passthrough(ff))
+		fuse_passthrough_release(ff, NULL);
 	kfree(ff->args);
 	kfree(ff);
 }
@@ -172,7 +177,7 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
 		struct fuse_open_out *outargp = &ff->args->open_outarg;
 		int err;
 
-		err = fuse_send_open(fm, nodeid, open_flags, opcode, outargp);
+		err = fuse_send_open(fm, nodeid, open_flags, opcode, outargp, ff);
 		if (!err) {
 			ff->fh = outargp->fh;
 			ff->open_flags = outargp->open_flags;
@@ -231,6 +236,9 @@ int fuse_finish_open(struct inode *inode, struct file *file)
 	struct fuse_file *ff = file->private_data;
 	struct fuse_conn *fc = get_fuse_conn(inode);
 	int err;
+
+	if (fc->osborn_fd)
+		fuse_osborn_finish_fd(file);
 
 	err = fuse_file_io_open(file, inode);
 	if (err)
@@ -339,7 +347,7 @@ static void fuse_prepare_release(struct fuse_inode *fi, struct fuse_file *ff,
 	struct fuse_release_args *ra = &ff->args->release_args;
 
 	if (fuse_file_passthrough(ff))
-		fuse_passthrough_release(ff, fuse_inode_backing(fi));
+		fuse_passthrough_release(ff, fi ? fuse_inode_backing(fi) : NULL);
 
 	/* Inode is NULL on error path of fuse_create_open() */
 	if (likely(fi)) {
@@ -1835,6 +1843,15 @@ static ssize_t fuse_direct_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return res;
 }
 
+static inline bool fuse_use_passthrough(struct fuse_file *ff)
+{
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	return ff->passthrough && !READ_ONCE(ff->osborn_mapped);
+#else
+	return false;
+#endif
+}
+
 static ssize_t fuse_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
@@ -1864,7 +1881,7 @@ static ssize_t fuse_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	/* FOPEN_DIRECT_IO overrides FOPEN_PASSTHROUGH */
 	if (ff->open_flags & FOPEN_DIRECT_IO)
 		return fuse_direct_read_iter(iocb, to);
-	else if (fuse_file_passthrough(ff))
+	else if (fuse_use_passthrough(ff))
 		return fuse_passthrough_read_iter(iocb, to);
 	else
 		return fuse_cache_read_iter(iocb, to);
@@ -1902,7 +1919,7 @@ static ssize_t fuse_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	/* FOPEN_DIRECT_IO overrides FOPEN_PASSTHROUGH */
 	if (ff->open_flags & FOPEN_DIRECT_IO)
 		return fuse_direct_write_iter(iocb, from);
-	else if (fuse_file_passthrough(ff))
+	else if (fuse_use_passthrough(ff))
 		return fuse_passthrough_write_iter(iocb, from);
 	else
 		return fuse_cache_write_iter(iocb, from);
@@ -1921,7 +1938,8 @@ static ssize_t fuse_splice_read(struct file *in, loff_t *ppos,
 #endif
 
 	/* FOPEN_DIRECT_IO overrides FOPEN_PASSTHROUGH */
-	if (fuse_file_passthrough(ff) && !(ff->open_flags & FOPEN_DIRECT_IO))
+	if (fuse_use_passthrough(ff) && !ff->fm->fc->osborn_fd &&
+	    !(ff->open_flags & FOPEN_DIRECT_IO))
 		return fuse_passthrough_splice_read(in, ppos, pipe, len, flags);
 	else
 		return filemap_splice_read(in, ppos, pipe, len, flags);
@@ -1939,7 +1957,8 @@ static ssize_t fuse_splice_write(struct pipe_inode_info *pipe, struct file *out,
 #endif
 
 	/* FOPEN_DIRECT_IO overrides FOPEN_PASSTHROUGH */
-	if (fuse_file_passthrough(ff) && !(ff->open_flags & FOPEN_DIRECT_IO))
+	if (fuse_use_passthrough(ff) && !ff->fm->fc->osborn_fd &&
+	    !(ff->open_flags & FOPEN_DIRECT_IO))
 		return fuse_passthrough_splice_write(pipe, out, ppos, len, flags);
 	else
 		return iter_file_splice_write(pipe, out, ppos, len, flags);
@@ -2462,7 +2481,12 @@ static int fuse_file_mmap(struct file *file, struct vm_area_struct *vma)
 	 * in passthrough mode, either mmap to backing file or fail mmap,
 	 * because mixing cached mmap and passthrough io mode is not allowed.
 	 */
-	if (fuse_file_passthrough(ff))
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	/* Keep the reference alive through asynchronous completions. */
+	if (fc->osborn_fd)
+		WRITE_ONCE(ff->osborn_mapped, true);
+#endif
+	if (fuse_use_passthrough(ff))
 		return fuse_passthrough_mmap(file, vma);
 	/*
 	 * Old Android passthrough did not handle this case, but did allow the mmap to continue.
@@ -3292,7 +3316,7 @@ static int fuse_file_fadvise(struct file *file, loff_t offset, loff_t len, int a
 {
 	struct fuse_file *ff = file->private_data;
 
-	if (fuse_file_passthrough(ff))
+	if (fuse_use_passthrough(ff) && !ff->fm->fc->osborn_fd)
 		return fuse_passthrough_fadvise(ff, offset, len, advice);
 
 	return generic_fadvise(file, offset, len, advice);

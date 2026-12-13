@@ -353,6 +353,9 @@ config ARCH_MMAP_RND_COMPAT_BITS_MIN
 config ARCH_MMAP_RND_COMPAT_BITS_MAX
 	default 16
 
+config ARCH_MMAP_RND_COMPAT_BITS
+	default 16 if OSBORN_HWINFO && COMPAT && ARM64_4K_PAGES
+
 config NO_IOPORT_MAP
 	def_bool y if !PCI
 
@@ -2527,6 +2530,21 @@ config DMI
 	  This option is only useful on systems that have UEFI firmware.
 	  However, even with this option, the resultant kernel should
 	  continue to boot on existing non-UEFI platforms.
+
+config BUILD_ARM64_APPENDED_DTB_IMAGE
+	bool "Build an appended DTB image for Smartisan Osborn"
+	depends on ARCH_QCOM && OF && !EFI_ZBOOT
+	help
+	  Build Image.gz-dtb by default for loaders expecting concatenated
+	  device trees. The standalone Image and Image.gz remain available.
+
+config BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES
+	string "Ordered device tree names to append"
+	depends on BUILD_ARM64_APPENDED_DTB_IMAGE
+	help
+	  Space-separated paths relative to arch/arm64/boot/dts without the
+	  .dtb suffix. An empty list selects the two production Osborn boards,
+	  SDM660 followed by SDM630, regardless of other built device trees.
 
 endmenu # "Boot options"
 

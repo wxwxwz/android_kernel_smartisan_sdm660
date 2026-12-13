@@ -4,6 +4,8 @@
  * policies)
  */
 
+#include <linux/osborn_wake.h>
+#include "osborn.h"
 #include <trace/hooks/sched.h>
 #undef TRACE_INCLUDE_PATH
 #include "sched.h"
@@ -334,8 +336,9 @@ int alloc_rt_sched_group(struct task_group *tg, struct task_group *parent)
 
 static inline bool need_pull_rt_task(struct rq *rq, struct task_struct *prev)
 {
-	/* Try to pull RT tasks here if we lower this rq's prio */
-	return rq->online && rq->rt.highest_prio.curr > prev->prio;
+	/* Isolated Osborn CPUs should not pull tasks after a priority drop. */
+	return rq->online && rq->rt.highest_prio.curr > prev->prio &&
+	       !osborn_sched_isolated(cpu_of(rq));
 }
 
 static inline int rt_overloaded(struct rq *rq)
@@ -862,6 +865,43 @@ static int do_sched_rt_period_timer(struct rt_bandwidth *rt_b, int overrun)
 	return idle;
 }
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+/* Called under the runqueue lock. Bound both work and output, never panic. */
+static noinline void osborn_rt_dump_once(struct rt_rq *rt_rq)
+{
+	static atomic_t dumped = ATOMIC_INIT(0);
+	struct rt_prio_array *array = &rt_rq->active;
+	struct sched_rt_entity *rt_se;
+	unsigned int prio, scanned = 0;
+	char buf[500];
+	size_t len;
+
+	if (atomic_cmpxchg(&dumped, 0, 1))
+		return;
+
+	len = scnprintf(buf, sizeof(buf),
+			"sched: RT throttling activated for rt_rq %p (cpu %d)\n",
+			rt_rq, cpu_of(rq_of_rt_rq(rt_rq)));
+	if (!bitmap_empty(array->bitmap, MAX_RT_PRIO))
+		len += scnprintf(buf + len, sizeof(buf) - len, "potential CPU hogs:\n");
+	for_each_set_bit(prio, array->bitmap, MAX_RT_PRIO) {
+		list_for_each_entry(rt_se, &array->queue[prio], run_list) {
+			struct task_struct *p;
+
+			if (++scanned > 128 || len >= sizeof(buf) - 1)
+				goto out;
+			if (!rt_entity_is_task(rt_se))
+				continue;
+			p = rt_task_of(rt_se);
+			len += scnprintf(buf + len, sizeof(buf) - len,
+					 "\t%.*s (%d)\n", TASK_COMM_LEN, p->comm, task_pid_nr(p));
+		}
+	}
+out:
+	printk_deferred("%s", buf);
+}
+#endif
+
 static int sched_rt_runtime_exceeded(struct rt_rq *rt_rq)
 {
 	u64 runtime = sched_rt_runtime(rt_rq);
@@ -886,7 +926,12 @@ static int sched_rt_runtime_exceeded(struct rt_rq *rt_rq)
 		 */
 		if (likely(rt_b->rt_runtime)) {
 			rt_rq->rt_throttled = 1;
-			printk_deferred_once("sched: RT throttling activated\n");
+#ifdef CONFIG_OSBORN_CPU_QOS
+			if (osborn_track_idle)
+				osborn_rt_dump_once(rt_rq);
+			else
+#endif
+				printk_deferred_once("sched: RT throttling activated\n");
 
 			trace_android_vh_dump_throttled_rt_tasks(
 				raw_smp_processor_id(),
@@ -1573,6 +1618,16 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 	if (target_cpu >= 0)
 		return target_cpu;
 
+	/* Factory RT placement consults the priority mask on every selection. */
+	if (osborn_sched_active()) {
+		rcu_read_lock();
+		target_cpu = find_lowest_rq(p, p);
+		if (target_cpu >= 0 && p->prio < cpu_rq(target_cpu)->rt.highest_prio.curr)
+			cpu = target_cpu;
+		rcu_read_unlock();
+		return cpu;
+	}
+
 	/* For anything but wake ups, just return the task_cpu */
 	if (!(flags & (WF_TTWU | WF_FORK)))
 		goto out;
@@ -1861,6 +1916,42 @@ EXPORT_SYMBOL_GPL(pick_highest_pushable_task);
 
 static DEFINE_PER_CPU(cpumask_var_t, local_cpu_mask);
 
+/*
+ * cpupri has already intersected priority and affinity, including proxy
+ * execution constraints. Rank only those candidates, using capacity-scaled
+ * PELT load in place of the factory per-rq runnable window.
+ */
+static int osborn_lowest_rt_cpu(struct task_struct *p, const struct cpumask *mask)
+{
+	unsigned long best_load = ULONG_MAX;
+	int prev = task_cpu(p), best = -1, cpu;
+	bool big = osborn_full_boost();
+
+	for_each_cpu(cpu, mask) {
+		struct rq *rq = cpu_rq(cpu);
+		unsigned long capacity, load;
+
+		if (!cpu_active(cpu) || osborn_sched_isolated(cpu) ||
+		    !sched_core_cookie_match(rq, p))
+			continue;
+
+		capacity = arch_scale_cpu_capacity(cpu);
+		if (!capacity || (big && capacity < SCHED_CAPACITY_SCALE))
+			continue;
+
+		load = cpu_util_cfs(cpu) + cpu_util_rt(rq) + cpu_util_dl(rq) +
+		       cpu_util_irq(rq);
+		load = (load << SCHED_CAPACITY_SHIFT) / capacity;
+		if (load < best_load ||
+		    (load == best_load &&
+		     (cpu == prev || (best != prev && cpus_share_cache(prev, cpu))))) {
+			best_load = load;
+			best = cpu;
+		}
+	}
+	return best;
+}
+
 static int find_lowest_rq(struct task_struct *sched_ctx, struct task_struct *exec_ctx)
 {
 	struct sched_domain *sd;
@@ -1900,6 +1991,9 @@ static int find_lowest_rq(struct task_struct *sched_ctx, struct task_struct *exe
 
 	if (!ret)
 		return -1; /* No targets found */
+
+	if (osborn_sched_active() && sched_ctx == exec_ctx)
+		return osborn_lowest_rt_cpu(sched_ctx, lowest_mask);
 
 	cpu = task_cpu(sched_ctx);
 
@@ -2595,7 +2689,8 @@ static void switched_from_rt(struct rq *rq, struct task_struct *p)
 	 * we may need to handle the pulling of RT tasks
 	 * now.
 	 */
-	if (!task_on_rq_queued(p) || rq->rt.rt_nr_running)
+	if (!task_on_rq_queued(p) || rq->rt.rt_nr_running ||
+	    osborn_sched_isolated(cpu_of(rq)))
 		return;
 
 	rt_queue_pull_task(rq);

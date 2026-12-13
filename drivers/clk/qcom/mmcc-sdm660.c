@@ -6,6 +6,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/bitops.h>
 #include <linux/err.h>
 #include <linux/platform_device.h>
@@ -470,18 +471,20 @@ static const struct freq_tbl ftbl_ahb_clk_src[] = {
 	{ }
 };
 
+static struct clk_init_data ahb_clk_src_init = {
+	.name = "ahb_clk_src",
+	.parent_data = mmcc_xo_mmpll0_gpll0_gpll0_div,
+	.num_parents = ARRAY_SIZE(mmcc_xo_mmpll0_gpll0_gpll0_div),
+	.ops = &clk_rcg2_ops,
+};
+
 static struct clk_rcg2 ahb_clk_src = {
 	.cmd_rcgr = 0x5000,
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = mmcc_xo_mmpll0_gpll0_gpll0_div_map,
 	.freq_tbl = ftbl_ahb_clk_src,
-	.clkr.hw.init = &(struct clk_init_data){
-		.name = "ahb_clk_src",
-		.parent_data = mmcc_xo_mmpll0_gpll0_gpll0_div,
-		.num_parents = ARRAY_SIZE(mmcc_xo_mmpll0_gpll0_gpll0_div),
-		.ops = &clk_rcg2_ops,
-	},
+	.clkr.hw.init = &ahb_clk_src_init,
 };
 
 static struct clk_rcg2 byte0_clk_src = {
@@ -1076,19 +1079,21 @@ static const struct freq_tbl ftbl_video_core_clk_src[] = {
 	{ }
 };
 
+static struct clk_init_data video_core_clk_src_init = {
+	.name = "video_core_clk_src",
+	.parent_data = mmcc_xo_mmpll0_mmpll8_mmpll3_mmpll6_gpll0_mmpll7,
+	.num_parents = ARRAY_SIZE(mmcc_xo_mmpll0_mmpll8_mmpll3_mmpll6_gpll0_mmpll7),
+	.ops = &clk_rcg2_ops,
+	.flags = CLK_IS_CRITICAL,
+};
+
 static struct clk_rcg2 video_core_clk_src = {
 	.cmd_rcgr = 0x1000,
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = mmcc_xo_mmpll0_mmpll8_mmpll3_mmpll6_gpll0_mmpll7_map,
 	.freq_tbl = ftbl_video_core_clk_src,
-	.clkr.hw.init = &(struct clk_init_data){
-		.name = "video_core_clk_src",
-		.parent_data = mmcc_xo_mmpll0_mmpll8_mmpll3_mmpll6_gpll0_mmpll7,
-		.num_parents = ARRAY_SIZE(mmcc_xo_mmpll0_mmpll8_mmpll3_mmpll6_gpll0_mmpll7),
-		.ops = &clk_rcg2_ops,
-		.flags = CLK_IS_CRITICAL,
-	},
+	.clkr.hw.init = &video_core_clk_src_init,
 };
 
 static struct clk_rcg2 vsync_clk_src = {
@@ -2833,6 +2838,13 @@ static int mmcc_660_probe(struct platform_device *pdev)
 	regmap = qcom_cc_map(pdev, &mmcc_660_desc);
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		ahb_clk_src_init.ops = &clk_osborn_ahb_ops;
+		video_core_clk_src_init.ops = &clk_osborn_video_ops;
+		video_core_clk_src_init.flags |= CLK_OPS_PARENT_ENABLE;
+	}
+
 
 	if (is_sdm630)
 		sdm630_clock_override();

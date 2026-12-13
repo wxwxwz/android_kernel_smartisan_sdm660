@@ -16,6 +16,7 @@
 #include <net/fib_rules.h>
 #include <net/ip_tunnels.h>
 #include <linux/indirect_call_wrapper.h>
+#include <linux/osborn_napi.h>
 
 #if defined(CONFIG_IPV6) && defined(CONFIG_IPV6_MULTIPLE_TABLES)
 #ifdef CONFIG_IP_MULTIPLE_TABLES
@@ -214,10 +215,41 @@ static int uid_range_set(struct fib_kuid_range *range)
 	return uid_valid(range->start) && uid_valid(range->end);
 }
 
-static struct fib_kuid_range nla_get_kuid_range(struct nlattr **tb)
+/*
+ * Android 4.4 sent UID_START and UID_END as separate native u32s.
+ * The same slots now hold zero-length padding and a u8 L3MDEV flag.
+ * Reject ambiguous requests before either add or delete can accidentally
+ * apply a rule without its UID filter. Dumps always use FRA_UID_RANGE.
+ */
+static int fib_osborn_uid_attrs(struct nlattr **tb, bool *legacy)
+{
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	const struct nlattr *start = tb[FRA_PAD], *end = tb[FRA_L3MDEV];
+
+	static_assert(FRA_PAD == 18 && FRA_L3MDEV == 19);
+	if (!osborn_softnet || ((!start || !nla_len(start)) &&
+			       (!end || nla_len(end) == sizeof(u8))))
+		return 0;
+
+	if (!start || !end || tb[FRA_UID_RANGE] ||
+	    nla_len(start) != sizeof(u32) || nla_len(end) != sizeof(u32))
+		return -EINVAL;
+
+	*legacy = true;
+#endif
+	return 0;
+}
+
+static struct fib_kuid_range nla_get_kuid_range(struct nlattr **tb, bool legacy)
 {
 	struct fib_rule_uid_range *in;
 	struct fib_kuid_range out;
+
+	if (legacy) {
+		out.start = make_kuid(current_user_ns(), nla_get_u32(tb[FRA_PAD]));
+		out.end = make_kuid(current_user_ns(), nla_get_u32(tb[FRA_L3MDEV]));
+		return out;
+	}
 
 	in = (struct fib_rule_uid_range *)nla_data(tb[FRA_UID_RANGE]);
 
@@ -575,7 +607,13 @@ static int fib_nl2rule(struct net *net, struct nlmsghdr *nlh,
 {
 	struct fib_rule_hdr *frh = nlmsg_data(nlh);
 	struct fib_rule *nlrule = NULL;
+	bool legacy_uid = false;
 	int err = -EINVAL;
+
+	if (fib_osborn_uid_attrs(tb, &legacy_uid)) {
+		NL_SET_ERR_MSG(extack, "Expected two legacy UID attributes");
+		goto errout;
+	}
 
 	if (frh->src_len)
 		if (!tb[FRA_SRC] ||
@@ -633,7 +671,7 @@ static int fib_nl2rule(struct net *net, struct nlmsghdr *nlh,
 	if (tb[FRA_TUN_ID])
 		nlrule->tun_id = nla_get_be64(tb[FRA_TUN_ID]);
 
-	if (tb[FRA_L3MDEV] &&
+	if (!legacy_uid && tb[FRA_L3MDEV] &&
 	    fib_nl2rule_l3mdev(tb[FRA_L3MDEV], nlrule, extack) < 0)
 		goto errout_free;
 
@@ -667,14 +705,14 @@ static int fib_nl2rule(struct net *net, struct nlmsghdr *nlh,
 		goto errout_free;
 	}
 
-	if (tb[FRA_UID_RANGE]) {
+	if (legacy_uid || tb[FRA_UID_RANGE]) {
 		if (current_user_ns() != net->user_ns) {
 			err = -EPERM;
 			NL_SET_ERR_MSG(extack, "No permission to set uid");
 			goto errout_free;
 		}
 
-		nlrule->uid_range = nla_get_kuid_range(tb);
+		nlrule->uid_range = nla_get_kuid_range(tb, legacy_uid);
 
 		if (!uid_range_set(&nlrule->uid_range) ||
 		    !uid_lte(nlrule->uid_range.start, nlrule->uid_range.end)) {
@@ -856,7 +894,14 @@ static const struct nla_policy fib_rule_policy[FRA_MAX + 1] = {
 	[FRA_SUPPRESS_PREFIXLEN] = { .type = NLA_U32 },
 	[FRA_SUPPRESS_IFGROUP] = { .type = NLA_U32 },
 	[FRA_GOTO]	= { .type = NLA_U32 },
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	/* As with deprecated NLA_U8 parsing, require at least one byte.
+	 * fib_osborn_uid_attrs checks both lengths together on Osborn.
+	 */
+	[FRA_L3MDEV]	= NLA_POLICY_MIN_LEN(sizeof(u8)),
+#else
 	[FRA_L3MDEV]	= { .type = NLA_U8 },
+#endif
 	[FRA_UID_RANGE]	= { .len = sizeof(struct fib_rule_uid_range) },
 	[FRA_PROTOCOL]  = { .type = NLA_U8 },
 	[FRA_IP_PROTO]  = { .type = NLA_U8 },

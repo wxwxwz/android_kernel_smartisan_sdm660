@@ -21,6 +21,10 @@
 /*#define DEBUG*/
 
 #include <linux/pm_qos.h>
+#include <linux/osborn_qos.h>
+#include <linux/osborn_idle.h>
+#include <linux/sched/idle.h>
+#include <linux/sched/isolation.h>
 #include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
@@ -247,12 +251,34 @@ bool cpu_latency_qos_request_active(struct pm_qos_request *req)
 }
 EXPORT_SYMBOL_GPL(cpu_latency_qos_request_active);
 
+/*
+ * The Osborn latency notifier skips isolated CPUs. Keep the system-wide
+ * wake_up_all_idle_cpus() contract intact for suspend and idle teardown.
+ */
+static void cpu_latency_wake_idle(void)
+{
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (osborn_track_idle) {
+		int cpu;
+
+		for_each_online_cpu(cpu) {
+			preempt_disable();
+			if (cpu != smp_processor_id() && !cpu_is_isolated(cpu))
+				wake_up_if_idle(cpu);
+			preempt_enable();
+		}
+		return;
+	}
+#endif
+	wake_up_all_idle_cpus();
+}
+
 static void cpu_latency_qos_apply(struct pm_qos_request *req,
 				  enum pm_qos_req_action action, s32 value)
 {
 	int ret = pm_qos_update_target(req->qos, &req->node, action, value);
 	if (ret > 0)
-		wake_up_all_idle_cpus();
+		cpu_latency_wake_idle();
 }
 
 /**
@@ -375,7 +401,7 @@ static ssize_t cpu_latency_qos_read(struct file *filp, char __user *buf,
 		return -EINVAL;
 
 	spin_lock_irqsave(&pm_qos_lock, flags);
-	value = pm_qos_get_value(&cpu_latency_constraints);
+	value = min(pm_qos_get_value(&cpu_latency_constraints), osborn_qos_min_limit());
 	spin_unlock_irqrestore(&pm_qos_lock, flags);
 
 	return simple_read_from_buffer(buf, count, f_pos, &value, sizeof(s32));

@@ -7,7 +7,9 @@
  *  Copyright (C) 2005-2007 Pierre Ossman, All Rights Reserved.
  */
 
+#include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/of.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
@@ -404,6 +406,12 @@ int mmc_sd_switch_hs(struct mmc_card *card)
 		goto out;
 
 	if ((status[16] & 0xF) != HIGH_SPEED_BUS_SPEED) {
+		if (of_machine_is_compatible("smartisan,osborn")) {
+			pr_warn("%s: high-speed switch rejected, status %x\n",
+				mmc_hostname(card->host), status[16] & 0xf);
+			err = -EBUSY;
+			goto out;
+		}
 		pr_warn("%s: Problem switching card into high-speed mode!\n",
 			mmc_hostname(card->host));
 		err = 0;
@@ -449,6 +457,29 @@ static int sd_select_driver_type(struct mmc_card *card, u8 *status)
 	return 0;
 }
 
+/* Prefer SDR50 over DDR50 and exclude modes above the host clock range. */
+static unsigned int osborn_sd_speed(struct mmc_card *card)
+{
+	unsigned int caps = card->host->caps;
+	unsigned int modes = card->sw_caps.sd3_bus_mode;
+	unsigned int rate = card->host->f_max;
+
+	if ((caps & MMC_CAP_UHS_SDR104) && (modes & SD_MODE_UHS_SDR104) &&
+	    rate > 100000000)
+		return UHS_SDR104_BUS_SPEED;
+	if ((caps & (MMC_CAP_UHS_SDR104 | MMC_CAP_UHS_SDR50)) &&
+	    (modes & SD_MODE_UHS_SDR50) && rate > 50000000)
+		return UHS_SDR50_BUS_SPEED;
+	if ((caps & MMC_CAP_UHS_DDR50) && (modes & SD_MODE_UHS_DDR50) &&
+	    rate > 50000000)
+		return UHS_DDR50_BUS_SPEED;
+	if ((caps & (MMC_CAP_UHS_SDR104 | MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_SDR25)) &&
+	    (modes & SD_MODE_UHS_SDR25) && rate > 25000000)
+		return UHS_SDR25_BUS_SPEED;
+
+	return UHS_SDR12_BUS_SPEED;
+}
+
 static void sd_update_bus_speed_mode(struct mmc_card *card)
 {
 	/*
@@ -457,6 +488,11 @@ static void sd_update_bus_speed_mode(struct mmc_card *card)
 	 */
 	if (!mmc_host_can_uhs(card->host)) {
 		card->sd_bus_speed = 0;
+		return;
+	}
+
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		card->sd_bus_speed = osborn_sd_speed(card);
 		return;
 	}
 
@@ -516,10 +552,16 @@ static int sd_set_bus_speed_mode(struct mmc_card *card, u8 *status)
 	if (err)
 		return err;
 
-	if ((status[16] & 0xF) != card->sd_bus_speed)
+	if ((status[16] & 0xF) != card->sd_bus_speed) {
+		if (of_machine_is_compatible("smartisan,osborn")) {
+			pr_warn("%s: speed mode %u rejected, max_dtr %u, timing %u, status %x\n",
+				mmc_hostname(card->host), card->sd_bus_speed,
+				card->sw_caps.uhs_max_dtr, timing, status[16] & 0xf);
+			return -EBUSY;
+		}
 		pr_warn("%s: Problem setting bus speed mode!\n",
 			mmc_hostname(card->host));
-	else {
+	} else {
 		mmc_set_timing(card->host, timing);
 		mmc_set_clock(card->host, card->sw_caps.uhs_max_dtr);
 	}
@@ -943,6 +985,28 @@ int mmc_sd_get_ro(struct mmc_host *host)
 	return ro;
 }
 
+static int osborn_sd_read_switch(struct mmc_card *card, bool reinit)
+{
+	int tries = !reinit && IS_ENABLED(CONFIG_MMC_PARANOID_SD_INIT) ? 3 : 1;
+	int err, i;
+
+	for (i = 1; i <= tries; i++) {
+		err = mmc_read_switch(card);
+		if (!err) {
+			if (i > 1)
+				pr_warn_ratelimited("%s: switch read recovered on attempt %d\n",
+						    mmc_hostname(card->host), i);
+			break;
+		}
+		if (tries > 1)
+			pr_warn_ratelimited("%s: switch read attempt %d failed (%d)\n",
+					    mmc_hostname(card->host), i, err);
+		if (err == -ENOMEM || err == -ENOMEDIUM)
+			break;
+	}
+	return err;
+}
+
 int mmc_sd_setup_card(struct mmc_host *host, struct mmc_card *card,
 	bool reinit)
 {
@@ -975,7 +1039,7 @@ int mmc_sd_setup_card(struct mmc_host *host, struct mmc_card *card,
 	 * Fetch switch information from card. Note, sd3_bus_mode can change if
 	 * voltage switch outcome changes, so do this always.
 	 */
-	err = mmc_read_switch(card);
+	err = osborn_sd_read_switch(card, reinit);
 	if (err)
 		return err;
 
@@ -1011,6 +1075,9 @@ int mmc_sd_setup_card(struct mmc_host *host, struct mmc_card *card,
 unsigned mmc_sd_get_max_clock(struct mmc_card *card)
 {
 	unsigned max_dtr = (unsigned int)-1;
+
+	if (mmc_card_uhs(card) && of_machine_is_compatible("smartisan,osborn"))
+		return card->sw_caps.uhs_max_dtr;
 
 	if (mmc_card_hs(card)) {
 		if (max_dtr > card->sw_caps.hs_max_dtr)
@@ -1612,12 +1679,41 @@ free_card:
 	return err;
 }
 
+/* Retry only between attempts. Leave final cleanup to the SD bus. */
+static int osborn_sd_init_card(struct mmc_host *host, u32 ocr,
+			       struct mmc_card *oldcard)
+{
+	int tries = IS_ENABLED(CONFIG_MMC_PARANOID_SD_INIT) ? 5 : 1;
+	int err;
+
+	for (;;) {
+		err = mmc_sd_init_card(host, ocr, oldcard);
+		if (!err || !--tries || err == -ENOENT || err == -ENOMEDIUM ||
+		    err == -ENOMEM)
+			return err;
+
+		mmc_power_off(host);
+		usleep_range(5000, 5500);
+		mmc_power_up(host, ocr);
+		if (!mmc_select_voltage(host, ocr))
+			return -EINVAL;
+	}
+}
+
 /*
  * Card detection - card is alive.
  */
 static int mmc_sd_alive(struct mmc_host *host)
 {
-	return mmc_send_status(host->card, NULL);
+	int tries = IS_ENABLED(CONFIG_MMC_PARANOID_SD_INIT) ? 5 : 1;
+	int err;
+
+	for (;;) {
+		err = mmc_send_status(host->card, NULL);
+		if (!err || !--tries || err == -ENOMEDIUM)
+			return err;
+		udelay(5);
+	}
 }
 
 /*
@@ -1758,12 +1854,14 @@ static int mmc_sd_suspend(struct mmc_host *host)
 {
 	int err;
 
+	mmc_record_card_pm(host, __func__, false, 0);
 	err = _mmc_sd_suspend(host);
 	if (!err) {
 		pm_runtime_disable(&host->card->dev);
 		pm_runtime_set_suspended(&host->card->dev);
 	}
 
+	mmc_record_card_pm(host, __func__, true, err);
 	return err;
 }
 
@@ -1781,7 +1879,7 @@ static int _mmc_sd_resume(struct mmc_host *host)
 		goto out;
 
 	mmc_power_up(host, host->card->ocr);
-	err = mmc_sd_init_card(host, host->card->ocr, host->card);
+	err = osborn_sd_init_card(host, host->card->ocr, host->card);
 	mmc_card_clr_suspended(host->card);
 
 out:
@@ -1794,7 +1892,9 @@ out:
  */
 static int mmc_sd_resume(struct mmc_host *host)
 {
+	mmc_record_card_pm(host, __func__, false, 0);
 	pm_runtime_enable(&host->card->dev);
+	mmc_record_card_pm(host, __func__, true, 0);
 	return 0;
 }
 
@@ -1808,11 +1908,13 @@ static int mmc_sd_runtime_suspend(struct mmc_host *host)
 	if (!(host->caps & MMC_CAP_AGGRESSIVE_PM))
 		return 0;
 
+	mmc_record_card_pm(host, __func__, false, 0);
 	err = _mmc_sd_suspend(host);
 	if (err)
 		pr_err("%s: error %d doing aggressive suspend\n",
 			mmc_hostname(host), err);
 
+	mmc_record_card_pm(host, __func__, true, err);
 	return err;
 }
 
@@ -1823,11 +1925,13 @@ static int mmc_sd_runtime_resume(struct mmc_host *host)
 {
 	int err;
 
+	mmc_record_card_pm(host, __func__, false, 0);
 	err = _mmc_sd_resume(host);
 	if (err && err != -ENOMEDIUM)
 		pr_err("%s: error %d doing runtime resume\n",
 			mmc_hostname(host), err);
 
+	mmc_record_card_pm(host, __func__, true, err);
 	return 0;
 }
 
@@ -1899,7 +2003,7 @@ int mmc_attach_sd(struct mmc_host *host)
 	/*
 	 * Detect and init the card.
 	 */
-	err = mmc_sd_init_card(host, rocr, NULL);
+	err = osborn_sd_init_card(host, rocr, NULL);
 	if (err)
 		goto err;
 

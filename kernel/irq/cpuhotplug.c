@@ -13,6 +13,7 @@
 #include <linux/ratelimit.h>
 #include <linux/irq.h>
 #include <linux/sched/isolation.h>
+#include <linux/osborn_idle.h>
 
 #include "internals.h"
 
@@ -50,12 +51,38 @@ static inline bool irq_needs_fixup(struct irq_data *d)
 	return cpumask_test_cpu(cpu, m);
 }
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+/* Preserve requested offline bits, but avoid isolated CPUs on migration. */
+static void osborn_irq_targets(struct cpumask *dst, const struct cpumask *requested)
+{
+	unsigned int cpu;
+
+	cpumask_copy(dst, requested);
+	for_each_cpu(cpu, requested)
+		if (cpu_is_isolated(cpu))
+			cpumask_clear_cpu(cpu, dst);
+
+	if (cpumask_intersects(dst, cpu_online_mask))
+		return;
+
+	cpumask_clear(dst);
+	for_each_online_cpu(cpu)
+		if (!cpu_is_isolated(cpu))
+			cpumask_set_cpu(cpu, dst);
+	if (!cpumask_intersects(dst, cpu_online_mask))
+		cpumask_copy(dst, cpu_online_mask);
+}
+#endif
+
 static bool migrate_one_irq(struct irq_desc *desc)
 {
 	struct irq_data *d = irq_desc_get_irq_data(desc);
 	struct irq_chip *chip = irq_data_get_irq_chip(d);
 	bool maskchip = !irq_can_move_pcntxt(d) && !irqd_irq_masked(d);
 	const struct cpumask *affinity;
+#ifdef CONFIG_OSBORN_CPU_QOS
+	cpumask_t available;
+#endif
 	bool brokeaff = false;
 	int err;
 
@@ -106,6 +133,14 @@ static bool migrate_one_irq(struct irq_desc *desc)
 	else
 		affinity = irq_data_get_affinity_mask(d);
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+	/* A managed IRQ must retain its device-provided affinity. */
+	if (osborn_track_idle && !irqd_affinity_is_managed(d)) {
+		osborn_irq_targets(&available, affinity);
+		brokeaff = !cpumask_equal(&available, affinity);
+		affinity = &available;
+	}
+#endif
 	/* Mask the chip for interrupts which cannot move in process context */
 	if (maskchip && chip->irq_mask)
 		chip->irq_mask(d);
@@ -177,6 +212,8 @@ void irq_migrate_all_off_this_cpu(void)
 		bool affinity_broken;
 
 		desc = irq_to_desc(irq);
+		if (!desc)
+			continue;
 		scoped_guard(raw_spinlock, &desc->lock) {
 			affinity_broken = migrate_one_irq(desc);
 			if (affinity_broken && desc->affinity_notify)

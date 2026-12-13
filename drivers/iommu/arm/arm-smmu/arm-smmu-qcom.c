@@ -14,6 +14,7 @@
 #include "arm-smmu.h"
 #include "arm-smmu-qcom.h"
 
+#define OSBORN_TLB_TIMEOUT_US	500000
 #define QCOM_DUMMY_VAL	-1
 
 /*
@@ -62,6 +63,20 @@ static void qcom_smmu_tlb_sync(struct arm_smmu_device *smmu, int page,
 	u32 reg;
 
 	arm_smmu_writel(smmu, page, sync, QCOM_DUMMY_VAL);
+	if (smmu->osborn_v2) {
+		/* Keep the factory polling budget for global and per-CB sync. */
+		for (spin_cnt = 0; spin_cnt < OSBORN_TLB_TIMEOUT_US; spin_cnt++) {
+			reg = arm_smmu_readl(smmu, page, status);
+			if (!(reg & ARM_SMMU_sTLBGSTATUS_GSACTIVE))
+				return;
+			cpu_relax();
+			udelay(1);
+		}
+		dev_err_ratelimited(smmu->dev, "TLB sync timed out on page %d\n", page);
+		qcom_smmu_tlb_sync_debug(smmu);
+		return;
+	}
+
 	for (delay = 1; delay < TLB_LOOP_TIMEOUT; delay *= 2) {
 		for (spin_cnt = TLB_SPIN_COUNT; spin_cnt > 0; spin_cnt--) {
 			reg = arm_smmu_readl(smmu, page, status);

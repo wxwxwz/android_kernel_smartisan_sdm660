@@ -240,6 +240,7 @@ struct ecryptfs_crypt_stat {
 	struct crypto_shash *hash_tfm; /* Crypto context for generating
 					* the initialization vectors */
 	unsigned char cipher[ECRYPTFS_MAX_CIPHER_NAME_SIZE + 1];
+	char cipher_mode[ECRYPTFS_MAX_CIPHER_NAME_SIZE + 1];
 	unsigned char key[ECRYPTFS_MAX_KEY_BYTES];
 	unsigned char root_iv[ECRYPTFS_MAX_IV_BYTES];
 	struct list_head keysig_list;
@@ -333,6 +334,7 @@ struct ecryptfs_mount_crypt_stat {
 	size_t global_default_fn_cipher_key_bytes;
 	unsigned char global_default_cipher_name[ECRYPTFS_MAX_CIPHER_NAME_SIZE
 						 + 1];
+	char global_default_cipher_mode[ECRYPTFS_MAX_CIPHER_NAME_SIZE + 1];
 	unsigned char global_default_fn_cipher_name[
 		ECRYPTFS_MAX_CIPHER_NAME_SIZE + 1];
 	char global_default_fnek_sig[ECRYPTFS_SIG_SIZE_HEX + 1];
@@ -521,6 +523,52 @@ extern const struct inode_operations ecryptfs_dir_iops;
 extern const struct inode_operations ecryptfs_symlink_iops;
 extern const struct super_operations ecryptfs_sops;
 extern const struct dentry_operations ecryptfs_dops;
+extern bool ecryptfs_osborn;
+
+/* Both components, the separator and the terminator. */
+#define ECRYPTFS_FULL_CIPHER_SIZE (2 * ECRYPTFS_MAX_CIPHER_NAME_SIZE + 2)
+
+static inline int ecryptfs_parse_full_cipher(const char *full, char *name,
+					      char *mode)
+{
+	const char *sep = NULL;
+	size_t len;
+
+	/* des3_ede is a single algorithm name in the ACK cipher table. */
+	if (ecryptfs_osborn && strcmp(full, "des3_ede"))
+		sep = strchr(full, '_');
+	len = sep ? sep - full : strlen(full);
+	if (!len || len > ECRYPTFS_MAX_CIPHER_NAME_SIZE ||
+	    (sep && (!sep[1] || strlen(sep + 1) > ECRYPTFS_MAX_CIPHER_NAME_SIZE)))
+		return -EINVAL;
+
+	memcpy(name, full, len);
+	name[len] = 0;
+	if (mode)
+		strscpy(mode, sep ? sep + 1 : "", ECRYPTFS_MAX_CIPHER_NAME_SIZE + 1);
+	return 0;
+}
+
+static inline char *ecryptfs_get_full_cipher(const char *name, const char *mode,
+					     char *full)
+{
+	snprintf(full, ECRYPTFS_FULL_CIPHER_SIZE, "%s%s%s", name, *mode ? "_" : "", mode);
+	return full;
+}
+
+/* The vendor AES-XTS record contains a 32-byte key and a 32-byte salt. */
+static inline size_t ecryptfs_record_bytes(const struct ecryptfs_crypt_stat *cs)
+{
+	if (!cs->key_size || cs->key_size > sizeof(cs->key))
+		return 0;
+	if (!cs->cipher_mode[0])
+		return cs->key_size;
+	if (ecryptfs_osborn && !strcmp(cs->cipher, "aes") &&
+	    !strcmp(cs->cipher_mode, "xts") && cs->key_size == 32 &&
+	    sizeof(cs->key) >= 64)
+		return 64;
+	return 0;
+}
 extern const struct address_space_operations ecryptfs_aops;
 extern int ecryptfs_verbosity;
 extern unsigned int ecryptfs_message_buf_len;

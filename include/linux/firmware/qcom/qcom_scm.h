@@ -81,6 +81,7 @@ int qcom_scm_pas_shutdown(u32 peripheral);
 bool qcom_scm_pas_supported(u32 peripheral);
 
 int qcom_scm_io_readl(phys_addr_t addr, unsigned int *val);
+int qcom_scm_osborn_read_fuse(phys_addr_t addr, u64 *value);
 int qcom_scm_io_writel(phys_addr_t addr, unsigned int val);
 
 bool qcom_scm_restore_sec_cfg_available(void);
@@ -155,11 +156,17 @@ int qcom_scm_shm_bridge_delete(u64 handle);
 
 #ifdef CONFIG_QCOM_QSEECOM
 
+bool qcom_scm_qseecom_app_lookup_available(void);
 int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
 int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 			      void *rsp, size_t rsp_size);
 
 #else /* CONFIG_QCOM_QSEECOM */
+
+static inline bool qcom_scm_qseecom_app_lookup_available(void)
+{
+	return false;
+}
 
 static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 {

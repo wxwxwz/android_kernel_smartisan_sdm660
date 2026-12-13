@@ -14,6 +14,8 @@
 /* #define DEBUG */
 /* #define VERBOSE_DEBUG */
 
+#include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/blkdev.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
@@ -44,6 +46,40 @@
 #include "u_os_desc.h"
 #include "configfs.h"
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+#include <linux/cleanup.h>
+#define CREATE_TRACE_POINTS
+#include <trace/events/osborn_ffs.h>
+#undef CREATE_TRACE_POINTS
+
+static inline const char *ffs_trace_enter(const char *name)
+{
+	trace_osborn_ffs_call(name, true);
+	return name;
+}
+
+DEFINE_FREE(ffs_trace_exit, const char *, trace_osborn_ffs_call(_T, false))
+
+/* Name only. Cleanup may run after the function has released its data. */
+#define FFS_FACTORY_TRACE() \
+	const char *ffs_trace_name __free(ffs_trace_exit) = ffs_trace_enter(__func__)
+#define FFS_STATE(f, entering) do { \
+	if (trace_osborn_ffs_state_enabled()) { \
+		struct ffs_data *ctx = (f); \
+		trace_osborn_ffs_state(__func__, entering, READ_ONCE(ctx->state), \
+			READ_ONCE(ctx->setup_state), READ_ONCE(ctx->flags), \
+			atomic_read(&ctx->opened), READ_ONCE(ctx->eps_count)); \
+	} \
+} while (0)
+#define FFS_VALUE(key, value) trace_osborn_ffs_value(__func__, key, value)
+#else
+#define FFS_STATE(f, entering) do { } while (0)
+#define FFS_VALUE(key, value) do { } while (0)
+#define FFS_FACTORY_TRACE()
+#endif
+
+#include "f_fs_osborn_log.h"
+
 #define FUNCTIONFS_MAGIC	0xa647361 /* Chosen by a honest dice roll ;) */
 #define MAX_ALT_SETTINGS	2		  /* Allow up to 2 alt settings to be set. */
 
@@ -59,7 +95,17 @@ static struct ffs_data *__must_check ffs_data_new(const char *dev_name)
 	__attribute__((malloc));
 
 /* Opened counter handling. */
-static void ffs_data_opened(struct ffs_data *ffs);
+/* This default also requires the Osborn DT match below. */
+static bool factory_legacy_io = IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT);
+module_param(factory_legacy_io, bool, 0444);
+MODULE_PARM_DESC(factory_legacy_io, "Osborn factory FunctionFS open and offline I/O semantics");
+
+static bool ffs_factory_legacy_io(void)
+{
+	return factory_legacy_io && of_machine_is_compatible("smartisan,osborn");
+}
+
+static int ffs_data_opened(struct ffs_data *ffs, bool exclusive);
 static void ffs_data_closed(struct ffs_data *ffs);
 
 /* Called with ffs->mutex held; take over ownership of data. */
@@ -74,6 +120,7 @@ __ffs_data_got_strings(struct ffs_data *ffs, char *data, size_t len);
 struct ffs_ep;
 
 struct ffs_function {
+	bool				osborn_pm_held;
 	struct usb_configuration	*conf;
 	struct usb_gadget		*gadget;
 	struct ffs_data			*ffs;
@@ -155,7 +202,15 @@ struct ffs_dma_fence {
 	struct usb_request *req;
 };
 
+enum ffs_factory_state {
+	FFS_FACTORY_CLOSED,
+	FFS_FACTORY_OPEN,
+	FFS_FACTORY_DISCONNECTED,
+};
+
 struct ffs_epfile {
+	atomic_t factory_opened;
+	bool factory_read_done;
 	/* Protects ep->ep and ep->req. */
 	struct mutex			mutex;
 
@@ -305,6 +360,18 @@ static char *ffs_prepare_buffer(const char __user *buf, size_t len)
 
 /* Control file aka ep0 *****************************************************/
 
+/* Validate the controller result before converting it to a signed count.
+ * A short userspace iterator can still be handled by the normal split path.
+ */
+static int ffs_request_status(const struct usb_request *req)
+{
+	if (req->status)
+		return req->status;
+	if (unlikely(req->actual > req->length || req->actual > INT_MAX))
+		return -EOVERFLOW;
+	return req->actual;
+}
+
 static void ffs_ep0_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct ffs_data *ffs = req->context;
@@ -315,9 +382,11 @@ static void ffs_ep0_complete(struct usb_ep *ep, struct usb_request *req)
 static int __ffs_ep0_queue_wait(struct ffs_data *ffs, char *data, size_t len)
 	__releases(&ffs->ev.waitq.lock)
 {
+	FFS_FACTORY_TRACE();
 	struct usb_request *req = ffs->ep0req;
 	int ret;
 
+	FFS_STATE(ffs, true);
 	if (!req) {
 		spin_unlock_irq(&ffs->ev.waitq.lock);
 		return -EINVAL;
@@ -347,15 +416,20 @@ static int __ffs_ep0_queue_wait(struct ffs_data *ffs, char *data, size_t len)
 	ret = wait_for_completion_interruptible(&ffs->ep0req_completion);
 	if (ret) {
 		usb_ep_dequeue(ffs->gadget->ep0, req);
+		/* Dequeue may return before the controller gives back the buffer. */
+		wait_for_completion(&ffs->ep0req_completion);
 		return -EINTR;
 	}
 
 	ffs->setup_state = FFS_NO_SETUP;
-	return req->status ? req->status : req->actual;
+	FFS_STATE(ffs, false);
+	return ffs_request_status(req);
 }
 
 static int __ffs_ep0_stall(struct ffs_data *ffs)
 {
+	FFS_STATE(ffs, true);
+	FFS_VALUE("can_stall", ffs->ev.can_stall);
 	if (ffs->ev.can_stall) {
 		pr_vdebug("ep0 stall\n");
 		usb_ep_set_halt(ffs->gadget->ep0);
@@ -370,10 +444,13 @@ static int __ffs_ep0_stall(struct ffs_data *ffs)
 static ssize_t ffs_ep0_write(struct file *file, const char __user *buf,
 			     size_t len, loff_t *ptr)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_data *ffs = file->private_data;
 	ssize_t ret;
 	char *data;
 
+	FFS_STATE(ffs, true);
+	FFS_VALUE("len", len);
 	/* Fast check if setup was canceled */
 	if (ffs_setup_state_clear_cancelled(ffs) == FFS_SETUP_CANCELLED)
 		return -EIDRM;
@@ -503,6 +580,8 @@ done_spin:
 	}
 
 	mutex_unlock(&ffs->mutex);
+	FFS_STATE(ffs, false);
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
@@ -520,6 +599,8 @@ static ssize_t __ffs_ep0_read_events(struct ffs_data *ffs, char __user *buf,
 	const size_t size = n * sizeof *events;
 	unsigned i = 0;
 
+	FFS_STATE(ffs, true);
+	FFS_VALUE("events", n);
 	memset(events, 0, size);
 
 	do {
@@ -544,11 +625,14 @@ static ssize_t __ffs_ep0_read_events(struct ffs_data *ffs, char __user *buf,
 static ssize_t ffs_ep0_read(struct file *file, char __user *buf,
 			    size_t len, loff_t *ptr)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_data *ffs = file->private_data;
 	char *data = NULL;
 	size_t n;
 	int ret;
 
+	FFS_STATE(ffs, true);
+	FFS_VALUE("len", len);
 	/* Fast check if setup was canceled */
 	if (ffs_setup_state_clear_cancelled(ffs) == FFS_SETUP_CANCELLED)
 		return -EIDRM;
@@ -640,18 +724,24 @@ static ssize_t ffs_ep0_read(struct file *file, char __user *buf,
 done_mutex:
 	mutex_unlock(&ffs->mutex);
 	kfree(data);
+	FFS_STATE(ffs, false);
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
 static int ffs_ep0_open(struct inode *inode, struct file *file)
 {
 	struct ffs_data *ffs = inode->i_private;
+	int ret;
 
+	FFS_STATE(ffs, true);
 	if (ffs->state == FFS_CLOSING)
 		return -EBUSY;
 
+	ret = ffs_data_opened(ffs, ffs_factory_legacy_io());
+	if (ret)
+		return ret;
 	file->private_data = ffs;
-	ffs_data_opened(ffs);
 
 	return stream_open(inode, file);
 }
@@ -660,6 +750,7 @@ static int ffs_ep0_release(struct inode *inode, struct file *file)
 {
 	struct ffs_data *ffs = file->private_data;
 
+	FFS_STATE(ffs, true);
 	ffs_data_closed(ffs);
 
 	return 0;
@@ -671,6 +762,7 @@ static long ffs_ep0_ioctl(struct file *file, unsigned code, unsigned long value)
 	struct usb_gadget *gadget = ffs->gadget;
 	long ret;
 
+	FFS_STATE(ffs, true);
 	if (code == FUNCTIONFS_INTERFACE_REVMAP) {
 		struct ffs_function *func = ffs->func;
 		ret = func ? ffs_func_revmap_intf(func, value) : -ENODEV;
@@ -685,10 +777,12 @@ static long ffs_ep0_ioctl(struct file *file, unsigned code, unsigned long value)
 
 static __poll_t ffs_ep0_poll(struct file *file, poll_table *wait)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_data *ffs = file->private_data;
 	__poll_t mask = EPOLLWRNORM;
 	int ret;
 
+	FFS_STATE(ffs, true);
 	poll_wait(file, &ffs->ev.waitq, wait);
 
 	ret = ffs_mutex_lock(&ffs->mutex, file->f_flags & O_NONBLOCK);
@@ -723,6 +817,7 @@ static __poll_t ffs_ep0_poll(struct file *file, poll_table *wait)
 
 	mutex_unlock(&ffs->mutex);
 
+	FFS_VALUE("mask", mask);
 	return mask;
 }
 
@@ -743,11 +838,9 @@ static void ffs_epfile_io_complete(struct usb_ep *_ep, struct usb_request *req)
 {
 	struct ffs_io_data *io_data = req->context;
 
-	if (req->status)
-		io_data->status = req->status;
-	else
-		io_data->status = req->actual;
+	io_data->status = ffs_request_status(req);
 
+	FFS_VALUE("status", io_data->status);
 	complete(&io_data->done);
 }
 
@@ -855,11 +948,13 @@ static inline void ffs_free_buffer(struct ffs_io_data *io_data)
 
 static void ffs_user_copy_worker(struct work_struct *work)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_io_data *io_data = container_of(work, struct ffs_io_data,
 						   work);
 	int ret = io_data->status;
 	bool kiocb_has_eventfd = io_data->kiocb->ki_flags & IOCB_EVENTFD;
 
+	FFS_VALUE("status", ret);
 	if (io_data->read && ret > 0) {
 		kthread_use_mm(io_data->mm);
 		ret = ffs_copy_to_iter(io_data->buf, ret, &io_data->data);
@@ -882,10 +977,11 @@ static void ffs_user_copy_worker(struct work_struct *work)
 static void ffs_epfile_async_io_complete(struct usb_ep *_ep,
 					 struct usb_request *req)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_io_data *io_data = req->context;
 	struct ffs_data *ffs = io_data->ffs;
 
-	io_data->status = req->status ? req->status : req->actual;
+	io_data->status = ffs_request_status(req);
 
 	INIT_WORK(&io_data->work, ffs_user_copy_worker);
 	queue_work(ffs->io_completion_wq, &io_data->work);
@@ -973,28 +1069,50 @@ static ssize_t __ffs_epfile_read_data(struct ffs_epfile *epfile,
 	return ret;
 }
 
-static struct ffs_ep *ffs_epfile_wait_ep(struct ffs_epfile *epfile, struct file *file)
+/* Only exclusive legacy opens transition out of CLOSED. */
+static bool ffs_factory_disconnected(struct ffs_epfile *epfile)
+{
+	return atomic_read(&epfile->factory_opened) == FFS_FACTORY_DISCONNECTED;
+}
+
+static struct ffs_ep *ffs_epfile_wait_ep_mode(struct ffs_epfile *epfile,
+					    struct file *file, bool offline_write)
 {
 	struct ffs_ep *ep;
 	int ret;
 
+	if (ffs_factory_disconnected(epfile))
+		return ERR_PTR(-ENODEV);
+
 	/* Wait for endpoint to be enabled */
-	ep = epfile->ep;
+	ep = READ_ONCE(epfile->ep);
 	if (!ep) {
 		if (file->f_flags & O_NONBLOCK)
 			return ERR_PTR(-EAGAIN);
+		if (offline_write)
+			return ERR_PTR(-EINTR);
 
 		ret = wait_event_interruptible(
-				epfile->ffs->wait, (ep = epfile->ep));
+				epfile->ffs->wait, (ep = READ_ONCE(epfile->ep)) ||
+				ffs_factory_disconnected(epfile));
 		if (ret)
 			return ERR_PTR(-EINTR);
 	}
 
+	if (!ep || ffs_factory_disconnected(epfile))
+		return ERR_PTR(-ENODEV);
 	return ep;
 }
 
+static struct ffs_ep *ffs_epfile_wait_ep(struct ffs_epfile *epfile, struct file *file)
+{
+	return ffs_epfile_wait_ep_mode(epfile, file, false);
+}
+
+
 static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_epfile *epfile = file->private_data;
 	struct usb_request *req;
 	struct ffs_ep *ep;
@@ -1003,6 +1121,8 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 	int halt;
 	bool is_rw_proxy = epfile->is_rw_proxy;
 
+	FFS_VALUE("read", io_data->read);
+	FFS_VALUE("disconnected", ffs_factory_disconnected(epfile));
 	/* Are we still active? */
 	if (WARN_ON(epfile->ffs->state != FFS_ACTIVE))
 		return -ENODEV;
@@ -1011,7 +1131,8 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 	if (is_rw_proxy)
 		epfile = io_data->read ? epfile->epfile_out : epfile->epfile_in;
 
-	ep = ffs_epfile_wait_ep(epfile, file);
+	ep = ffs_epfile_wait_ep_mode(epfile, file,
+			 !io_data->read && ffs_factory_legacy_io());
 	if (IS_ERR(ep))
 		return PTR_ERR(ep);
 
@@ -1051,8 +1172,8 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 
 		spin_lock_irq(&epfile->ffs->eps_lock);
 		/* In the meantime, endpoint got disabled or changed. */
-		if (epfile->ep != ep) {
-			ret = -ESHUTDOWN;
+		if (ffs_factory_disconnected(epfile) || epfile->ep != ep) {
+			ret = ffs_factory_disconnected(epfile) ? -ENODEV : -ESHUTDOWN;
 			goto error_lock;
 		}
 		data_len = iov_iter_count(&io_data->data);
@@ -1071,6 +1192,8 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 			ret = -ENOMEM;
 			goto error_mutex;
 		}
+		/* Own the allocation even if disconnect wins before queueing. */
+		io_data->buf = data;
 		if (!io_data->read &&
 		    !copy_from_iter_full(data, data_len, &io_data->data)) {
 			ret = -EFAULT;
@@ -1080,9 +1203,9 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 
 	spin_lock_irq(&epfile->ffs->eps_lock);
 
-	if (epfile->ep != ep) {
+	if (ffs_factory_disconnected(epfile) || epfile->ep != ep) {
 		/* In the meantime, endpoint got disabled or changed. */
-		ret = -ESHUTDOWN;
+		ret = ffs_factory_disconnected(epfile) ? -ENODEV : -ESHUTDOWN;
 	} else if (halt) {
 		ret = usb_ep_set_halt(ep->ep);
 		if (!ret)
@@ -1117,22 +1240,24 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 		req->zero = !io_data->read ? epfile->zlp_enabled : 0;
 		req->length = data_len;
 
-		io_data->buf = data;
 
 		init_completion(&io_data->done);
 		req->context  = io_data;
 		req->complete = ffs_epfile_io_complete;
 
 		ret = usb_ep_queue(ep->ep, req, GFP_ATOMIC);
-		if (ret < 0)
+		if (ret < 0) {
+			if (atomic_read(&epfile->factory_opened) == FFS_FACTORY_OPEN)
+				ret = -EIO;
 			goto error_lock;
+		}
 
 		spin_unlock_irq(&epfile->ffs->eps_lock);
 
 		if (wait_for_completion_interruptible(&io_data->done)) {
 			spin_lock_irq(&epfile->ffs->eps_lock);
-			if (epfile->ep != ep) {
-				ret = -ESHUTDOWN;
+			if (epfile->ep != ep || ffs_factory_disconnected(epfile)) {
+				ret = ffs_factory_disconnected(epfile) ? -ENODEV : -ESHUTDOWN;
 				goto error_lock;
 			}
 			/*
@@ -1147,13 +1272,18 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 			interrupted = io_data->status < 0;
 		}
 
-		if (interrupted)
-			ret = -EINTR;
-		else if (io_data->read && io_data->status > 0)
-			ret = __ffs_epfile_read_data(epfile, data, io_data->status,
-						     &io_data->data);
-		else
-			ret = io_data->status;
+		ret = interrupted ? -EINTR : io_data->status;
+		/* Disable can reuse the very same ep on the next set_alt.
+		 * Check the open's disconnect latch before copying any bytes.
+		 */
+		if (atomic_read(&epfile->factory_opened) != FFS_FACTORY_CLOSED) {
+			spin_lock_irq(&epfile->ffs->eps_lock);
+			if (epfile->ep != ep || ffs_factory_disconnected(epfile))
+				ret = -ENODEV;
+			spin_unlock_irq(&epfile->ffs->eps_lock);
+		}
+		if (io_data->read && ret > 0)
+			ret = __ffs_epfile_read_data(epfile, data, ret, &io_data->data);
 		goto error_mutex;
 	} else if (!(req = usb_ep_alloc_request(ep->ep, GFP_ATOMIC))) {
 		ret = -ENOMEM;
@@ -1170,7 +1300,6 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 		req->zero = !io_data->read ? epfile->zlp_enabled : 0;
 		req->length = data_len;
 
-		io_data->buf = data;
 		io_data->ep = ep->ep;
 		io_data->req = req;
 		io_data->ffs = epfile->ffs;
@@ -1196,42 +1325,68 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 error_lock:
 	spin_unlock_irq(&epfile->ffs->eps_lock);
 error_mutex:
+	if (ret >= 0 && io_data->read && !io_data->aio &&
+	    atomic_read(&epfile->factory_opened) == FFS_FACTORY_OPEN)
+		WRITE_ONCE(epfile->factory_read_done, true);
 	mutex_unlock(&epfile->mutex);
 error:
 	if (ret != -EIOCBQUEUED) /* don't free if there is iocb queued */
 		ffs_free_buffer(io_data);
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
 static int
 ffs_epfile_open(struct inode *inode, struct file *file)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_epfile *epfile = inode->i_private;
+	int ret;
 
+	FFS_STATE(epfile->ffs, true);
 	if (WARN_ON(epfile->ffs->state != FFS_ACTIVE))
 		return -ENODEV;
 
+	if (ffs_factory_legacy_io() &&
+	    atomic_cmpxchg(&epfile->factory_opened, FFS_FACTORY_CLOSED,
+			   FFS_FACTORY_OPEN))
+		return -EBUSY;
+	if (ffs_factory_legacy_io())
+		WRITE_ONCE(epfile->factory_read_done, false);
+	ret = ffs_data_opened(epfile->ffs, false);
+	if (ret) {
+		if (ffs_factory_legacy_io())
+			atomic_set(&epfile->factory_opened, FFS_FACTORY_CLOSED);
+		return ret;
+	}
 	file->private_data = epfile;
-	ffs_data_opened(epfile->ffs);
 
+	FFS_STATE(epfile->ffs, false);
 	return stream_open(inode, file);
 }
 
 static int ffs_aio_cancel(struct kiocb *kiocb)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_io_data *io_data = kiocb->private;
+	struct ffs_epfile *epfile = kiocb->ki_filp->private_data;
 	int value;
 
+	FFS_STATE(epfile->ffs, true);
+	spin_lock(&epfile->ffs->eps_lock);
 	if (io_data && io_data->ep && io_data->req)
 		value = usb_ep_dequeue(io_data->ep, io_data->req);
 	else
 		value = -EINVAL;
 
+	spin_unlock(&epfile->ffs->eps_lock);
+	FFS_VALUE("cancel", value);
 	return value;
 }
 
 static ssize_t ffs_epfile_write_iter(struct kiocb *kiocb, struct iov_iter *from)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_io_data io_data, *p = &io_data;
 	ssize_t res;
 
@@ -1265,8 +1420,35 @@ static ssize_t ffs_epfile_write_iter(struct kiocb *kiocb, struct iov_iter *from)
 	return res;
 }
 
+/* Retry only the affected open, never reset another endpoint's error. */
+static bool ffs_retry_initial_read(struct file *file, ssize_t result)
+{
+	struct ffs_epfile *epfile = file->private_data;
+
+	bool retry;
+
+	if (result != -ENODEV || (file->f_flags & O_NONBLOCK) ||
+	    READ_ONCE(epfile->factory_read_done) || signal_pending(current) ||
+	    READ_ONCE(epfile->ffs->state) != FFS_ACTIVE)
+		return false;
+
+	/* A shared file can have another reader completing under the mutex.
+	 * Do not clear its disconnect latch or start a second pending read.
+	 */
+	if (mutex_lock_interruptible(&epfile->mutex))
+		return false;
+	spin_lock_irq(&epfile->ffs->eps_lock);
+	retry = !READ_ONCE(epfile->factory_read_done) &&
+		atomic_cmpxchg(&epfile->factory_opened, FFS_FACTORY_DISCONNECTED,
+			       FFS_FACTORY_OPEN) == FFS_FACTORY_DISCONNECTED;
+	spin_unlock_irq(&epfile->ffs->eps_lock);
+	mutex_unlock(&epfile->mutex);
+	return retry;
+}
+
 static ssize_t ffs_epfile_read_iter(struct kiocb *kiocb, struct iov_iter *to)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_io_data io_data, *p = &io_data;
 	ssize_t res;
 
@@ -1299,9 +1481,18 @@ static ssize_t ffs_epfile_read_iter(struct kiocb *kiocb, struct iov_iter *to)
 	if (p->aio)
 		kiocb_set_cancel_fn(kiocb, ffs_aio_cancel);
 
-	res = ffs_epfile_io(kiocb->ki_filp, p);
-	if (res == -EIOCBQUEUED)
-		return res;
+	for (;;) {
+		res = ffs_epfile_io(kiocb->ki_filp, p);
+		if (res == -EIOCBQUEUED)
+			return res;
+		if (p->aio || !ffs_retry_initial_read(kiocb->ki_filp, res))
+			break;
+
+		/* The previous call released its buffer and scatterlist. */
+		p->buf = NULL;
+		p->sgt = (struct sg_table) { };
+		p->use_sg = false;
+	}
 
 	if (p->aio) {
 		kfree(p->to_free);
@@ -1345,10 +1536,12 @@ static void ffs_dmabuf_put(struct dma_buf_attachment *attach)
 static int
 ffs_epfile_release(struct inode *inode, struct file *file)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_epfile *epfile = inode->i_private;
 	struct ffs_dmabuf_priv *priv, *tmp;
 	struct ffs_data *ffs = epfile->ffs;
 
+	FFS_STATE(epfile->ffs, true);
 	mutex_lock(&epfile->dmabufs_mutex);
 
 	/* Close all attached DMABUFs */
@@ -1365,7 +1558,11 @@ ffs_epfile_release(struct inode *inode, struct file *file)
 
 	mutex_unlock(&epfile->dmabufs_mutex);
 
-	ffs_data_closed(epfile->ffs);
+	if (ffs_factory_legacy_io()) {
+		atomic_set(&epfile->factory_opened, FFS_FACTORY_CLOSED);
+		file->private_data = NULL;
+	}
+	ffs_data_closed(ffs);
 
 	return 0;
 }
@@ -1744,11 +1941,13 @@ err_dmabuf_put:
 static long ffs_epfile_ioctl(struct file *file, unsigned code,
 			     unsigned long value)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_epfile *epfile = file->private_data;
 	struct ffs_ep *ep;
 	int ret;
 	__u32 enable_zlp = 0;
 
+	FFS_STATE(epfile->ffs, true);
 	if (WARN_ON(epfile->ffs->state != FFS_ACTIVE))
 		return -ENODEV;
 
@@ -1862,6 +2061,7 @@ static long ffs_epfile_ioctl(struct file *file, unsigned code,
 	}
 	spin_unlock_irq(&epfile->ffs->eps_lock);
 
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
@@ -1889,6 +2089,7 @@ ffs_sb_make_inode(struct super_block *sb, void *data,
 		  const struct inode_operations *iops,
 		  struct ffs_file_perms *perms)
 {
+	FFS_FACTORY_TRACE();
 	struct inode *inode;
 
 	inode = new_inode(sb);
@@ -1917,6 +2118,7 @@ static struct dentry *ffs_sb_create_file(struct super_block *sb,
 					const char *name, void *data,
 					const struct file_operations *fops)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_data	*ffs = sb->s_fs_info;
 	struct dentry	*dentry;
 	struct inode	*inode;
@@ -1951,6 +2153,7 @@ struct ffs_sb_fill_data {
 
 static int ffs_sb_fill(struct super_block *sb, struct fs_context *fc)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_sb_fill_data *data = fc->fs_private;
 	struct inode	*inode;
 	struct ffs_data	*ffs = data->ffs_data;
@@ -2002,6 +2205,7 @@ static const struct fs_parameter_spec ffs_fs_fs_parameters[] = {
 
 static int ffs_fs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_sb_fill_data *data = fc->fs_private;
 	struct fs_parse_result result;
 	int opt;
@@ -2051,6 +2255,7 @@ unmapped_value:
  */
 static int ffs_fs_get_tree(struct fs_context *fc)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_sb_fill_data *ctx = fc->fs_private;
 	struct ffs_data	*ffs;
 	int ret;
@@ -2121,6 +2326,7 @@ static int ffs_fs_init_fs_context(struct fs_context *fc)
 static void
 ffs_fs_kill_sb(struct super_block *sb)
 {
+	FFS_FACTORY_TRACE();
 	kill_litter_super(sb);
 	if (sb->s_fs_info)
 		ffs_data_closed(sb->s_fs_info);
@@ -2143,10 +2349,12 @@ static int functionfs_init(void)
 	int ret;
 
 	ret = register_filesystem(&ffs_fs_type);
-	if (!ret)
+	if (!ret) {
+		ffs_osborn_log_init();
 		pr_info("file system registered\n");
-	else
+	} else {
 		pr_err("failed registering file system (%d)\n", ret);
+	}
 
 	return ret;
 }
@@ -2155,6 +2363,7 @@ static void functionfs_cleanup(void)
 {
 	pr_info("unloading\n");
 	unregister_filesystem(&ffs_fs_type);
+	ffs_osborn_log_exit();
 }
 
 
@@ -2165,21 +2374,39 @@ static void ffs_data_reset(struct ffs_data *ffs);
 
 static void ffs_data_get(struct ffs_data *ffs)
 {
+	FFS_FACTORY_TRACE();
 	refcount_inc(&ffs->ref);
 }
 
-static void ffs_data_opened(struct ffs_data *ffs)
+static int ffs_data_opened(struct ffs_data *ffs, bool exclusive)
 {
-	refcount_inc(&ffs->ref);
-	if (atomic_add_return(1, &ffs->opened) == 1 &&
-			ffs->state == FFS_DEACTIVATED) {
+	FFS_FACTORY_TRACE();
+	int opened;
+
+	FFS_STATE(ffs, true);
+	if (exclusive) {
+		/* The stock ep0 refuses to open while any endpoint is open.
+		 * Atomically reserve the first open instead of a read-then-add.
+		 */
+		if (atomic_cmpxchg(&ffs->opened, 0, 1))
+			return -EBUSY;
+		refcount_inc(&ffs->ref);
+		opened = 1;
+	} else {
+		refcount_inc(&ffs->ref);
+		opened = atomic_add_return(1, &ffs->opened);
+	}
+	if (opened == 1 && ffs->state == FFS_DEACTIVATED) {
 		ffs->state = FFS_CLOSING;
 		ffs_data_reset(ffs);
 	}
+	FFS_STATE(ffs, false);
+	return 0;
 }
 
 static void ffs_data_put(struct ffs_data *ffs)
 {
+	FFS_FACTORY_TRACE();
 	if (refcount_dec_and_test(&ffs->ref)) {
 		pr_info("%s(): freeing\n", __func__);
 		ffs_data_clear(ffs);
@@ -2195,9 +2422,11 @@ static void ffs_data_put(struct ffs_data *ffs)
 
 static void ffs_data_closed(struct ffs_data *ffs)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_epfile *epfiles;
 	unsigned long flags;
 
+	FFS_STATE(ffs, true);
 	if (atomic_dec_and_test(&ffs->opened)) {
 		if (ffs->no_disconnect) {
 			ffs->state = FFS_DEACTIVATED;
@@ -2223,11 +2452,13 @@ static void ffs_data_closed(struct ffs_data *ffs)
 		ffs_data_reset(ffs);
 	}
 
+	FFS_STATE(ffs, false);
 	ffs_data_put(ffs);
 }
 
 static struct ffs_data *ffs_data_new(const char *dev_name)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_data *ffs = kzalloc(sizeof *ffs, GFP_KERNEL);
 	if (!ffs)
 		return NULL;
@@ -2255,9 +2486,11 @@ static struct ffs_data *ffs_data_new(const char *dev_name)
 
 static void ffs_data_clear(struct ffs_data *ffs)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_epfile *epfiles;
 	unsigned long flags;
 
+	FFS_STATE(ffs, true);
 	ffs_closed(ffs);
 
 	BUG_ON(ffs->gadget);
@@ -2285,10 +2518,13 @@ static void ffs_data_clear(struct ffs_data *ffs)
 	kfree(ffs->raw_descs_data);
 	kfree(ffs->raw_strings);
 	kfree(ffs->stringtabs);
+	FFS_STATE(ffs, false);
 }
 
 static void ffs_data_reset(struct ffs_data *ffs)
 {
+	FFS_FACTORY_TRACE();
+	FFS_STATE(ffs, true);
 	ffs_data_clear(ffs);
 
 	ffs->raw_descs_data = NULL;
@@ -2314,25 +2550,32 @@ static void ffs_data_reset(struct ffs_data *ffs)
 	ffs->ms_os_descs_ext_prop_count = 0;
 	ffs->ms_os_descs_ext_prop_name_len = 0;
 	ffs->ms_os_descs_ext_prop_data_len = 0;
+	FFS_STATE(ffs, false);
 }
 
 
 static int functionfs_bind(struct ffs_data *ffs, struct usb_composite_dev *cdev)
 {
+	FFS_FACTORY_TRACE();
 	struct usb_gadget_strings **lang;
 	int first_id;
 
+	FFS_STATE(ffs, true);
 	if ((ffs->state != FFS_ACTIVE
 		 || test_and_set_bit(FFS_FL_BOUND, &ffs->flags)))
 		return -EBADFD;
 
 	first_id = usb_string_ids_n(cdev, ffs->strings_count);
-	if (first_id < 0)
+	if (first_id < 0) {
+		clear_bit(FFS_FL_BOUND, &ffs->flags);
 		return first_id;
+	}
 
 	ffs->ep0req = usb_ep_alloc_request(cdev->gadget->ep0, GFP_KERNEL);
-	if (!ffs->ep0req)
+	if (!ffs->ep0req) {
+		clear_bit(FFS_FL_BOUND, &ffs->flags);
 		return -ENOMEM;
+	}
 	ffs->ep0req->complete = ffs_ep0_complete;
 	ffs->ep0req->context = ffs;
 
@@ -2348,11 +2591,13 @@ static int functionfs_bind(struct ffs_data *ffs, struct usb_composite_dev *cdev)
 
 	ffs->gadget = cdev->gadget;
 	ffs_data_get(ffs);
+	FFS_STATE(ffs, false);
 	return 0;
 }
 
 static void functionfs_unbind(struct ffs_data *ffs)
 {
+	FFS_STATE(ffs, true);
 	if (!WARN_ON(!ffs->gadget)) {
 		/* dequeue before freeing ep0req */
 		usb_ep_dequeue(ffs->gadget->ep0, ffs->ep0req);
@@ -2361,6 +2606,7 @@ static void functionfs_unbind(struct ffs_data *ffs)
 		ffs->ep0req = NULL;
 		ffs->gadget = NULL;
 		clear_bit(FFS_FL_BOUND, &ffs->flags);
+		FFS_STATE(ffs, false);
 		mutex_unlock(&ffs->mutex);
 		ffs_data_put(ffs);
 	}
@@ -2368,9 +2614,11 @@ static void functionfs_unbind(struct ffs_data *ffs)
 
 static int ffs_epfiles_create(struct ffs_data *ffs)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_epfile *epfile, *epfiles;
 	unsigned int i, count, epfiles_count;
 
+	FFS_STATE(ffs, true);
 	count = ffs->eps_count;
 	epfiles_count = count;
 	if (ffs->user_flags & FUNCTIONFS_RW_PROXY_EPS)
@@ -2428,13 +2676,16 @@ static int ffs_epfiles_create(struct ffs_data *ffs)
 	}
 
 	ffs->epfiles = epfiles;
+	FFS_STATE(ffs, false);
 	return 0;
 }
 
 static void ffs_epfiles_destroy(struct ffs_epfile *epfiles, unsigned count)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_epfile *epfile = epfiles;
 
+	FFS_VALUE("count", count);
 	for (; count; --count, ++epfile) {
 		BUG_ON(mutex_is_locked(&epfile->mutex));
 		__ffs_epfile_read_buffer_free(epfile);
@@ -2447,34 +2698,68 @@ static void ffs_epfiles_destroy(struct ffs_epfile *epfiles, unsigned count)
 	kfree(epfiles);
 }
 
+/* The old gadget autopm wrapper took one parent reference per successful
+ * enable, independent of DWC3's short-lived references for individual I/O.
+ * Composite calls set_alt/disable in atomic context.
+ */
+static void ffs_osborn_pm_get(struct ffs_function *func)
+{
+	struct device *parent = func->gadget->dev.parent;
+	int ret;
+
+	if (!parent || func->osborn_pm_held || !ffs_factory_legacy_io())
+		return;
+
+	ret = pm_runtime_get(parent);
+	if (ret < 0 && ret != -EINPROGRESS)
+		pm_runtime_put_noidle(parent);
+	else
+		func->osborn_pm_held = true;
+	FFS_VALUE("pm_get", ret);
+}
+
 static void ffs_func_eps_disable(struct ffs_function *func)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_ep *ep;
 	struct ffs_epfile *epfile;
 	unsigned short count;
 	unsigned long flags;
 
+	FFS_STATE(func->ffs, true);
 	spin_lock_irqsave(&func->ffs->eps_lock, flags);
 	count = func->ffs->eps_count;
 	epfile = func->ffs->epfiles;
 	ep = func->eps;
 	while (count--) {
+		/* Invalidate only an open endpoint that was actually enabled. */
+		if (epfile && epfile->ep)
+			atomic_cmpxchg(&epfile->factory_opened, FFS_FACTORY_OPEN,
+				       FFS_FACTORY_DISCONNECTED);
 		/* pending requests get nuked */
 		if (ep->ep)
 			usb_ep_disable(ep->ep);
 		++ep;
 
 		if (epfile) {
-			epfile->ep = NULL;
+			WRITE_ONCE(epfile->ep, NULL);
 			__ffs_epfile_read_buffer_free(epfile);
 			++epfile;
 		}
 	}
+	if (func->ffs->func == func)
+		func->ffs->func = NULL;
 	spin_unlock_irqrestore(&func->ffs->eps_lock, flags);
+	if (func->osborn_pm_held) {
+		func->osborn_pm_held = false;
+		pm_runtime_put(func->gadget->dev.parent);
+	}
+	wake_up_interruptible(&func->ffs->wait);
 }
 
 static int ffs_func_eps_enable(struct ffs_function *func)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_data *ffs;
 	struct ffs_ep *ep;
 	struct ffs_epfile *epfile;
@@ -2482,6 +2767,7 @@ static int ffs_func_eps_enable(struct ffs_function *func)
 	unsigned long flags;
 	int ret = 0;
 
+	FFS_STATE(func->ffs, true);
 	spin_lock_irqsave(&func->ffs->eps_lock, flags);
 	ffs = func->ffs;
 	ep = func->eps;
@@ -2504,7 +2790,8 @@ static int ffs_func_eps_enable(struct ffs_function *func)
 
 		ret = usb_ep_enable(ep->ep);
 		if (!ret) {
-			epfile->ep = ep;
+			FFS_VALUE("endpoint", ep->ep->address);
+			WRITE_ONCE(epfile->ep, ep);
 			epfile->isoc = usb_endpoint_xfer_isoc(ep->ep->desc);
 		} else {
 			break;
@@ -2518,6 +2805,7 @@ static int ffs_func_eps_enable(struct ffs_function *func)
 done:
 	spin_unlock_irqrestore(&func->ffs->eps_lock, flags);
 
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
@@ -2552,10 +2840,12 @@ static int __must_check ffs_do_single_desc(char *data, unsigned len,
 					   ffs_entity_callback entity,
 					   void *priv, int *current_class, int *current_subclass)
 {
+	FFS_FACTORY_TRACE();
 	struct usb_descriptor_header *_ds = (void *)data;
 	u8 length;
 	int ret;
 
+	FFS_VALUE("len", len);
 	/* At least two bytes are required: length and type */
 	if (len < 2) {
 		pr_vdebug("descriptor too short\n");
@@ -2691,17 +2981,21 @@ inv_length:
 #undef __entity_check_STRING
 #undef __entity_check_ENDPOINT
 
+	FFS_VALUE("descriptor", _ds->bDescriptorType);
+	FFS_VALUE("length", length);
 	return length;
 }
 
 static int __must_check ffs_do_descs(unsigned count, char *data, unsigned len,
 				     ffs_entity_callback entity, void *priv)
 {
+	FFS_FACTORY_TRACE();
 	const unsigned _len = len;
 	unsigned long num = 0;
 	int current_class = -1;
 	int current_subclass = -1;
 
+	FFS_VALUE("len", len);
 	for (;;) {
 		int ret;
 
@@ -2716,8 +3010,10 @@ static int __must_check ffs_do_descs(unsigned count, char *data, unsigned len,
 			return ret;
 		}
 
-		if (!data)
+		if (!data) {
+			FFS_VALUE("remaining", len);
 			return _len - len;
+		}
 
 		ret = ffs_do_single_desc(data, len, entity, priv,
 			&current_class, &current_subclass);
@@ -2736,9 +3032,11 @@ static int __ffs_data_do_entity(enum ffs_entity_type type,
 				u8 *valuep, struct usb_descriptor_header *desc,
 				void *priv)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_desc_helper *helper = priv;
 	struct usb_endpoint_descriptor *d;
 
+	FFS_VALUE("type", type);
 	switch (type) {
 	case FFS_DESCRIPTOR:
 		break;
@@ -2783,6 +3081,7 @@ static int __ffs_data_do_entity(enum ffs_entity_type type,
 static int __ffs_do_os_desc_header(enum ffs_os_desc_type *next_type,
 				   struct usb_os_desc_header *desc)
 {
+	FFS_FACTORY_TRACE();
 	u16 bcd_version = le16_to_cpu(desc->bcdVersion);
 	u16 w_index = le16_to_cpu(desc->wIndex);
 
@@ -2806,6 +3105,7 @@ static int __ffs_do_os_desc_header(enum ffs_os_desc_type *next_type,
 		return -EINVAL;
 	}
 
+	FFS_VALUE("size", sizeof(*desc));
 	return sizeof(*desc);
 }
 
@@ -2820,9 +3120,12 @@ static int __must_check ffs_do_single_os_desc(char *data, unsigned len,
 					      void *priv,
 					      struct usb_os_desc_header *h)
 {
+	FFS_FACTORY_TRACE();
 	int ret;
 	const unsigned _len = len;
 
+	FFS_VALUE("len", len);
+	FFS_VALUE("type", type);
 	/* loop over all ext compat/ext prop descriptors */
 	while (feature_count--) {
 		ret = entity(type, h, data, len, priv);
@@ -2841,9 +3144,11 @@ static int __must_check ffs_do_os_descs(unsigned count,
 					char *data, unsigned len,
 					ffs_os_desc_callback entity, void *priv)
 {
+	FFS_FACTORY_TRACE();
 	const unsigned _len = len;
 	unsigned long num = 0;
 
+	FFS_VALUE("len", len);
 	for (num = 0; num < count; ++num) {
 		int ret;
 		enum ffs_os_desc_type type;
@@ -2903,9 +3208,11 @@ static int __ffs_data_do_os_desc(enum ffs_os_desc_type type,
 				 struct usb_os_desc_header *h, void *data,
 				 unsigned len, void *priv)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_data *ffs = priv;
 	u8 length;
 
+	FFS_VALUE("len", len);
 	switch (type) {
 	case FFS_OS_DESC_EXT_COMPAT: {
 		struct usb_ext_compat_desc *d = data;
@@ -2915,6 +3222,8 @@ static int __ffs_data_do_os_desc(enum ffs_os_desc_type type,
 		    d->bFirstInterfaceNumber >= ffs->interfaces_count)
 			return -EINVAL;
 		if (d->Reserved1 != 1) {
+			if (ffs_factory_legacy_io())
+				return -EINVAL;
 			/*
 			 * According to the spec, Reserved1 must be set to 1
 			 * but older kernels incorrectly rejected non-zero
@@ -2976,11 +3285,13 @@ static int __ffs_data_do_os_desc(enum ffs_os_desc_type type,
 static int __ffs_data_got_descs(struct ffs_data *ffs,
 				char *const _data, size_t len)
 {
+	FFS_FACTORY_TRACE();
 	char *data = _data, *raw_descs;
 	unsigned os_descs_count = 0, counts[3], flags;
 	int ret = -EINVAL, i;
 	struct ffs_desc_helper helper;
 
+	FFS_VALUE("len", len);
 	if (get_unaligned_le32(data + 4) != len)
 		goto error;
 
@@ -3116,17 +3427,20 @@ static int __ffs_data_got_descs(struct ffs_data *ffs,
 
 error:
 	kfree(_data);
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
 static int __ffs_data_got_strings(struct ffs_data *ffs,
 				  char *const _data, size_t len)
 {
+	FFS_FACTORY_TRACE();
 	u32 str_count, needed_count, lang_count;
 	struct usb_gadget_strings **stringtabs, *t;
 	const char *data = _data;
 	struct usb_string *s;
 
+	FFS_VALUE("len", len);
 	if (len < 16 ||
 	    get_unaligned_le32(data) != FUNCTIONFS_STRINGS_MAGIC ||
 	    get_unaligned_le32(data + 4) != len)
@@ -3248,6 +3562,7 @@ error_free:
 	kfree(stringtabs);
 error:
 	kfree(_data);
+	FFS_VALUE("ret", -EINVAL);
 	return -EINVAL;
 }
 
@@ -3257,9 +3572,12 @@ error:
 static void __ffs_event_add(struct ffs_data *ffs,
 			    enum usb_functionfs_event_type type)
 {
+	FFS_FACTORY_TRACE();
 	enum usb_functionfs_event_type rem_type1, rem_type2 = type;
 	int neg = 0;
 
+	FFS_STATE(ffs, true);
+	FFS_VALUE("type", type);
 	/*
 	 * Abort any unhandled setup
 	 *
@@ -3319,6 +3637,7 @@ static void __ffs_event_add(struct ffs_data *ffs,
 	wake_up_locked(&ffs->ev.waitq);
 	if (ffs->ffs_eventfd)
 		eventfd_signal(ffs->ffs_eventfd);
+	FFS_STATE(ffs, false);
 }
 
 static void ffs_event_add(struct ffs_data *ffs,
@@ -3346,6 +3665,7 @@ static int __ffs_func_bind_do_descs(enum ffs_entity_type type, u8 *valuep,
 				    struct usb_descriptor_header *desc,
 				    void *priv)
 {
+	FFS_FACTORY_TRACE();
 	struct usb_endpoint_descriptor *ds = (void *)desc;
 	struct ffs_function *func = priv;
 	struct ffs_ep *ffs_ep;
@@ -3446,10 +3766,12 @@ static int __ffs_func_bind_do_nums(enum ffs_entity_type type, u8 *valuep,
 				   struct usb_descriptor_header *desc,
 				   void *priv)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_function *func = priv;
 	unsigned idx;
 	u8 newValue;
 
+	FFS_VALUE("type", type);
 	switch (type) {
 	default:
 	case FFS_DESCRIPTOR:
@@ -3494,6 +3816,7 @@ static int __ffs_func_bind_do_nums(enum ffs_entity_type type, u8 *valuep,
 
 	pr_vdebug("%02x -> %02x\n", *valuep, newValue);
 	*valuep = newValue;
+	FFS_VALUE("newValue", newValue);
 	return 0;
 }
 
@@ -3501,9 +3824,11 @@ static int __ffs_func_bind_do_os_desc(enum ffs_os_desc_type type,
 				      struct usb_os_desc_header *h, void *data,
 				      unsigned len, void *priv)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_function *func = priv;
 	u8 length = 0;
 
+	FFS_VALUE("type", type);
 	switch (type) {
 	case FFS_OS_DESC_EXT_COMPAT: {
 		struct usb_ext_compat_desc *desc = data;
@@ -3578,6 +3903,7 @@ static int __ffs_func_bind_do_os_desc(enum ffs_os_desc_type type,
 static inline struct f_fs_opts *ffs_do_functionfs_bind(struct usb_function *f,
 						struct usb_configuration *c)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_function *func = ffs_func_from_usb(f);
 	struct f_fs_opts *ffs_opts =
 		container_of(f->fi, struct f_fs_opts, func_inst);
@@ -3625,6 +3951,7 @@ static inline struct f_fs_opts *ffs_do_functionfs_bind(struct usb_function *f,
 static int _ffs_func_bind(struct usb_configuration *c,
 			  struct usb_function *f)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_function *func = ffs_func_from_usb(f);
 	struct ffs_data *ffs = func->ffs;
 
@@ -3635,6 +3962,7 @@ static int _ffs_func_bind(struct usb_configuration *c,
 	int fs_len, hs_len, ss_len, ret, i;
 	struct ffs_ep *eps_ptr;
 
+	FFS_STATE(ffs, true);
 	/* Make it a single chunk, less management later on */
 	vla_group(d);
 	vla_item_with_sz(d, struct ffs_ep, eps, ffs->eps_count);
@@ -3776,17 +4104,21 @@ static int _ffs_func_bind(struct usb_configuration *c,
 		c->cdev->use_os_string ? ffs->interfaces_count : 0;
 
 	/* And we're done */
+	FFS_STATE(ffs, false);
 	ffs_event_add(ffs, FUNCTIONFS_BIND);
 	return 0;
 
 error:
 	/* XXX Do we need to release all claimed endpoints here? */
+	FFS_STATE(ffs, false);
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
 static int ffs_func_bind(struct usb_configuration *c,
 			 struct usb_function *f)
 {
+	FFS_FACTORY_TRACE();
 	struct f_fs_opts *ffs_opts = ffs_do_functionfs_bind(f, c);
 	struct ffs_function *func = ffs_func_from_usb(f);
 	int ret;
@@ -3798,6 +4130,7 @@ static int ffs_func_bind(struct usb_configuration *c,
 	if (ret && !--ffs_opts->refcnt)
 		functionfs_unbind(func->ffs);
 
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
@@ -3806,6 +4139,7 @@ static int ffs_func_bind(struct usb_configuration *c,
 
 static void ffs_reset_work(struct work_struct *work)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_data *ffs = container_of(work,
 		struct ffs_data, reset_work);
 	ffs_data_reset(ffs);
@@ -3823,6 +4157,7 @@ static int ffs_func_get_alt(struct usb_function *f,
 static int ffs_func_set_alt(struct usb_function *f,
 			    unsigned interface, unsigned alt)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_function *func = ffs_func_from_usb(f);
 	struct ffs_data *ffs = func->ffs;
 	int ret = 0, intf;
@@ -3850,14 +4185,20 @@ static int ffs_func_set_alt(struct usb_function *f,
 	ffs->func = func;
 	ret = ffs_func_eps_enable(func);
 	if (ret >= 0) {
+		ffs_osborn_pm_get(func);
 		ffs_event_add(ffs, FUNCTIONFS_ENABLE);
 		func->cur_alt[interface] = alt;
+	} else if (ffs_factory_legacy_io()) {
+		/* Roll back any endpoints enabled before the failure. */
+		ffs_func_eps_disable(func);
 	}
+	FFS_VALUE("ret", ret);
 	return ret;
 }
 
 static void ffs_func_disable(struct usb_function *f)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_function *func = ffs_func_from_usb(f);
 	struct ffs_data *ffs = func->ffs;
 
@@ -3880,6 +4221,7 @@ static void ffs_func_disable(struct usb_function *f)
 static int ffs_func_setup(struct usb_function *f,
 			  const struct usb_ctrlrequest *creq)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_function *func = ffs_func_from_usb(f);
 	struct ffs_data *ffs = func->ffs;
 	unsigned long flags;
@@ -3959,11 +4301,13 @@ static bool ffs_func_req_match(struct usb_function *f,
 
 static void ffs_func_suspend(struct usb_function *f)
 {
+	FFS_FACTORY_TRACE();
 	ffs_event_add(ffs_func_from_usb(f)->ffs, FUNCTIONFS_SUSPEND);
 }
 
 static void ffs_func_resume(struct usb_function *f)
 {
+	FFS_FACTORY_TRACE();
 	ffs_event_add(ffs_func_from_usb(f)->ffs, FUNCTIONFS_RESUME);
 }
 
@@ -3978,6 +4322,7 @@ static int ffs_func_revmap_ep(struct ffs_function *func, u8 num)
 
 static int ffs_func_revmap_intf(struct ffs_function *func, u8 intf)
 {
+	FFS_FACTORY_TRACE();
 	short *nums = func->interfaces_nums;
 	unsigned count = func->ffs->interfaces_count;
 
@@ -3996,6 +4341,7 @@ static LIST_HEAD(ffs_devices);
 
 static struct ffs_dev *_ffs_do_find_dev(const char *name)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_dev *dev;
 
 	if (!name)
@@ -4014,6 +4360,7 @@ static struct ffs_dev *_ffs_do_find_dev(const char *name)
  */
 static struct ffs_dev *_ffs_get_single_dev(void)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_dev *dev;
 
 	if (list_is_singular(&ffs_devices)) {
@@ -4030,6 +4377,7 @@ static struct ffs_dev *_ffs_get_single_dev(void)
  */
 static struct ffs_dev *_ffs_find_dev(const char *name)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_dev *dev;
 
 	dev = _ffs_get_single_dev();
@@ -4139,6 +4487,7 @@ static void ffs_free(struct usb_function *f)
 static void ffs_func_unbind(struct usb_configuration *c,
 			    struct usb_function *f)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_function *func = ffs_func_from_usb(f);
 	struct ffs_data *ffs = func->ffs;
 	struct f_fs_opts *opts =
@@ -4147,6 +4496,7 @@ static void ffs_func_unbind(struct usb_configuration *c,
 	unsigned count = ffs->eps_count;
 	unsigned long flags;
 
+	FFS_STATE(ffs, true);
 	if (ffs->func == func) {
 		ffs_func_eps_disable(func);
 		ffs->func = NULL;
@@ -4156,6 +4506,8 @@ static void ffs_func_unbind(struct usb_configuration *c,
 	drain_workqueue(ffs->io_completion_wq);
 
 	ffs_event_add(ffs, FUNCTIONFS_UNBIND);
+	/* Take the final snapshot before dropping the binding reference. */
+	FFS_STATE(ffs, false);
 	if (!--opts->refcnt)
 		functionfs_unbind(ffs);
 
@@ -4165,6 +4517,7 @@ static void ffs_func_unbind(struct usb_configuration *c,
 		if (ep->ep && ep->req)
 			usb_ep_free_request(ep->ep, ep->req);
 		ep->req = NULL;
+		ep->ep = NULL;
 		++ep;
 	}
 	spin_unlock_irqrestore(&func->ffs->eps_lock, flags);
@@ -4236,6 +4589,7 @@ static struct ffs_dev *_ffs_alloc_dev(void)
 
 int ffs_name_dev(struct ffs_dev *dev, const char *name)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_dev *existing;
 	int ret = 0;
 
@@ -4255,6 +4609,7 @@ EXPORT_SYMBOL_GPL(ffs_name_dev);
 
 int ffs_single_dev(struct ffs_dev *dev)
 {
+	FFS_FACTORY_TRACE();
 	int ret;
 
 	ret = 0;
@@ -4275,6 +4630,7 @@ EXPORT_SYMBOL_GPL(ffs_single_dev);
  */
 static void _ffs_free_dev(struct ffs_dev *dev)
 {
+	FFS_FACTORY_TRACE();
 	list_del(&dev->entry);
 
 	kfree(dev);
@@ -4284,6 +4640,7 @@ static void _ffs_free_dev(struct ffs_dev *dev)
 
 static int ffs_acquire_dev(const char *dev_name, struct ffs_data *ffs_data)
 {
+	FFS_FACTORY_TRACE();
 	int ret = 0;
 	struct ffs_dev *ffs_dev;
 
@@ -4309,6 +4666,7 @@ static int ffs_acquire_dev(const char *dev_name, struct ffs_data *ffs_data)
 
 static void ffs_release_dev(struct ffs_dev *ffs_dev)
 {
+	FFS_FACTORY_TRACE();
 	ffs_dev_lock();
 
 	if (ffs_dev && ffs_dev->mounted) {
@@ -4327,6 +4685,7 @@ static void ffs_release_dev(struct ffs_dev *ffs_dev)
 
 static int ffs_ready(struct ffs_data *ffs)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_dev *ffs_obj;
 	int ret = 0;
 
@@ -4358,6 +4717,7 @@ done:
 
 static void ffs_closed(struct ffs_data *ffs)
 {
+	FFS_FACTORY_TRACE();
 	struct ffs_dev *ffs_obj;
 	struct f_fs_opts *opts;
 	struct config_item *ci;
@@ -4386,8 +4746,10 @@ static void ffs_closed(struct ffs_data *ffs)
 	ci = opts->func_inst.group.cg_item.ci_parent->ci_parent;
 	ffs_dev_unlock();
 
-	if (test_bit(FFS_FL_BOUND, &ffs->flags))
+	if (test_bit(FFS_FL_BOUND, &ffs->flags)) {
 		unregister_gadget_item(ci);
+		FFS_VALUE("unregistered", 1);
+	}
 	return;
 done:
 	ffs_dev_unlock();

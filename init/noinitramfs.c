@@ -12,14 +12,18 @@
 #include <linux/init_syscalls.h>
 #include <linux/umh.h>
 
+#include "initramfs_internal.h"
+
 /*
  * Create a simple rootfs that is similar to the default initramfs
  */
-static int __init default_rootfs(void)
+int __init default_rootfs(void)
 {
 	int err;
 
+#ifndef CONFIG_BLK_DEV_INITRD
 	usermodehelper_enable();
+#endif
 	err = init_mkdir("/dev", 0755);
 	if (err < 0)
 		goto out;
@@ -39,4 +43,6 @@ out:
 	printk(KERN_WARNING "Failed to create a rootfs\n");
 	return err;
 }
+#ifndef CONFIG_BLK_DEV_INITRD
 rootfs_initcall(default_rootfs);
+#endif

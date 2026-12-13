@@ -14,6 +14,8 @@
 
 #define RMNET_MAX_LOGICAL_EP 255
 
+extern __be16 rmnet_map_protocol;
+
 struct rmnet_endpoint {
 	u8 mux_id;
 	struct net_device *egress_dev;

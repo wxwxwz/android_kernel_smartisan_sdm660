@@ -381,14 +381,23 @@ static int q6usb_dai_dev_probe(struct platform_device *pdev)
 	}
 
 	ret = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
-	if (!ret)
+	if (!ret) {
 		data->priv.sid = args.args[0] & Q6_USB_SID_MASK;
+		of_node_put(args.np);
+	}
+	data->priv.legacy_dcba = of_property_read_bool(node, "smartisan,legacy-dcba");
+	if (data->priv.legacy_dcba && (ret || data->priv.sid != 6 ||
+				     data->priv.intr_num != 2 ||
+				     !of_machine_is_compatible("smartisan,osborn")))
+		return -EINVAL;
 
 	ret = devm_mutex_init(dev, &data->mutex);
 	if (ret < 0)
 		return ret;
 
 	data->priv.domain = iommu_get_domain_for_dev(&pdev->dev);
+	if (data->priv.legacy_dcba && !data->priv.domain)
+		return -EPROBE_DEFER;
 
 	data->priv.dev = dev;
 	INIT_LIST_HEAD(&data->devices);

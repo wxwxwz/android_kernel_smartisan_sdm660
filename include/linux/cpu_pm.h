@@ -64,6 +64,11 @@ int cpu_pm_enter(void);
 int cpu_pm_exit(void);
 int cpu_cluster_pm_enter(void);
 int cpu_cluster_pm_exit(void);
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+extern bool from_suspend;
+int cpu_cluster_pm_enter_level(unsigned long aff_level);
+int cpu_cluster_pm_exit_level(unsigned long aff_level);
+#endif
 
 #else
 

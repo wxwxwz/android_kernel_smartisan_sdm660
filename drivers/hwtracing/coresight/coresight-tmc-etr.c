@@ -10,6 +10,7 @@
 #include <linux/iommu.h>
 #include <linux/idr.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/types.h>
@@ -940,6 +941,7 @@ static struct etr_buf *tmc_alloc_etr_buf(struct tmc_drvdata *drvdata,
 	struct etr_buf *etr_buf;
 	struct etr_buf_hw buf_hw;
 	struct device *dev = &drvdata->csdev->dev;
+	enum etr_mode mode = READ_ONCE(drvdata->etr_mode);
 
 	get_etr_buf_hw(dev, &buf_hw);
 	etr_buf = kzalloc(sizeof(*etr_buf), GFP_KERNEL);
@@ -949,8 +951,8 @@ static struct etr_buf *tmc_alloc_etr_buf(struct tmc_drvdata *drvdata,
 	etr_buf->size = size;
 
 	/* If there is user directive for buffer mode, try that first */
-	if (drvdata->etr_mode != ETR_MODE_AUTO)
-		rc = tmc_etr_mode_alloc_buf(drvdata->etr_mode, drvdata,
+	if (mode != ETR_MODE_AUTO)
+		rc = tmc_etr_mode_alloc_buf(mode, drvdata,
 					    etr_buf, node, pages);
 
 	/*
@@ -1178,7 +1180,7 @@ ssize_t tmc_etr_get_sysfs_trace(struct tmc_drvdata *drvdata,
 static struct etr_buf *
 tmc_etr_setup_sysfs_buf(struct tmc_drvdata *drvdata)
 {
-	return tmc_alloc_etr_buf(drvdata, drvdata->size,
+	return tmc_alloc_etr_buf(drvdata, READ_ONCE(drvdata->size),
 				 0, cpu_to_node(0), NULL);
 }
 
@@ -1234,6 +1236,18 @@ void tmc_etr_disable_hw(struct tmc_drvdata *drvdata)
 	drvdata->etr_buf = NULL;
 }
 
+/* The factory mem_type can change even when mem_size is unchanged. */
+static bool tmc_etr_reuse_sysfs_buf(struct tmc_drvdata *drvdata,
+				    struct etr_buf *buf)
+{
+	enum etr_mode mode = READ_ONCE(drvdata->etr_mode);
+
+	if (!buf || buf->size != READ_ONCE(drvdata->size))
+		return false;
+
+	return !drvdata->osborn || mode == ETR_MODE_AUTO || buf->mode == mode;
+}
+
 static struct etr_buf *tmc_etr_get_sysfs_buffer(struct coresight_device *csdev)
 {
 	int ret = 0;
@@ -1258,7 +1272,7 @@ static struct etr_buf *tmc_etr_get_sysfs_buffer(struct coresight_device *csdev)
 		goto out;
 
 	sysfs_buf = READ_ONCE(drvdata->sysfs_buf);
-	if (!sysfs_buf || (sysfs_buf->size != drvdata->size)) {
+	if (!tmc_etr_reuse_sysfs_buf(drvdata, sysfs_buf)) {
 		raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
 
 		/* Allocate memory with the locks released */
@@ -1280,7 +1294,8 @@ static struct etr_buf *tmc_etr_get_sysfs_buffer(struct coresight_device *csdev)
 	 * use the buffer allocated above. Otherwise reuse the existing buffer.
 	 */
 	sysfs_buf = READ_ONCE(drvdata->sysfs_buf);
-	if (!sysfs_buf || (new_buf && sysfs_buf->size != new_buf->size)) {
+	if (!sysfs_buf || (new_buf && (sysfs_buf->size != new_buf->size ||
+				      (drvdata->osborn && sysfs_buf->mode != new_buf->mode)))) {
 		free_buf = sysfs_buf;
 		drvdata->sysfs_buf = new_buf;
 	}
@@ -1310,6 +1325,11 @@ static int tmc_enable_etr_sink_sysfs(struct coresight_device *csdev)
 	 * Since the sysfs buffer allocation and the hardware enablement is not
 	 * in the same critical region, it's possible to race with the perf.
 	 */
+	if (drvdata->osborn &&
+	    (drvdata->reading || !sysfs_buf || sysfs_buf != drvdata->sysfs_buf)) {
+		ret = -EBUSY;
+		goto out;
+	}
 	if (coresight_get_mode(csdev) == CS_MODE_PERF) {
 		drvdata->sysfs_buf = NULL;
 		raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
@@ -1331,6 +1351,8 @@ static int tmc_enable_etr_sink_sysfs(struct coresight_device *csdev)
 
 	ret = tmc_etr_enable_hw(drvdata, sysfs_buf);
 	if (!ret) {
+		if (drvdata->osborn)
+			drvdata->osborn_captured = true;
 		coresight_set_mode(csdev, CS_MODE_SYSFS);
 		csdev->refcnt++;
 	}
@@ -1940,6 +1962,10 @@ int tmc_read_prepare_etr(struct tmc_drvdata *drvdata)
 		return -EINVAL;
 
 	raw_spin_lock_irqsave(&drvdata->spinlock, flags);
+	if (drvdata->osborn && !drvdata->osborn_captured) {
+		ret = -EPERM;
+		goto out;
+	}
 	if (drvdata->reading) {
 		ret = -EBUSY;
 		goto out;
@@ -2035,12 +2061,37 @@ static ssize_t buf_modes_available_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(buf_modes_available);
 
+/* Keep the old names without advertising an unavailable BAM/USB path. */
+static ssize_t out_mode_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	return sysfs_emit(buf, "mem\n");
+}
+
+static ssize_t out_mode_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t size)
+{
+	if (sysfs_streq(buf, "usb"))
+		return -EOPNOTSUPP;
+	if (!sysfs_streq(buf, "mem"))
+		return -EINVAL;
+	return size;
+}
+static DEVICE_ATTR_RW(out_mode);
+
+static ssize_t available_out_modes_show(struct device *dev, struct device_attribute *attr,
+					char *buf)
+{
+	return sysfs_emit(buf, "mem \n");
+}
+static DEVICE_ATTR_RO(available_out_modes);
+
 static ssize_t buf_mode_preferred_show(struct device *dev,
 					 struct device_attribute *attr, char *buf)
 {
 	struct tmc_drvdata *drvdata = dev_get_drvdata(dev->parent);
 
-	return sysfs_emit(buf, "%s\n", buf_modes_str[drvdata->etr_mode]);
+	return sysfs_emit(buf, "%s\n", buf_modes_str[READ_ONCE(drvdata->etr_mode)]);
 }
 
 static int buf_mode_set_resrv(struct tmc_drvdata *drvdata)
@@ -2056,7 +2107,7 @@ static int buf_mode_set_resrv(struct tmc_drvdata *drvdata)
 	if (!rbuf->reading) {
 		tmc_crashdata_set_invalid(drvdata);
 		rbuf->len = 0;
-		drvdata->etr_mode = ETR_MODE_RESRV;
+		WRITE_ONCE(drvdata->etr_mode, ETR_MODE_RESRV);
 		err = 0;
 	}
 	raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
@@ -2072,22 +2123,90 @@ static ssize_t buf_mode_preferred_store(struct device *dev,
 
 	get_etr_buf_hw(dev, &buf_hw);
 	if (sysfs_streq(buf, buf_modes_str[ETR_MODE_FLAT]))
-		drvdata->etr_mode = ETR_MODE_FLAT;
+		WRITE_ONCE(drvdata->etr_mode, ETR_MODE_FLAT);
 	else if (sysfs_streq(buf, buf_modes_str[ETR_MODE_ETR_SG]) && buf_hw.has_etr_sg)
-		drvdata->etr_mode = ETR_MODE_ETR_SG;
+		WRITE_ONCE(drvdata->etr_mode, ETR_MODE_ETR_SG);
 	else if (sysfs_streq(buf, buf_modes_str[ETR_MODE_CATU]) && buf_hw.has_catu)
-		drvdata->etr_mode = ETR_MODE_CATU;
+		WRITE_ONCE(drvdata->etr_mode, ETR_MODE_CATU);
 	else if (sysfs_streq(buf, buf_modes_str[ETR_MODE_RESRV]) && buf_hw.has_resrv)
 		return buf_mode_set_resrv(drvdata) ? : size;
 	else if (sysfs_streq(buf, buf_modes_str[ETR_MODE_AUTO]))
-		drvdata->etr_mode = ETR_MODE_AUTO;
+		WRITE_ONCE(drvdata->etr_mode, ETR_MODE_AUTO);
 	else
 		return -EINVAL;
 	return size;
 }
 static DEVICE_ATTR_RW(buf_mode_preferred);
 
+/* Osborn tooling supplies hexadecimal sizes, even without a 0x prefix. */
+static ssize_t mem_size_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct tmc_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	return sysfs_emit(buf, "%#x\n", READ_ONCE(drvdata->size));
+}
+
+static ssize_t mem_size_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t size)
+{
+	struct tmc_drvdata *drvdata = dev_get_drvdata(dev->parent);
+	u32 val;
+	int ret;
+
+	ret = kstrtou32(buf, 16, &val);
+	if (ret)
+		return ret;
+	if (!val || !IS_ALIGNED(val, PAGE_SIZE))
+		return -EINVAL;
+	WRITE_ONCE(drvdata->size, val);
+	return size;
+}
+static DEVICE_ATTR_RW(mem_size);
+
+static ssize_t mem_type_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct tmc_drvdata *drvdata = dev_get_drvdata(dev->parent);
+
+	switch (READ_ONCE(drvdata->etr_mode)) {
+	case ETR_MODE_FLAT:
+		return sysfs_emit(buf, "contig\n");
+	case ETR_MODE_ETR_SG:
+		return sysfs_emit(buf, "sg\n");
+	default:
+		return buf_mode_preferred_show(dev, attr, buf);
+	}
+}
+
+static ssize_t mem_type_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t size)
+{
+	enum etr_mode mode;
+
+	if (sysfs_streq(buf, "contig"))
+		mode = ETR_MODE_FLAT;
+	else if (sysfs_streq(buf, "sg"))
+		mode = ETR_MODE_ETR_SG;
+	else
+		return -EINVAL;
+
+	return buf_mode_preferred_store(dev, attr, buf_modes_str[mode], size);
+}
+static DEVICE_ATTR_RW(mem_type);
+
+static umode_t etr_attr_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	if ((attr == &dev_attr_mem_type.attr || attr == &dev_attr_mem_size.attr ||
+	     attr == &dev_attr_out_mode.attr || attr == &dev_attr_available_out_modes.attr) &&
+	    !of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+	return attr->mode;
+}
+
 static struct attribute *coresight_etr_attrs[] = {
+	&dev_attr_out_mode.attr,
+	&dev_attr_available_out_modes.attr,
+	&dev_attr_mem_type.attr,
+	&dev_attr_mem_size.attr,
 	&dev_attr_buf_modes_available.attr,
 	&dev_attr_buf_mode_preferred.attr,
 	NULL,
@@ -2095,4 +2214,5 @@ static struct attribute *coresight_etr_attrs[] = {
 
 const struct attribute_group coresight_etr_group = {
 	.attrs = coresight_etr_attrs,
+	.is_visible = etr_attr_visible,
 };

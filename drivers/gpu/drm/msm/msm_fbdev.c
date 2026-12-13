@@ -4,7 +4,11 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/compat.h>
 #include <linux/fb.h>
+#include <linux/msm_mdp.h>
+#include <linux/of.h>
+#include <linux/uaccess.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_crtc_helper.h>
@@ -12,6 +16,7 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_prime.h>
+#include <drm/panel-osborn.h>
 
 #include "msm_drv.h"
 #include "msm_gem.h"
@@ -56,13 +61,42 @@ static void msm_fbdev_fb_destroy(struct fb_info *info)
 	kfree(helper);
 }
 
-static const struct fb_ops msm_fb_ops = {
-	.owner = THIS_MODULE,
-	__FB_DEFAULT_DEFERRED_OPS_RDWR(msm_fbdev),
-	DRM_FB_HELPER_DEFAULT_OPS,
-	__FB_DEFAULT_DEFERRED_OPS_DRAW(msm_fbdev),
-	.fb_mmap = msm_fbdev_mmap,
-	.fb_destroy = msm_fbdev_fb_destroy,
+static int msm_fbdev_ioctl_v2(struct fb_info *info, unsigned int cmd,
+			      unsigned long arg, struct file *file)
+{
+	unsigned int level;
+
+	if (cmd != SMARTISAN_IE_SET)
+		return -ENOIOCTLCMD;
+	if (file->private_data != info || info->node)
+		return -ENODEV;
+	if (get_user(level, (unsigned int __user *)arg))
+		return -EFAULT;
+
+	return osborn_td4310_set_level(level);
+}
+
+#ifdef CONFIG_COMPAT
+static int msm_fbdev_compat_ioctl_v2(struct fb_info *info, unsigned int cmd,
+				     unsigned long arg, struct file *file)
+{
+	return msm_fbdev_ioctl_v2(info, cmd, (unsigned long)compat_ptr(arg), file);
+}
+#endif
+
+static const struct fb_file_ops msm_fb_ops = {
+	.ops = {
+		.owner = THIS_MODULE,
+		__FB_DEFAULT_DEFERRED_OPS_RDWR(msm_fbdev),
+		DRM_FB_HELPER_DEFAULT_OPS,
+		__FB_DEFAULT_DEFERRED_OPS_DRAW(msm_fbdev),
+		.fb_mmap = msm_fbdev_mmap,
+		.fb_destroy = msm_fbdev_fb_destroy,
+	},
+	.fb_ioctl_v2 = msm_fbdev_ioctl_v2,
+#ifdef CONFIG_COMPAT
+	.fb_compat_ioctl_v2 = msm_fbdev_compat_ioctl_v2,
+#endif
 };
 
 static int msm_fbdev_fb_dirty(struct drm_fb_helper *helper,
@@ -140,9 +174,11 @@ int msm_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 	helper->funcs = &msm_fbdev_helper_funcs;
 	helper->fb = fb;
 
-	fbi->fbops = &msm_fb_ops;
+	fbi->fbops = &msm_fb_ops.ops;
 
 	drm_fb_helper_fill_info(fbi, helper, sizes);
+	if (of_machine_is_compatible("smartisan,osborn"))
+		fbi->flags |= FBINFO_FILE_OPS | FBINFO_OSBORN_LCD;
 
 	fbi->screen_buffer = msm_gem_get_vaddr(bo);
 	if (IS_ERR(fbi->screen_buffer)) {

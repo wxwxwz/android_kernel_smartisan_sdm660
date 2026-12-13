@@ -213,7 +213,8 @@ check_xattrs(struct inode *inode, struct buffer_head *bh,
 		struct ext4_xattr_ibody_header *header = value_start;
 
 		header -= 1;
-		if (end - (void *)header < sizeof(*header) + sizeof(u32)) {
+		if ((void *)header >= end ||
+		    end - (void *)header < sizeof(*header) + sizeof(u32)) {
 			err_str = "in-inode xattr block too small";
 			goto errout;
 		}
@@ -651,6 +652,9 @@ ext4_xattr_ibody_get(struct inode *inode, int name_index, const char *name,
 	raw_inode = ext4_raw_inode(&iloc);
 	header = IHDR(inode, raw_inode);
 	end = ITAIL(inode, raw_inode);
+	error = xattr_check_inode(inode, header, end);
+	if (error)
+		goto cleanup;
 	entry = IFIRST(header);
 	error = xattr_find_entry(inode, &entry, end, name_index, name, 0);
 	if (error)
@@ -790,8 +794,10 @@ ext4_xattr_ibody_list(struct dentry *dentry, char *buffer, size_t buffer_size)
 		return error;
 	raw_inode = ext4_raw_inode(&iloc);
 	header = IHDR(inode, raw_inode);
-	error = ext4_xattr_list_entries(dentry, IFIRST(header),
-					buffer, buffer_size);
+	error = xattr_check_inode(inode, header, ITAIL(inode, raw_inode));
+	if (!error)
+		error = ext4_xattr_list_entries(dentry, IFIRST(header),
+						buffer, buffer_size);
 
 	brelse(iloc.bh);
 	return error;
@@ -2241,6 +2247,10 @@ int ext4_xattr_ibody_find(struct inode *inode, struct ext4_xattr_info *i,
 	is->s.here = is->s.first;
 	is->s.end = ITAIL(inode, raw_inode);
 	if (ext4_test_inode_state(inode, EXT4_STATE_XATTR)) {
+		error = xattr_check_inode(inode, header, is->s.end);
+		if (error)
+			return error;
+
 		/* Find the named attribute. */
 		error = xattr_find_entry(inode, &is->s.here, is->s.end,
 					 i->name_index, i->name, 0);
@@ -2788,6 +2798,9 @@ retry:
 
 	base = IFIRST(header);
 	end = ITAIL(inode, raw_inode);
+	error = xattr_check_inode(inode, header, end);
+	if (error)
+		goto cleanup;
 	min_offs = end - base;
 	total_ino = sizeof(struct ext4_xattr_ibody_header) + sizeof(u32);
 

@@ -10,9 +10,24 @@
 #include <linux/delay.h>
 #include <linux/export.h>
 #include <linux/clk-provider.h>
+#include <linux/clk/msm-clk.h>
 #include <linux/regmap.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/debugfs.h>
+#include <linux/pm_runtime.h>
+#include <linux/seq_file.h>
 
 #include "clk-branch.h"
+
+static bool osborn_voted_delay __ro_after_init;
+
+static int __init clk_branch_osborn_init(void)
+{
+	osborn_voted_delay = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+core_initcall(clk_branch_osborn_init);
 
 static bool clk_branch_in_hwcg_mode(const struct clk_branch *br)
 {
@@ -72,6 +87,10 @@ static int clk_branch_wait(const struct clk_branch *br, bool enabling,
 	if (br->halt_check == BRANCH_HALT_SKIP || clk_branch_in_hwcg_mode(br))
 		return 0;
 
+	/* Allow the GDS controller to finish an earlier disable before polling. */
+	if (osborn_voted_delay && enabling && voted)
+		udelay(5);
+
 	if (br->halt_check == BRANCH_HALT_DELAY || (!enabling && voted)) {
 		udelay(10);
 	} else if (br->halt_check == BRANCH_HALT_ENABLE ||
@@ -118,7 +137,44 @@ static void clk_branch_disable(struct clk_hw *hw)
 	clk_branch_toggle(hw, false, clk_branch_check_halt);
 }
 
+static int clk_branch_set_flags(struct clk_hw *hw, unsigned int flags)
+{
+	struct clk_branch *br = to_clk_branch(hw);
+	unsigned int bit;
+	int ret;
+
+	if (!osborn_voted_delay || !br->halt_reg)
+		return -EOPNOTSUPP;
+
+	switch (flags) {
+	case CLKFLAG_PERIPH_OFF_SET:
+	case CLKFLAG_PERIPH_OFF_CLEAR:
+		bit = CBCR_FORCE_MEM_PERIPH_OFF;
+		break;
+	case CLKFLAG_RETAIN_PERIPH:
+	case CLKFLAG_NORETAIN_PERIPH:
+		bit = CBCR_FORCE_MEM_PERIPH_ON;
+		break;
+	case CLKFLAG_RETAIN_MEM:
+	case CLKFLAG_NORETAIN_MEM:
+		bit = CBCR_FORCE_MEM_CORE_ON;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* Even selectors assert the bit. Preserve concurrent gate updates. */
+	ret = regmap_update_bits(br->clkr.regmap, br->halt_reg, bit,
+				 flags & 1 ? 0 : bit);
+	if (ret)
+		return ret;
+	mb();
+	udelay(1);
+	return 0;
+}
+
 const struct clk_ops clk_branch_ops = {
+	.set_flags = clk_branch_set_flags,
 	.enable = clk_branch_enable,
 	.disable = clk_branch_disable,
 	.is_enabled = clk_is_enabled_regmap,
@@ -172,7 +228,53 @@ const struct clk_ops clk_branch2_mem_ops = {
 };
 EXPORT_SYMBOL_GPL(clk_branch2_mem_ops);
 
+#ifdef CONFIG_DEBUG_FS
+static int osborn_branch_regs_show(struct seq_file *s, void *unused)
+{
+	struct clk_hw *hw = s->private;
+	struct clk_branch *br = to_clk_branch(hw);
+	struct device *dev = clk_hw_get_dev(hw);
+	int ret, active = 0;
+	u32 val;
+
+	if (pm_runtime_enabled(dev)) {
+		active = pm_runtime_get_if_active(dev);
+		if (active <= 0)
+			return active ?: -EAGAIN;
+	}
+	ret = regmap_read(br->clkr.regmap, br->halt_reg, &val);
+	if (active)
+		pm_runtime_put(dev);
+	if (ret)
+		return ret;
+
+	seq_printf(s, "%s\n%20s: 0x%08x\n", clk_hw_get_name(hw), "CBCR", val);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_branch_regs);
+
+static void osborn_branch_debug_init(struct clk_hw *hw, struct dentry *dir)
+{
+	struct device *dev = clk_hw_get_dev(hw);
+
+	if (!dev || !osborn_voted_delay || !to_clk_branch(hw)->halt_reg)
+		return;
+	if (!of_device_is_compatible(dev->of_node, "qcom,mmcc-sdm660") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,mmcc-sdm630") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,gcc-sdm660") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,gcc-sdm630") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,gpucc-sdm660") &&
+	    !of_device_is_compatible(dev->of_node, "qcom,gpucc-sdm630"))
+		return;
+	debugfs_create_file("clk_print_regs", 0444, dir, hw, &osborn_branch_regs_fops);
+}
+#endif
+
 const struct clk_ops clk_branch2_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_branch_debug_init,
+#endif
+	.set_flags = clk_branch_set_flags,
 	.enable = clk_branch2_enable,
 	.disable = clk_branch2_disable,
 	.is_enabled = clk_is_enabled_regmap,

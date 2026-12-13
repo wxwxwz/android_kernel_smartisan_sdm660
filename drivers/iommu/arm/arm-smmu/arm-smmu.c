@@ -39,6 +39,7 @@
 #include <linux/fsl/mc.h>
 
 #include "arm-smmu.h"
+#include "arm-smmu-osborn.h"
 #include "../../dma-iommu.h"
 
 /*
@@ -418,9 +419,152 @@ void arm_smmu_read_context_fault_info(struct arm_smmu_device *smmu, int idx,
 	cfi->cbfrsynra = arm_smmu_gr1_read(smmu, ARM_SMMU_GR1_CBFRSYNRA(idx));
 }
 
+/* Snapshot the factory single-cell SID names before registering the IOMMU.
+ * Fault handling can run in hard IRQ context; never walk live DT nodes there.
+ * Device attachment and access checks remain with the IOMMU core.
+ */
+struct osborn_smmu_master {
+	struct osborn_smmu_master *next;
+	u16 sid;
+	char name[];
+};
+
+static bool osborn_smmu_add_master(struct arm_smmu_device *smmu, u16 sid,
+				   const char *name)
+{
+	struct osborn_smmu_master *master;
+	size_t len = strlen(name) + 1;
+
+	master = devm_kmalloc(smmu->dev, struct_size(master, name, len), GFP_KERNEL);
+	if (!master)
+		return false;
+
+	memcpy(master->name, name, len);
+	master->sid = sid;
+	master->next = smmu->osborn_masters;
+	smmu->osborn_masters = master;
+	return true;
+}
+
+static void osborn_smmu_collect_masters(struct arm_smmu_device *smmu)
+{
+	/* Legacy diagnostic names only. Live firmware entries take priority. */
+	static const struct {
+		u32 addr;
+		u16 sid;
+		const char *name;
+	} legacy[] = {
+		{ 0x016c0000, 0x19c0, "ipa_smmu_ap" },
+		{ 0x016c0000, 0x19c1, "ipa_smmu_wlan" },
+		{ 0x016c0000, 0x19c2, "ipa_smmu_uc" },
+		{ 0x05040000, 0x0002, "gfx3d_secure" },
+		{ 0x05100000, 0x0006, "usb_audio_qmi_dev" },
+		{ 0x05180000, 0x0003, "qcom,msm_fastrpc_compute_cb5" },
+		{ 0x05180000, 0x0004, "qcom,msm_fastrpc_compute_cb6" },
+		{ 0x05180000, 0x0005, "qcom,msm_fastrpc_compute_cb7" },
+		{ 0x05180000, 0x0006, "qcom,msm_fastrpc_compute_cb8" },
+		{ 0x05180000, 0x0007, "qcom,msm_fastrpc_compute_cb9" },
+		{ 0x05180000, 0x0008, "qcom,msm_fastrpc_compute_cb10" },
+		{ 0x05180000, 0x0009, "qcom,msm_fastrpc_compute_cb11" },
+		{ 0x05180000, 0x000a, "qcom,msm_fastrpc_compute_cb12" },
+		{ 0x05180000, 0x000b, "qcom,msm_fastrpc_compute_cb13" },
+		{}
+	};
+	struct device_node *np;
+	unsigned int i;
+
+	for (i = 0; legacy[i].name; i++)
+		if (smmu->ioaddr == legacy[i].addr)
+			osborn_smmu_add_master(smmu, legacy[i].sid, legacy[i].name);
+
+	for_each_node_with_property(np, "iommus") {
+		struct of_phandle_args spec;
+		unsigned int index = 0;
+
+		while (!of_parse_phandle_with_args(np, "iommus", "#iommu-cells",
+						   index++, &spec)) {
+			bool match = spec.np == smmu->dev->of_node;
+
+			of_node_put(spec.np);
+			if (!match || spec.args_count != 1 || spec.args[0] > U16_MAX)
+				continue;
+
+			if (!osborn_smmu_add_master(smmu, spec.args[0], np->name)) {
+				of_node_put(np);
+				return;
+			}
+		}
+	}
+}
+
+static const char *osborn_smmu_master_name(struct arm_smmu_device *smmu, u16 sid)
+{
+	const struct osborn_smmu_master *master;
+
+	for (master = smmu->osborn_masters; master; master = master->next)
+		if (master->sid == sid)
+			return master->name;
+
+	/*
+	 * Both Osborn MMSS units have dedicated secure, firmware and camera
+	 * streams. These may fault before the corresponding device is bound.
+	 * Keep the original context names for diagnostics only. Never attach
+	 * those SIDs to the non-secure display, Venus or CAMSS domain.
+	 */
+	if (!smmu->osborn_v2 || smmu->ioaddr != 0x0cd00000)
+		return "Unknown SID";
+
+	switch (sid) {
+	case 0x001:
+		return "qcom,smmu_mdp_sec_cb";
+	case 0x02a:
+		return "iommu_test_device";
+	case 0x500:
+	case 0x502:
+	case 0x509:
+	case 0x50a:
+	case 0x50b:
+	case 0x50e:
+	case 0x526:
+	case 0x529:
+	case 0x52b:
+		return "secure_bitstream_cb";
+	case 0x504:
+	case 0x50c:
+	case 0x510:
+	case 0x52c:
+		return "secure_pixel_cb";
+	case 0x505:
+	case 0x507:
+	case 0x508:
+	case 0x50d:
+	case 0x50f:
+	case 0x525:
+	case 0x528:
+	case 0x52d:
+	case 0x540:
+		return "secure_non_pixel_cb";
+	case 0x580:
+	case 0x586:
+		return "firmware_cb";
+	case 0x800:
+		return "msm_cam_smmu_cb4";
+	case 0x801:
+		return "msm_cam_smmu_cb5";
+	case 0xa00:
+		return "msm_cam_smmu_cb2";
+	default:
+		return "Unknown SID";
+	}
+}
+
 void arm_smmu_print_context_fault_info(struct arm_smmu_device *smmu, int idx,
 				       const struct arm_smmu_context_fault_info *cfi)
 {
+	if (smmu->osborn_v2)
+		dev_err(smmu->dev, "Context Fault for %s\n",
+			osborn_smmu_master_name(smmu, cfi->cbfrsynra & 0xffff));
+
 	dev_err(smmu->dev,
 		"Unhandled context fault: fsr=0x%x, iova=0x%08lx, fsynr=0x%x, cbfrsynra=0x%x, cb=%d\n",
 		cfi->fsr, cfi->iova, cfi->fsynr, cfi->cbfrsynra, idx);
@@ -576,6 +720,7 @@ static void arm_smmu_init_context_bank(struct arm_smmu_domain *smmu_domain,
 void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx)
 {
 	u32 reg;
+	u16 vmid;
 	bool stage1;
 	struct arm_smmu_cb *cb = &smmu->cbs[idx];
 	struct arm_smmu_cfg *cfg = cb->cfg;
@@ -587,6 +732,8 @@ void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx)
 	}
 
 	stage1 = cfg->cbar != CBAR_TYPE_S2_TRANS;
+	/* In S1 the union stores the ASID. Derive the Osborn VMID separately. */
+	vmid = smmu->osborn_v2 ? cfg->cbndx + 2 : cfg->vmid;
 
 	/* CBA2R */
 	if (smmu->version > ARM_SMMU_V1) {
@@ -596,7 +743,7 @@ void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx)
 			reg = 0;
 		/* 16-bit VMIDs live in CBA2R */
 		if (smmu->features & ARM_SMMU_FEAT_VMID16)
-			reg |= FIELD_PREP(ARM_SMMU_CBA2R_VMID16, cfg->vmid);
+			reg |= FIELD_PREP(ARM_SMMU_CBA2R_VMID16, vmid);
 
 		arm_smmu_gr1_write(smmu, ARM_SMMU_GR1_CBA2R(idx), reg);
 	}
@@ -615,9 +762,10 @@ void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx)
 				  ARM_SMMU_CBAR_S1_BPSHCFG_NSH) |
 		       FIELD_PREP(ARM_SMMU_CBAR_S1_MEMATTR,
 				  ARM_SMMU_CBAR_S1_MEMATTR_WB);
-	} else if (!(smmu->features & ARM_SMMU_FEAT_VMID16)) {
+	}
+	if ((!stage1 || smmu->osborn_v2) && !(smmu->features & ARM_SMMU_FEAT_VMID16)) {
 		/* 8-bit VMIDs live in CBAR */
-		reg |= FIELD_PREP(ARM_SMMU_CBAR_VMID, cfg->vmid);
+		reg |= FIELD_PREP(ARM_SMMU_CBAR_VMID, vmid);
 	}
 	arm_smmu_gr1_write(smmu, ARM_SMMU_GR1_CBAR(idx), reg);
 
@@ -647,6 +795,10 @@ void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx)
 		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_S1_MAIR0, cb->mair[0]);
 		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_S1_MAIR1, cb->mair[1]);
 	}
+
+	/* Qualcomm v2 OSH, ISH and NSH overrides, before enabling the bank. */
+	if (smmu->osborn_v2)
+		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_ACTLR, GENMASK(30, 28));
 
 	/* SCTLR */
 	reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE | ARM_SMMU_SCTLR_AFE |
@@ -800,9 +952,9 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 	}
 
 	if (smmu_domain->stage == ARM_SMMU_DOMAIN_S2)
-		cfg->vmid = cfg->cbndx + 1;
+		cfg->vmid = cfg->cbndx + (smmu->osborn_v2 ? 2 : 1);
 	else
-		cfg->asid = cfg->cbndx;
+		cfg->asid = cfg->cbndx + (smmu->osborn_v2 ? 1 : 0);
 
 	pgtbl_cfg = (struct io_pgtable_cfg) {
 		.pgsize_bitmap	= smmu->pgsize_bitmap,
@@ -895,8 +1047,22 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 		return;
 
 	ret = arm_smmu_rpm_get(smmu);
-	if (ret < 0)
+	if (ret < 0) {
+		if (smmu->osborn_v2) {
+			/* No MMIO without power. Keep the CB and page tables
+			 * reserved, but drop references to the dying domain.
+			 */
+			if (cfg->irptndx != ARM_SMMU_INVALID_IRPTNDX) {
+				irq = smmu->irqs[cfg->irptndx];
+				devm_free_irq(smmu->dev, irq, smmu_domain);
+			}
+			smmu->cbs[cfg->cbndx].cfg = NULL;
+			dev_err_ratelimited(smmu->dev,
+					    "Failed to resume for CB %u teardown: %d\n",
+					    cfg->cbndx, ret);
+		}
 		return;
+	}
 
 	/*
 	 * Disable the context bank and free the page tables before freeing
@@ -999,6 +1165,20 @@ static void arm_smmu_test_smr_masks(struct arm_smmu_device *smmu)
 
 	if (!smmu->smrs)
 		return;
+
+	/* Both Osborn DTs specify qcom,no-smr-check for MMSS only.
+	 * Keep the ID0 SID limit and require exact matches, as the
+	 * single-cell MMSS binding does not request wildcard masks.
+	 */
+	if (smmu->osborn_v2 && smmu->ioaddr == 0x0cd00000) {
+		struct device_node *np = smmu->dev->of_node;
+		u32 cells;
+
+		if (!of_property_read_u32(np, "#iommu-cells", &cells) &&
+		    cells == 1 && !of_property_present(np, "stream-match-mask"))
+			return;
+	}
+
 	/*
 	 * If we've had to accommodate firmware memory regions, we may
 	 * have live SMRs by now; tread carefully...
@@ -1165,6 +1345,85 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	}
 }
 
+/*
+ * Both Osborn DTs set qcom,register-save. Program the controller once,
+ * with runtime power held and before the first translating context.
+ * Only the MMSS table depends on the SoC variant. Do not accept offsets
+ * from clients or program other implementations sharing these addresses.
+ */
+static int osborn_smmu_program(struct arm_smmu_device *smmu,
+			       const struct osborn_smmu_reg *regs, size_t count)
+{
+	const u32 halt = BIT(2), idle = BIT(3);
+	void __iomem *ctrl = smmu->base + 0x6000;
+	u32 saved, status;
+	int ret;
+	size_t i;
+
+	if (smmu->pgshift != 12 || smmu->numpage <= 6)
+		return -EINVAL;
+
+	mutex_lock(&smmu->stream_map_mutex);
+	if (smmu->osborn_programmed) {
+		ret = 0;
+		goto out;
+	}
+
+	saved = readl(ctrl);
+	if (saved & halt) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	writel(saved | halt, ctrl);
+	ret = readl_poll_timeout(ctrl, status, status & idle, 1, 30000);
+	if (ret) {
+		writel(saved, ctrl);
+		readl(ctrl);
+		goto out;
+	}
+
+	/* Tuple zero is MICRO_MMU_CTRL. Keep HALT until the last write. */
+	writel(regs[0].value | halt, ctrl);
+	for (i = 1; i < count; i++)
+		writel_relaxed(regs[i].value, smmu->base + regs[i].offset);
+	writel(regs[0].value & ~halt, ctrl);
+	readl(ctrl);
+	smmu->osborn_programmed = true;
+out:
+	mutex_unlock(&smmu->stream_map_mutex);
+	return ret;
+}
+
+#define OSBORN_PROGRAM(table) osborn_smmu_program(smmu, table, ARRAY_SIZE(table))
+static int osborn_smmu_first_attach(struct arm_smmu_device *smmu)
+{
+	bool sdm660 = of_machine_is_compatible("smartisan,osborn-sdm660");
+
+	if (!sdm660 && !of_machine_is_compatible("smartisan,osborn-sdm630"))
+		return 0;
+
+	switch (smmu->ioaddr) {
+	case 0x016c0000:
+		return OSBORN_PROGRAM(osborn_anoc2);
+	case 0x05040000:
+		return OSBORN_PROGRAM(osborn_kgsl);
+	case 0x05180000:
+		if (!sdm660)
+			return 0;
+		fallthrough;
+	case 0x05100000:
+		return OSBORN_PROGRAM(osborn_q6);
+	case 0x0cd00000:
+		if (sdm660)
+			return OSBORN_PROGRAM(osborn_mmss660);
+		return OSBORN_PROGRAM(osborn_mmss630);
+	default:
+		return 0;
+	}
+}
+#undef OSBORN_PROGRAM
+
 static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 {
 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
@@ -1189,6 +1448,14 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 	ret = arm_smmu_rpm_get(smmu);
 	if (ret < 0)
 		return ret;
+
+	if (smmu->osborn_v2) {
+		ret = osborn_smmu_first_attach(smmu);
+		if (ret) {
+			dev_err(smmu->dev, "SMMU attach setup failed: %d\n", ret);
+			goto rpm_put;
+		}
+	}
 
 	/* Ensure that the domain is finalised */
 	ret = arm_smmu_init_domain_context(smmu_domain, smmu, dev);
@@ -1736,6 +2003,13 @@ static int arm_smmu_id_size_to_bits(int size)
 	}
 }
 
+#define arm_smmu_probe_log(smmu, fmt, ...) do {                 \
+	if ((smmu)->osborn_v2)                                  \
+		dev_dbg((smmu)->dev, fmt, ##__VA_ARGS__);       \
+	else                                                     \
+		dev_notice((smmu)->dev, fmt, ##__VA_ARGS__);    \
+} while (0)
+
 static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 {
 	unsigned int size;
@@ -1743,8 +2017,8 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	bool cttw_reg, cttw_fw = smmu->features & ARM_SMMU_FEAT_COHERENT_WALK;
 	int i, ret;
 
-	dev_notice(smmu->dev, "probing hardware configuration...\n");
-	dev_notice(smmu->dev, "SMMUv%d with:\n",
+	arm_smmu_probe_log(smmu, "probing hardware configuration...\n");
+	arm_smmu_probe_log(smmu, "SMMUv%d with:\n",
 			smmu->version == ARM_SMMU_V2 ? 2 : 1);
 
 	/* ID0 */
@@ -1758,29 +2032,32 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 
 	if (id & ARM_SMMU_ID0_S1TS) {
 		smmu->features |= ARM_SMMU_FEAT_TRANS_S1;
-		dev_notice(smmu->dev, "\tstage 1 translation\n");
+		arm_smmu_probe_log(smmu, "\tstage 1 translation\n");
 	}
 
 	if (id & ARM_SMMU_ID0_S2TS) {
 		smmu->features |= ARM_SMMU_FEAT_TRANS_S2;
-		dev_notice(smmu->dev, "\tstage 2 translation\n");
+		arm_smmu_probe_log(smmu, "\tstage 2 translation\n");
 	}
 
 	if (id & ARM_SMMU_ID0_NTS) {
 		smmu->features |= ARM_SMMU_FEAT_TRANS_NESTED;
-		dev_notice(smmu->dev, "\tnested translation\n");
+		arm_smmu_probe_log(smmu, "\tnested translation\n");
 	}
 
 	if (!(smmu->features &
 		(ARM_SMMU_FEAT_TRANS_S1 | ARM_SMMU_FEAT_TRANS_S2))) {
-		dev_err(smmu->dev, "\tno translation support!\n");
+		if (smmu->osborn_v2)
+			dev_err(smmu->dev, "\tno translation support (id0=%x)!\n", id);
+		else
+			dev_err(smmu->dev, "\tno translation support!\n");
 		return -ENODEV;
 	}
 
 	if ((id & ARM_SMMU_ID0_S1TS) &&
 	    ((smmu->version < ARM_SMMU_V2) || !(id & ARM_SMMU_ID0_ATOSNS))) {
 		smmu->features |= ARM_SMMU_FEAT_TRANS_OPS;
-		dev_notice(smmu->dev, "\taddress translation ops\n");
+		arm_smmu_probe_log(smmu, "\taddress translation ops\n");
 	}
 
 	/*
@@ -1791,10 +2068,10 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	 */
 	cttw_reg = !!(id & ARM_SMMU_ID0_CTTW);
 	if (cttw_fw || cttw_reg)
-		dev_notice(smmu->dev, "\t%scoherent table walk\n",
+		arm_smmu_probe_log(smmu, "\t%scoherent table walk\n",
 			   cttw_fw ? "" : "non-");
 	if (cttw_fw != cttw_reg)
-		dev_notice(smmu->dev,
+		arm_smmu_probe_log(smmu,
 			   "\t(IDR0.CTTW overridden by FW configuration)\n");
 
 	/* Max. number of entries we have for stream matching/indexing */
@@ -1820,7 +2097,7 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 		if (!smmu->smrs)
 			return -ENOMEM;
 
-		dev_notice(smmu->dev,
+		arm_smmu_probe_log(smmu,
 			   "\tstream matching with %u register groups", size);
 	}
 	/* s2cr->type == 0 means translation, so initialise explicitly */
@@ -1861,7 +2138,7 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 		dev_err(smmu->dev, "impossible number of S2 context banks!\n");
 		return -ENODEV;
 	}
-	dev_notice(smmu->dev, "\t%u context banks (%u stage-2 only)\n",
+	arm_smmu_probe_log(smmu, "\t%u context banks (%u stage-2 only)\n",
 		   smmu->num_context_banks, smmu->num_s2_context_banks);
 	smmu->cbs = devm_kcalloc(smmu->dev, smmu->num_context_banks,
 				 sizeof(*smmu->cbs), GFP_KERNEL);
@@ -1896,6 +2173,8 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	} else {
 		size = FIELD_GET(ARM_SMMU_ID2_UBS, id);
 		smmu->va_size = arm_smmu_id_size_to_bits(size);
+		if (smmu->osborn_v2)
+			smmu->va_size = min(36UL, smmu->va_size);
 		if (id & ARM_SMMU_ID2_PTFS_4K)
 			smmu->features |= ARM_SMMU_FEAT_FMT_AARCH64_4K;
 		if (id & ARM_SMMU_ID2_PTFS_16K)
@@ -1921,20 +2200,22 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	if (smmu->features & ARM_SMMU_FEAT_FMT_AARCH64_64K)
 		smmu->pgsize_bitmap |= SZ_64K | SZ_512M;
 
-	dev_notice(smmu->dev, "\tSupported page sizes: 0x%08lx\n",
+	arm_smmu_probe_log(smmu, "\tSupported page sizes: 0x%08lx\n",
 		   smmu->pgsize_bitmap);
 
 
 	if (smmu->features & ARM_SMMU_FEAT_TRANS_S1)
-		dev_notice(smmu->dev, "\tStage-1: %lu-bit VA -> %lu-bit IPA\n",
+		arm_smmu_probe_log(smmu, "\tStage-1: %lu-bit VA -> %lu-bit IPA\n",
 			   smmu->va_size, smmu->ipa_size);
 
 	if (smmu->features & ARM_SMMU_FEAT_TRANS_S2)
-		dev_notice(smmu->dev, "\tStage-2: %lu-bit IPA -> %lu-bit PA\n",
+		arm_smmu_probe_log(smmu, "\tStage-2: %lu-bit IPA -> %lu-bit PA\n",
 			   smmu->ipa_size, smmu->pa_size);
 
 	return 0;
 }
+
+#undef arm_smmu_probe_log
 
 struct arm_smmu_match_data {
 	enum arm_smmu_arch_version version;
@@ -2130,6 +2411,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 	smmu->dev = dev;
+	smmu->osborn_v2 = of_machine_is_compatible("smartisan,osborn") &&
+			  of_device_is_compatible(dev->of_node, "qcom,sdm630-smmu-v2");
 
 	if (dev->of_node)
 		err = arm_smmu_device_dt_probe(smmu, &global_irqs, &pmu_irqs);
@@ -2142,6 +2425,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	if (IS_ERR(smmu->base))
 		return PTR_ERR(smmu->base);
 	smmu->ioaddr = res->start;
+	if (smmu->osborn_v2 && resource_size(res) < 0x7000)
+		return -EINVAL;
 
 	/*
 	 * The resource size should effectively match the value of SMMU_TOP;
@@ -2228,6 +2513,9 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 
 	arm_smmu_device_reset(smmu);
 	arm_smmu_test_smr_masks(smmu);
+
+	if (smmu->osborn_v2)
+		osborn_smmu_collect_masters(smmu);
 
 	err = iommu_device_sysfs_add(&smmu->iommu, smmu->dev, NULL,
 				     "smmu.%pa", &smmu->ioaddr);

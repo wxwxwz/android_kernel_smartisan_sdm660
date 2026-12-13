@@ -8,6 +8,7 @@
  * Documentation/core-api/genericirq.rst
  */
 
+#include <linux/osborn_platform.h>
 #include <linux/irq.h>
 #include <linux/msi.h>
 #include <linux/module.h>
@@ -143,6 +144,16 @@ EXPORT_SYMBOL_GPL(irq_get_irq_data);
 static void irq_state_clr_disabled(struct irq_desc *desc)
 {
 	irqd_clear(&desc->irq_data, IRQD_IRQ_DISABLED);
+}
+
+/*
+ * A GIC affinity change physically masks the interrupt before rerouting.
+ * Record that fact for a lazily disabled IRQ so the next enable_irq()
+ * will actually unmask it. Caller holds the IRQ descriptor lock.
+ */
+void osborn_irq_mark_masked(struct irq_data *d)
+{
+	irqd_set(d, IRQD_IRQ_MASKED);
 }
 
 static void irq_state_clr_masked(struct irq_desc *desc)

@@ -8,6 +8,7 @@
 #include <linux/idr.h>
 #include <linux/kernel.h>
 #include <linux/property.h>
+#include <linux/of.h>
 
 #include "coresight-priv.h"
 #include "coresight-trace-id.h"
@@ -316,7 +317,7 @@ static ssize_t enable_sink_show(struct device *dev,
 {
 	struct coresight_device *csdev = to_coresight_device(dev);
 
-	return scnprintf(buf, PAGE_SIZE, "%u\n", csdev->sysfs_sink_activated);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(csdev->sysfs_sink_activated));
 }
 
 static ssize_t enable_sink_store(struct device *dev,
@@ -331,7 +332,12 @@ static ssize_t enable_sink_store(struct device *dev,
 	if (ret)
 		return ret;
 
-	csdev->sysfs_sink_activated = !!val;
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		guard(mutex)(&coresight_mutex);
+		WRITE_ONCE(csdev->sysfs_sink_activated, !!val);
+	} else {
+		WRITE_ONCE(csdev->sysfs_sink_activated, !!val);
+	}
 
 	return size;
 
@@ -372,6 +378,53 @@ static ssize_t enable_source_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(enable_source);
 
+/* A live path owns buffers and clocks. Never retarget one piecemeal. */
+static int osborn_source_active(struct device *dev, void *unused)
+{
+	struct coresight_device *csdev = to_coresight_device(dev);
+
+	if (csdev->type == CORESIGHT_DEV_TYPE_SOURCE &&
+	    coresight_get_mode(csdev) == CS_MODE_SYSFS)
+		return -EBUSY;
+	return 0;
+}
+
+static int osborn_select_sink(struct device *dev, void *selected)
+{
+	struct coresight_device *csdev = to_coresight_device(dev);
+
+	if (csdev->type == CORESIGHT_DEV_TYPE_SINK ||
+	    csdev->type == CORESIGHT_DEV_TYPE_LINKSINK)
+		WRITE_ONCE(csdev->sysfs_sink_activated, dev == selected);
+	return 0;
+}
+
+static ssize_t curr_sink_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t size)
+{
+	unsigned long val;
+	int ret;
+
+	ret = kstrtoul(buf, 10, &val);
+	if (ret)
+		return ret;
+	if (!val)
+		return size;
+
+	guard(mutex)(&coresight_mutex);
+	if (to_coresight_device(dev)->sysfs_sink_activated)
+		return size;
+	ret = bus_for_each_dev(&coresight_bustype, NULL, NULL, osborn_source_active);
+	if (ret)
+		return ret;
+	ret = bus_for_each_dev(&coresight_bustype, NULL, dev, osborn_select_sink);
+	if (ret)
+		return ret;
+	return size;
+}
+static DEVICE_ATTR(curr_sink, 0644, enable_sink_show, curr_sink_store);
+static DEVICE_ATTR(enable, 0644, enable_source_show, enable_source_store);
+
 static ssize_t label_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
@@ -392,6 +445,10 @@ static umode_t label_is_visible(struct kobject *kobj,
 {
 	struct device *dev = kobj_to_dev(kobj);
 
+	if ((attr == &dev_attr_enable.attr || attr == &dev_attr_curr_sink.attr) &&
+	    !of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+
 	if (attr == &dev_attr_label.attr) {
 		if (fwnode_property_present(dev_fwnode(dev), "label"))
 			return attr->mode;
@@ -404,6 +461,7 @@ static umode_t label_is_visible(struct kobject *kobj,
 
 static struct attribute *coresight_sink_attrs[] = {
 	&dev_attr_enable_sink.attr,
+	&dev_attr_curr_sink.attr,
 	&dev_attr_label.attr,
 	NULL,
 };
@@ -416,6 +474,7 @@ __ATTRIBUTE_GROUPS(coresight_sink);
 
 static struct attribute *coresight_source_attrs[] = {
 	&dev_attr_enable_source.attr,
+	&dev_attr_enable.attr,
 	&dev_attr_label.attr,
 	NULL,
 };

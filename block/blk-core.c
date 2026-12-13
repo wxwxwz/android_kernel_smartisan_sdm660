@@ -15,7 +15,9 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/bio.h>
+#include <linux/osborn_fs.h>
 #include <linux/blkdev.h>
+#include <linux/blk-latency.h>
 #include <linux/blk-pm.h>
 #include <linux/blk-integrity.h>
 #include <linux/highmem.h>
@@ -36,6 +38,10 @@
 #include <linux/pm_runtime.h>
 #include <linux/t10-pi.h>
 #include <linux/debugfs.h>
+#include <linux/hash.h>
+#include <linux/of.h>
+#include <linux/seq_file.h>
+#include <linux/vmalloc.h>
 #include <linux/bpf.h>
 #include <linux/part_stat.h>
 #include <linux/sched/sysctl.h>
@@ -47,6 +53,7 @@
 #include <trace/hooks/blk.h>
 
 #include "blk.h"
+#include "osborn-perf.h"
 #include "blk-mq-sched.h"
 #include "blk-pm.h"
 #include "blk-cgroup.h"
@@ -954,6 +961,15 @@ static void bio_set_ioprio(struct bio *bio)
  */
 void submit_bio(struct bio *bio)
 {
+	osborn_bio_perf(bio, false);
+	if (unlikely(osborn_fs_log(FS_LOG_BLOCK)) &&
+	    (bio_op(bio) == REQ_OP_READ || bio_op(bio) == REQ_OP_WRITE))
+		printk_ratelimited(KERN_DEBUG
+			"osborn_bio pid=%d %s dev=%u:%u sector=%llu sectors=%u\n",
+			task_pid_nr(current), bio_op(bio) == REQ_OP_WRITE ? "WRITE" : "READ",
+			MAJOR(bio_dev(bio)), MINOR(bio_dev(bio)),
+			(unsigned long long)bio->bi_iter.bi_sector, bio_sectors(bio));
+
 	if (bio_op(bio) == REQ_OP_READ) {
 		task_io_account_read(bio->bi_iter.bi_size);
 		count_vm_events(PGPGIN, bio_sectors(bio));
@@ -1332,3 +1348,298 @@ int __init blk_dev_init(void)
 
 	return 0;
 }
+
+void blk_zero_latency_hist(struct io_latency_state *s)
+{
+	memset(s, 0, sizeof(*s));
+}
+EXPORT_SYMBOL_GPL(blk_zero_latency_hist);
+
+static int blk_latency_hist_emit(char *buf, int pos, const char *op,
+				 const u64 *bins, u64 count)
+{
+	unsigned int i, pct;
+
+	if (!count)
+		return pos;
+	pos += sysfs_emit_at(buf, pos,
+			     "IO svc_time %s Latency Histogram (n = %llu):\n",
+			     op, count);
+	for (i = 0; i < ARRAY_SIZE(latency_x_axis_us); i++) {
+		pct = mul_u64_u64_div_u64(bins[i], 100, count);
+		pos += sysfs_emit_at(buf, pos, "\t< %5lluus%15llu%15u%%\n",
+				     latency_x_axis_us[i], bins[i], pct);
+	}
+	pct = mul_u64_u64_div_u64(bins[i], 100, count);
+	return pos + sysfs_emit_at(buf, pos, "\t> %5dms%15llu%15u%%\n",
+				   10, bins[i], pct);
+}
+
+ssize_t blk_latency_hist_show(struct io_latency_state *s, char *buf)
+{
+	int pos;
+
+	pos = blk_latency_hist_emit(buf, 0, "Read", s->latency_y_axis_read,
+				    s->latency_reads_elems);
+	return blk_latency_hist_emit(buf, pos, "Write", s->latency_y_axis_write,
+				     s->latency_writes_elems);
+}
+EXPORT_SYMBOL_GPL(blk_latency_hist_show);
+
+#if defined(CONFIG_OSBORN_DIAGNOSTICS) && defined(CONFIG_DEBUG_FS)
+/*
+ * Osborn block_perf uses 15,360 binary u32 bins per operation. Read/write
+ * bins count 512-byte sectors, flush bins count commands. Preserve the bio
+ * layout and callbacks: this bounded table holds identity tokens only, never
+ * dereferences a saved bio. Count collisions instead of delaying I/O.
+ */
+#define OSB_PERF_BINS	(15 * 1024)
+#define OSB_PERF_BITS	10
+#define OSB_PERF_WAYS	4
+
+enum osb_perf_op { OSB_READ, OSB_WRITE, OSB_FLUSH, OSB_OPS };
+
+struct osb_sample {
+	struct bio *bio;
+	u64 start;
+	u64 epoch;
+	unsigned int sectors;
+	enum osb_perf_op op;
+};
+
+struct osb_summary {
+	u64 min;
+	u64 max;
+	u64 total;
+	u64 sectors;
+	bool seen;
+};
+
+struct osb_perf {
+	struct osb_sample table[1 << OSB_PERF_BITS][OSB_PERF_WAYS];
+	struct osb_summary summary[OSB_OPS];
+	u64 epoch;
+	u64 dropped;
+	u32 hist[OSB_OPS][OSB_PERF_BINS];
+};
+
+static struct osb_perf *osb_perf;
+static DEFINE_SPINLOCK(osb_perf_lock);
+static DEFINE_MUTEX(osb_perf_control);
+bool osborn_perf_enabled;
+
+static struct osb_sample *osb_lookup(struct osb_perf *p, struct bio *bio, bool create)
+{
+	struct osb_sample *row = p->table[hash_ptr(bio, OSB_PERF_BITS)];
+	struct osb_sample *empty = NULL;
+	int i;
+
+	for (i = 0; i < OSB_PERF_WAYS; i++) {
+		if (row[i].epoch != p->epoch || !row[i].bio)
+			empty = &row[i];
+		else if (row[i].bio == bio)
+			return &row[i];
+	}
+	return create ? empty : NULL;
+}
+
+void osborn_bio_start(struct bio *bio)
+{
+	unsigned int sectors = bio_sectors(bio);
+	struct osb_sample *sample;
+	unsigned long flags;
+	enum osb_perf_op op;
+
+	if (!sectors && (bio->bi_opf & REQ_PREFLUSH || bio_op(bio) == REQ_OP_FLUSH))
+		op = OSB_FLUSH;
+	else if (sectors && bio_op(bio) == REQ_OP_READ)
+		op = OSB_READ;
+	else if (sectors && bio_op(bio) == REQ_OP_WRITE)
+		op = OSB_WRITE;
+	else
+		return;
+
+	spin_lock_irqsave(&osb_perf_lock, flags);
+	if (!osborn_perf_enabled)
+		goto out;
+	sample = osb_lookup(osb_perf, bio, true);
+	if (!sample) {
+		osb_perf->dropped++;
+		goto out;
+	}
+	sample->bio = bio;
+	sample->epoch = osb_perf->epoch;
+	sample->sectors = sectors;
+	sample->op = op;
+	sample->start = ktime_get_ns();
+out:
+	spin_unlock_irqrestore(&osb_perf_lock, flags);
+}
+
+static void osb_account(struct osb_perf *p, struct osb_sample *sample, u64 ns)
+{
+	struct osb_summary *s = &p->summary[sample->op];
+	u64 ms = div_u64(ns, NSEC_PER_MSEC);
+	unsigned int bin = min_t(u64, ms, OSB_PERF_BINS - 1);
+
+	if (!s->seen || ns < s->min)
+		s->min = ns;
+	s->seen = true;
+	s->max = max(s->max, ns);
+	s->total += ns;
+	s->sectors += sample->sectors;
+	p->hist[sample->op][bin] += sample->op == OSB_FLUSH ? 1 : sample->sectors;
+	sample->bio = NULL;
+}
+
+void osborn_bio_finish(struct bio *bio)
+{
+	struct osb_sample *sample;
+	unsigned long flags;
+
+	spin_lock_irqsave(&osb_perf_lock, flags);
+	if (osborn_perf_enabled) {
+		sample = osb_lookup(osb_perf, bio, false);
+		if (sample)
+			osb_account(osb_perf, sample, ktime_get_ns() - sample->start);
+	}
+	spin_unlock_irqrestore(&osb_perf_lock, flags);
+}
+
+static int osb_enable_get(void *data, u64 *value)
+{
+	*value = READ_ONCE(osborn_perf_enabled);
+	return 0;
+}
+
+static int osb_enable_set(void *data, u64 value)
+{
+	struct osb_perf *new = NULL;
+	unsigned long flags;
+
+	mutex_lock(&osb_perf_control);
+	if (value && !osb_perf) {
+		new = vzalloc(sizeof(*new));
+		if (!new) {
+			mutex_unlock(&osb_perf_control);
+			return -ENOMEM;
+		}
+	}
+
+	spin_lock_irqsave(&osb_perf_lock, flags);
+	if (new)
+		osb_perf = new;
+	if (value && !osborn_perf_enabled)
+		osb_perf->epoch++;
+	WRITE_ONCE(osborn_perf_enabled, !!value);
+	spin_unlock_irqrestore(&osb_perf_lock, flags);
+	mutex_unlock(&osb_perf_control);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osb_enable_fops, osb_enable_get, osb_enable_set, "%llu\n");
+
+static int osb_clear_set(void *data, u64 value)
+{
+	struct osb_perf *old;
+	unsigned long flags;
+
+	mutex_lock(&osb_perf_control);
+	spin_lock_irqsave(&osb_perf_lock, flags);
+	WRITE_ONCE(osborn_perf_enabled, false);
+	old = osb_perf;
+	osb_perf = NULL;
+	spin_unlock_irqrestore(&osb_perf_lock, flags);
+	mutex_unlock(&osb_perf_control);
+	vfree(old);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osb_clear_fops, NULL, osb_clear_set, "%llu\n");
+
+static int osb_basic_show(struct seq_file *m, void *v)
+{
+	static const char * const names[] = { "read", "write", "flush" };
+	struct osb_summary s[OSB_OPS] = {};
+	unsigned long flags;
+	u64 dropped = 0;
+	int i;
+
+	spin_lock_irqsave(&osb_perf_lock, flags);
+	if (osb_perf) {
+		memcpy(s, osb_perf->summary, sizeof(s));
+		dropped = osb_perf->dropped;
+	}
+	spin_unlock_irqrestore(&osb_perf_lock, flags);
+
+	for (i = 0; i < OSB_OPS; i++) {
+		seq_printf(m, "\nmax_%s_time_ms: %llu\nmin_%s_time_ms: %llu\n",
+			   names[i], div_u64(s[i].max, NSEC_PER_MSEC),
+			   names[i], div_u64(s[i].min, NSEC_PER_MSEC));
+		if (i != OSB_FLUSH)
+			seq_printf(m, "total_%s_time_ms: %llu\ntotal_%s_size: %llu\n",
+				   names[i], div_u64(s[i].total, NSEC_PER_MSEC),
+				   names[i], s[i].sectors);
+	}
+	seq_printf(m, "\ndropped_samples: %llu\n", dropped);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osb_basic);
+
+static int osb_hist_open(struct inode *inode, struct file *file)
+{
+	enum osb_perf_op op = (unsigned long)inode->i_private;
+	unsigned long flags;
+	u32 *copy = kvmalloc_array(OSB_PERF_BINS, sizeof(*copy), GFP_KERNEL);
+
+	if (!copy)
+		return -ENOMEM;
+	spin_lock_irqsave(&osb_perf_lock, flags);
+	if (!osb_perf) {
+		spin_unlock_irqrestore(&osb_perf_lock, flags);
+		kvfree(copy);
+		return -EINVAL;
+	}
+	memcpy(copy, osb_perf->hist[op], OSB_PERF_BINS * sizeof(*copy));
+	spin_unlock_irqrestore(&osb_perf_lock, flags);
+	file->private_data = copy;
+	return 0;
+}
+
+static ssize_t osb_hist_read(struct file *file, char __user *buf, size_t count,
+			     loff_t *pos)
+{
+	return simple_read_from_buffer(buf, count, pos, file->private_data,
+				       OSB_PERF_BINS * sizeof(u32));
+}
+
+static int osb_hist_release(struct inode *inode, struct file *file)
+{
+	kvfree(file->private_data);
+	return 0;
+}
+
+static const struct file_operations osb_hist_fops = {
+	.open = osb_hist_open,
+	.read = osb_hist_read,
+	.release = osb_hist_release,
+	.llseek = default_llseek,
+};
+
+static int __init osb_block_perf_init(void)
+{
+	struct dentry *dir;
+
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return 0;
+	dir = debugfs_create_dir("block_perf", NULL);
+	if (IS_ERR_OR_NULL(dir))
+		return 0;
+	debugfs_create_file("enable_perf", 0600, dir, NULL, &osb_enable_fops);
+	debugfs_create_file("clear_perf_stats", 0200, dir, NULL, &osb_clear_fops);
+	debugfs_create_file("basic_perf", 0400, dir, NULL, &osb_basic_fops);
+	debugfs_create_file("read_hist", 0400, dir, (void *)OSB_READ, &osb_hist_fops);
+	debugfs_create_file("write_hist", 0400, dir, (void *)OSB_WRITE, &osb_hist_fops);
+	debugfs_create_file("flush_hist", 0400, dir, (void *)OSB_FLUSH, &osb_hist_fops);
+	return 0;
+}
+late_initcall(osb_block_perf_init);
+#endif

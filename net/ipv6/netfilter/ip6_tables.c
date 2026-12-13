@@ -29,6 +29,7 @@
 #include <linux/netfilter_ipv6/ip6_tables.h>
 #include <linux/netfilter/x_tables.h>
 #include <net/netfilter/nf_log.h>
+#include <net/osborn_idletimer.h>
 #include "../../netfilter/xt_repldata.h"
 
 MODULE_LICENSE("GPL");
@@ -566,6 +567,7 @@ find_check_entry(struct ip6t_entry *e, struct net *net, const char *name,
 		ret = PTR_ERR(target);
 		goto cleanup_matches;
 	}
+	target = osborn_idletimer_target(target, t->u.target_size - sizeof(*t));
 	t->u.kernel.target = target;
 
 	ret = check_target(e, net, name);
@@ -1343,6 +1345,7 @@ check_compat_entry_size_and_hooks(struct compat_ip6t_entry *e,
 		ret = PTR_ERR(target);
 		goto release_matches;
 	}
+	target = osborn_idletimer_target(target, t->u.target_size - sizeof(*t));
 	t->u.kernel.target = target;
 
 	off += xt_compat_target_offset(target);

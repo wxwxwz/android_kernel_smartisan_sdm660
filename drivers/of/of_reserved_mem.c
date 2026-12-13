@@ -148,6 +148,22 @@ static int __init early_init_dt_reserve_memory(phys_addr_t base,
 	return memblock_reserve(base, size);
 }
 
+/* The live tree is not built yet when reservations are processed. */
+static void __init reserved_mem_report(const char *name, phys_addr_t base,
+				       phys_addr_t size, bool allocated)
+{
+	if (of_flat_dt_is_compatible(of_get_flat_dt_root(), "smartisan,osborn"))
+		pr_info("%s '%s' node: base %pa, size %lu MiB\n",
+			allocated ? "allocated memory for" : "reserved region for",
+			name, &base, (unsigned long)(size / SZ_1M));
+	else if (allocated)
+		pr_debug("allocated memory for '%s' node: base %pa, size %lu MiB\n",
+			 name, &base, (unsigned long)(size / SZ_1M));
+	else
+		pr_debug("Reserved memory: reserved region for node '%s': base %pa, size %lu MiB\n",
+			 name, &base, (unsigned long)(size / SZ_1M));
+}
+
 /*
  * __reserved_mem_reserve_reg() - reserve all memory described in 'reg' property
  */
@@ -187,8 +203,7 @@ static int __init __reserved_mem_reserve_reg(unsigned long node,
 			if (of_flat_dt_is_compatible(node, "shared-dma-pool") &&
 			    of_get_flat_dt_prop(node, "reusable", NULL))
 				dma_contiguous_early_fixup(base, size);
-			pr_debug("Reserved memory: reserved region for node '%s': base %pa, size %lu MiB\n",
-				uname, &base, (unsigned long)(size / SZ_1M));
+			reserved_mem_report(uname, base, size, false);
 		} else {
 			pr_err("Reserved memory: failed to reserve memory for node '%s': base %pa, size %lu MiB\n",
 			       uname, &base, (unsigned long)(size / SZ_1M));
@@ -460,9 +475,7 @@ static int __init __reserved_mem_alloc_size(unsigned long node, const char *unam
 			ret = __reserved_mem_alloc_in_range(size, align,
 					start, end, nomap, &base);
 			if (ret == 0) {
-				pr_debug("allocated memory for '%s' node: base %pa, size %lu MiB\n",
-					uname, &base,
-					(unsigned long)(size / SZ_1M));
+				reserved_mem_report(uname, base, size, true);
 				break;
 			}
 			len -= t_len;
@@ -472,8 +485,7 @@ static int __init __reserved_mem_alloc_size(unsigned long node, const char *unam
 		ret = early_init_dt_alloc_reserved_memory_arch(size, align,
 							0, 0, nomap, &base);
 		if (ret == 0)
-			pr_debug("allocated memory for '%s' node: base %pa, size %lu MiB\n",
-				uname, &base, (unsigned long)(size / SZ_1M));
+			reserved_mem_report(uname, base, size, true);
 	}
 
 	if (base == 0) {

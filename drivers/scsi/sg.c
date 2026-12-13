@@ -21,6 +21,7 @@ static int sg_version_num = 30536;	/* 2 digits for each component */
  *        (otherwise the macros compile to empty statements).
  *
  */
+#include <linux/of.h>
 #include <linux/module.h>
 
 #include <linux/fs.h>
@@ -1540,8 +1541,9 @@ sg_add_device(struct device *cl_dev)
 	} else
 		pr_warn("%s: sg_sys Invalid\n", __func__);
 
-	sdev_printk(KERN_NOTICE, scsidp, "Attached scsi generic sg%d "
-		    "type %d\n", sdp->index, scsidp->type);
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		sdev_printk(KERN_NOTICE, scsidp, "Attached scsi generic sg%d "
+			    "type %d\n", sdp->index, scsidp->type);
 
 	dev_set_drvdata(cl_dev, sdp);
 

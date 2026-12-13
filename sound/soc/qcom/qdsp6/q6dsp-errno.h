@@ -3,6 +3,7 @@
 #ifndef __Q6DSP_ERR_NO_H__
 #define __Q6DSP_ERR_NO_H__
 #include <linux/kernel.h>
+#include <linux/of.h>
 
 /* Success. The operation completed with no errors. */
 #define ADSP_EOK          0x00000000
@@ -46,6 +47,50 @@
 #define ADSP_ENOMEMORY    0x00000014
 /* Item does not exist. */
 #define ADSP_ENOTEXIST    0x00000015
-/* Max count for adsp error code sent to HLOS*/
+/* Osborn firmware reserves status 19 and uses 22 for unknown errors. */
+static inline int q6dsp_status_error(struct device *dev, u32 status)
+{
+	static const struct {
+		int error;
+		const char *name;
+	} osborn_errors[] = {
+		{ 0, "ADSP_EOK" },
+		{ -ENOTRECOVERABLE, "ADSP_EFAILED" },
+		{ -EINVAL, "ADSP_EBADPARAM" },
+		{ -ENOSYS, "ADSP_EUNSUPPORTED" },
+		{ -ENOPROTOOPT, "ADSP_EVERSION" },
+		{ -ENOTRECOVERABLE, "ADSP_EUNEXPECTED" },
+		{ -ENOTRECOVERABLE, "ADSP_EPANIC" },
+		{ -ENOSPC, "ADSP_ENORESOURCE" },
+		{ -EBADR, "ADSP_EHANDLE" },
+		{ -EALREADY, "ADSP_EALREADY" },
+		{ -EPERM, "ADSP_ENOTREADY" },
+		{ -EINPROGRESS, "ADSP_EPENDING" },
+		{ -EBUSY, "ADSP_EBUSY" },
+		{ -ECANCELED, "ADSP_EABORTED" },
+		{ -EAGAIN, "ADSP_EPREEMPTED" },
+		{ -EAGAIN, "ADSP_ECONTINUE" },
+		{ -EAGAIN, "ADSP_EIMMEDIATE" },
+		{ -EAGAIN, "ADSP_ENOTIMPL" },
+		{ -ENODATA, "ADSP_ENEEDMORE" },
+		{ -EADV, "ADSP_ERR_MAX" },
+		{ -ENOMEM, "ADSP_ENOMEMORY" },
+		{ -ENODEV, "ADSP_ENOTEXIST" },
+		{ -EADV, "ADSP_ERR_MAX" },
+	};
+	unsigned int i;
+
+	if (!status)
+		return 0;
+	if (!IS_ENABLED(CONFIG_SND_SOC_OSBORN) ||
+	    !of_machine_is_compatible("smartisan,osborn")) {
+		dev_err(dev, "DSP returned error[%x]\n", status);
+		return -EINVAL;
+	}
+	i = min_t(u32, status, ARRAY_SIZE(osborn_errors) - 1);
+	dev_err(dev, "DSP returned %s [%x]\n", osborn_errors[i].name, status);
+	return osborn_errors[i].error;
+}
+
 
 #endif /*__Q6DSP_ERR_NO_H__ */

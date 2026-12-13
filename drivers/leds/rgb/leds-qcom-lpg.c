@@ -203,6 +203,10 @@ struct lpg_channel {
  * @lpg:		lpg context reference
  * @cdev:		LED class device
  * @mcdev:		Multicolor LED class device
+ * @osborn_blue:	factory breathing pattern for the Osborn blue LED
+ * @osborn_steps:	22 for SDM630 (default PWM), 48 for SDM660 (default LPG)
+ * @osborn_rgb:	Osborn 8-bit PWM scale independent of user brightness cap
+ * @osborn_active:	the channel currently owns this default pattern
  * @num_channels:	number of @channels
  * @channels:		list of channels associated with the LED
  */
@@ -211,6 +215,10 @@ struct lpg_led {
 
 	struct led_classdev cdev;
 	struct led_classdev_mc mcdev;
+	struct led_pattern *osborn_blue;
+	unsigned int osborn_steps;
+	bool osborn_rgb;
+	bool osborn_active;
 
 	unsigned int num_channels;
 	struct lpg_channel *channels[] __counted_by(num_channels);
@@ -364,7 +372,7 @@ static int lpg_lut_store_sdam(struct lpg *lpg, struct led_pattern *pattern,
 	return 0;
 }
 
-static int lpg_lut_store(struct lpg *lpg, struct led_pattern *pattern,
+static int lpg_lut_store(struct lpg *lpg, unsigned int first, struct led_pattern *pattern,
 			 size_t len, unsigned int *lo_idx, unsigned int *hi_idx)
 {
 	unsigned int idx;
@@ -372,7 +380,7 @@ static int lpg_lut_store(struct lpg *lpg, struct led_pattern *pattern,
 	int i, ret;
 
 	idx = bitmap_find_next_zero_area(lpg->lut_bitmap, lpg->lut_size,
-					 0, len, 0);
+					 first, len, 0);
 	if (idx >= lpg->lut_size)
 		return -ENOMEM;
 
@@ -830,7 +838,9 @@ static void lpg_brightness_set(struct lpg_led *led, struct led_classdev *cdev,
 		} else {
 			lpg_calc_freq(chan, NSEC_PER_MSEC);
 
-			duty = div_u64(brightness * chan->period, cdev->max_brightness);
+			/* The user limit may be zero while an older request drains. */
+			duty = div_u64(brightness * chan->period,
+				       led->osborn_rgb ? LED_FULL : cdev->max_brightness);
 			lpg_calc_duty(chan, duty);
 			chan->enabled = true;
 			chan->ramp_enabled = false;
@@ -854,20 +864,82 @@ static void lpg_brightness_set(struct lpg_led *led, struct led_classdev *cdev,
 	}
 }
 
-static int lpg_brightness_single_set(struct led_classdev *cdev,
-				     enum led_brightness value)
+#define OSBORN_BLUE_STEPS_660 48
+#define OSBORN_BLUE_STEPS_630 22
+
+/* Called under lpg->lock. Leave the shared LUT available while off. */
+static void lpg_osborn_blue_stop(struct lpg_led *led)
+{
+	struct lpg_channel *chan = led->channels[0];
+
+	if (!led->osborn_active)
+		return;
+
+	lpg_lut_free(led->lpg, chan->pattern_lo_idx, chan->pattern_hi_idx);
+	chan->pattern_lo_idx = 0;
+	chan->pattern_hi_idx = 0;
+	chan->ramp_reverse = false;
+	led->osborn_active = false;
+}
+
+static int lpg_osborn_blue_start(struct lpg_led *led)
+{
+	struct lpg_channel *chan = led->channels[0];
+	int ret;
+
+	/* An explicitly requested hardware pattern has priority. */
+	if (chan->pattern_lo_idx != chan->pattern_hi_idx)
+		return 0;
+
+	/* QPNP index 0 is PM660L slot 1 at 0xb042. */
+	ret = lpg_lut_store(led->lpg, 1, led->osborn_blue, led->osborn_steps,
+			    &chan->pattern_lo_idx, &chan->pattern_hi_idx);
+	if (ret)
+		return ret;
+
+	/* SDM660: loop + toggle (5). SDM630: loop + ramp up (3). */
+	chan->ramp_reverse = led->osborn_steps == OSBORN_BLUE_STEPS_660;
+	chan->ramp_ping_pong = chan->ramp_reverse;
+	chan->ramp_oneshot = false;
+	chan->ramp_lo_pause_ms = 0;
+	chan->ramp_hi_pause_ms = 0;
+	/* The PM660L duration register counts ticks of the 1024 Hz clock. */
+	chan->ramp_tick_ms = led->osborn_blue[0].delta_t * 1024 / 1000;
+	led->osborn_active = true;
+	return 0;
+}
+
+static int lpg_single_set(struct led_classdev *cdev, enum led_brightness value,
+			  bool factory_blink)
 {
 	struct lpg_led *led = container_of(cdev, struct lpg_led, cdev);
 	struct mc_subled info;
+	int ret;
 
-	mutex_lock(&led->lpg->lock);
+	guard(mutex)(&led->lpg->lock);
+	if (led->osborn_blue) {
+		if (value == LED_OFF ||
+		    (!factory_blink && led->osborn_steps == OSBORN_BLUE_STEPS_630)) {
+			lpg_osborn_blue_stop(led);
+		} else {
+			ret = lpg_osborn_blue_start(led);
+			if (ret)
+				return ret;
+		}
+	}
 
 	info.brightness = value;
 	lpg_brightness_set(led, cdev, &info);
-
-	mutex_unlock(&led->lpg->lock);
+	if (factory_blink)
+		cdev->brightness = value;
 
 	return 0;
+}
+
+static int lpg_brightness_single_set(struct led_classdev *cdev,
+				     enum led_brightness value)
+{
+	return lpg_single_set(cdev, value, false);
 }
 
 static int lpg_brightness_mc_set(struct led_classdev *cdev,
@@ -937,6 +1009,8 @@ static int lpg_blink_single_set(struct led_classdev *cdev,
 
 	mutex_lock(&led->lpg->lock);
 
+	if (led->osborn_active)
+		lpg_osborn_blue_stop(led);
 	ret = lpg_blink_set(led, delay_on, delay_off);
 
 	mutex_unlock(&led->lpg->lock);
@@ -1098,8 +1172,13 @@ static int lpg_pattern_set(struct lpg_led *led, struct led_pattern *led_pattern,
 
 	mutex_lock(&lpg->lock);
 
+	if (led->osborn_active) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
 	if (lpg->lut_base)
-		ret = lpg_lut_store(lpg, pattern, actual_len, &lo_idx, &hi_idx);
+		ret = lpg_lut_store(lpg, 0, pattern, actual_len, &lo_idx, &hi_idx);
 	else
 		ret = lpg_lut_store_sdam(lpg, pattern, actual_len, &lo_idx, &hi_idx);
 
@@ -1175,6 +1254,8 @@ static int lpg_pattern_clear(struct lpg_led *led)
 
 	mutex_lock(&lpg->lock);
 
+	if (led->osborn_active)
+		lpg_osborn_blue_stop(led);
 	chan = led->channels[0];
 	lpg_lut_free(lpg, chan->pattern_lo_idx, chan->pattern_hi_idx);
 
@@ -1370,6 +1451,83 @@ static int lpg_parse_channel(struct lpg *lpg, struct device_node *np,
 	return 0;
 }
 
+/* U3ProKernel exposes a decimal, write-only blink switch on blue. */
+static ssize_t blink_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct led_classdev *cdev = dev_get_drvdata(dev);
+	unsigned long blink;
+	int ret;
+
+	ret = kstrtoul(buf, 10, &blink);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&cdev->led_access);
+	if (led_sysfs_is_disabled(cdev) || (cdev->flags & LED_SUSPENDED))
+		return -EBUSY;
+
+	led_trigger_remove(cdev);
+	flush_work(&cdev->set_brightness_work);
+	ret = lpg_single_set(cdev, blink ? cdev->max_brightness : LED_OFF, true);
+	if (ret)
+		return ret;
+
+	return count;
+}
+static DEVICE_ATTR(blink, 0220, NULL, blink_store);
+
+static struct attribute *osborn_blue_attrs[] = {
+	&dev_attr_blink.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(osborn_blue);
+
+static int lpg_osborn_blue_init(struct lpg_led *led, struct device_node *np)
+{
+	struct lpg *lpg = led->lpg;
+	u32 cells[2 * OSBORN_BLUE_STEPS_660];
+	struct led_pattern *pat;
+	unsigned int i, steps, delay;
+	int ret;
+
+	if (!of_device_is_compatible(lpg->dev->of_node, "qcom,pm660l-lpg") ||
+	    led->channels[0]->base != 0xb100 || !of_property_present(np, "led-pattern"))
+		return 0;
+
+	if (of_machine_is_compatible("smartisan,osborn-sdm660")) {
+		steps = OSBORN_BLUE_STEPS_660;
+		delay = 34;
+	} else if (of_machine_is_compatible("smartisan,osborn-sdm630")) {
+		steps = OSBORN_BLUE_STEPS_630;
+		delay = 255;
+	} else {
+		return 0;
+	}
+
+	if (of_property_count_u32_elems(np, "led-pattern") != 2 * steps)
+		return -EINVAL;
+	ret = of_property_read_u32_array(np, "led-pattern", cells, 2 * steps);
+	if (ret)
+		return ret;
+
+	pat = devm_kcalloc(lpg->dev, steps, sizeof(*pat), GFP_KERNEL);
+	if (!pat)
+		return -ENOMEM;
+	for (i = 0; i < steps; i++) {
+		if (cells[2 * i] >= LPG_RESOLUTION_9BIT || cells[2 * i + 1] != delay)
+			return -EINVAL;
+		pat[i].brightness = cells[2 * i];
+		pat[i].delta_t = cells[2 * i + 1];
+	}
+
+	led->osborn_steps = steps;
+	led->osborn_blue = pat;
+	led->cdev.groups = osborn_blue_groups;
+	led->cdev.max_brightness = LED_FULL;
+	return 0;
+}
+
 static int lpg_add_led(struct lpg *lpg, struct device_node *np)
 {
 	struct led_init_data init_data = {};
@@ -1444,10 +1602,21 @@ static int lpg_add_led(struct lpg *lpg, struct device_node *np)
 
 	cdev->default_trigger = of_get_property(np, "linux,default-trigger", NULL);
 
-	if (lpg->lpg_chan_sdam)
+	led->osborn_rgb = color != LED_COLOR_ID_RGB &&
+		of_machine_is_compatible("smartisan,osborn") &&
+		of_device_is_compatible(lpg->dev->of_node, "qcom,pm660l-lpg");
+	if (led->osborn_rgb)
+		cdev->max_brightness = LED_FULL;
+	else if (lpg->lpg_chan_sdam)
 		cdev->max_brightness = PPG_MAX_LED_BRIGHTNESS;
 	else
 		cdev->max_brightness = LPG_RESOLUTION_9BIT - 1;
+
+	if (color == LED_COLOR_ID_BLUE && lpg->lut_base) {
+		ret = lpg_osborn_blue_init(led, np);
+		if (ret)
+			return dev_err_probe(lpg->dev, ret, "invalid Osborn blue pattern\n");
+	}
 
 	if (!of_property_read_string(np, "default-state", &state) &&
 	    !strcmp(state, "on"))

@@ -24,6 +24,7 @@
 #include <linux/shmem_fs.h>
 #include "internal.h"
 #include "swap_table.h"
+#include <linux/osborn_zram.h>
 #include "swap.h"
 
 /*
@@ -641,7 +642,7 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 	struct swap_iocb *splug = NULL;
 	bool page_allocated;
 
-	mask = swapin_nr_pages(offset) - 1;
+	mask = osborn_zram_swap(si) ? 0 : swapin_nr_pages(offset) - 1;
 	if (!mask)
 		goto skip;
 
@@ -749,6 +750,9 @@ static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
 	pgoff_t ilx;
 	bool page_allocated;
 
+	if (osborn_zram_swap(__swap_entry_to_info(targ_entry)))
+		goto skip;
+
 	win = swap_vma_ra_win(vmf, &start, &end);
 	if (win == 1)
 		goto skip;
@@ -780,6 +784,10 @@ static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
 			si = get_swap_device(entry);
 			if (!si)
 				continue;
+			if (osborn_zram_swap(si)) {
+				put_swap_device(si);
+				continue;
+			}
 		}
 		folio = __read_swap_cache_async(entry, gfp_mask, mpol, ilx,
 						&page_allocated, false);

@@ -62,6 +62,9 @@ enum usb_otg_state {
 	OTG_STATE_A_PERIPHERAL,
 	OTG_STATE_A_WAIT_VFALL,
 	OTG_STATE_A_VBUS_ERR,
+
+	/* Keep the existing state numbers stable for external PHY drivers. */
+	OTG_STATE_B_SUSPEND,
 };
 
 struct usb_phy;

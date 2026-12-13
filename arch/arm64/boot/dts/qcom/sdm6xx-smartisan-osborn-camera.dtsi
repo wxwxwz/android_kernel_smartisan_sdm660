@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OS105 camera bring-up. Board resources follow oscar-camera.dtsi.
+ * Sensor, actuator and FM24C64D library addresses are in 8-bit notation.
+ * The factory slot numbers are not I2C addresses. The module library gives
+ * the lane count and settle count, but not the PCB lane permutation. Test
+ * direct routing with zero-based CAMSS indices and D-PHY sensor indices.
+ */
+#include <dt-bindings/clock/qcom,mmcc-sdm660.h>
+
+/* Stock CSID votes 925 mV. Limit this shared rail only on the test board. */
+&vreg_l1b_0p925 {
+	regulator-min-microvolt = <925000>;
+};
+
+&tlmm {
+	osborn_cam0_mclk_sleep: camera0-mclk-sleep-state {
+		pins = "gpio32";
+		function = "cam_mclk";
+		bias-pull-down;
+		drive-strength = <2>;
+	};
+
+	osborn_cam0_reset: camera0-reset-state {
+		pins = "gpio48";
+		function = "gpio";
+		bias-disable;
+		drive-strength = <2>;
+	};
+
+	osborn_cam1_mclk_sleep: camera1-mclk-sleep-state {
+		pins = "gpio35";
+		function = "cam_mclk";
+		bias-pull-down;
+		drive-strength = <2>;
+	};
+
+	osborn_cam1_reset: camera1-reset-state {
+		pins = "gpio46";
+		function = "gpio";
+		bias-disable;
+		drive-strength = <2>;
+	};
+
+	osborn_cam2_mclk_sleep: camera2-mclk-sleep-state {
+		pins = "gpio33";
+		function = "cam_mclk";
+		bias-pull-down;
+		drive-strength = <2>;
+	};
+
+	osborn_cam2_reset: camera2-reset-state {
+		pins = "gpio47";
+		function = "gpio";
+		bias-disable;
+		drive-strength = <2>;
+	};
+};
+
+&pm660l_gpios {
+	osborn_cam0_vdig: camera0-vdig-state {
+		pins = "gpio4";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+	};
+
+	osborn_cam1_vdig: camera1-vdig-state {
+		pins = "gpio5";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+	};
+};
+
+&cci_i2c0 {
+	camera@1a {
+		compatible = "sony,imx386";
+		reg = <0x1a>;
+		clocks = <&mmcc CAMSS_MCLK0_CLK>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&osborn_cam0_mclk &osborn_cam0_reset &osborn_cam0_vdig>;
+		pinctrl-1 = <&osborn_cam0_mclk_sleep &osborn_cam0_reset &osborn_cam0_vdig>;
+		iovdd-supply = <&vreg_l11a_1p8>;
+		avdd-supply = <&vreg_l3b_3p3>;
+		reset-gpios = <&tlmm 48 GPIO_ACTIVE_LOW>;
+		digital-enable-gpios = <&pm660l_gpios 4 GPIO_ACTIVE_HIGH>;
+		orientation = <1>;
+		rotation = <90>;
+		lens-focus = <&osborn_rear_vcm>;
+		flash-leds = <&osborn_flash0>, <&osborn_flash1>;
+		smartisan,eeprom-address = <0x50>;
+		smartisan,eeprom-size = <0x2000>;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			osborn_rear_af: focus-calibration@0 {
+				reg = <0 0x44>;
+			};
+		};
+
+		port {
+			osborn_imx386_out: endpoint {
+				remote-endpoint = <&osborn_phy0_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <575000000>;
+			};
+		};
+	};
+
+	osborn_rear_vcm: lens@72 {
+		compatible = "onnn,lc898214xc-os105";
+		reg = <0x72>;
+		vdd-supply = <&osborn_cam_vaf>;
+		nvmem-cells = <&osborn_rear_af>;
+		nvmem-cell-names = "focus-calibration";
+	};
+};
+
+&cci_i2c1 {
+	camera@10 {
+		compatible = "samsung,s5k4e8";
+		reg = <0x10>;
+		clocks = <&mmcc CAMSS_MCLK3_CLK>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&osborn_cam1_mclk &osborn_cam1_reset &osborn_cam1_vdig>;
+		pinctrl-1 = <&osborn_cam1_mclk_sleep &osborn_cam1_reset &osborn_cam1_vdig>;
+		iovdd-supply = <&vreg_l18a>;
+		reset-gpios = <&tlmm 46 GPIO_ACTIVE_LOW>;
+		digital-enable-gpios = <&pm660l_gpios 5 GPIO_ACTIVE_HIGH>;
+		analog-enable-gpios = <&tlmm 51 GPIO_ACTIVE_HIGH>;
+		orientation = <1>;
+		rotation = <90>;
+		smartisan,eeprom-address = <0x54>;
+		smartisan,eeprom-size = <0x2000>;
+
+		port {
+			osborn_s5k4e8_out: endpoint {
+				remote-endpoint = <&osborn_phy1_in>;
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <480000000>;
+			};
+		};
+	};
+
+	camera@2d {
+		compatible = "samsung,s5k3p8sp";
+		reg = <0x2d>;
+		clocks = <&mmcc CAMSS_MCLK1_CLK>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&osborn_cam2_mclk &osborn_cam2_reset>;
+		pinctrl-1 = <&osborn_cam2_mclk_sleep &osborn_cam2_reset>;
+		iovdd-supply = <&vreg_l11a_1p8>;
+		reset-gpios = <&tlmm 47 GPIO_ACTIVE_LOW>;
+		digital-enable-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+		orientation = <0>;
+		rotation = <270>;
+		smartisan,eeprom-address = <0x50>;
+		smartisan,eeprom-size = <0x2000>;
+
+		port {
+			osborn_s5k3p8sp_out: endpoint {
+				remote-endpoint = <&osborn_phy2_in>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <678000000>;
+			};
+		};
+	};
+};
+
+&camss {
+	ports {
+		port@0 {
+			reg = <0>;
+			osborn_phy0_in: endpoint {
+				remote-endpoint = <&osborn_imx386_out>;
+				data-lanes = <0 1 2 3>;
+				qcom,hs-settle-count = <16>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			osborn_phy1_in: endpoint {
+				remote-endpoint = <&osborn_s5k4e8_out>;
+				data-lanes = <0 1>;
+				qcom,hs-settle-count = <19>;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+			osborn_phy2_in: endpoint {
+				remote-endpoint = <&osborn_s5k3p8sp_out>;
+				data-lanes = <0 1 2 3>;
+				qcom,hs-settle-count = <24>;
+			};
+		};
+	};
+};

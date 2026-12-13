@@ -7,6 +7,7 @@
  * Author: Oleg Nesterov <oleg@redhat.com>
  */
 
+#include <linux/osborn_compat.h>
 #include <linux/rcu_sync.h>
 #include <linux/sched.h>
 
@@ -23,6 +24,17 @@ void rcu_sync_init(struct rcu_sync *rsp)
 	memset(rsp, 0, sizeof(*rsp));
 	init_waitqueue_head(&rsp->gp_wait);
 }
+
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+/* Only between initialization and publication. Balance with rcu_sync_exit(). */
+void rcu_sync_enter_start(struct rcu_sync *rsp)
+{
+	if (WARN_ON_ONCE(rsp->gp_count || rsp->gp_state != GP_IDLE))
+		return;
+	rsp->gp_count = 1;
+	rsp->gp_state = GP_PASSED;
+}
+#endif
 
 static void rcu_sync_func(struct rcu_head *rhp);
 

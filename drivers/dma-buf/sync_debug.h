@@ -32,7 +32,11 @@
  */
 struct sync_timeline {
 	struct kref		kref;
+#ifdef CONFIG_OSBORN_LEGACY_SYNC
+	char			name[64];
+#else
 	char			name[32];
+#endif
 
 	/* protected by lock */
 	u64			context;

@@ -4,7 +4,9 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/debugfs.h>
 #include <linux/interrupt.h>
+#include <linux/mutex.h>
 #include <linux/list.h>
 #include <linux/io.h>
 #include <linux/of.h>
@@ -20,6 +22,7 @@
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 
 /*
  * The Shared Memory Point to Point (SMP2P) protocol facilitates communication
@@ -119,6 +122,14 @@ struct smp2p_entry {
  * @in:		pointer to the inbound smem item
  * @out:	pointer to the outbound smem item
  * @smem_items:	ids of the two smem items
+ * @in_capacity: maximum entries backed by the inbound SMEM allocation
+ * @sleep_pm: Osborn AP sleep notification
+ * @sleepstate: dedicated ADSP outbound state bit
+ * @osborn: apply board-specific wakeup and diagnostics
+ * @debug_node: registered diagnostic edge
+ * @wake_irq: inbound edge interrupt
+ * @received: observed interrupts
+ * @sent: outgoing notifications
  * @valid_entries: already scanned inbound entries
  * @ssr_ack_enabled: SMP2P_FEATURE_SSR_ACK feature is supported and was enabled
  * @ssr_ack: current cached state of the local ack bit
@@ -142,6 +153,15 @@ struct qcom_smp2p {
 	unsigned smem_items[SMP2P_OUTBOUND + 1];
 
 	unsigned valid_entries;
+	unsigned int in_capacity;
+
+	struct notifier_block sleep_pm;
+	struct smp2p_entry sleepstate;
+	bool osborn;
+	struct list_head debug_node;
+	unsigned int wake_irq;
+	atomic_t received;
+	atomic_t sent;
 
 	bool ssr_ack_enabled;
 	bool ssr_ack;
@@ -164,8 +184,167 @@ struct qcom_smp2p {
 #define CREATE_TRACE_POINTS
 #include "trace-smp2p.h"
 
+/* Keep per-edge diagnostics alive only while the device is bound. */
+static LIST_HEAD(osborn_smp2p_edges);
+static DEFINE_MUTEX(osborn_smp2p_lock);
+static struct dentry *osborn_smp2p_dir;
+
+static const char *osborn_smp2p_name(struct qcom_smp2p *edge)
+{
+	switch (edge->remote_pid) {
+	case 1:
+		return "modem";
+	case 2:
+		return "lpass";
+	case 5:
+		return "cdsp";
+	default:
+		return dev_name(edge->dev);
+	}
+}
+
+static u32 osborn_smp2p_mask(struct qcom_smp2p *edge)
+{
+	struct of_phandle_args args;
+	unsigned int bit = edge->ipc_bit;
+
+	if (edge->mbox_chan) {
+		if (of_parse_phandle_with_args(edge->dev->of_node, "mboxes",
+					       "#mbox-cells", 0, &args))
+			return 0;
+		of_node_put(args.np);
+		if (args.args_count != 1)
+			return 0;
+		bit = args.args[0];
+	}
+	return bit < 32 ? BIT(bit) : 0;
+}
+
+static int osborn_smp2p_stats_show(struct seq_file *s, void *unused)
+{
+	struct qcom_smp2p *edge;
+
+	seq_puts(s, "| Processor | Incoming Id | Incoming # | Outgoing # | Base Ptr |   Mask   |\n");
+	mutex_lock(&osborn_smp2p_lock);
+	list_for_each_entry(edge, &osborn_smp2p_edges, debug_node)
+		seq_printf(s, "| %5s (%u) | %11u | %10u | %10u | %8s | %08x |\n",
+			   osborn_smp2p_name(edge), edge->remote_pid, edge->wake_irq,
+			   atomic_read(&edge->received), atomic_read(&edge->sent),
+			   edge->mbox_chan ? "mailbox" : "regmap", osborn_smp2p_mask(edge));
+	mutex_unlock(&osborn_smp2p_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smp2p_stats);
+
+static void osborn_smp2p_cell(char *buf, size_t len, struct smp2p_smem_item *item,
+			      unsigned int valid, const char *state, int row)
+{
+	u32 flags;
+
+	if (!item || row >= (int)valid) {
+		scnprintf(buf, len, "None");
+		return;
+	}
+	switch (row) {
+	case -3:
+		scnprintf(buf, len, "%-14s LPID %u RPID %u", state, item->local_pid,
+			  item->remote_pid);
+		break;
+	case -2:
+		scnprintf(buf, len, "Version: %08x Features: %08x", item->version,
+			  item->features);
+		break;
+	case -1:
+		flags = item->flags;
+		scnprintf(buf, len, "Entries #/Max: %u/%u Flags: %c%c", valid,
+			  item->total_entries, flags & BIT(SMP2P_FLAGS_RESTART_ACK_BIT) ? 'A' : 'a',
+			  flags & BIT(SMP2P_FLAGS_RESTART_DONE_BIT) ? 'D' : 'd');
+		break;
+	default:
+		scnprintf(buf, len, "%-16.16s 0x%08x", item->entries[row].name,
+			  item->entries[row].value);
+	}
+}
+
+static void osborn_smp2p_dump(struct seq_file *s, struct smp2p_smem_item *out,
+			      unsigned int out_capacity, struct smp2p_smem_item *in,
+			      unsigned int in_capacity, bool opened)
+{
+	unsigned int nout = out ? min_t(unsigned int, out->valid_entries, out_capacity) : 0;
+	unsigned int nin = in ? min_t(unsigned int, in->valid_entries, in_capacity) : 0;
+	const char *state = opened ? "State: Opened" : "State: Opening";
+	char left[64], right[64];
+	int row;
+
+	nout = min_t(unsigned int, nout, SMP2P_MAX_ENTRY);
+	nin = min_t(unsigned int, nin, SMP2P_MAX_ENTRY);
+	for (row = -3; row <= (int)(nout > nin ? nout : nin); row++) {
+		if (!row) {
+			seq_printf(s, " %s %s\n", "--------------------------------------",
+				   "--------------------------------------");
+			seq_printf(s, "| %-37s| %-37s|\n", "Entry Name       Value",
+				   "Entry Name       Value");
+			seq_printf(s, " %s %s\n", "--------------------------------------",
+				   "--------------------------------------");
+		}
+		osborn_smp2p_cell(left, sizeof(left), out, nout, state, row);
+		osborn_smp2p_cell(right, sizeof(right), in, nin, "", row);
+		seq_printf(s, "| %-37s| %-37s|\n", left, right);
+	}
+}
+
+static int osborn_smp2p_items_show(struct seq_file *s, void *unused)
+{
+	struct qcom_smp2p *edge;
+	struct smp2p_smem_item *in;
+	static const char rule[] = "======================================";
+
+	mutex_lock(&osborn_smp2p_lock);
+	list_for_each_entry(edge, &osborn_smp2p_edges, debug_node) {
+		const char *name = osborn_smp2p_name(edge);
+		char left[64], right[64];
+
+		scnprintf(left, sizeof(left), "Apps(%u)->%s(%u)", edge->local_pid,
+			  name, edge->remote_pid);
+		scnprintf(right, sizeof(right), "%s(%u)->Apps(%u)", name,
+			  edge->remote_pid, edge->local_pid);
+		seq_printf(s, " %s %s\n", rule, rule);
+		seq_printf(s, "| %-37s| %-37s|\n", left, right);
+		seq_printf(s, " %s %s\n", rule, rule);
+		in = smp_load_acquire(&edge->in);
+		osborn_smp2p_dump(s, edge->out, SMP2P_MAX_ENTRY, in,
+				   in ? edge->in_capacity : 0, READ_ONCE(edge->negotiation_done));
+		seq_putc(s, '\n');
+	}
+	mutex_unlock(&osborn_smp2p_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_smp2p_items);
+
+static void osborn_smp2p_add(struct qcom_smp2p *edge)
+{
+	if (!IS_ENABLED(CONFIG_DEBUG_FS))
+		return;
+
+	mutex_lock(&osborn_smp2p_lock);
+	if (!osborn_smp2p_dir) {
+		osborn_smp2p_dir = debugfs_create_dir("smp2p", NULL);
+		if (!IS_ERR_OR_NULL(osborn_smp2p_dir)) {
+			debugfs_create_file("int_stats", 0400, osborn_smp2p_dir, NULL,
+					    &osborn_smp2p_stats_fops);
+			debugfs_create_file("items", 0400, osborn_smp2p_dir, NULL,
+					    &osborn_smp2p_items_fops);
+		}
+	}
+	list_add_tail(&edge->debug_node, &osborn_smp2p_edges);
+	mutex_unlock(&osborn_smp2p_lock);
+}
+
 static void qcom_smp2p_kick(struct qcom_smp2p *smp2p)
 {
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && smp2p->osborn)
+		atomic_inc(&smp2p->sent);
+
 	/* Make sure any updated data is written before the kick */
 	wmb();
 
@@ -217,7 +396,7 @@ static void qcom_smp2p_negotiate(struct qcom_smp2p *smp2p)
 		if (out->features & SMP2P_FEATURE_SSR_ACK)
 			smp2p->ssr_ack_enabled = true;
 
-		smp2p->negotiation_done = true;
+		WRITE_ONCE(smp2p->negotiation_done, true);
 		trace_smp2p_negotiate(smp2p->dev, out->features);
 	}
 }
@@ -228,16 +407,19 @@ static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)
 	struct smp2p_entry *entry;
 	int irq_pin;
 	u32 status;
-	char buf[SMP2P_MAX_ENTRY_NAME];
+	char buf[SMP2P_MAX_ENTRY_NAME + 1] = {};
+	unsigned int valid;
 	u32 val;
 	int i;
 
 	in = smp2p->in;
 
+	valid = min_t(unsigned int, in->valid_entries, smp2p->in_capacity);
+
 	/* Match newly created entries */
-	for (i = smp2p->valid_entries; i < in->valid_entries; i++) {
+	for (i = smp2p->valid_entries; i < valid; i++) {
 		list_for_each_entry(entry, &smp2p->inbound, node) {
-			memcpy(buf, in->entries[i].name, sizeof(buf));
+			memcpy(buf, in->entries[i].name, SMP2P_MAX_ENTRY_NAME);
 			if (!strcmp(buf, entry->name)) {
 				entry->value = &in->entries[i].value;
 				break;
@@ -295,6 +477,8 @@ static irqreturn_t qcom_smp2p_intr(int irq, void *data)
 	bool ack_restart;
 	size_t size;
 
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && smp2p->osborn)
+		atomic_inc(&smp2p->received);
 	in = smp2p->in;
 
 	/* Acquire smem item, if not already found */
@@ -306,7 +490,17 @@ static irqreturn_t qcom_smp2p_intr(int irq, void *data)
 			goto out;
 		}
 
-		smp2p->in = in;
+		if (size < offsetof(struct smp2p_smem_item, entries))
+			goto out;
+		smp2p->in_capacity = min_t(size_t, SMP2P_MAX_ENTRY,
+			(size - offsetof(struct smp2p_smem_item, entries)) / sizeof(in->entries[0]));
+		if (smp2p->osborn) {
+			smp2p->in_capacity = min_t(unsigned int, smp2p->in_capacity,
+						   in->total_entries);
+			if (!smp2p->in_capacity)
+				goto out;
+		}
+		smp_store_release(&smp2p->in, in);
 	}
 
 	if (!smp2p->negotiation_done)
@@ -430,6 +624,46 @@ static int smp2p_update_bits(void *data, u32 mask, u32 value)
 	return 0;
 }
 
+/* Stock SDM630 and SDM660 use bit 12 of ADSP's separate sleepstate item. */
+#define OSBORN_PROC_AWAKE BIT(12)
+
+static int osborn_sleep_event(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	struct qcom_smp2p *edge = container_of(nb, struct qcom_smp2p, sleep_pm);
+
+	if (event == PM_SUSPEND_PREPARE)
+		smp2p_update_bits(&edge->sleepstate, OSBORN_PROC_AWAKE, 0);
+	else if (event == PM_POST_SUSPEND)
+		smp2p_update_bits(&edge->sleepstate, OSBORN_PROC_AWAKE, OSBORN_PROC_AWAKE);
+	return NOTIFY_DONE;
+}
+
+static void osborn_sleep_register(struct qcom_smp2p *edge)
+{
+	struct smp2p_smem_item *out = edge->out;
+	struct smp2p_entry *entry = &edge->sleepstate;
+	unsigned int i = out->valid_entries;
+
+	if (edge->remote_pid != 2 || i >= SMP2P_MAX_ENTRY)
+		return;
+
+	entry->smp2p = edge;
+	entry->name = "sleepstate";
+	spin_lock_init(&entry->lock);
+	strscpy(out->entries[i].name, entry->name, SMP2P_MAX_ENTRY_NAME);
+	out->entries[i].value = OSBORN_PROC_AWAKE;
+	entry->value = &out->entries[i].value;
+	/* Publish the complete record before the peer observes valid_entries. */
+	wmb();
+	out->valid_entries = i + 1;
+	qcom_smp2p_kick(edge);
+	edge->sleep_pm.notifier_call = osborn_sleep_event;
+	if (register_pm_notifier(&edge->sleep_pm)) {
+		edge->sleep_pm.notifier_call = NULL;
+		dev_warn(edge->dev, "unable to register sleepstate notifier\n");
+	}
+}
+
 static const struct qcom_smem_state_ops smp2p_state_ops = {
 	.update_bits = smp2p_update_bits,
 };
@@ -440,6 +674,9 @@ static int qcom_smp2p_outbound_entry(struct qcom_smp2p *smp2p,
 {
 	struct smp2p_smem_item *out = smp2p->out;
 	char buf[SMP2P_MAX_ENTRY_NAME] = {};
+
+	if (out->valid_entries >= SMP2P_MAX_ENTRY)
+		return -ENOMEM;
 
 	/* Allocate an entry from the smem item */
 	strscpy(buf, entry->name, SMP2P_MAX_ENTRY_NAME);
@@ -464,6 +701,7 @@ static int qcom_smp2p_alloc_outbound_item(struct qcom_smp2p *smp2p)
 	struct smp2p_smem_item *out;
 	unsigned smem_id = smp2p->smem_items[SMP2P_OUTBOUND];
 	unsigned pid = smp2p->remote_pid;
+	size_t size;
 	int ret;
 
 	ret = qcom_smem_alloc(pid, smem_id, sizeof(*out));
@@ -471,11 +709,14 @@ static int qcom_smp2p_alloc_outbound_item(struct qcom_smp2p *smp2p)
 		return dev_err_probe(smp2p->dev, ret,
 				     "unable to allocate local smp2p item\n");
 
-	out = qcom_smem_get(pid, smem_id, NULL);
+	out = qcom_smem_get(pid, smem_id, &size);
 	if (IS_ERR(out)) {
 		dev_err(smp2p->dev, "Unable to acquire local smp2p item\n");
 		return PTR_ERR(out);
 	}
+
+	if (size < sizeof(*out))
+		return -EINVAL;
 
 	memset(out, 0, sizeof(*out));
 	out->magic = SMP2P_MAGIC;
@@ -546,6 +787,7 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	smp2p->dev = &pdev->dev;
+	smp2p->osborn = of_machine_is_compatible("smartisan,osborn");
 	INIT_LIST_HEAD(&smp2p->inbound);
 	INIT_LIST_HEAD(&smp2p->outbound);
 
@@ -645,6 +887,15 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	if (ret)
 		goto set_wake_irq_fail;
 
+	/* The original Osborn firmware expects modem and DSP edges to wake AP. */
+	if (smp2p->osborn) {
+		ret = device_set_wakeup_enable(&pdev->dev, true);
+		if (ret)
+			dev_warn(&pdev->dev, "failed to enable wakeup: %d\n", ret);
+		smp2p->wake_irq = irq;
+		osborn_sleep_register(smp2p);
+		osborn_smp2p_add(smp2p);
+	}
 	return 0;
 
 set_wake_irq_fail:
@@ -674,6 +925,16 @@ static void qcom_smp2p_remove(struct platform_device *pdev)
 	struct qcom_smp2p *smp2p = platform_get_drvdata(pdev);
 	struct smp2p_entry *entry;
 
+	if (smp2p->osborn) {
+		if (IS_ENABLED(CONFIG_DEBUG_FS)) {
+			mutex_lock(&osborn_smp2p_lock);
+			list_del(&smp2p->debug_node);
+			mutex_unlock(&osborn_smp2p_lock);
+		}
+		if (smp2p->sleep_pm.notifier_call)
+			unregister_pm_notifier(&smp2p->sleep_pm);
+		device_set_wakeup_enable(&pdev->dev, false);
+	}
 	dev_pm_clear_wake_irq(&pdev->dev);
 
 	list_for_each_entry(entry, &smp2p->inbound, node)
@@ -701,7 +962,19 @@ static struct platform_driver qcom_smp2p_driver = {
 		.of_match_table = qcom_smp2p_of_match,
 	},
 };
-module_platform_driver(qcom_smp2p_driver);
+
+static int __init qcom_smp2p_init(void)
+{
+	return platform_driver_register(&qcom_smp2p_driver);
+}
+module_init(qcom_smp2p_init);
+
+static void __exit qcom_smp2p_exit(void)
+{
+	platform_driver_unregister(&qcom_smp2p_driver);
+	debugfs_remove_recursive(osborn_smp2p_dir);
+}
+module_exit(qcom_smp2p_exit);
 
 MODULE_DESCRIPTION("Qualcomm Shared Memory Point to Point driver");
 MODULE_LICENSE("GPL v2");

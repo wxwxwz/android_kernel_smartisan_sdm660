@@ -142,10 +142,86 @@ static struct attribute *android_usb_attrs[] = {
 
 ATTRIBUTE_GROUPS(android_usb);
 
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+static LIST_HEAD(midi_bindings);
+static DEFINE_MUTEX(midi_lock);
+
+void osborn_midi_publish(struct osborn_midi_binding *entry,
+			 struct android_uevent_opts *owner, int card, int device)
+{
+	mutex_lock(&midi_lock);
+	entry->owner = owner;
+	entry->card = card;
+	entry->device = device;
+	list_add_tail(&entry->node, &midi_bindings);
+	mutex_unlock(&midi_lock);
+}
+EXPORT_SYMBOL_GPL(osborn_midi_publish);
+
+void osborn_midi_remove(struct osborn_midi_binding *entry)
+{
+	mutex_lock(&midi_lock);
+	list_del_init(&entry->node);
+	mutex_unlock(&midi_lock);
+}
+EXPORT_SYMBOL_GPL(osborn_midi_remove);
+
+static ssize_t alsa_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	struct osborn_midi_binding *entry;
+	int card = -1, device = -1;
+
+	/* Snapshot numbers only. Never dereference an ALSA card from sysfs. */
+	mutex_lock(&midi_lock);
+	list_for_each_entry(entry, &midi_bindings, node) {
+		if (entry->owner == dev_get_drvdata(dev)) {
+			card = entry->card;
+			device = entry->device;
+			break;
+		}
+	}
+	mutex_unlock(&midi_lock);
+	return sysfs_emit(buf, "%d %d\n", card, device);
+}
+static DEVICE_ATTR_RO(alsa);
+
+static struct attribute *midi_attrs[] = {
+	&dev_attr_alsa.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(midi);
+#endif
+
 static struct class android_usb_class = {
 	.name = "android_usb",
-	.dev_groups = android_usb_groups,
 };
+
+#if IS_ENABLED(CONFIG_USB_F_AUDIO_SRC)
+int android_audio_source_create(struct usb_function_instance *fi,
+				struct android_uevent_opts *owner)
+{
+	struct android_audio_instance *audio;
+	struct device *parent = NULL;
+	struct device *dev;
+
+	/* Configfs pins this gadget while creating its function group. */
+	if (IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT)) {
+		parent = owner->dev;
+		if (!parent)
+			return -EINVAL;
+	}
+
+	audio = container_of(fi, struct android_audio_instance, inst);
+	dev = device_create_with_groups(&android_usb_class, parent, MKDEV(0, 0),
+					fi, audio->groups, audio->id ?
+					"f_audio_source%d" : "f_audio_source", audio->id);
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+	audio->dev = dev;
+	return 0;
+}
+#endif
 
 int android_class_create(void)
 {
@@ -171,8 +247,22 @@ int android_device_create(struct android_uevent_opts *opts)
 	if (opts->device_id < 0)
 		return opts->device_id;
 
-	dev = device_create(&android_usb_class, NULL, MKDEV(0, 0),
-			       opts, "android%d", opts->device_id);
+	dev = device_create_with_groups(&android_usb_class, NULL, MKDEV(0, 0),
+					opts, android_usb_groups, "android%d",
+					opts->device_id);
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	if (!IS_ERR(dev) && IS_ENABLED(CONFIG_USB_F_MIDI)) {
+		struct device *child;
+
+		child = device_create_with_groups(&android_usb_class, dev, MKDEV(0, 0),
+				opts, midi_groups, opts->device_id ? "f_midi%d" : "f_midi",
+				opts->device_id);
+		if (IS_ERR(child)) {
+			device_unregister(dev);
+			dev = child;
+		}
+	}
+#endif
 
 	spin_lock_irqsave(&opts_lock, flags);
 	if (IS_ERR(dev)) {
@@ -189,6 +279,15 @@ int android_device_create(struct android_uevent_opts *opts)
 
 	return 0;
 }
+
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+static int remove_midi_child(struct device *child, void *data)
+{
+	if (child->class == &android_usb_class && dev_get_drvdata(child) == data)
+		device_unregister(child);
+	return 0;
+}
+#endif
 
 void android_device_destroy(struct android_uevent_opts *opts)
 {
@@ -213,6 +312,10 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	spin_unlock_irqrestore(&opts_lock, flags);
 
 	flush_work(&opts->work);
+#ifdef CONFIG_USB_OSBORN_CONFIG_COMPAT
+	device_for_each_child(dev, opts, remove_midi_child);
+#endif
+	device_unregister(dev);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	if (opts->device_id >= 0)
@@ -220,7 +323,6 @@ void android_device_destroy(struct android_uevent_opts *opts)
 
 	android_opts = NULL;
 	ida_destroy(&opts->function_ida);
-	device_destroy(dev->class, dev->devt);
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
 

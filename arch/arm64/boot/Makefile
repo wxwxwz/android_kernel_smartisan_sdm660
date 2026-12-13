@@ -22,6 +22,19 @@ targets := Image Image.bz2 Image.gz Image.lz4 Image.lzma Image.lzo \
 $(obj)/Image: vmlinux FORCE
 	$(call if_changed,objcopy)
 
+ifdef CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
+targets += Image-dtb Image.gz-dtb
+osborn-dtbs := $(addprefix $(obj)/dts/,$(OSBORN_DTBS))
+quiet_cmd_osborn_append = CAT     $@
+      cmd_osborn_append = cat $(real-prereqs) > $@
+
+$(obj)/Image-dtb: $(obj)/Image $(osborn-dtbs) FORCE
+	$(call if_changed,osborn_append)
+
+$(obj)/Image.gz-dtb: $(obj)/Image.gz $(osborn-dtbs) FORCE
+	$(call if_changed,osborn_append)
+endif
+
 $(obj)/Image.bz2: $(obj)/Image FORCE
 	$(call if_changed,bzip2)
 

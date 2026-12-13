@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef MMC_OSBORN_H
+#define MMC_OSBORN_H
+
+#include <linux/spinlock.h>
+
+#define EXT_CSD_CACHE_FLUSH_POLICY	240
+#define EXT_CSD_BARRIER_SUPPORT		486
+#define EXT_CSD_MAX_PACKED_WRITES	500
+#define EXT_CSD_MAX_PACKED_READS	501
+
+struct mmc_osborn_pack_stats {
+	u64 writes;
+	u64 reads;
+	u64 other;
+	u64 cqe;
+	u64 excluded;
+	u64 random;
+	u64 eligible;
+	unsigned int consecutive;
+	sector_t next;
+};
+
+struct mmc_osborn_card {
+	u8 max_packed_writes;
+	u8 max_packed_reads;
+	u8 barrier_support;
+	u8 cache_flush_policy;
+
+	spinlock_t lock;
+	bool enabled;
+	struct mmc_osborn_pack_stats stats;
+};
+
+static inline void mmc_osborn_decode(struct mmc_osborn_card *p, u8 rev,
+				     const u8 *ext_csd)
+{
+	if (rev >= 6) {
+		p->max_packed_writes = ext_csd[EXT_CSD_MAX_PACKED_WRITES];
+		p->max_packed_reads = ext_csd[EXT_CSD_MAX_PACKED_READS];
+	}
+	if (rev >= 7) {
+		p->barrier_support = ext_csd[EXT_CSD_BARRIER_SUPPORT];
+		p->cache_flush_policy = ext_csd[EXT_CSD_CACHE_FLUSH_POLICY];
+	}
+}
+#endif

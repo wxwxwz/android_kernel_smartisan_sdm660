@@ -121,6 +121,7 @@
 #define DWC3_GHWPARAMS7		0xc15c
 #define DWC3_GDBGFIFOSPACE	0xc160
 #define DWC3_GDBGLTSSM		0xc164
+#define DWC3_GDBGLTSSM_LINKSTATE_MASK	GENMASK(25, 22)
 #define DWC3_GDBGBMU		0xc16c
 #define DWC3_GDBGLSPMUX		0xc170
 #define DWC3_GDBGLSP		0xc174
@@ -250,6 +251,10 @@
 #define DWC31_TXTHRNUMPKT_PRD(n)		(((n) & 0x1f) << 5)
 #define DWC31_MAXTXBURSTSIZE_PRD(n)		((n) & 0x1f)
 
+/* Global SoC Bus Configuration Register 1 */
+#define DWC3_GSBUSCFG1_PIPETRANSLIMIT_MASK	GENMASK(11, 8)
+#define DWC3_GSBUSCFG1_PIPETRANSLIMIT(n)	(((n) & 0xf) << 8)
+
 /* Global Configuration Register */
 #define DWC3_GCTL_PWRDNSCALE(n)	((n) << 19)
 #define DWC3_GCTL_PWRDNSCALE_MASK	GENMASK(31, 19)
@@ -336,6 +341,7 @@
 #define DWC3_GUSB3PIPECTL_RX_DETOPOLL	BIT(8)
 #define DWC3_GUSB3PIPECTL_TX_DEEPH_MASK	DWC3_GUSB3PIPECTL_TX_DEEPH(3)
 #define DWC3_GUSB3PIPECTL_TX_DEEPH(n)	((n) << 1)
+#define DWC3_GUSB3PIPECTL_ELASTIC_BUF_MODE	BIT(0)
 
 /* Global TX Fifo Size Register */
 #define DWC31_GTXFIFOSIZ_TXFRAMNUM	BIT(15)		/* DWC_usb31 only */
@@ -1013,6 +1019,40 @@ struct dwc3_glue_ops {
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
 };
 
+/* Four-bit hardware event codes followed by two EP0 subcounters. */
+struct dwc3_int_counts {
+	u64 ep[DWC3_ENDPOINTS_NUM][18];
+	u64 l1_remote_wakeup_cnt;
+	u64 ep_cmd_timeout_cnt;
+	u64 dev[16];
+};
+
+#define DWC3_IRQ_HISTORY 10
+
+struct dwc3_irq_batch {
+	u64 start_ns;
+	u64 hard_ns;
+	u64 thread_ns;
+	u32 queued;
+	u32 handled;
+};
+
+struct dwc3_irq_log {
+	struct dwc3_irq_batch batch[DWC3_IRQ_HISTORY];
+	unsigned int next;
+};
+
+struct dwc3_int_stats {
+	struct dwc3_osborn_debug *osborn;
+	struct dwc3_irq_batch pending;
+	struct dwc3_irq_log log;
+	u64 cleared_ns;
+	struct dwc3_int_counts counts;
+	struct dwc3_int_counts previous;
+	u64 stamp;
+	bool eopf;
+};
+
 /**
  * struct dwc3 - representation of our controller
  * @drd_work: workqueue used for role swapping
@@ -1185,6 +1225,9 @@ struct dwc3_glue_ops {
  *		     address.
  * @num_ep_resized: carries the current number endpoints which have had its tx
  *		    fifo resized.
+ * @is_osborn: Smartisan SDM630/660 board register and USB2 L1 policy
+ * @osborn_qos: optional per-controller CPU latency sample state
+ * @int_stats: optional debugfs interrupt counters protected by lock
  * @debug_root: root debugfs directory for this device to put its files in.
  * @gsbuscfg0_reqinfo: store GSBUSCFG0.DATRDREQINFO, DESRDREQINFO,
  *		       DATWRREQINFO, and DESWRREQINFO value passed from
@@ -1195,6 +1238,9 @@ struct dwc3_glue_ops {
  */
 struct dwc3 {
 	struct work_struct	drd_work;
+	struct notifier_block	host_death_nb;
+	atomic_t		host_death_pending;
+	bool			host_recovery_attempted;
 	struct dwc3_trb		*ep0_trb;
 	void			*bounce;
 	u8			*setup_buf;
@@ -1430,11 +1476,13 @@ struct dwc3 {
 	u32			gsbuscfg0_reqinfo;
 	u32			wakeup_pending_funcs;
 
-	ANDROID_KABI_RESERVE(1);
-	ANDROID_KABI_RESERVE(2);
-	ANDROID_KABI_RESERVE(3);
+	ANDROID_KABI_USE(1, struct dwc3_int_stats *int_stats);
+	ANDROID_KABI_USE(2, struct dwc3_osborn_qos *osborn_qos);
+	ANDROID_KABI_USE(3, bool is_osborn);
 	ANDROID_KABI_RESERVE(4);
 };
+
+#include "osborn-qos.h"
 
 #define INCRX_BURST_MODE 0
 #define INCRX_UNDEF_LENGTH_BURST_MODE 1
@@ -1646,6 +1694,7 @@ int dwc3_event_buffers_setup(struct dwc3 *dwc);
 void dwc3_event_buffers_cleanup(struct dwc3 *dwc);
 
 int dwc3_core_soft_reset(struct dwc3 *dwc);
+int dwc3_core_soft_reset_for_pullup(struct dwc3 *dwc);
 void dwc3_enable_susphy(struct dwc3 *dwc, bool enable);
 
 static inline void dwc3_pre_set_role(struct dwc3 *dwc, enum usb_role role)

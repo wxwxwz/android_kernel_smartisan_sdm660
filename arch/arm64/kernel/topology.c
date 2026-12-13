@@ -12,6 +12,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/osborn_idle.h>
 #include <linux/arch_topology.h>
 #include <linux/cacheinfo.h>
 #include <linux/cpufreq.h>
@@ -278,6 +279,8 @@ void arch_cpu_idle_enter(void)
 {
 	unsigned int cpu = smp_processor_id();
 
+	/* Polling and default WFI are shallow until cpuidle selects a state. */
+	osborn_idle_record(0);
 	if (!amu_fie_cpu_supported(cpu))
 		return;
 

@@ -44,6 +44,7 @@
 #include <asm/tlbflush.h>
 #include "internal.h"
 #include "mm_slot.h"
+#include "osborn_show_mem.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/ksm.h>
@@ -3946,6 +3947,20 @@ static const struct attribute_group ksm_attr_group = {
 };
 #endif /* CONFIG_SYSFS */
 
+#ifdef OSBORN_SHOW_MEM
+static int ksm_show_mem_notifier(struct notifier_block *nb,
+				 unsigned long action, void *data)
+{
+	pr_info("ksm_pages_sharing: %lu\n", READ_ONCE(ksm_pages_sharing));
+	pr_info("ksm_pages_shared: %lu\n", READ_ONCE(ksm_pages_shared));
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ksm_show_mem_notifier_block = {
+	.notifier_call = ksm_show_mem_notifier,
+};
+#endif
+
 static int __init ksm_init(void)
 {
 	struct task_struct *ksm_thread;
@@ -3982,6 +3997,9 @@ static int __init ksm_init(void)
 #ifdef CONFIG_MEMORY_HOTREMOVE
 	/* There is no significance to this priority 100 */
 	hotplug_memory_notifier(ksm_memory_callback, KSM_CALLBACK_PRI);
+#endif
+#ifdef OSBORN_SHOW_MEM
+	show_mem_notifier_register(&ksm_show_mem_notifier_block);
 #endif
 	return 0;
 

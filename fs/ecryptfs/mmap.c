@@ -11,6 +11,7 @@
  *   Author(s): Michael A. Halcrow <mahalcro@us.ibm.com>
  */
 
+#include <linux/highmem.h>
 #include <linux/pagemap.h>
 #include <linux/writeback.h>
 #include <linux/page-flags.h>
@@ -512,7 +513,17 @@ static sector_t ecryptfs_bmap(struct address_space *mapping, sector_t block)
 
 #include <linux/buffer_head.h>
 
+/* The upper mapping contains plaintext. Clear the whole folio, including
+ * the tail of the last extent, before returning it to the allocator.
+ */
+static void ecryptfs_free_folio(struct folio *folio)
+{
+	if (ecryptfs_osborn)
+		folio_zero_range(folio, 0, folio_size(folio));
+}
+
 const struct address_space_operations ecryptfs_aops = {
+	.free_folio = ecryptfs_free_folio,
 	/*
 	 * XXX: This is pretty broken for multiple reasons: ecryptfs does not
 	 * actually use buffer_heads, and ecryptfs will crash without

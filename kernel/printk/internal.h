@@ -36,7 +36,10 @@ int devkmsg_sysctl_set_loglvl(const struct ctl_table *table, int write,
 
 #ifdef CONFIG_PRINTK
 
-#ifdef CONFIG_PRINTK_CALLER
+#ifdef CONFIG_OSBORN_DIAGNOSTICS
+/* Include syslog, full timestamp, PID, comm and optional caller ID. */
+#define PRINTK_PREFIX_MAX	80
+#elif defined(CONFIG_PRINTK_CALLER)
 #define PRINTK_PREFIX_MAX	48
 #else
 #define PRINTK_PREFIX_MAX	32

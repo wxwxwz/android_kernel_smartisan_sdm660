@@ -161,7 +161,7 @@ static void rq_completed(struct mapped_device *md)
  * Must be called without clone's queue lock held,
  * see end_clone_request() for more details.
  */
-static void dm_end_request(struct request *clone, blk_status_t error)
+void dm_end_request(struct request *clone, blk_status_t error)
 {
 	struct dm_rq_target_io *tio = clone->end_io_data;
 	struct mapped_device *md = tio->md;
@@ -294,7 +294,7 @@ static void dm_complete_request(struct request *rq, blk_status_t error)
  * Target's rq_end_io() function isn't called.
  * This may be used when the target's clone_and_map_rq() function fails.
  */
-static void dm_kill_unmapped_request(struct request *rq, blk_status_t error)
+void dm_kill_unmapped_request(struct request *rq, blk_status_t error)
 {
 	rq->rq_flags |= RQF_FAILED;
 	dm_complete_request(rq, error);
@@ -360,6 +360,35 @@ static void init_tio(struct dm_rq_target_io *tio, struct request *rq,
 }
 
 /*
+ * Dispatch the clone installed by setup_clone(). On resource pressure the
+ * original request still belongs to the caller and must be requeued.
+ */
+int dm_dispatch_request(struct request *rq)
+{
+	struct dm_rq_target_io *tio = tio_from_request(rq);
+	struct request *clone = tio->clone;
+	blk_status_t ret;
+
+	trace_block_rq_remap(clone, disk_devt(dm_disk(tio->md)), blk_rq_pos(rq));
+	ret = blk_insert_cloned_request(clone);
+	switch (ret) {
+	case BLK_STS_OK:
+		break;
+	case BLK_STS_RESOURCE:
+	case BLK_STS_DEV_RESOURCE:
+		blk_rq_unprep_clone(clone);
+		blk_mq_cleanup_rq(clone);
+		tio->ti->type->release_clone_rq(clone, &tio->info);
+		tio->clone = NULL;
+		return DM_MAPIO_REQUEUE;
+	default:
+		dm_complete_request(rq, ret);
+	}
+
+	return DM_MAPIO_REMAPPED;
+}
+
+/*
  * Returns:
  * DM_MAPIO_*       : the request has been processed as indicated
  * DM_MAPIO_REQUEUE : the original request needs to be immediately requeued
@@ -369,10 +398,8 @@ static int map_request(struct dm_rq_target_io *tio)
 {
 	int r;
 	struct dm_target *ti = tio->ti;
-	struct mapped_device *md = tio->md;
 	struct request *rq = tio->orig;
 	struct request *clone = NULL;
-	blk_status_t ret;
 
 	r = ti->type->clone_and_map_rq(ti, rq, &tio->info, &clone);
 	switch (r) {
@@ -386,25 +413,7 @@ static int map_request(struct dm_rq_target_io *tio)
 			return DM_MAPIO_REQUEUE;
 		}
 
-		/* The target has remapped the I/O so dispatch it */
-		trace_block_rq_remap(clone, disk_devt(dm_disk(md)),
-				     blk_rq_pos(rq));
-		ret = blk_insert_cloned_request(clone);
-		switch (ret) {
-		case BLK_STS_OK:
-			break;
-		case BLK_STS_RESOURCE:
-		case BLK_STS_DEV_RESOURCE:
-			blk_rq_unprep_clone(clone);
-			blk_mq_cleanup_rq(clone);
-			tio->ti->type->release_clone_rq(clone, &tio->info);
-			tio->clone = NULL;
-			return DM_MAPIO_REQUEUE;
-		default:
-			/* must complete clone in terms of original request */
-			dm_complete_request(rq, ret);
-		}
-		break;
+		return dm_dispatch_request(rq);
 	case DM_MAPIO_REQUEUE:
 		/* The target wants to requeue the I/O */
 		break;
