@@ -664,6 +664,22 @@ static inline void coresight_set_mode(struct coresight_device *csdev,
 	atomic_set_release(&csdev->mode, new_mode);
 }
 
+struct coresight_cti_data {
+	int nr_ctis;
+	const char **names;
+};
+
+#if defined(CONFIG_OF) && IS_REACHABLE(CONFIG_CORESIGHT)
+struct coresight_cti_data *of_get_coresight_cti_data(struct device *dev,
+						     struct device_node *node);
+#else
+static inline struct coresight_cti_data *
+of_get_coresight_cti_data(struct device *dev, struct device_node *node)
+{
+	return NULL;
+}
+#endif
+
 #if IS_REACHABLE(CONFIG_CORESIGHT)
 void coresight_abort(void);
 #else

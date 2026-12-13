@@ -25,6 +25,9 @@
 #include "ipa_table.h"
 #include "ipa_uc.h"
 
+#define CREATE_TRACE_POINTS
+#include "ipa_trace.h"
+
 #define IPA_NETDEV_NAME		"rmnet_ipa%d"
 #define IPA_NETDEV_TAILROOM	0	/* for padding by mux layer */
 #define IPA_NETDEV_TIMEOUT	10	/* seconds */
@@ -210,10 +213,20 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 
 		skb->dev = netdev;
 		skb->protocol = priv->map_proto;
-		stats->rx_packets++;
-		stats->rx_bytes += skb->len;
+		if (priv->map_proto == htons(OSBORN44_ETH_P_MAP)) {
+			unsigned int packet_len = skb->len;
 
-		(void)netif_receive_skb(skb);
+			/* The NAPI receive call consumes skb even on a drop. */
+			trace_rmnet_ipa_netif_rcv_skb3(stats->rx_packets);
+			if (netif_receive_skb(skb) != NET_RX_SUCCESS)
+				stats->rx_dropped++;
+			stats->rx_packets++;
+			stats->rx_bytes += packet_len;
+		} else {
+			stats->rx_packets++;
+			stats->rx_bytes += skb->len;
+			(void)netif_receive_skb(skb);
+		}
 	} else {
 		stats->rx_dropped++;
 	}

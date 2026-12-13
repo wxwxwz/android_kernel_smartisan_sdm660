@@ -1599,8 +1599,10 @@ static int coresight_abort_sink(struct device *dev, void *data)
 /* Process context only. Panic notification keeps its own lockless path. */
 void coresight_abort(void)
 {
-	if (!mutex_trylock(&coresight_mutex))
+	if (!mutex_trylock(&coresight_mutex)) {
+		pr_err_ratelimited("coresight: abort could not be processed\n");
 		return;
+	}
 	bus_for_each_dev(&coresight_bustype, NULL, NULL, coresight_abort_sink);
 	mutex_unlock(&coresight_mutex);
 }

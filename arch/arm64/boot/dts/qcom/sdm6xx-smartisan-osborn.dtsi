@@ -70,6 +70,11 @@
 
 /* The bootloader reads this word from shared IMEM before Linux starts. */
 &{/soc@0/sram@146bf000} {
+	boot_stats@6b0 {
+		compatible = "qcom,msm-imem-boot_stats";
+		reg = <0x6b0 0x20>;
+	};
+
 	reboot-mode {
 		compatible = "syscon-reboot-mode";
 		offset = <0x65c>;
@@ -293,6 +298,7 @@
 };
 
 &usb3 {
+	qcom,usb-dbm = <&dbm_1p5>;
 	qcom,pm-qos-latency = <41>;
 	qcom,select-utmi-as-pipe-clk;
 	status = "okay";
@@ -406,7 +412,25 @@
 		};
 	};
 
+	pmic@2 {
+		pm660l_pbs: pbs@7300 {
+			compatible = "qcom,qpnp-pbs";
+			reg = <0x7300>;
+		};
+
+		pm660l_revid: revid@100 {
+			compatible = "qcom,qpnp-revid";
+			reg = <0x100>;
+		};
+	};
+
 	pmic@0 {
+		pm660_revid: revid@100 {
+			compatible = "qcom,qpnp-revid";
+			reg = <0x100>;
+			qcom,fab-id-valid;
+		};
+
 		/* Stock PM660 values are read back without changing charge settings. */
 		coincell@2800 {
 			compatible = "qcom,qpnp-coincell";
@@ -416,6 +440,7 @@
 		/* Initial SOC reporting; profile writes require matched pack data. */
 		osborn_fg: fuel-gauge@4000 {
 			compatible = "qcom,pm660-fg";
+			qcom,pmic-revid = <&pm660_revid>;
 			reg = <0x4000>, <0x4100>, <0x4400>;
 			interrupts = <0 0x40 0 IRQ_TYPE_EDGE_BOTH>,
 				     <0 0x40 1 IRQ_TYPE_EDGE_BOTH>,
@@ -639,6 +664,7 @@
 
 &pm660_charger {
 	compatible = "smartisan,osborn-smb2";
+	qcom,pmic-revid = <&pm660_revid>;
 	backlight = <&pm660l_wled>;
 	qcom,fcc-max-ua = <3400000>;
 	qcom,usb-icl-ua = <3000000>;
@@ -789,6 +815,18 @@
 };
 
 &{/soc@0} {
+	dbm_1p5: dbm@a8f8000 {
+		compatible = "qcom,usb-dbm-1p5";
+		reg = <0x0a8f8000 0x300>;
+		qcom,reset-ep-after-lpm-resume;
+	};
+
+	qcom,mpm2-sleep-counter@10a3000 {
+		compatible = "qcom,mpm2-sleep-counter";
+		reg = <0x10a3000 0x1000>;
+		clock-frequency = <32768>;
+	};
+
 	lmh_dcvs0: qcom,limits-dcvs@179ce808 {
 		compatible = "qcom,msm-hw-limits";
 		reg = <0x179ce808 0x4>;

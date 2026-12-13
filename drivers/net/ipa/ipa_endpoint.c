@@ -18,6 +18,7 @@
 #include "ipa_data.h"
 #include "ipa_endpoint.h"
 #include "ipa_gsi.h"
+#include "ipa_hw_defs.h"
 #include "ipa_interrupt.h"
 #include "ipa_mem.h"
 #include "ipa_modem.h"
@@ -25,6 +26,9 @@
 #include "ipa_reg.h"
 #include "ipa_table.h"
 #include "ipa_version.h"
+
+static_assert(sizeof(struct ipa3_a5_mux_hdr) == 8);
+static_assert(offsetof(struct ipa3_a5_mux_hdr, metadata) == 4);
 
 /* Hardware is told about receive buffers once a "batch" has been queued */
 #define IPA_REPLENISH_BATCH	16		/* Must be non-zero */

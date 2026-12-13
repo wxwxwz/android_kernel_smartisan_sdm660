@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config QPNP_REVID
+	bool "QPNP Revision ID Peripheral"
+	depends on ARCH_QCOM && MFD_SPMI_PMIC=y && OF
+	default y if OSBORN_CORE_COMPAT
+	help
+	  Publish the PMIC revision, subtype and optional fabrication ID
+	  for peripherals using the original qcom,pmic-revid phandle.
+	  On Osborn the SPMI parent already reads the common identification
+	  registers. The second charger on SDM630 supplies its own snapshot.

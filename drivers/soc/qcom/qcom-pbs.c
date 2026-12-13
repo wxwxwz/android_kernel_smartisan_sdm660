@@ -10,10 +10,12 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/of_platform.h>
+#include <linux/qpnp/qpnp-pbs.h>
 #include <linux/regmap.h>
 #include <linux/spmi.h>
 #include <linux/soc/qcom/qcom-pbs.h>
 
+#define QPNP_PBS_DEV_NAME		"qcom,qpnp-pbs"
 #define PBS_CLIENT_TRIG_CTL		0x42
 #define PBS_CLIENT_SW_TRIG_BIT		BIT(7)
 #define PBS_CLIENT_SCRATCH1		0x50
@@ -30,7 +32,32 @@ struct pbs_dev {
 	struct device_link	*link;
 
 	u32			base;
+	bool			osborn;
 };
+
+static int qpnp_pbs_wait_for_ack(struct pbs_dev *pbs, u8 bit_pos)
+{
+	unsigned int reg = pbs->base + PBS_CLIENT_SCRATCH2;
+	unsigned int val, i;
+	int ret;
+
+	for (i = 0; i < RETRIES; i++) {
+		ret = regmap_read(pbs->regmap, reg, &val);
+		if (ret)
+			return ret;
+
+		if (val == PBS_CLIENT_SCRATCH2_ERROR) {
+			ret = regmap_write(pbs->regmap, reg, 0);
+			return ret ?: -EINVAL;
+		}
+		if (val & BIT(bit_pos))
+			return 0;
+
+		usleep_range(1000, 1100);
+	}
+
+	return -ETIMEDOUT;
+}
 
 static int qcom_pbs_wait_for_ack(struct pbs_dev *pbs, u8 bit_pos)
 {
@@ -76,7 +103,7 @@ int qcom_pbs_trigger_event(struct pbs_dev *pbs, u8 bitmap)
 {
 	unsigned int val;
 	u16 bit_pos;
-	int ret;
+	int ret, cleanup;
 
 	if (WARN_ON(!bitmap))
 		return -EINVAL;
@@ -118,17 +145,30 @@ int qcom_pbs_trigger_event(struct pbs_dev *pbs, u8 bitmap)
 		if (ret < 0)
 			break;
 
-		ret = qcom_pbs_wait_for_ack(pbs, bit_pos);
+		if (pbs->osborn)
+			ret = qpnp_pbs_wait_for_ack(pbs, bit_pos);
+		else
+			ret = qcom_pbs_wait_for_ack(pbs, bit_pos);
 		if (ret < 0)
 			break;
 
 		/* Clear the PBS sequence bit position */
-		regmap_update_bits(pbs->regmap, pbs->base + PBS_CLIENT_SCRATCH1, BIT(bit_pos), 0);
-		regmap_update_bits(pbs->regmap, pbs->base + PBS_CLIENT_SCRATCH2, BIT(bit_pos), 0);
+		ret = regmap_update_bits(pbs->regmap, pbs->base + PBS_CLIENT_SCRATCH1,
+					 BIT(bit_pos), 0);
+		if (pbs->osborn && ret < 0)
+			break;
+
+		ret = regmap_update_bits(pbs->regmap, pbs->base + PBS_CLIENT_SCRATCH2,
+					 BIT(bit_pos), 0);
+		if (pbs->osborn && ret < 0)
+			break;
 	}
 
-	/* Clear all the requested bitmap */
-	return regmap_update_bits(pbs->regmap, pbs->base + PBS_CLIENT_SCRATCH1, bitmap, 0);
+	/* Always clear the request, preserving the first failure. */
+	cleanup = regmap_update_bits(pbs->regmap, pbs->base + PBS_CLIENT_SCRATCH1, bitmap, 0);
+	if (pbs->osborn && ret)
+		return ret;
+	return cleanup;
 }
 EXPORT_SYMBOL_GPL(qcom_pbs_trigger_event);
 
@@ -148,6 +188,15 @@ struct pbs_dev *get_pbs_client_device(struct device *dev)
 
 	struct device_node *pbs_dev_node __free(device_node) = of_parse_phandle(dev->of_node,
 										"qcom,pbs", 0);
+
+	if (!pbs_dev_node && of_machine_is_compatible("smartisan,osborn")) {
+		pbs_dev_node = of_parse_phandle(dev->of_node, "qcom,pbs-client", 0);
+		if (!pbs_dev_node)
+			return ERR_PTR(-ENODEV);
+		if (!of_device_is_compatible(pbs_dev_node, QPNP_PBS_DEV_NAME) &&
+		    !of_device_is_compatible(pbs_dev_node, "qcom,pbs"))
+			return ERR_PTR(-ENODEV);
+	}
 	if (!pbs_dev_node) {
 		dev_err(dev, "Missing qcom,pbs property\n");
 		return ERR_PTR(-ENODEV);
@@ -185,10 +234,16 @@ static int qcom_pbs_probe(struct platform_device *pdev)
 	u32 val;
 	int ret;
 
+	if (of_device_is_compatible(pdev->dev.of_node, QPNP_PBS_DEV_NAME) &&
+	    !of_device_is_compatible(pdev->dev.of_node, "qcom,pbs") &&
+	    !of_machine_is_compatible("smartisan,osborn"))
+		return -ENODEV;
+
 	pbs = devm_kzalloc(&pdev->dev, sizeof(*pbs), GFP_KERNEL);
 	if (!pbs)
 		return -ENOMEM;
 
+	pbs->osborn = of_machine_is_compatible("smartisan,osborn");
 	pbs->dev = &pdev->dev;
 	pbs->regmap = dev_get_regmap(pbs->dev->parent, NULL);
 	if (!pbs->regmap) {
@@ -211,6 +266,7 @@ static int qcom_pbs_probe(struct platform_device *pdev)
 
 static const struct of_device_id qcom_pbs_match_table[] = {
 	{ .compatible = "qcom,pbs" },
+	{ .compatible = QPNP_PBS_DEV_NAME },
 	{}
 };
 MODULE_DEVICE_TABLE(of, qcom_pbs_match_table);
@@ -223,6 +279,33 @@ static struct platform_driver qcom_pbs_driver = {
 	.probe = qcom_pbs_probe,
 };
 module_platform_driver(qcom_pbs_driver)
+
+int qpnp_pbs_trigger_event(struct device_node *dev_node, u8 bitmap)
+{
+	struct platform_device *pdev;
+	int ret = -EINVAL;
+
+	if (!dev_node || !bitmap)
+		return -EINVAL;
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return -ENODEV;
+	if (!of_device_is_compatible(dev_node, QPNP_PBS_DEV_NAME) &&
+	    !of_device_is_compatible(dev_node, "qcom,pbs"))
+		return -EINVAL;
+
+	pdev = of_find_device_by_node(dev_node);
+	if (!pdev)
+		return -EINVAL;
+
+	/* Pin the devm-owned state across the entire sleepable sequence. */
+	device_lock(&pdev->dev);
+	if (pdev->dev.driver == &qcom_pbs_driver.driver && device_is_bound(&pdev->dev))
+		ret = qcom_pbs_trigger_event(platform_get_drvdata(pdev), bitmap);
+	device_unlock(&pdev->dev);
+	platform_device_put(pdev);
+	return ret;
+}
+EXPORT_SYMBOL(qpnp_pbs_trigger_event);
 
 MODULE_DESCRIPTION("QCOM PBS DRIVER");
 MODULE_LICENSE("GPL");

@@ -139,6 +139,51 @@ coresight_find_csdev_by_fwnode(struct fwnode_handle *r_fwnode)
 EXPORT_SYMBOL_GPL(coresight_find_csdev_by_fwnode);
 
 #ifdef CONFIG_OF
+struct coresight_cti_data *of_get_coresight_cti_data(struct device *dev,
+						     struct device_node *node)
+{
+	struct coresight_cti_data *ctidata;
+	const struct property *prop;
+	int len, i;
+
+	prop = of_find_property(node, "coresight-ctis", &len);
+	if (!prop || len < 0 || len % sizeof(phandle))
+		return ERR_PTR(-EINVAL);
+
+	ctidata = devm_kzalloc(dev, sizeof(*ctidata), GFP_KERNEL);
+	if (!ctidata)
+		return ERR_PTR(-ENOMEM);
+
+	ctidata->nr_ctis = len / sizeof(phandle);
+	if (!ctidata->nr_ctis)
+		return ctidata;
+
+	ctidata->names = devm_kcalloc(dev, ctidata->nr_ctis,
+				      sizeof(*ctidata->names), GFP_KERNEL);
+	if (!ctidata->names)
+		return ERR_PTR(-ENOMEM);
+
+	for (i = 0; i < ctidata->nr_ctis; i++) {
+		struct device_node *child;
+		const char *name;
+		int ret;
+
+		child = of_parse_phandle(node, "coresight-ctis", i);
+		if (!child)
+			return ERR_PTR(-EINVAL);
+		ret = of_property_read_string(child, "coresight-name", &name);
+		if (!ret)
+			ctidata->names[i] = devm_kstrdup(dev, name, GFP_KERNEL);
+		of_node_put(child);
+		if (ret)
+			return ERR_PTR(ret);
+		if (!ctidata->names[i])
+			return ERR_PTR(-ENOMEM);
+	}
+	return ctidata;
+}
+EXPORT_SYMBOL(of_get_coresight_cti_data);
+
 static bool of_coresight_legacy_ep_is_input(struct device_node *ep)
 {
 	return of_property_read_bool(ep, "slave-mode");

@@ -73,6 +73,8 @@ static void tmc_etb_dump_hw(struct tmc_drvdata *drvdata)
 		read_data = readl_relaxed(drvdata->base + TMC_RRD);
 		if (read_data == 0xFFFFFFFF)
 			break;
+		if (drvdata->osborn && drvdata->len >= drvdata->size)
+			break;
 		memcpy(bufp, &read_data, 4);
 		bufp += 4;
 		drvdata->len += 4;
@@ -209,6 +211,10 @@ static int tmc_enable_etf_sink_sysfs(struct coresight_device *csdev)
 	 * touched.
 	 */
 	if (coresight_get_mode(csdev) == CS_MODE_SYSFS) {
+		if (drvdata->aborting) {
+			ret = -EBUSY;
+			goto out;
+		}
 		csdev->refcnt++;
 		goto out;
 	}
@@ -339,7 +345,8 @@ static int tmc_disable_etf_sink(struct coresight_device *csdev)
 
 	raw_spin_lock_irqsave(&drvdata->spinlock, flags);
 
-	if (drvdata->reading) {
+	if (drvdata->reading &&
+	    !(drvdata->osborn && coresight_get_mode(csdev) == CS_MODE_SYSFS)) {
 		raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
 		return -EBUSY;
 	}
@@ -352,7 +359,13 @@ static int tmc_disable_etf_sink(struct coresight_device *csdev)
 
 	/* Complain if we (somehow) got out of sync */
 	WARN_ON_ONCE(coresight_get_mode(csdev) == CS_MODE_DISABLED);
-	tmc_etb_disable_hw(drvdata);
+	if (drvdata->aborting || drvdata->reading) {
+		/* The reader or abort path has stopped and synchronized the buffer. */
+		coresight_disclaim_device(csdev);
+		drvdata->aborting = false;
+	} else {
+		tmc_etb_disable_hw(drvdata);
+	}
 	/* Dissociate from monitored process. */
 	drvdata->pid = -1;
 	coresight_set_mode(csdev, CS_MODE_DISABLED);
@@ -688,9 +701,19 @@ static void tmc_abort(struct coresight_device *csdev)
 
 	if (!raw_spin_trylock_irqsave(&drvdata->spinlock, flags))
 		return;
-	if (!drvdata->reading && coresight_get_mode(csdev) == CS_MODE_SYSFS &&
-	    drvdata->buf &&
-	    readl_relaxed(drvdata->base + TMC_MODE) == TMC_MODE_CIRCULAR_BUFFER) {
+	if (drvdata->osborn && coresight_get_mode(csdev) == CS_MODE_SYSFS &&
+	    drvdata->buf && !drvdata->aborting &&
+	    (drvdata->reading ||
+	     (readl_relaxed(drvdata->base + TMC_MODE) == TMC_MODE_CIRCULAR_BUFFER &&
+	      (readl_relaxed(drvdata->base + TMC_CTL) & TMC_CTL_CAPT_EN)))) {
+		/* A reader already disabled the hardware and owns the snapshot. */
+		drvdata->aborting = true;
+		if (!drvdata->reading)
+			__tmc_etb_disable_hw(drvdata);
+	} else if (!drvdata->osborn && !drvdata->reading &&
+		   coresight_get_mode(csdev) == CS_MODE_SYSFS &&
+		   drvdata->buf &&
+		   readl_relaxed(drvdata->base + TMC_MODE) == TMC_MODE_CIRCULAR_BUFFER) {
 		CS_UNLOCK(drvdata->base);
 		if (readl_relaxed(drvdata->base + TMC_CTL) & TMC_CTL_CAPT_EN)
 			tmc_flush_and_stop(drvdata);
@@ -763,7 +786,7 @@ int tmc_read_prepare_etb(struct tmc_drvdata *drvdata)
 	}
 
 	/* Disable the TMC if need be */
-	if (coresight_get_mode(drvdata->csdev) == CS_MODE_SYSFS) {
+	if (!drvdata->aborting && coresight_get_mode(drvdata->csdev) == CS_MODE_SYSFS) {
 		/* There is no point in reading a TMC in HW FIFO mode */
 		mode = readl_relaxed(drvdata->base + TMC_MODE);
 		if (mode != TMC_MODE_CIRCULAR_BUFFER) {
@@ -792,6 +815,12 @@ int tmc_read_unprepare_etb(struct tmc_drvdata *drvdata)
 		return -EINVAL;
 
 	raw_spin_lock_irqsave(&drvdata->spinlock, flags);
+
+	if (drvdata->aborting) {
+		drvdata->reading = false;
+		raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
+		return 0;
+	}
 
 	/* Re-enable the TMC if need be */
 	if (coresight_get_mode(drvdata->csdev) == CS_MODE_SYSFS) {

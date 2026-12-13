@@ -62,6 +62,9 @@ struct q6asm_dai_rtd {
 	struct snd_compr_stream *cstream;
 	struct snd_codec codec;
 	struct snd_dma_buffer dma_buffer;
+#ifdef Q6ASM_OSBORN_ION
+	struct audio_buffer ion_buffer;
+#endif
 	spinlock_t lock;
 	phys_addr_t phys;
 	unsigned int pcm_size;
@@ -828,17 +831,32 @@ static int q6asm_dai_compr_open(struct snd_soc_component *component,
 
 	size = COMPR_PLAYBACK_MAX_FRAGMENT_SIZE *
 			COMPR_PLAYBACK_MAX_NUM_FRAGMENTS;
-	ret = snd_dma_alloc_pages(SNDRV_DMA_TYPE_DEV, dev, size,
-				  &prtd->dma_buffer);
-	if (ret) {
-		dev_err(dev, "Cannot allocate buffer(s)\n");
-		goto free_client;
-	}
+#ifdef Q6ASM_OSBORN_ION
+	if (soc_card_is_osborn(rtd->card) && pdata->sid >= 0) {
+		struct audio_buffer *ab = &prtd->ion_buffer;
+		size_t len;
 
-	if (pdata->sid < 0)
+		ret = msm_audio_ion_alloc("Audio_Dec_Client", &ab->client, &ab->handle,
+					  size, &ab->phys, &len, &ab->data);
+		if (ret)
+			goto free_client;
+		ab->size = size;
+		prtd->phys = ab->phys;
+		prtd->dma_buffer.addr = lower_32_bits(ab->phys);
+		prtd->dma_buffer.area = ab->data;
+		prtd->dma_buffer.bytes = size;
+	} else
+#endif
+	{
+		ret = snd_dma_alloc_pages(SNDRV_DMA_TYPE_DEV, dev, size, &prtd->dma_buffer);
+		if (ret) {
+			dev_err(dev, "Cannot allocate buffer(s)\n");
+			goto free_client;
+		}
 		prtd->phys = prtd->dma_buffer.addr;
-	else
-		prtd->phys = prtd->dma_buffer.addr | (pdata->sid << 32);
+		if (pdata->sid >= 0)
+			prtd->phys |= pdata->sid << 32;
+	}
 
 	snd_compr_set_runtime_buffer(stream, &prtd->dma_buffer);
 	spin_lock_init(&prtd->lock);
@@ -878,7 +896,15 @@ static int q6asm_dai_compr_free(struct snd_soc_component *component,
 			q6asm_unmap_memory_regions(stream->direction,
 					   prtd->audio_client);
 		}
-		snd_dma_free_pages(&prtd->dma_buffer);
+		if (runtime->buffer == prtd->dma_buffer.area)
+			runtime->buffer = NULL;
+		snd_compr_set_runtime_buffer(stream, NULL);
+#ifdef Q6ASM_OSBORN_ION
+		if (prtd->ion_buffer.handle)
+			msm_audio_ion_free(prtd->ion_buffer.client, prtd->ion_buffer.handle);
+		else
+#endif
+			snd_dma_free_pages(&prtd->dma_buffer);
 		stream->osborn_next_options = NULL;
 		q6asm_audio_client_free(prtd->audio_client);
 		prtd->audio_client = NULL;
@@ -1507,6 +1533,10 @@ static int q6asm_dai_compr_mmap(struct snd_soc_component *component,
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	struct device *dev = component->dev;
 
+#ifdef Q6ASM_OSBORN_ION
+	if (prtd->ion_buffer.handle)
+		return msm_audio_ion_mmap(&prtd->ion_buffer, vma);
+#endif
 	return dma_mmap_coherent(dev, vma,
 			prtd->dma_buffer.area, prtd->dma_buffer.addr,
 			prtd->dma_buffer.bytes);
@@ -2017,8 +2047,10 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
 	if (rc < 0)
 		pdata->sid = -1;
-	else
+	else {
 		pdata->sid = args.args[0] & SID_MASK_DEFAULT;
+		of_node_put(args.np);
+	}
 
 	dev_set_drvdata(dev, pdata);
 
@@ -2026,6 +2058,14 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 	if (rc)
 		return rc;
 
+#ifdef Q6ASM_OSBORN_ION
+	/* Register the mapping owner first so ASoC tears down streams first. */
+	if (pdata->sid >= 0 && of_machine_is_compatible("smartisan,osborn")) {
+		rc = msm_audio_smmu_init(dev, pdata->sid);
+		if (rc)
+			return rc;
+	}
+#endif
 	return devm_snd_soc_register_component(dev, &q6asm_fe_dai_component,
 					       pdata->dais, pdata->num_dais);
 }

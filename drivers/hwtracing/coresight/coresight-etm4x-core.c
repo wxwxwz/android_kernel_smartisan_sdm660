@@ -16,6 +16,7 @@
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
+#include <linux/of.h>
 #include <linux/delay.h>
 #include <linux/smp.h>
 #include <linux/sysfs.h>
@@ -568,7 +569,14 @@ static int etm4_enable_hw(struct etmv4_drvdata *drvdata)
 			etm4x_relaxed_write32(csa, config->ss_pe_cmp[i], TRCSSPCICRn(i));
 	}
 	for (i = 0; i < drvdata->nr_addr_cmp * 2; i++) {
-		etm4x_relaxed_write64(csa, config->addr_val[i], TRCACVRn(i));
+		u64 addr = config->addr_val[i];
+
+#ifndef MODULE
+		/* Keep randomized kernel addresses out of sysfs comparator data. */
+		if (config->osborn_text_range && i < 2)
+			addr = (unsigned long)(i ? _etext : _stext);
+#endif
+		etm4x_relaxed_write64(csa, addr, TRCACVRn(i));
 		etm4x_relaxed_write64(csa, config->addr_acc[i], TRCACATRn(i));
 	}
 	for (i = 0; i < drvdata->numcidc; i++)
@@ -1355,8 +1363,11 @@ static void etm4_init_arch_data(void *info)
 	etm_detect_os_lock(drvdata, csa);
 
 	/* Make sure all registers are accessible */
+	if (drvdata->osborn)
+		etm4_cs_unlock(drvdata, csa);
 	etm4_os_unlock_csa(drvdata, csa);
-	etm4_cs_unlock(drvdata, csa);
+	if (!drvdata->osborn)
+		etm4_cs_unlock(drvdata, csa);
 
 	etm4_check_arch_features(drvdata, csa);
 
@@ -1803,8 +1814,15 @@ static int etm4_starting_cpu(unsigned int cpu)
 		return 0;
 
 	raw_spin_lock(&etmdrvdata[cpu]->spinlock);
-	if (!etmdrvdata[cpu]->os_unlock)
-		etm4_os_unlock(etmdrvdata[cpu]);
+	if (!etmdrvdata[cpu]->os_unlock) {
+		struct etmv4_drvdata *drvdata = etmdrvdata[cpu];
+
+		if (drvdata->osborn)
+			etm4_cs_unlock(drvdata, &drvdata->csdev->access);
+		etm4_os_unlock(drvdata);
+		if (drvdata->osborn)
+			etm4_cs_lock(drvdata, &drvdata->csdev->access);
+	}
 
 	if (coresight_get_mode(etmdrvdata[cpu]->csdev))
 		etm4_enable_hw(etmdrvdata[cpu]);
@@ -2203,6 +2221,13 @@ static int etm4_add_coresight_dev(struct etm4_init_arg *init_arg)
 		return -ENOMEM;
 
 	etm4_set_default(&drvdata->config);
+#ifndef MODULE
+	/* The kernel text boundaries are linker symbols, not module exports. */
+	if (drvdata->osborn && drvdata->nr_addr_cmp) {
+		etm4_set_comparator_filter(&drvdata->config, 0, 0, 0);
+		drvdata->config.osborn_text_range = true;
+	}
+#endif
 
 	pdata = coresight_get_platform_data(dev);
 	if (IS_ERR(pdata))
@@ -2257,6 +2282,7 @@ static int etm4_probe(struct device *dev)
 	if (WARN_ON(!drvdata))
 		return -ENOMEM;
 
+	drvdata->osborn = drvdata->base && of_machine_is_compatible("smartisan,osborn");
 	ret = coresight_get_enable_clocks(dev, &drvdata->pclk, &drvdata->atclk);
 	if (ret)
 		return ret;

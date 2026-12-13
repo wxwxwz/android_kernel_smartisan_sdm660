@@ -2,6 +2,11 @@
 #ifndef __Q6_ASM_H__
 #define __Q6_ASM_H__
 #include <sound/q6audio-v2.h>
+#if IS_ENABLED(CONFIG_SND_SOC_OSBORN) && IS_ENABLED(CONFIG_DMABUF_OSBORN_ION) && \
+	IS_ENABLED(CONFIG_IOMMU_API)
+#include <linux/msm_audio_ion.h>
+#define Q6ASM_OSBORN_ION
+#endif
 #include "q6dsp-common.h"
 
 /* ASM client callback events */

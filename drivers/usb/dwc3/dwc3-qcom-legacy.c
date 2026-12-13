@@ -23,6 +23,7 @@
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
 #include "core.h"
+#include "dbm.h"
 
 /* USB QSCRATCH Hardware registers */
 #define QSCRATCH_HS_PHY_CTRL			0x10
@@ -37,6 +38,9 @@
 #define PIPE3_PHYSTATUS_SW			BIT(3)
 #define PIPE_UTMI_CLK_DIS			BIT(8)
 
+#define CGCTL_REG				0x28
+#define PWR_EVNT_IRQ_MASK_REG			0x5c
+#define PWR_EVNT_LPM_OUT_L1_MASK		BIT(13)
 #define PWR_EVNT_LPM_IN_L2_MASK			BIT(4)
 #define PWR_EVNT_LPM_OUT_L2_MASK		BIT(5)
 
@@ -74,6 +78,8 @@ struct dwc3_qcom {
 	struct device		*dev;
 	void __iomem		*qscratch_base;
 	struct platform_device	*dwc3;
+	struct dbm		*dbm;
+	int			pwr_event_irq;
 	struct clk		**clks;
 	int			num_clocks;
 	struct reset_control	*resets;
@@ -437,6 +443,9 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
 	}
 
+	if (qcom->pwr_event_irq)
+		disable_irq(qcom->pwr_event_irq);
+
 	for (i = qcom->num_clocks - 1; i >= 0; i--)
 		clk_disable_unprepare(qcom->clks[i]);
 
@@ -485,12 +494,20 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 
 	/* Clear existing events from PHY related to L2 in/out */
 	for (i = 0; i < qcom->num_ports; i++) {
+		/* Preserve pending L1 exit for the DBM interrupt thread. */
+		if (qcom->pwr_event_irq) {
+			writel(PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK,
+			       qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
+			continue;
+		}
 		dwc3_qcom_setbits(qcom->qscratch_base,
 				  pwr_evnt_irq_stat_reg[i],
 				  PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK);
 	}
 
 	qcom->is_suspended = false;
+	if (qcom->pwr_event_irq)
+		enable_irq(qcom->pwr_event_irq);
 
 	return 0;
 }
@@ -730,6 +747,90 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 	return ret;
 }
 
+static void dwc3_msm_notify_event(struct dwc3 *dwc, unsigned int event, unsigned int value)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
+	void __iomem *base = qcom->qscratch_base;
+
+	switch (event) {
+	case DWC3_CONTROLLER_RESET_EVENT:
+		if (DWC3_VER_IS_PRIOR(DWC3, 250A))
+			dwc3_qcom_setbits(base, QSCRATCH_GENERAL_CFG, BIT(2));
+		/* Keep the master clock for the internal RAMs available to BAM. */
+		dwc3_qcom_setbits(base, CGCTL_REG, 0x18);
+		break;
+	case DWC3_CONTROLLER_POST_RESET_EVENT:
+		if (dwc->maximum_speed == USB_SPEED_HIGH || dwc->maximum_speed == USB_SPEED_FULL)
+			dwc3_qcom_select_utmi_clk(qcom);
+		dbm_soft_reset(qcom->dbm, true);
+		usleep_range(1000, 1200);
+		dbm_soft_reset(qcom->dbm, false);
+		dwc3_qcom_setbits(base, QSCRATCH_GENERAL_CFG, DBM_EN_MASK);
+		dbm_enable(qcom->dbm);
+		break;
+	case DWC3_CONTROLLER_CONNDONE_EVENT:
+		dbm_set_speed(qcom->dbm, dwc->gadget->speed >= USB_SPEED_SUPER);
+		if (qcom->pwr_event_irq)
+			dwc3_qcom_setbits(base, PWR_EVNT_IRQ_MASK_REG, PWR_EVNT_LPM_OUT_L1_MASK);
+		break;
+	case DWC3_CONTROLLER_NOTIFY_DISABLE_UPDXFER:
+		dwc3_dbm_disable_update_xfer(qcom->dbm, value);
+		break;
+	}
+}
+
+static irqreturn_t msm_dwc3_pwr_irq_thread(int irq, void *data)
+{
+	struct dwc3_qcom *qcom = data;
+	void __iomem *status = qcom->qscratch_base + pwr_evnt_irq_stat_reg[0];
+	struct device *child = &qcom->dwc3->dev;
+	struct dwc3 *dwc;
+
+	if (!(readl(status) & PWR_EVNT_LPM_OUT_L1_MASK))
+		return IRQ_NONE;
+	/* Write one only to the handled status bit. L2 belongs to glue PM. */
+	writel(PWR_EVNT_LPM_OUT_L1_MASK, status);
+	readl(status);
+
+	/* Never wait on child PM or unbind while the parent drains this IRQ. */
+	if (!device_trylock(child))
+		return IRQ_HANDLED;
+	dwc = device_is_bound(child) ? dev_get_drvdata(child) : NULL;
+	if (IS_REACHABLE(CONFIG_USB_GADGET) && dwc &&
+	    dwc->dr_mode == USB_DR_MODE_PERIPHERAL && dwc->gadget &&
+	    dwc->gadget->wakeup_armed)
+		usb_gadget_wakeup(dwc->gadget);
+	device_unlock(child);
+	return IRQ_HANDLED;
+}
+
+static int dwc3_qcom_setup_dbm(struct platform_device *pdev, struct dwc3_qcom *qcom)
+{
+	struct device *dev = &pdev->dev;
+	int irq, ret;
+
+	if (!of_machine_is_compatible("smartisan,osborn") ||
+	    !device_property_present(dev, "qcom,usb-dbm"))
+		return 0;
+
+	qcom->dbm = usb_get_dbm_by_phandle(dev, "qcom,usb-dbm");
+	if (IS_ERR(qcom->dbm))
+		return PTR_ERR(qcom->dbm);
+
+	if (dbm_l1_lpm_interrupt(qcom->dbm)) {
+		irq = platform_get_irq_byname(pdev, "pwr_event");
+		if (irq < 0)
+			return irq;
+		ret = devm_request_threaded_irq(dev, irq, NULL, msm_dwc3_pwr_irq_thread,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN, dev_name(dev), qcom);
+		if (ret)
+			return ret;
+		qcom->pwr_event_irq = irq;
+	}
+
+	return dwc3_set_notifier(dev, dwc3_msm_notify_event);
+}
+
 static int dwc3_qcom_probe(struct platform_device *pdev)
 {
 	struct device_node	*np = pdev->dev.of_node;
@@ -793,6 +894,12 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ignore_pipe_clk)
 		dwc3_qcom_select_utmi_clk(qcom);
 
+	ret = dwc3_qcom_setup_dbm(pdev, qcom);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to set up USB DBM\n");
+		goto clk_disable;
+	}
+
 	ret = dwc3_qcom_of_register_core(pdev);
 	if (ret) {
 		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
@@ -822,12 +929,17 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_forbid(dev);
+	if (qcom->pwr_event_irq)
+		enable_irq(qcom->pwr_event_irq);
 
 	return 0;
 
 interconnect_exit:
 	dwc3_qcom_interconnect_exit(qcom);
 depopulate:
+	if (qcom->pwr_event_irq)
+		dwc3_qcom_clrbits(qcom->qscratch_base, PWR_EVNT_IRQ_MASK_REG,
+				  PWR_EVNT_LPM_OUT_L1_MASK);
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
 clk_disable:
@@ -846,6 +958,12 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct dwc3_qcom *qcom = platform_get_drvdata(pdev);
 	struct device *dev = &pdev->dev;
 	int i;
+
+	if (qcom->pwr_event_irq && !qcom->is_suspended) {
+		disable_irq(qcom->pwr_event_irq);
+		dwc3_qcom_clrbits(qcom->qscratch_base, PWR_EVNT_IRQ_MASK_REG,
+				  PWR_EVNT_LPM_OUT_L1_MASK);
+	}
 
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);

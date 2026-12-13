@@ -138,6 +138,42 @@ void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
 	}
 }
 
+/* A legacy glue device owns its callbacks for the lifetime of its children.
+ * Never share a global notifier between the primary and secondary controller.
+ */
+static void dwc3_release_notifier(struct device *dev, void *res)
+{
+	struct dwc3_glue_ops *ops = res;
+
+	ops->notify_event = NULL;
+}
+
+int dwc3_set_notifier(struct device *parent,
+		      void (*notify)(struct dwc3 *, unsigned int, unsigned int))
+{
+	struct dwc3_glue_ops *ops;
+
+	if (!parent || !notify)
+		return -EINVAL;
+	ops = devres_alloc(dwc3_release_notifier, sizeof(*ops), GFP_KERNEL);
+	if (!ops)
+		return -ENOMEM;
+	*ops = (struct dwc3_glue_ops) { .notify_event = notify };
+	devres_add(parent, ops);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dwc3_set_notifier);
+
+int dwc3_notify_event(struct dwc3 *dwc, unsigned int event, unsigned int value)
+{
+	if (!dwc->is_osborn || !dwc->glue_ops || !dwc->glue_ops->notify_event)
+		return -ENODEV;
+
+	dwc->glue_ops->notify_event(dwc, event, value);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dwc3_notify_event);
+
 static void dwc3_osborn_phy_role(struct usb_phy *phy, u32 mode)
 {
 	if (!phy)
@@ -1563,6 +1599,20 @@ static int dwc3_core_init(struct dwc3 *dwc)
 	if (ret)
 		goto err_exit_phy;
 
+	if (dwc->is_osborn) {
+		/* A core reset may have restored the PIPE timing defaults. */
+		if (dwc->num_usb3_ports && DWC3_IP_IS(DWC3)) {
+			reg = dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0));
+			reg &= ~DWC3_GUSB3PIPECTL_DEPOCHANGE;
+			if (dwc->revision <= DWC3_REVISION_310A)
+				reg |= DWC3_GUSB3PIPECTL_UX_EXIT_PX;
+			dwc3_writel(dwc, DWC3_GUSB3PIPECTL(0), reg);
+		}
+
+		dwc3_notify_event(dwc, DWC3_CONTROLLER_RESET_EVENT, 0);
+		dwc3_notify_event(dwc, DWC3_CONTROLLER_POST_RESET_EVENT, 0);
+	}
+
 	/*
 	 * Write Linux Version Code to our GUID register so it's easy to figure
 	 * out which kernel version a bug was found.
@@ -2397,6 +2447,8 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
 	struct resource		*res = data->res;
 	int			ret;
 
+	static_assert(offsetof(struct dwc3, reg_phys) ==
+		      offsetof(struct dwc3, xhci_resources[0].start));
 	dwc->xhci_resources[0].start = res->start;
 	dwc->xhci_resources[0].end = dwc->xhci_resources[0].start +
 					DWC3_XHCI_REGS_END;
@@ -2429,6 +2481,8 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
 	dwc->regs_size	= resource_size(&dwc_res);
 
 	dwc3_get_properties(dwc);
+	if (dwc->is_osborn && !dwc->glue_ops && dev->parent)
+		dwc->glue_ops = devres_find(dev->parent, dwc3_release_notifier, NULL, NULL);
 
 	dwc3_get_software_properties(dwc);
 

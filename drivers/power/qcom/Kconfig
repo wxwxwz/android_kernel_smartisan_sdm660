@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menuconfig MSM_IDLE_STATS
+	bool "Qualcomm CPU idle and suspend statistics"
+	depends on ARCH_QCOM && OF && PM_SLEEP && CPU_IDLE && DEBUG_FS && TRACEPOINTS
+	default y if OSBORN_CORE_COMPAT
+	help
+	  Record paired cpu_idle and machine_suspend events on Osborn.
+	  The lpm_stats/stats debugfs file reports observed durations per
+	  requested state. It cannot distinguish a rejected firmware entry.
+	  No statistics are collected on other boards.
+
+if MSM_IDLE_STATS
+
+config MSM_IDLE_STATS_FIRST_BUCKET
+	int "First bucket time (ns)"
+	range 1 2000000000
+	default 62500
+
+config MSM_IDLE_STATS_BUCKET_SHIFT
+	int "Bucket shift"
+	range 1 3
+	default 2
+
+config MSM_IDLE_STATS_BUCKET_COUNT
+	int "Bucket count"
+	range 2 12
+	default 10
+
+config MSM_SUSPEND_STATS_FIRST_BUCKET
+	int "First bucket time for suspend (ns)"
+	range 1 2000000000
+	default 1000000000
+
+endif

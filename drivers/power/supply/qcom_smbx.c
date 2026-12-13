@@ -24,6 +24,7 @@
 #include <linux/jiffies.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/qpnp/qpnp-revid.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -2270,6 +2271,12 @@ static int smb_probe(struct platform_device *pdev)
 
 	chip->dev = &pdev->dev;
 	chip->name = pdev->name;
+
+	if (monitor) {
+		rc = qpnp_revid_validate(chip->dev, PM660_SUBTYPE);
+		if (rc)
+			return dev_err_probe(chip->dev, rc, "Invalid SMB2 PMIC revision source\n");
+	}
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)

@@ -99,6 +99,7 @@ enum gsi_channel_state {
 struct gsi_channel {
 	struct gsi *gsi;
 	bool toward_ipa;
+	u8 trace_client;		/* Osborn IPA RX client, zero if unused */
 	bool command;			/* AP command TX channel or not */
 
 	u8 trans_tre_max;		/* max TREs in a transaction */
