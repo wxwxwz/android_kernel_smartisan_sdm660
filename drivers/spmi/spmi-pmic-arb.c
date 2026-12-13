@@ -190,6 +190,7 @@ struct spmi_pmic_arb_bus {
  * @channel:		execution environment channel to use for accesses.
  * @ee:			the current Execution Environment
  * @ver_ops:		version dependent operations.
+ * @osborn:		Use the factory per-version ownership checks.
  * @max_periphs:	Number of elements in apid_data[]
  * @buses:		per arbiter buses instances
  * @buses_available:	number of buses registered
@@ -201,6 +202,7 @@ struct spmi_pmic_arb {
 	resource_size_t		core_size;
 	u8			channel;
 	u8			ee;
+	bool			osborn;
 	const struct pmic_arb_ver_ops *ver_ops;
 	int			max_periphs;
 	struct spmi_pmic_arb_bus *buses[PMIC_ARB_MAX_BUSES];
@@ -214,6 +216,7 @@ struct spmi_pmic_arb {
  * @get_core_resources:	initializes the core, observer and channels
  * @init_apid:		finds the apid base and count
  * @ppid_to_apid:	finds the apid for a given ppid.
+ * @mode:		access mode for an already resolved Osborn APID.
  * @non_data_cmd:	on v1 issues an spmi non-data command.
  *			on v2 no HW support, returns -EOPNOTSUPP.
  * @offset:		on v1 offset of per-ee channel.
@@ -235,6 +238,7 @@ struct pmic_arb_ver_ops {
 	int (*get_core_resources)(struct platform_device *pdev, void __iomem *core);
 	int (*init_apid)(struct spmi_pmic_arb_bus *bus, int index);
 	int (*ppid_to_apid)(struct spmi_pmic_arb_bus *bus, u16 ppid);
+	mode_t (*mode)(struct spmi_pmic_arb_bus *bus, u16 apid);
 	/* spmi commands (read_cmd, write_cmd, cmd) functionality */
 	int (*offset)(struct spmi_pmic_arb_bus *bus, u8 sid, u16 addr,
 		      enum pmic_arb_channel ch_type);
@@ -290,7 +294,10 @@ static void pmic_arb_write_data(struct spmi_pmic_arb *pmic_arb, const u8 *buf,
 	u32 data = 0;
 
 	memcpy(&data, buf, (bc & 3) + 1);
-	__raw_writel(data, pmic_arb->wr_base + reg);
+	if (pmic_arb->osborn)
+		pmic_arb_base_write(pmic_arb, reg, data);
+	else
+		__raw_writel(data, pmic_arb->wr_base + reg);
 }
 
 static int pmic_arb_wait_for_done(struct spmi_controller *ctrl,
@@ -981,6 +988,10 @@ static int qpnpint_irq_domain_translate(struct irq_domain *d,
 	}
 
 	apid = rc;
+	/* Reject foreign interrupts before they expand the scan window. */
+	if (pmic_arb->osborn && bus->apid_data[apid].irq_ee != pmic_arb->ee)
+		return -ENODEV;
+
 	/* Keep track of {max,min}_apid for bounding search during interrupt */
 	if (apid > bus->max_apid)
 		bus->max_apid = apid;
@@ -1202,6 +1213,14 @@ static int pmic_arb_get_core_resources_v2(struct platform_device *pdev,
 	pmic_arb->core = core;
 
 	pmic_arb->max_periphs = PMIC_ARB_MAX_PERIPHS;
+	if (pmic_arb->osborn) {
+		u32 start = pmic_arb->ver_ops->apid_map_offset(0);
+
+		if (pmic_arb->core_size < start + sizeof(u32))
+			return -EINVAL;
+		pmic_arb->max_periphs = min_t(resource_size_t, PMIC_ARB_MAX_PERIPHS,
+					      (pmic_arb->core_size - start) / sizeof(u32));
+	}
 
 	return pmic_arb_get_obsrvr_chnls_v2(pdev);
 }
@@ -1307,6 +1326,16 @@ static int pmic_arb_ppid_to_apid_v5(struct spmi_pmic_arb_bus *bus, u16 ppid)
 	return bus->ppid_to_apid[ppid] & ~PMIC_ARB_APID_VALID;
 }
 
+static mode_t pmic_arb_mode_v1_v3(struct spmi_pmic_arb_bus *bus, u16 apid)
+{
+	return 0600;
+}
+
+static mode_t pmic_arb_mode_v2(struct spmi_pmic_arb_bus *bus, u16 apid)
+{
+	return bus->apid_data[apid].write_ee == bus->pmic_arb->ee ? 0600 : 0400;
+}
+
 /* v2 offset per ppid and per ee */
 static int pmic_arb_offset_v2(struct spmi_pmic_arb_bus *bus, u8 sid, u16 addr,
 			      enum pmic_arb_channel ch_type)
@@ -1322,6 +1351,11 @@ static int pmic_arb_offset_v2(struct spmi_pmic_arb_bus *bus, u8 sid, u16 addr,
 		return rc;
 
 	apid = rc;
+	/* V2 and V3 share offsets but only V2 restricts peripheral writes. */
+	if (pmic_arb->osborn && ch_type == PMIC_ARB_CHANNEL_RW &&
+	    !(pmic_arb->ver_ops->mode(bus, apid) & 0200))
+		return -ENODEV;
+
 	return 0x1000 * pmic_arb->ee + 0x8000 * apid;
 }
 
@@ -1339,6 +1373,10 @@ static int pmic_arb_init_apid_v5(struct spmi_pmic_arb_bus *bus, int index)
 	bus->base_apid = 0;
 	bus->apid_count = readl_relaxed(pmic_arb->core + PMIC_ARB_FEATURES) &
 					PMIC_ARB_FEATURES_PERIPH_MASK;
+
+	/* Some firmware advertises more APIDs than fit in the core window. */
+	if (pmic_arb->osborn)
+		bus->apid_count = min(bus->apid_count, pmic_arb->max_periphs);
 
 	if (bus->base_apid + bus->apid_count > pmic_arb->max_periphs) {
 		dev_err(&bus->spmic->dev, "Unsupported APID count %d detected\n",
@@ -1383,6 +1421,8 @@ static int pmic_arb_offset_v5(struct spmi_pmic_arb_bus *bus, u8 sid, u16 addr,
 		offset = 0x10000 * pmic_arb->ee + 0x80 * apid;
 		break;
 	case PMIC_ARB_CHANNEL_RW:
+		if (pmic_arb->osborn && !(pmic_arb->ver_ops->mode(bus, apid) & 0200))
+			return -ENODEV;
 		if (bus->apid_data[apid].write_ee != pmic_arb->ee) {
 			dev_err(&bus->spmic->dev, "disallowed SPMI write to sid=%u, addr=0x%04X\n",
 				sid, addr);
@@ -1638,6 +1678,7 @@ pmic_arb_apid_owner_v7(struct spmi_pmic_arb_bus *bus, u16 n)
 
 static const struct pmic_arb_ver_ops pmic_arb_v1 = {
 	.ver_str		= "v1",
+	.mode			= pmic_arb_mode_v1_v3,
 	.get_core_resources	= pmic_arb_get_core_resources_v1,
 	.init_apid		= pmic_arb_init_apid_v1,
 	.ppid_to_apid		= pmic_arb_ppid_to_apid_v1,
@@ -1654,6 +1695,7 @@ static const struct pmic_arb_ver_ops pmic_arb_v1 = {
 
 static const struct pmic_arb_ver_ops pmic_arb_v2 = {
 	.ver_str		= "v2",
+	.mode			= pmic_arb_mode_v2,
 	.get_core_resources	= pmic_arb_get_core_resources_v2,
 	.init_apid		= pmic_arb_init_apid_v1,
 	.ppid_to_apid		= pmic_arb_ppid_to_apid_v2,
@@ -1670,6 +1712,7 @@ static const struct pmic_arb_ver_ops pmic_arb_v2 = {
 
 static const struct pmic_arb_ver_ops pmic_arb_v3 = {
 	.ver_str		= "v3",
+	.mode			= pmic_arb_mode_v1_v3,
 	.get_core_resources	= pmic_arb_get_core_resources_v2,
 	.init_apid		= pmic_arb_init_apid_v1,
 	.ppid_to_apid		= pmic_arb_ppid_to_apid_v2,
@@ -1686,6 +1729,7 @@ static const struct pmic_arb_ver_ops pmic_arb_v3 = {
 
 static const struct pmic_arb_ver_ops pmic_arb_v5 = {
 	.ver_str		= "v5",
+	.mode			= pmic_arb_mode_v2,
 	.get_core_resources	= pmic_arb_get_core_resources_v2,
 	.init_apid		= pmic_arb_init_apid_v5,
 	.ppid_to_apid		= pmic_arb_ppid_to_apid_v5,
@@ -1797,7 +1841,9 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	    of_property_present(node, "qcom,reserved-chan")) {
 		ret = of_property_read_u32(node, "qcom,reserved-chan",
 					   &bus->reserved_chan);
-		if (ret || bus->reserved_chan >= pmic_arb->max_periphs)
+		/* The board reserves 511 even if the V5 map ends earlier. */
+		if (ret || bus->reserved_chan >= max_t(int, PMIC_ARB_MAX_PERIPHS,
+						       pmic_arb->max_periphs))
 			return -EINVAL;
 	}
 
@@ -1903,8 +1949,8 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "core");
 	if (!res || resource_size(res) < sizeof(u32))
 		return dev_err_probe(dev, -EINVAL, "invalid core resource\n");
-	if (of_machine_is_compatible("smartisan,osborn") &&
-	    resource_size(res) < 0x800 + sizeof(u32))
+	pmic_arb->osborn = of_machine_is_compatible("smartisan,osborn");
+	if (pmic_arb->osborn && resource_size(res) < 0x800 + sizeof(u32))
 		return dev_err_probe(dev, -EINVAL, "core resource too small\n");
 
 	core = devm_ioremap(dev, res->start, resource_size(res));
@@ -1916,6 +1962,8 @@ static int spmi_pmic_arb_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, pmic_arb);
 
 	hw_ver = readl_relaxed(core + PMIC_ARB_VERSION);
+	if (hw_ver >= PMIC_ARB_VERSION_V7_MIN)
+		pmic_arb->osborn = false;
 
 	if (hw_ver < PMIC_ARB_VERSION_V2_MIN)
 		pmic_arb->ver_ops = &pmic_arb_v1;

@@ -30,6 +30,7 @@
 #include <linux/irqchip/arm-gic-v3.h>
 #include <linux/irqchip/arm-gic-v3-prio.h>
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/bits.h>
 #include <linux/arm-smccc.h>
 
@@ -71,6 +72,11 @@ struct gic_chip_data {
 	unsigned int		ppi_nr;
 	struct partition_affinity *parts;
 	unsigned int		nr_parts;
+#ifdef CONFIG_PM
+	DECLARE_BITMAP(wakeup_irqs, 1024);
+	u32			enabled_irqs[32];
+	u32			resume_disable[32];
+#endif
 };
 
 struct partition_affinity {
@@ -1523,18 +1529,70 @@ static inline void gic_cpu_pm_init(void) { }
 #endif /* CONFIG_CPU_PM */
 
 #ifdef CONFIG_PM
-static int gic_v3_suspend(void)
+static int gic_set_wake(struct irq_data *d, unsigned int on)
 {
-	trace_android_vh_gic_v3_suspend(&gic_data);
+	irq_hw_number_t irq = irqd_to_hwirq(d);
+
+	/* Only ordinary SPIs are in the Osborn distributor wake banks. */
+	if (irq < 32 || irq >= GIC_LINE_NR)
+		return -EINVAL;
+
+	/* IRQ descriptors in the same bank have independent locks. */
+	assign_bit(irq, gic_data.wakeup_irqs, on);
 	return 0;
 }
 
-#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+static void gic_suspend_one(struct gic_chip_data *gic)
+{
+	unsigned int i;
+
+	/*
+	 * genirq already masks non-wake lines via IRQCHIP_MASK_ON_SUSPEND.
+	 * Keep chained parents and IRQF_NO_SUSPEND lines intact. Only arm
+	 * wake SPIs not already enabled and remember those exact changes.
+	 * Bank zero belongs to the redistributor.
+	 */
+	for (i = 1; i * 32 < GIC_LINE_NR; i++) {
+		void __iomem *reg = gic->dist_base + GICD_ISENABLER + i * 4;
+		u32 wake = bitmap_read(gic->wakeup_irqs, i * 32, 32);
+
+		gic->enabled_irqs[i] = readl_relaxed(reg);
+		gic->resume_disable[i] = wake & ~gic->enabled_irqs[i];
+		if (gic->resume_disable[i])
+			writel_relaxed(gic->resume_disable[i], reg);
+	}
+	dsb(sy);
+}
+
+static void gic_resume_one(struct gic_chip_data *gic)
+{
+	unsigned int i;
+
+	for (i = 1; i * 32 < GIC_LINE_NR; i++) {
+		if (!gic->resume_disable[i])
+			continue;
+		writel_relaxed(gic->resume_disable[i],
+			       gic->dist_base + GICD_ICENABLER + i * 4);
+		gic->resume_disable[i] = 0;
+	}
+	gic_v3_dist_wait_for_rwp();
+}
+
+static int gic_v3_suspend(void)
+{
+	trace_android_vh_gic_v3_suspend(&gic_data);
+	if (gic_osborn)
+		gic_suspend_one(&gic_data);
+	return 0;
+}
+
 static void gic_osborn_resume(void)
 {
+#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
 	msm_show_resume_irq(gic_data.dist_base, gic_data.domain, GIC_LINE_NR);
-}
 #endif
+	gic_resume_one(&gic_data);
+}
 
 static struct syscore_ops gic_syscore_ops = {
 	.suspend = gic_v3_suspend,
@@ -2293,7 +2351,11 @@ static int __init gic_of_init(struct device_node *node, struct device_node *pare
 		gic_osborn = true;
 		gic_data.flags |= FLAGS_WORKAROUND_GICR_WAKER_MSM8996;
 		gicv3_nolpi = true;
-#ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
+#ifdef CONFIG_PM
+		gic_chip.irq_set_wake = gic_set_wake;
+		gic_chip.flags &= ~IRQCHIP_SKIP_SET_WAKE;
+		gic_eoimode1_chip.irq_set_wake = gic_set_wake;
+		gic_eoimode1_chip.flags &= ~IRQCHIP_SKIP_SET_WAKE;
 		gic_syscore_ops.resume = gic_osborn_resume;
 #endif
 	}

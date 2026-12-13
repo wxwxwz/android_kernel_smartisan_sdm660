@@ -51,6 +51,12 @@ struct ufs_hba_priv {
 	bool latency_hist_enabled;
 	spinlock_t latency_hist_lock;
 	struct io_latency_state io_lat_s;
+	/* Last requested AHIT, retained across the legacy enable switch. */
+	u32 osborn_ahit;
+	bool osborn_ahit_enabled;
+	/* Published under clk_scaling_lock once devfreq and submissions drain. */
+	bool shutdown_exclusive;
+	bool dev_cmd_read_locked; /* protected by dev_cmd.lock */
 	bool osborn_scaled_up;
 	unsigned int osborn_gate_ms[2];
 	struct hrtimer osborn_gate_timer;

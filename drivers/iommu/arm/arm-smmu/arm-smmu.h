@@ -225,6 +225,7 @@ enum arm_smmu_cbar_type {
 
 #define ARM_SMMU_CB_FAR			0x60
 
+#define ARM_SMMU_CB_FSRRESTORE		0x5c
 #define ARM_SMMU_CB_FSYNR0		0x68
 #define ARM_SMMU_CB_FSYNR0_PLVL		GENMASK(1, 0)
 #define ARM_SMMU_CB_FSYNR0_WNR		BIT(4)
@@ -239,11 +240,13 @@ enum arm_smmu_cbar_type {
 
 #define ARM_SMMU_CB_S1_TLBIVA		0x600
 #define ARM_SMMU_CB_S1_TLBIASID		0x610
+#define ARM_SMMU_CB_S1_TLBIALL		0x618
 #define ARM_SMMU_CB_S1_TLBIVAL		0x620
 #define ARM_SMMU_CB_S2_TLBIIPAS2	0x630
 #define ARM_SMMU_CB_S2_TLBIIPAS2L	0x638
 #define ARM_SMMU_CB_TLBSYNC		0x7f0
 #define ARM_SMMU_CB_TLBSTATUS		0x7f4
+#define TLBSTATUS_SACTIVE		BIT(0)
 #define ARM_SMMU_CB_ATS1PR		0x800
 
 #define ARM_SMMU_CB_ATSR		0x8f0
@@ -315,6 +318,10 @@ struct arm_smmu_device {
 
 	bool				osborn_v2;
 	bool				osborn_programmed;
+	struct mutex			attach_lock;
+	unsigned int			attach_count;
+	spinlock_t			atos_lock;
+	struct list_head		static_cbndx_list;
 	struct osborn_smmu_master	*osborn_masters;
 	u32				num_context_banks;
 	u32				num_s2_context_banks;
@@ -392,6 +399,7 @@ struct arm_smmu_domain {
 
 struct arm_smmu_master_cfg {
 	struct arm_smmu_device		*smmu;
+	bool				osborn_attached;
 	s16				smendx[];
 };
 

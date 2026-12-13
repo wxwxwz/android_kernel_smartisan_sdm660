@@ -48,6 +48,7 @@
  * @chip:           gpiochip handle.
  * @desc:           pin controller descriptor
  * @irq:            parent irq for the TLMM irq_chip.
+ * @irq_chip_extn:  Osborn MPM domain updated after the TLMM interrupt.
  * @intr_target_use_scm: route irq to application cpu using scm calls
  * @lock:           Spinlock to protect register resources as well
  *                  as msm_pinctrl data structures.
@@ -66,6 +67,7 @@ struct msm_pinctrl {
 	struct pinctrl_dev *pctrl;
 	struct gpio_chip chip;
 	struct pinctrl_desc desc;
+	struct irq_domain *irq_chip_extn;
 
 	int irq;
 
@@ -823,6 +825,13 @@ static void msm_gpio_update_dual_edge_pos(struct msm_pinctrl *pctrl,
 		val, val2);
 }
 
+/* Preserve the factory TLMM-before-MPM order only for mapped GPIOs. */
+static bool msm_gpio_has_mpm_extn(struct msm_pinctrl *pctrl, struct irq_data *d)
+{
+	return pctrl->irq_chip_extn && d->parent_data &&
+	       d->parent_data->domain == pctrl->irq_chip_extn;
+}
+
 static void msm_gpio_irq_mask(struct irq_data *d)
 {
 	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
@@ -831,7 +840,7 @@ static void msm_gpio_irq_mask(struct irq_data *d)
 	unsigned long flags;
 	u32 val;
 
-	if (d->parent_data)
+	if (d->parent_data && !msm_gpio_has_mpm_extn(pctrl, d))
 		irq_chip_mask_parent(d);
 
 	if (test_bit(d->hwirq, pctrl->skip_wake_irqs))
@@ -871,6 +880,9 @@ static void msm_gpio_irq_mask(struct irq_data *d)
 	clear_bit(d->hwirq, pctrl->enabled_irqs);
 
 	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+
+	if (msm_gpio_has_mpm_extn(pctrl, d))
+		irq_chip_mask_parent(d);
 }
 
 static void msm_gpio_irq_unmask(struct irq_data *d)
@@ -881,7 +893,7 @@ static void msm_gpio_irq_unmask(struct irq_data *d)
 	unsigned long flags;
 	u32 val;
 
-	if (d->parent_data)
+	if (d->parent_data && !msm_gpio_has_mpm_extn(pctrl, d))
 		irq_chip_unmask_parent(d);
 
 	if (test_bit(d->hwirq, pctrl->skip_wake_irqs))
@@ -899,6 +911,9 @@ static void msm_gpio_irq_unmask(struct irq_data *d)
 	set_bit(d->hwirq, pctrl->enabled_irqs);
 
 	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+
+	if (msm_gpio_has_mpm_extn(pctrl, d))
+		irq_chip_unmask_parent(d);
 }
 
 static void msm_gpio_irq_enable(struct irq_data *d)
@@ -1054,7 +1069,7 @@ static int msm_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 		return 0;
 	}
 
-	if (d->parent_data)
+	if (d->parent_data && !msm_gpio_has_mpm_extn(pctrl, d))
 		irq_chip_set_type_parent(d, type);
 
 	if (test_bit(d->hwirq, pctrl->skip_wake_irqs)) {
@@ -1177,6 +1192,9 @@ static int msm_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 	else if (type & (IRQ_TYPE_EDGE_FALLING | IRQ_TYPE_EDGE_RISING))
 		irq_set_handler_locked(d, handle_edge_irq);
 
+	if (msm_gpio_has_mpm_extn(pctrl, d))
+		return irq_chip_set_type_parent(d, type);
+
 	return 0;
 }
 
@@ -1193,6 +1211,18 @@ static int msm_gpio_irq_set_wake(struct irq_data *d, unsigned int on)
 	 */
 	if (d->parent_data && test_bit(d->hwirq, pctrl->skip_wake_irqs))
 		return irq_chip_set_wake_parent(d, on);
+
+	if (msm_gpio_has_mpm_extn(pctrl, d)) {
+		int ret;
+
+		ret = irq_set_irq_wake(pctrl->irq, on);
+		if (ret)
+			return ret;
+		ret = irq_chip_set_wake_parent(d, on);
+		if (ret)
+			irq_set_irq_wake(pctrl->irq, !on);
+		return ret;
+	}
 
 	return irq_set_irq_wake(pctrl->irq, on);
 }
@@ -1414,6 +1444,11 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 	if (np) {
 		chip->irq.parent_domain = irq_find_matching_host(np,
 						 DOMAIN_BUS_WAKEUP);
+		if (of_machine_is_compatible("smartisan,osborn") &&
+		    of_device_is_compatible(np, "qcom,mpm") &&
+		    chip->irq.parent_domain &&
+		    !irq_domain_qcom_handle_wakeup(chip->irq.parent_domain))
+			pctrl->irq_chip_extn = chip->irq.parent_domain;
 		of_node_put(np);
 		if (!chip->irq.parent_domain)
 			return -EPROBE_DEFER;

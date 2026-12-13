@@ -565,6 +565,8 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 	struct sk_buff	*skb = req->context;
 	struct eth_dev	*dev = ep->driver_data;
 	u8 frames = skb->cb[0];
+	unsigned long flags;
+	bool sent = !req->status;
 
 	switch (req->status) {
 	default:
@@ -576,7 +578,13 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 		dev_kfree_skb_any(skb);
 		break;
 	case 0:
-		dev->net->stats.tx_bytes += skb->len;
+		/* The Osborn ABI discounts one byte for non-ZLP transfers,
+		 * including fixed-size NCM transfers without a pad byte.
+		 */
+		if (dev->osborn_rx)
+			dev->net->stats.tx_bytes += req->length - (!req->zero && req->length);
+		else
+			dev->net->stats.tx_bytes += skb->len;
 		dev_consume_skb_any(skb);
 	}
 	dev->net->stats.tx_packets += frames;
@@ -591,6 +599,18 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 	atomic_dec(&dev->tx_qlen);
 	if (netif_carrier_ok(dev->net))
 		netif_wake_queue(dev->net);
+
+	/*
+	 * eth_stop() disables endpoints under dev->lock. Never block a
+	 * completion on that lock; the batch deadline remains a fallback.
+	 */
+	if (dev->osborn_rx && sent && spin_trylock_irqsave(&dev->lock, flags)) {
+		struct gether *link = dev->port_usb;
+
+		if (link && !link->is_suspend && link->in_ep == ep && link->flush_pending)
+			link->flush_pending(link);
+		spin_unlock_irqrestore(&dev->lock, flags);
+	}
 }
 
 static inline int is_promisc(u16 cdc_filter)
@@ -776,14 +796,20 @@ static netdev_tx_t __eth_start_xmit(struct sk_buff *skb, struct net_device *net,
 		}
 	}
 
+	/* A fast completion can run before usb_ep_queue() returns. */
+	if (dev->osborn_rx)
+		atomic_inc(&dev->tx_qlen);
 	retval = usb_ep_queue(in, req, GFP_ATOMIC);
 	switch (retval) {
 	default:
+		if (dev->osborn_rx)
+			atomic_dec(&dev->tx_qlen);
 		DBG(dev, "tx queue err %d\n", retval);
 		break;
 	case 0:
 		netif_trans_update(net);
-		atomic_inc(&dev->tx_qlen);
+		if (!dev->osborn_rx)
+			atomic_inc(&dev->tx_qlen);
 	}
 
 	if (retval) {

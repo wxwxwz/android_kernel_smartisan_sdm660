@@ -532,6 +532,27 @@ int usb_get_func_interface_id(struct usb_function *func)
 }
 EXPORT_SYMBOL_GPL(usb_get_func_interface_id);
 
+/* U3ProKernel used 500 mA at USB2 and 900 mA at SuperSpeed. */
+#define SSUSB_GADGET_VBUS_DRAW 900U
+#define USB_VBUS_DRAW(speed) ((speed) == USB_SPEED_SUPER ? SSUSB_GADGET_VBUS_DRAW : 500U)
+
+static int usb_func_wakeup_int(struct usb_function *func)
+{
+	struct usb_gadget *gadget;
+	int id;
+
+	if (!func || !func->config || !func->config->cdev || !func->config->cdev->gadget)
+		return -EINVAL;
+
+	gadget = func->config->cdev->gadget;
+	if (gadget->speed != USB_SPEED_SUPER || !func->func_wakeup_armed ||
+	    !gadget->ops->func_wakeup)
+		return -ENOTSUPP;
+
+	id = usb_get_func_interface_id(func);
+	return id < 0 ? id : gadget->ops->func_wakeup(gadget, id);
+}
+
 /**
  * usb_func_wakeup - sends function wake notification to the host.
  * @func: function that sends the remote wakeup notification.
@@ -548,8 +569,22 @@ EXPORT_SYMBOL_GPL(usb_get_func_interface_id);
  */
 int usb_func_wakeup(struct usb_function *func)
 {
-	struct usb_gadget	*gadget = func->config->cdev->gadget;
-	int			id;
+	struct usb_gadget *gadget;
+	int id;
+
+	if (!func || !func->config || !func->config->cdev || !func->config->cdev->gadget)
+		return -EINVAL;
+	gadget = func->config->cdev->gadget;
+	if (osborn_usb_compat()) {
+		struct usb_composite_dev *cdev = func->config->cdev;
+		unsigned long flags;
+		int ret;
+
+		spin_lock_irqsave(&cdev->lock, flags);
+		ret = usb_func_wakeup_int(func);
+		spin_unlock_irqrestore(&cdev->lock, flags);
+		return ret == -EAGAIN ? 0 : ret;
+	}
 
 	if (!gadget->ops->func_wakeup)
 		return -EOPNOTSUPP;
@@ -569,6 +604,19 @@ int usb_func_wakeup(struct usb_function *func)
 }
 EXPORT_SYMBOL_GPL(usb_func_wakeup);
 
+/* A suspended function requests wakeup without transferring request ownership. */
+int usb_func_ep_queue(struct usb_function *func, struct usb_ep *ep,
+		      struct usb_request *req, gfp_t gfp_flags)
+{
+	if (!func || !func->config || !func->config->cdev ||
+	    !func->config->cdev->gadget || !ep || !req)
+		return -EINVAL;
+	if (func->func_suspended)
+		return usb_func_wakeup_int(func);
+	return usb_ep_queue(ep, req, gfp_flags);
+}
+EXPORT_SYMBOL_GPL(usb_func_ep_queue);
+
 static u8 encode_bMaxPower(enum usb_device_speed speed,
 		struct usb_configuration *c)
 {
@@ -580,6 +628,9 @@ static u8 encode_bMaxPower(enum usb_device_speed speed,
 		val = CONFIG_USB_GADGET_VBUS_DRAW;
 	if (!val)
 		return 0;
+	if (osborn_usb_compat() && c->MaxPower == 500 &&
+	    !(c->bmAttributes & USB_CONFIG_ATT_SELFPOWER))
+		val = USB_VBUS_DRAW(speed);
 	if (speed < USB_SPEED_SUPER)
 		return min(val, 500U) / 2;
 	else
@@ -1120,6 +1171,9 @@ static int set_config(struct usb_composite_dev *cdev,
 	else
 		power = CONFIG_USB_GADGET_VBUS_DRAW;
 
+	if (osborn_usb_compat() && c->MaxPower == 500 &&
+	    !(c->bmAttributes & USB_CONFIG_ATT_SELFPOWER))
+		power = USB_VBUS_DRAW(gadget->speed);
 	if (gadget->speed < USB_SPEED_SUPER)
 		power = min(power, 500U);
 	else
@@ -2756,6 +2810,8 @@ void composite_resume(struct usb_gadget *gadget)
 	struct usb_composite_dev	*cdev = get_gadget_data(gadget);
 	struct usb_function		*f;
 	unsigned			maxpower;
+	bool				osborn = osborn_usb_compat();
+	unsigned long			flags = 0;
 
 	/* REVISIT:  should we have config level
 	 * suspend/resume callbacks?
@@ -2763,8 +2819,22 @@ void composite_resume(struct usb_gadget *gadget)
 	DBG(cdev, "resume\n");
 	if (cdev->driver->resume)
 		cdev->driver->resume(cdev);
+	if (osborn)
+		spin_lock_irqsave(&cdev->lock, flags);
 	if (cdev->config) {
 		list_for_each_entry(f, &cdev->config->functions, list) {
+			if (osborn) {
+				int ret = usb_func_wakeup_int(f);
+
+				if (ret == -EAGAIN)
+					break;
+				if (ret && ret != -ENOTSUPP)
+					ERROR(cdev, "function %s wakeup failed: %d\n",
+					      f->name ?: "", ret);
+				if (f->resume)
+					f->resume(f);
+				continue;
+			}
 			/*
 			 * Check for func_suspended flag to see if the function is
 			 * in USB3 FUNCTION_SUSPEND state. In this case resume is
@@ -2776,6 +2846,10 @@ void composite_resume(struct usb_gadget *gadget)
 
 		maxpower = cdev->config->MaxPower ?
 			cdev->config->MaxPower : CONFIG_USB_GADGET_VBUS_DRAW;
+		/* Keep explicit low-power or self-powered configurations. */
+		if (osborn && cdev->config->MaxPower == 500 &&
+		    !(cdev->config->bmAttributes & USB_CONFIG_ATT_SELFPOWER))
+			maxpower = USB_VBUS_DRAW(gadget->speed);
 		if (gadget->speed < USB_SPEED_SUPER)
 			maxpower = min(maxpower, 500U);
 		else
@@ -2794,6 +2868,8 @@ void composite_resume(struct usb_gadget *gadget)
 		usb_gadget_vbus_draw(gadget, maxpower);
 	}
 
+	if (osborn)
+		spin_unlock_irqrestore(&cdev->lock, flags);
 	cdev->suspended = 0;
 }
 

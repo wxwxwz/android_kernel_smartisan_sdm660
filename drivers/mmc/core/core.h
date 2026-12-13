@@ -27,6 +27,7 @@ struct mmc_bus_ops {
 	int (*runtime_resume)(struct mmc_host *);
 	int (*alive)(struct mmc_host *);
 	int (*shutdown)(struct mmc_host *);
+	int (*change_bus_speed)(struct mmc_host *host, unsigned long *freq);
 	int (*hw_reset)(struct mmc_host *);
 	int (*sw_reset)(struct mmc_host *);
 	bool (*cache_enabled)(struct mmc_host *);
@@ -122,6 +123,9 @@ static inline void mmc_record_sdio_pm(struct mmc_host *host, bool resume,
 #endif
 
 extern bool mmc_is_osborn;
+void mmc_clk_scaling_start_busy(struct mmc_host *host, struct mmc_request *mrq);
+void mmc_clk_scaling_stop_busy(struct mmc_host *host, struct mmc_request *mrq);
+void mmc_deferred_scaling(struct mmc_host *host, struct mmc_request *mrq);
 int mmc_osborn_fallback_sdr104(struct mmc_card *card);
 
 /* Debugfs information for hosts and cards */

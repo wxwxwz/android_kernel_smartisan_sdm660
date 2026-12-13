@@ -3,6 +3,7 @@
 #include <linux/bitfield.h>
 #include <linux/cpufreq.h>
 #include <linux/cpu_cooling.h>
+#include <linux/thermal.h>
 #include <linux/compat.h>
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
@@ -17,6 +18,11 @@
 #include <linux/math64.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_irq.h>
+#include <linux/interrupt.h>
+#include <linux/arch_topology.h>
+#include <linux/workqueue.h>
 #include <linux/platform_device.h>
 
 #include "osborn-boost.h"
@@ -46,6 +52,10 @@ struct osm_domain {
 	struct freq_qos_request thermal_cap;
 	struct osborn_boost boost;
 	struct thermal_cooling_device *lmh_cdev;
+	struct delayed_work poll_timer;
+	void __iomem *int_clr_reg;
+	int irq_num;
+	char sensor_name[THERMAL_NAME_LENGTH];
 };
 
 struct osborn_osm {
@@ -504,6 +514,121 @@ static int osm_lmh_get_limit(int cpu, unsigned long *khz)
 	return 0;
 }
 
+#define MSM_LIMITS_SUB_FN_THERMAL	0x54484d4c
+#define MSM_LIMITS_ALGO_MODE_ENABLE	0x454e424c
+#define MSM_LIMITS_HI_THRESHOLD		0x48494748
+#define MSM_LIMITS_LOW_THRESHOLD	0x4c4f5700
+#define MSM_LIMITS_ARM_THRESHOLD	0x41524d00
+#define MSM_LIMITS_HIGH_THRESHOLD_VAL	95000
+#define MSM_LIMITS_ARM_THRESHOLD_VAL	65000
+#define MSM_LIMITS_LOW_THRESHOLD_OFFSET	500
+#define MSM_LIMITS_POLLING_DELAY_MS	10
+
+static int msm_lmh_dcvs_write(u32 node_id, u32 fn, u32 setting, u32 val)
+{
+	return qcom_scm_lmh_dcvsh(fn, setting, val, OSM_LMH_NODE_DCVS, node_id, 0);
+}
+
+static int lmh_activate_trip(u32 node_id)
+{
+	int ret;
+
+	ret = msm_lmh_dcvs_write(node_id, MSM_LIMITS_SUB_FN_THERMAL,
+				 MSM_LIMITS_ALGO_MODE_ENABLE, 1);
+	if (ret)
+		return ret;
+	ret = msm_lmh_dcvs_write(node_id, MSM_LIMITS_SUB_FN_THERMAL,
+				 MSM_LIMITS_HI_THRESHOLD, MSM_LIMITS_HIGH_THRESHOLD_VAL);
+	if (ret)
+		return ret;
+	ret = msm_lmh_dcvs_write(node_id, MSM_LIMITS_SUB_FN_THERMAL,
+				 MSM_LIMITS_LOW_THRESHOLD,
+				 MSM_LIMITS_HIGH_THRESHOLD_VAL - MSM_LIMITS_LOW_THRESHOLD_OFFSET);
+	if (ret)
+		return ret;
+	return msm_lmh_dcvs_write(node_id, MSM_LIMITS_SUB_FN_THERMAL,
+				  MSM_LIMITS_ARM_THRESHOLD, MSM_LIMITS_ARM_THRESHOLD_VAL);
+}
+
+static unsigned int msm_lmh_mitigation_notify(struct osm_domain *hw)
+{
+	unsigned long req;
+	unsigned int i;
+
+	if (osm_lmh_get_limit(cpumask_first(&hw->cpus), &req))
+		return 0;
+
+	/* The validated OSM plan omits the handoff row at index zero. */
+	for (i = hw->plan_len; i > 1 && hw->khz[i] > req; i--)
+		;
+	arch_update_hw_pressure(&hw->cpus, hw->khz[i]);
+	return hw->khz[i];
+}
+
+static void msm_lmh_dcvs_poll(struct work_struct *work)
+{
+	struct osm_domain *hw = container_of(to_delayed_work(work), struct osm_domain, poll_timer);
+
+	if (msm_lmh_mitigation_notify(hw) >= hw->khz[hw->plan_len]) {
+		writel(0xff, hw->int_clr_reg);
+		enable_irq(hw->irq_num);
+	} else {
+		schedule_delayed_work(&hw->poll_timer,
+				      msecs_to_jiffies(MSM_LIMITS_POLLING_DELAY_MS));
+	}
+}
+
+static irqreturn_t lmh_dcvs_handle_isr(int irq, void *data)
+{
+	struct osm_domain *hw = data;
+
+	disable_irq_nosync(irq);
+	msm_lmh_mitigation_notify(hw);
+	schedule_delayed_work(&hw->poll_timer, msecs_to_jiffies(MSM_LIMITS_POLLING_DELAY_MS));
+	return IRQ_HANDLED;
+}
+
+static int msm_lmh_dcvs_probe(struct device *dev, struct osm_domain *hw, int id)
+{
+	unsigned int first = cpumask_first(&hw->cpus);
+	struct device_node *cpu __free(device_node) = of_cpu_device_node_get(first);
+	struct device_node *np __free(device_node) = of_parse_phandle(cpu, "qcom,lmh-dcvs", 0);
+	struct resource res;
+	int irq, ret;
+
+	if (!np || !of_device_is_available(np) ||
+	    !of_device_is_compatible(np, "qcom,msm-hw-limits"))
+		return -ENODEV;
+	ret = of_address_to_resource(np, 0, &res);
+	if (ret)
+		return ret;
+	if (resource_size(&res) != sizeof(u32) ||
+	    res.start != (id ? 0x179cc808 : 0x179ce808))
+		return -EINVAL;
+	irq = of_irq_get(np, 0);
+	if (irq <= 0)
+		return irq ?: -EINVAL;
+	hw->int_clr_reg = devm_ioremap_resource(dev, &res);
+	if (IS_ERR(hw->int_clr_reg))
+		return PTR_ERR(hw->int_clr_reg);
+
+	INIT_DELAYED_WORK(&hw->poll_timer, msm_lmh_dcvs_poll);
+	snprintf(hw->sensor_name, sizeof(hw->sensor_name), "limits_sensor-%02d", id);
+	ret = devm_request_threaded_irq(dev, irq, NULL, lmh_dcvs_handle_isr,
+					IRQF_ONESHOT | IRQF_NO_SUSPEND | IRQF_NO_AUTOEN,
+					hw->sensor_name, hw);
+	if (ret)
+		return ret;
+	ret = lmh_activate_trip(id ? OSM_LMH_CLUSTER1 : OSM_LMH_CLUSTER0);
+	if (ret) {
+		devm_free_irq(dev, irq, hw);
+		return ret;
+	}
+	hw->irq_num = irq;
+	enable_irq(irq);
+	return 0;
+}
+
 static void osm_lmh_register(struct device *dev, struct osborn_osm *osm)
 {
 	struct cpu_cooling_ops ops = {
@@ -527,6 +652,12 @@ static void osm_lmh_register(struct device *dev, struct osborn_osm *osm)
 			continue;
 		}
 		domain->lmh_cdev = cdev;
+		if (cdev) {
+			int ret = msm_lmh_dcvs_probe(dev, domain, i);
+
+			if (ret && ret != -ENODEV)
+				dev_warn(dev, "LMH domain %d IRQ unavailable: %d\n", i, ret);
+		}
 	}
 }
 
@@ -632,8 +763,17 @@ static void osm_remove(struct platform_device *pdev)
 	struct osborn_osm *osm = platform_get_drvdata(pdev);
 	int i;
 
-	for (i = 0; i < OSM_DOMAINS; i++)
-		cpufreq_cooling_unregister(osm->domains[i].lmh_cdev);
+	for (i = 0; i < OSM_DOMAINS; i++) {
+		struct osm_domain *hw = &osm->domains[i];
+
+		if (hw->irq_num > 0) {
+			disable_irq(hw->irq_num);
+			disable_delayed_work_sync(&hw->poll_timer);
+			devm_free_irq(&pdev->dev, hw->irq_num, hw);
+			arch_update_hw_pressure(&hw->cpus, hw->khz[hw->plan_len]);
+		}
+		cpufreq_cooling_unregister(hw->lmh_cdev);
+	}
 
 	if (osm->query_registered) {
 		misc_deregister(&osm_query_misc);
