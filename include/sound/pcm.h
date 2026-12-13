@@ -78,7 +78,8 @@ struct snd_pcm_ops {
 	int (*mmap)(struct snd_pcm_substream *substream, struct vm_area_struct *vma);
 	int (*ack)(struct snd_pcm_substream *substream);
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, int (*compat_ioctl)(struct snd_pcm_substream *substream,
+						unsigned int cmd, void __user *arg));
 };
 
 /*

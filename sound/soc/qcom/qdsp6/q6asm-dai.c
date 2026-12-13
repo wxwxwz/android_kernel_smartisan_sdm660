@@ -1215,6 +1215,11 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 		}
 	}
 
+	if (soc_card_is_osborn(rtd->card)) {
+		ret = osborn_wait_for_be(rtd);
+		if (ret < 0)
+			goto routing_err;
+	}
 	prtd->session_id = q6asm_get_session_id(prtd->audio_client);
 	ret = q6routing_stream_open(rtd->dai_link->id, LEGACY_PCM_MODE,
 			      prtd->session_id, dir);
@@ -1747,6 +1752,7 @@ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.trigger		= q6asm_dai_trigger,
 	.pointer		= q6asm_dai_pointer,
 	.delay			= q6asm_dai_delay,
+	.delay_blk		= 1,
 	.pcm_construct		= q6asm_dai_pcm_new,
 	.compress_ops		= &q6asm_dai_compress_ops,
 	.dapm_widgets		= q6asm_dapm_widgets,

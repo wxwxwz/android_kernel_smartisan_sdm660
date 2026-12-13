@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/of.h>
+#include <linux/osborn_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
@@ -733,6 +734,12 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 			return -EINVAL;
 		}
 
+		if (host->osborn) {
+			err = ufs_qcom_phy_ctrl_rx_linecfg(host->generic_phy, true);
+			if (err)
+				return err;
+		}
+
 		err = ufs_qcom_set_core_clk_ctrl(hba, true, ULONG_MAX);
 		if (err) {
 			dev_err(hba->dev, "cfg core clk ctrl failed\n");
@@ -757,6 +764,13 @@ static int ufs_qcom_link_startup_notify(struct ufs_hba *hba,
 					     OSBORN_SAVECONFIGTIME_MODE, PA_VS_CONFIG_REG1);
 		break;
 	case POST_CHANGE:
+		/* UniPro 1.41 peers can send invalid LineCfg during a gear change. */
+		if (host->osborn && (hba->ufs_version == ufshci_version(1, 0) ||
+				     hba->ufs_version == ufshci_version(1, 1))) {
+			err = ufs_qcom_phy_ctrl_rx_linecfg(host->generic_phy, false);
+			if (err)
+				return err;
+		}
 		if (host->osborn && ufshcd_is_auto_hibern8_supported(hba)) {
 			ufshcd_rmwl(hba, OSBORN_AH8_CLK_REQ, OSBORN_AH8_CLK_REQ,
 				    UFS_AH8_CFG);
@@ -2392,6 +2406,8 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 			 "HCI Vendor Specific Registers ");
 
 	ufs_qcom_print_hw_debug_reg_all(hba, NULL, ufs_qcom_dump_regs_wrapper);
+	if (host->osborn)
+		ufs_qcom_phy_dbg_register_dump(host->generic_phy);
 
 	if (hba->mcq_enabled) {
 		reg = ufs_qcom_get_debug_reg_offset(host, UFS_RD_REG_MCQ);

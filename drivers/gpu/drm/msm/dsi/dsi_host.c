@@ -162,6 +162,10 @@ struct msm_dsi_host {
 
 	u8 *rx_buf;
 
+	/* Return packet size is panel state, local to this DSI link. */
+	bool osborn_td4310;
+	int cur_max_pkt_size;
+
 	struct regmap *sfpb;
 
 	struct drm_display_mode *mode;
@@ -1133,6 +1137,7 @@ static void dsi_sw_reset(struct msm_dsi_host *msm_host)
 	wmb(); /* clocks need to be enabled before reset */
 
 	/* dsi controller can only be reset while clocks are running */
+	WRITE_ONCE(msm_host->cur_max_pkt_size, 0);
 	dsi_write(msm_host, REG_DSI_RESET, 1);
 	msleep(DSI_RESET_TOGGLE_DELAY_MS); /* make sure reset happen */
 	dsi_write(msm_host, REG_DSI_RESET, 0);
@@ -1462,22 +1467,36 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 			u8 *buf, int rx_byte, int pkt_size)
 {
-	u32 *temp, data;
+	u32 data;
 	int i, j = 0, cnt;
 	u32 read_cnt;
-	u8 reg[16];
+	u32 reg[4];
+	u32 *temp = reg;
 	int repeated_bytes = 0;
 	int buf_offset = buf - msm_host->rx_buf;
 
-	temp = (u32 *)reg;
 	cnt = (rx_byte + 3) >> 2;
 	if (cnt > 4)
 		cnt = 4; /* 4 x 32 bits registers only */
 
-	if (rx_byte == 4)
+	if (rx_byte == 4) {
+		if (msm_host->osborn_td4310) {
+			/*
+			 * MDSS 6G reports the number of received bytes at
+			 * 0x1d4, including an optional four-byte ACK report.
+			 * Never reuse a stale power mode after a failed BTA.
+			 */
+			data = dsi_read(msm_host, REG_DSI_RDBK_DATA_CTRL);
+			read_cnt = FIELD(data, DSI_RDBK_DATA_CTRL_COUNT);
+			if (!read_cnt)
+				return -ENODATA;
+			if (read_cnt != 4 && read_cnt != 8)
+				return -EPROTO;
+		}
 		read_cnt = 4;
-	else
+	} else {
 		read_cnt = pkt_size + 6;
+	}
 
 	/*
 	 * In case of multiple reads from the panel, after the first read, there
@@ -1502,8 +1521,9 @@ static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 		DBG("data = 0x%x and ntohl(data) = 0x%x", data, ntohl(data));
 	}
 
-	for (i = repeated_bytes; i < 16; i++)
-		buf[j++] = reg[i];
+	/* Short responses only populate DATA0. */
+	for (i = repeated_bytes; i < cnt * 4; i++)
+		buf[j++] = ((u8 *)reg)[i];
 
 	return j;
 }
@@ -1704,6 +1724,15 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	if (dsi->lanes > msm_host->num_data_lanes)
 		return -EINVAL;
 
+	msm_host->osborn_td4310 =
+		of_machine_is_compatible("smartisan,osborn") &&
+		msm_host->cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
+		msm_host->cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V1_1 &&
+		(of_device_is_compatible(dsi->dev.of_node, "smartisan,osborn-td4310") ||
+		 of_device_is_compatible(dsi->dev.of_node, "boe,td4310-osborn") ||
+		 of_device_is_compatible(dsi->dev.of_node, "tianma,td4310-osborn") ||
+		 of_device_is_compatible(dsi->dev.of_node, "txd,td4310-osborn"));
+	WRITE_ONCE(msm_host->cur_max_pkt_size, 0);
 	msm_host->channel = dsi->channel;
 	msm_host->lanes = dsi->lanes;
 	msm_host->format = dsi->format;
@@ -1726,6 +1755,7 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	dsi_dev_detach(msm_host->pdev);
+	WRITE_ONCE(msm_host->cur_max_pkt_size, 0);
 
 	DBG("id=%d", msm_host->id);
 
@@ -1743,6 +1773,9 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 
 	mutex_lock(&msm_host->cmd_mutex);
 	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
+	/* Writes may reset the panel or program a different return size. */
+	if (msm_host->osborn_td4310 && (ret <= 0 || !msg->rx_len || !msg->rx_buf))
+		WRITE_ONCE(msm_host->cur_max_pkt_size, 0);
 	mutex_unlock(&msm_host->cmd_mutex);
 
 	return ret;
@@ -2223,11 +2256,18 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		DBG("rlen=%d pkt_size=%d rx_byte=%d",
 			rlen, pkt_size, rx_byte);
 
-		ret = dsi_cmds2buf_tx(msm_host, &max_pkt_size_msg);
-		if (ret < 2) {
-			pr_err("%s: Set max pkt size failed, %d\n",
-				__func__, ret);
-			return -EINVAL;
+		/* Repeated TD4310 status and ID reads use the same short size. */
+		if (!msm_host->osborn_td4310 || !short_response ||
+		    pkt_size != READ_ONCE(msm_host->cur_max_pkt_size)) {
+			ret = dsi_cmds2buf_tx(msm_host, &max_pkt_size_msg);
+			if (ret < 2) {
+				pr_err("%s: Set max pkt size failed, %d\n",
+				       __func__, ret);
+				return -EINVAL;
+			}
+			if (msm_host->osborn_td4310)
+				WRITE_ONCE(msm_host->cur_max_pkt_size,
+					   short_response ? pkt_size : 0);
 		}
 
 		if ((cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) &&
@@ -2259,7 +2299,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		dlen = dsi_cmd_dma_rx(msm_host, buf, rx_byte, pkt_size);
 
 		if (dlen <= 0)
-			return 0;
+			return dlen;
 
 		if (short_response)
 			break;
@@ -2297,6 +2337,16 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		buf = msm_host->rx_buf;
 
 	cmd = buf[0];
+	if (msm_host->osborn_td4310 && short_response && msg->type == MIPI_DSI_DCS_READ) {
+		/* Only a four-byte short packet was read into the buffer. */
+		if (cmd == MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT)
+			return -EIO;
+		if (cmd != MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_1BYTE &&
+		    cmd != MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE &&
+		    cmd != MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_1BYTE &&
+		    cmd != MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_2BYTE)
+			return -EPROTO;
+	}
 	switch (cmd) {
 	case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
 		pr_err("%s: rx ACK_ERR_PACLAGE\n", __func__);
@@ -2537,6 +2587,7 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	DBG("-");
 
 	msm_host->power_on = false;
+	WRITE_ONCE(msm_host->cur_max_pkt_size, 0);
 
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);

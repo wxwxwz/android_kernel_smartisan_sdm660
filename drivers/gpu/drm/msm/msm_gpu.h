@@ -142,6 +142,9 @@ struct msm_gpu_devfreq {
 	 */
 	unsigned long idle_freq;
 
+	/** wakeup_maxpwrlevel: Pending performance request under the devfreq lock. */
+	bool wakeup_maxpwrlevel;
+
 	/**
 	 * boost_constraint:
 	 *

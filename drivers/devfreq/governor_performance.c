@@ -25,15 +25,28 @@ static int devfreq_performance_func(struct devfreq *df,
 static int devfreq_performance_handler(struct devfreq *devfreq,
 				unsigned int event, void *data)
 {
+	struct device *dev = devfreq->dev.parent;
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
+	bool adreno = osborn && of_device_is_compatible(dev->of_node, "qcom,adreno");
+	unsigned long freq;
 	int ret = 0;
 
-	if (event == DEVFREQ_GOV_START ||
-	    (event == DEVFREQ_GOV_RESUME && of_machine_is_compatible("smartisan,osborn"))) {
-		mutex_lock(&devfreq->lock);
-		ret = update_devfreq(devfreq);
-		mutex_unlock(&devfreq->lock);
-	}
+	if (event != DEVFREQ_GOV_START && !(osborn && event == DEVFREQ_GOV_RESUME) &&
+	    !(adreno && event == DEVFREQ_GOV_SUSPEND))
+		return 0;
 
+	mutex_lock(&devfreq->lock);
+	if (adreno && event != DEVFREQ_GOV_RESUME) {
+		/* Only KGSL's counterpart understands this as a hint, not a rate. */
+		freq = devfreq->previous_freq;
+		ret = devfreq->profile->target(dev, &freq, DEVFREQ_FLAG_WAKEUP_MAXFREQ);
+		if (ret || event == DEVFREQ_GOV_SUSPEND ||
+		    atomic_read(&devfreq->suspend_count))
+			goto out;
+	}
+	ret = update_devfreq(devfreq);
+out:
+	mutex_unlock(&devfreq->lock);
 	return ret;
 }
 

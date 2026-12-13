@@ -190,6 +190,8 @@ struct snd_soc_component_driver {
 	 */
 	unsigned int endianness:1;
 	unsigned int legacy_dai_naming:1;
+	unsigned int delay_blk:1; /* .delay reports the entire DSP path */
+	unsigned int compat_ioctl:1; /* .ioctl also accepts 32-bit arguments */
 
 	/* this component uses topology and ignore machine driver FEs */
 	const char *ignore_machine;

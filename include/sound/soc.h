@@ -706,6 +706,10 @@ struct snd_soc_dai_link_ch_map {
 #define SND_SOC_DAI_LINK_NO_HOST 1
 #define SND_SOC_DAI_LINK_OPT_HOST 2
 
+enum snd_soc_async_ops {
+	ASYNC_DPCM_SND_SOC_HW_PARAMS = BIT(3),
+};
+
 struct snd_soc_dai_link {
 	/* config - must be set by machine driver */
 	const char *name;			/* Codec name */
@@ -819,7 +823,7 @@ struct snd_soc_dai_link {
 	struct snd_soc_dobj dobj; /* For topology */
 #endif
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, enum snd_soc_async_ops async_ops);
 };
 
 static inline int snd_soc_link_num_ch_map(const struct snd_soc_dai_link *link)
@@ -1205,7 +1209,7 @@ struct snd_soc_pcm_runtime {
 	/* CPU/Codec/Platform */
 	int num_components;
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, struct osborn_be_work *osborn_be);
 	struct snd_soc_component *components[] __counted_by(num_components);
 };
 

@@ -173,6 +173,7 @@ config SND_SOC_OSBORN
 	select SND_SOC_QDSP6
 	select SND_SOC_QCOM_COMMON
 	select SND_SOC_MAX98927
+	select SND_SOC_MSM_STUB
 	help
 	  Enable the MAX98927 speaker attached to secondary MI2S on the OS105.
 
