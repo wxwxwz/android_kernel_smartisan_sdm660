@@ -17,6 +17,7 @@
 #include <linux/mmc/host.h>
 #include <linux/mmc/card.h>
 
+#include "../sdhci-log.h"
 #include "cqhci.h"
 #include "cqhci-crypto.h"
 
@@ -665,6 +666,9 @@ static int cqhci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	/* No vote for DCMD, failed descriptors or a rejected submission. */
 	if (mrq->data && cq_host->ops->qos)
 		cq_host->ops->qos(mmc, mrq, true);
+#endif
+#ifdef CONFIG_MMC_RING_BUFFER
+	cmdq_log_task_desc_history(mmc, tag, get_desc(cq_host, tag), !mrq->data);
 #endif
 	/* Make sure descriptors are ready before ringing the doorbell */
 	wmb();

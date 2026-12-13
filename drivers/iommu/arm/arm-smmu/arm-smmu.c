@@ -2070,6 +2070,10 @@ static const struct iommu_ops arm_smmu_ops = {
 		.flush_iotlb_all	= arm_smmu_flush_iotlb_all,
 		.iotlb_sync		= arm_smmu_iotlb_sync,
 		.iova_to_phys		= arm_smmu_iova_to_phys,
+#ifdef CONFIG_ARM_SMMU
+		.iova_to_phys_hard	= iommu_iova_to_phys_hard,
+		.is_iova_coherent	= iommu_is_iova_coherent,
+#endif
 		.set_pgtable_quirks	= arm_smmu_set_pgtable_quirks,
 		.free			= arm_smmu_domain_free,
 	}

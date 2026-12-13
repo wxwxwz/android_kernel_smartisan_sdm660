@@ -804,8 +804,10 @@ struct iommu_domain_ops {
 	int (*add_deferred_map_sg)(struct iommu_map_cookie_sg *cookie,
 				   phys_addr_t paddr, size_t pgsize, size_t pgcount);
 	size_t (*consume_deferred_map_sg)(struct iommu_map_cookie_sg *cookie);
-	ANDROID_KABI_RESERVE(1);
-	ANDROID_KABI_RESERVE(2);
+	ANDROID_KABI_USE(1, phys_addr_t (*iova_to_phys_hard)(struct iommu_domain *domain,
+							      dma_addr_t iova));
+	ANDROID_KABI_USE(2, bool (*is_iova_coherent)(struct iommu_domain *domain,
+						     dma_addr_t iova));
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
 };

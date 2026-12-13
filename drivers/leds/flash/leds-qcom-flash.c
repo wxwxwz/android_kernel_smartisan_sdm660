@@ -8,6 +8,7 @@
 #include <linux/leds.h>
 #include <linux/led-class-flash.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
@@ -781,6 +782,9 @@ static int qcom_flash_register_led_device(struct device *dev,
 
 	if (fwnode_property_present(node, "flash-max-microamp")) {
 		flash->led_cdev.flags |= LED_DEV_CAP_FLASH;
+		if (of_machine_is_compatible("smartisan,osborn") &&
+		    of_device_is_compatible(dev_of_node(dev), "qcom,pm660l-flash-led"))
+			flash->led_cdev.flags |= LED_KEEP_TRIGGER;
 
 		rc = fwnode_property_read_u32(node, "flash-max-microamp", &current_ua);
 		if (rc < 0) {

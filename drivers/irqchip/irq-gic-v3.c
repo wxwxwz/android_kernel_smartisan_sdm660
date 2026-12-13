@@ -75,7 +75,7 @@ struct gic_chip_data {
 #ifdef CONFIG_PM
 	DECLARE_BITMAP(wakeup_irqs, 1024);
 	u32			enabled_irqs[32];
-	u32			resume_disable[32];
+	bool			enabled_irqs_saved;
 #endif
 };
 
@@ -1549,33 +1549,53 @@ static void gic_suspend_one(struct gic_chip_data *gic)
 	/*
 	 * genirq already masks non-wake lines via IRQCHIP_MASK_ON_SUSPEND.
 	 * Keep chained parents and IRQF_NO_SUSPEND lines intact. Only arm
-	 * wake SPIs not already enabled and remember those exact changes.
-	 * Bank zero belongs to the redistributor.
+	 * wake SPIs not already enabled. Save all implemented SPI banks
+	 * in case the distributor loses its state. Bank zero belongs to
+	 * the redistributor.
 	 */
 	for (i = 1; i * 32 < GIC_LINE_NR; i++) {
 		void __iomem *reg = gic->dist_base + GICD_ISENABLER + i * 4;
 		u32 wake = bitmap_read(gic->wakeup_irqs, i * 32, 32);
+		u32 enable;
 
 		gic->enabled_irqs[i] = readl_relaxed(reg);
-		gic->resume_disable[i] = wake & ~gic->enabled_irqs[i];
-		if (gic->resume_disable[i])
-			writel_relaxed(gic->resume_disable[i], reg);
+		enable = wake & ~gic->enabled_irqs[i];
+		if (enable)
+			writel_relaxed(enable, reg);
 	}
 	dsb(sy);
+	gic->enabled_irqs_saved = true;
 }
 
 static void gic_resume_one(struct gic_chip_data *gic)
 {
 	unsigned int i;
 
+	/* A resume without a matching suspend has no valid snapshot. */
+	if (!gic->enabled_irqs_saved)
+		return;
+	gic->enabled_irqs_saved = false;
+
+	/*
+	 * Reconcile the live distributor with the suspend snapshot before
+	 * genirq resumes its devices. Do not cycle an already enabled line
+	 * or access special INTIDs 1020..1023 in the final bank.
+	 */
 	for (i = 1; i * 32 < GIC_LINE_NR; i++) {
-		if (!gic->resume_disable[i])
-			continue;
-		writel_relaxed(gic->resume_disable[i],
-			       gic->dist_base + GICD_ICENABLER + i * 4);
-		gic->resume_disable[i] = 0;
+		void __iomem *reg = gic->dist_base + GICD_ISENABLER + i * 4;
+		u32 live = readl_relaxed(reg);
+		u32 changed = live ^ gic->enabled_irqs[i];
+
+		if (i == 31)
+			changed &= GENMASK(27, 0);
+		if (changed & live)
+			writel_relaxed(changed & live,
+				       gic->dist_base + GICD_ICENABLER + i * 4);
+		if (changed & ~live)
+			writel_relaxed(changed & ~live, reg);
 	}
 	gic_v3_dist_wait_for_rwp();
+	dsb(sy);
 }
 
 static int gic_v3_suspend(void)

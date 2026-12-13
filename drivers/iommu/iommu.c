@@ -81,7 +81,9 @@ struct iommu_group {
 
 #ifdef CONFIG_DEBUG_FS
 struct dentry *iommu_debugfs_top;
+#endif
 
+#ifdef CONFIG_IOMMU_DEBUG_TRACKING
 /*
  * Deferred attaches can run from a DMA mapping path. Take no group references:
  * default domains are released by the last device leaving their group. Readers
@@ -174,7 +176,11 @@ static int osborn_iommu_attachments_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(osborn_iommu_attachments);
+#else
+static inline void osborn_iommu_device_remove(struct device *dev) {}
+#endif
 
+#ifdef CONFIG_DEBUG_FS
 static int __init osborn_iommu_debug_init(void)
 {
 	struct dentry *dir;
@@ -191,12 +197,13 @@ static int __init osborn_iommu_debug_init(void)
 		return -ENODEV;
 	}
 	iommu_debugfs_top = dir;
+#ifdef CONFIG_IOMMU_DEBUG_TRACKING
 	debugfs_create_file("attachments", 0400, dir, NULL,
 			    &osborn_iommu_attachments_fops);
+#endif
 	return 0;
 }
 #else
-static inline void osborn_iommu_device_remove(struct device *dev) {}
 static inline int osborn_iommu_debug_init(void) { return 0; }
 #endif
 

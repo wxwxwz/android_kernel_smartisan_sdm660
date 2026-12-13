@@ -274,7 +274,7 @@ struct mmc_host_ops {
 	 */
 	int	(*uhs2_control)(struct mmc_host *host, enum sd_uhs2_operation op);
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, int (*force_err_irq)(struct mmc_host *host, u64 errmask));
 	ANDROID_KABI_RESERVE(2);
 };
 

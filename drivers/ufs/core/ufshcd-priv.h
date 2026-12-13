@@ -63,6 +63,7 @@ struct ufs_hba_priv {
 	/* Last hold and scheduled gate, sampled locklessly in error dumps. */
 	bool osborn_clear_ua;
 	bool osborn_no_vccq;
+	bool pro_flag;
 	spinlock_t osborn_irq_lock;
 	ktime_t osborn_irq_ts;
 	u32 osborn_irq_status;

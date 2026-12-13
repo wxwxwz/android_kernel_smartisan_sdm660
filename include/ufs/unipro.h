@@ -99,6 +99,9 @@
 #define RX_EYEMON_NEGATIVE_STEP_BIT		BIT(6)
 #define RX_EYEMON_EXTENDED_VRANGE_BIT		BIT(6)
 
+#define MPHY_RX_ATTR_ADDR_START			0x81
+#define MPHY_RX_ATTR_ADDR_END			0xC1
+
 #define is_mphy_tx_attr(attr)			(attr < RX_MODE)
 #define RX_ADV_FINE_GRAN_STEP(x)		((((x) & 0x3) << 1) | 0x1)
 #define SYNC_LEN_FINE(x)			((x) & 0x3F)

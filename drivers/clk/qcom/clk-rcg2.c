@@ -1787,19 +1787,48 @@ static int osborn_mmcc_set_rate(struct clk_hw *hw, unsigned long rate,
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
 	const struct freq_tbl *f = qcom_find_freq(rcg->freq_tbl, rate);
+	u32 cfg;
 	int ret, release;
 
 	if (!f)
 		return -EINVAL;
-	if (rcg->cmd_rcgr == 0x5000 && !clk_hw_is_enabled(hw))
-		return __clk_rcg2_configure(rcg, f, &rcg->parked_cfg);
 
-	ret = osborn_rcg_force(hw);
+	/* CCF keeps the video root forced throughout CLK_SET_RATE_UNGATE. */
+	if (rcg->cmd_rcgr != 0x5000)
+		return clk_rcg2_configure(rcg, f);
+
+	/*
+	 * The AHB source has no M/N registers. Stage the complete mux and
+	 * divider before changing either the live root or its saved state.
+	 */
+	cfg = rcg->parked_cfg;
+	ret = __clk_rcg2_configure(rcg, f, &cfg);
 	if (ret)
 		return ret;
-	ret = clk_rcg2_configure(rcg, f);
-	release = osborn_rcg_release(hw);
-	return ret ?: release;
+
+	if (clk_hw_is_prepared(hw)) {
+		ret = osborn_rcg_force(hw);
+		if (ret)
+			return ret;
+		ret = clk_rcg2_configure(rcg, f);
+		release = osborn_rcg_release(hw);
+		if (ret || release)
+			return ret ?: release;
+	}
+
+	rcg->parked_cfg = cfg;
+	rcg->current_freq = f->freq;
+	return 0;
+}
+
+static unsigned long osborn_ahb_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+
+	if (!clk_hw_is_prepared(hw))
+		return rcg->current_freq ?: rcg->freq_tbl[0].freq;
+
+	return clk_rcg2_recalc_rate(hw, parent_rate);
 }
 
 static int osborn_mmcc_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
@@ -1817,7 +1846,7 @@ const struct clk_ops clk_osborn_ahb_ops = {
 	.disable = osborn_ahb_disable,
 	.get_parent = clk_rcg2_shared_get_parent,
 	.set_parent = clk_rcg2_shared_set_parent,
-	.recalc_rate = clk_rcg2_shared_recalc_rate,
+	.recalc_rate = osborn_ahb_recalc_rate,
 	.determine_rate = clk_rcg2_determine_rate,
 	.set_rate = osborn_mmcc_set_rate,
 	.set_rate_and_parent = osborn_mmcc_set_rate_and_parent,
@@ -1828,6 +1857,8 @@ const struct clk_ops clk_osborn_video_ops = {
 #ifdef CONFIG_DEBUG_FS
 	.debug_init = osborn_rcg_debug_init,
 #endif
+	.enable = osborn_rcg_force,
+	.disable = osborn_rcg_unforce,
 	.is_enabled = clk_rcg2_is_enabled,
 	.get_parent = clk_rcg2_get_parent,
 	.set_parent = clk_rcg2_set_parent,

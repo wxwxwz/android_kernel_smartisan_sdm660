@@ -8,9 +8,73 @@
  */
 
 #include <linux/bug.h>
+#include <linux/debugfs.h>
+#include <linux/init.h>
+#include <linux/of.h>
 #include <linux/io-pgtable.h>
 #include <linux/kernel.h>
 #include <linux/types.h>
+
+#include "io-pgtable.h"
+#include "iommu-debug.h"
+#include "iommu-pages.h"
+
+/* The original counter is in allocation-order pages, not live PTEs. */
+static bool osborn_lpae_stats __ro_after_init;
+static atomic_t osborn_lpae_pages = ATOMIC_INIT(0);
+
+#if defined(CONFIG_DEBUG_FS) && defined(CONFIG_OF) && defined(CONFIG_IOMMU_API)
+static int __init osborn_lpae_stats_init(void)
+{
+	osborn_lpae_stats = of_machine_is_compatible("smartisan,osborn");
+	return 0;
+}
+early_initcall(osborn_lpae_stats_init);
+
+static int __init osborn_lpae_debugfs_init(void)
+{
+	struct dentry *root, *dir;
+
+	if (!osborn_lpae_stats)
+		return 0;
+
+	root = iommu_debugfs_top;
+	if (IS_ERR_OR_NULL(root))
+		return 0;
+
+	dir = debugfs_create_dir("io-pgtable", root);
+	if (!IS_ERR_OR_NULL(dir))
+		debugfs_create_atomic_t("pages", 0600, dir, &osborn_lpae_pages);
+	return 0;
+}
+postcore_initcall(osborn_lpae_debugfs_init);
+#endif
+
+void *io_pgtable_alloc_pages_exact(struct io_pgtable_cfg *cfg, void *cookie,
+				   size_t size, gfp_t gfp_mask)
+{
+	void *pages;
+
+	if (cfg->alloc)
+		pages = cfg->alloc(cookie, size, gfp_mask);
+	else
+		pages = iommu_alloc_pages_node_sz(dev_to_node(cfg->iommu_dev), gfp_mask, size);
+
+	if (pages && osborn_lpae_stats)
+		atomic_add(1 << get_order(size), &osborn_lpae_pages);
+	return pages;
+}
+
+void io_pgtable_free_pages_exact(struct io_pgtable_cfg *cfg, void *cookie,
+				 void *virt, size_t size)
+{
+	if (cfg->free)
+		cfg->free(cookie, virt, size);
+	else
+		iommu_free_pages(virt);
+	if (osborn_lpae_stats)
+		atomic_sub(1 << get_order(size), &osborn_lpae_pages);
+}
 
 static const struct io_pgtable_init_fns *
 io_pgtable_init_table[IO_PGTABLE_NUM_FMTS] = {

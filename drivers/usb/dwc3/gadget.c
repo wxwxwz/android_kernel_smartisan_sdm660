@@ -649,6 +649,11 @@ static int dwc3_gadget_set_ep_config(struct dwc3_ep *dep, unsigned int action)
 	 */
 	params.param1 |= DWC3_DEPCFG_EP_NUMBER(dep->number);
 
+	/* An endless BAM transfer has no request-level completion. */
+	if (dwc->is_osborn && dep->endpoint.endless)
+		params.param1 &= ~(DWC3_DEPCFG_XFER_COMPLETE_EN |
+				   DWC3_DEPCFG_XFER_NOT_READY_EN);
+
 	/*
 	 * We must use the lower 16 TX FIFOs even though
 	 * HW might have more
@@ -2027,6 +2032,10 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 				dep->name);
 		return -ESHUTDOWN;
 	}
+
+	/* An offload endpoint is owned by its data path, not usb_ep_queue(). */
+	if (dwc->is_osborn && (dep->endpoint.endless || dep->endpoint.ep_type == EP_TYPE_GSI))
+		return -EPERM;
 
 	if (WARN(req->dep != dep, "request %p belongs to '%s'\n",
 				&req->request, req->dep->name))
@@ -3680,6 +3689,7 @@ static int dwc3_gadget_init_endpoint(struct dwc3 *dwc, u8 epnum)
 
 	dep->dwc = dwc;
 	dep->number = epnum;
+	dep->endpoint.ep_num = epnum >> 1;
 	dep->direction = direction;
 	dwc->eps[epnum] = dep;
 	dep->combo_num = 0;

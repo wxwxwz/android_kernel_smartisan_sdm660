@@ -1704,6 +1704,10 @@ static int osborn_sd_init_card(struct mmc_host *host, u32 ocr,
 	}
 }
 
+#define MMC_DEVFRQ_DEFAULT_UP_THRESHOLD	35
+#define MMC_DEVFRQ_DEFAULT_DOWN_THRESHOLD	5
+#define MMC_DEVFRQ_DEFAULT_POLLING_MSEC	100
+
 /* One independent load sample and frequency table per removable SD card. */
 struct mmc_devfeq_clk_scaling {
 	struct devfreq *devfreq;
@@ -1783,6 +1787,10 @@ void mmc_deferred_scaling(struct mmc_host *host, struct mmc_request *mrq)
 		return;
 
 	freq = xchg(&scaling->target_freq, 0);
+#ifdef CONFIG_MMC_RING_BUFFER
+	if (mmc_skip_clk_scale_freq_update(host))
+		return;
+#endif
 	if (freq)
 		host->bus_ops->change_bus_speed(host, &freq);
 }
@@ -1855,6 +1863,13 @@ static int mmc_devfreq_set_target(struct device *dev, unsigned long *freq, u32 f
 	*freq = scaling->freq_table[flags & DEVFREQ_FLAG_LEAST_UPPER_BOUND ?
 				   *freq >= scaling->freq_table[1] :
 				   *freq > scaling->freq_table[0]];
+#ifdef CONFIG_MMC_RING_BUFFER
+	if (mmc_skip_clk_scale_freq_update(host)) {
+		WRITE_ONCE(scaling->target_freq, 0);
+		*freq = previous;
+		return 0;
+	}
+#endif
 	if (!previous || READ_ONCE(scaling->suspended) || *freq == previous) {
 		WRITE_ONCE(scaling->target_freq, 0);
 		*freq = previous;
@@ -1912,12 +1927,13 @@ static int mmc_init_clk_scaling(struct mmc_host *host)
 	scaling->devfreq_profile.freq_table = scaling->freq_table;
 	scaling->devfreq_profile.max_state = ARRAY_SIZE(scaling->freq_table);
 	scaling->devfreq_profile.initial_freq = host->ios.clock;
-	scaling->devfreq_profile.polling_ms = 100;
+	scaling->devfreq_profile.polling_ms = MMC_DEVFRQ_DEFAULT_POLLING_MSEC;
 	scaling->devfreq_profile.get_dev_status = mmc_devfreq_get_dev_status;
 	scaling->devfreq_profile.target = mmc_devfreq_set_target;
 	scaling->ondemand_gov_data.simple_scaling = true;
-	scaling->ondemand_gov_data.upthreshold = 35;
-	scaling->ondemand_gov_data.downdifferential = 30;
+	scaling->ondemand_gov_data.upthreshold = MMC_DEVFRQ_DEFAULT_UP_THRESHOLD;
+	scaling->ondemand_gov_data.downdifferential =
+		MMC_DEVFRQ_DEFAULT_UP_THRESHOLD - MMC_DEVFRQ_DEFAULT_DOWN_THRESHOLD;
 	scaling->measure_interval_start = ktime_get();
 	card->clk_scaling = scaling;
 
@@ -2017,11 +2033,15 @@ static void mmc_sd_detect(struct mmc_host *host)
 	mmc_put_card(host->card, NULL);
 
 	if (err) {
-		mmc_exit_clk_scaling(host->card);
-		mmc_remove_card(host->card);
+		struct mmc_card *card = host->card;
+
+		get_device(&card->dev);
+		mmc_exit_clk_scaling(card);
+		mmc_remove_card(card);
 
 		mmc_claim_host(host);
 		host->card = NULL;
+		put_device(&card->dev);
 		mmc_detach_bus(host);
 		mmc_power_off(host);
 		mmc_release_host(host);

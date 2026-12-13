@@ -1180,6 +1180,25 @@ static int mmc_sdio_runtime_suspend(struct mmc_host *host)
 	return 0;
 }
 
+int sdio_reset_comm(struct mmc_card *card)
+{
+	struct mmc_host *host;
+	int err = -ENOMEDIUM;
+
+	if (!card || (!mmc_card_sdio(card) && !mmc_card_sd_combo(card)))
+		return -EINVAL;
+
+	host = card->host;
+	mmc_claim_host(host);
+	if (host->card == card && !mmc_card_removed(card)) {
+		mmc_power_up(host, card->ocr);
+		err = mmc_sdio_reinit_card(host);
+	}
+	mmc_release_host(host);
+	return err;
+}
+EXPORT_SYMBOL(sdio_reset_comm);
+
 static int mmc_sdio_runtime_resume(struct mmc_host *host)
 {
 	int ret;
