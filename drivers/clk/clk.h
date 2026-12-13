@@ -5,6 +5,9 @@
  */
 
 struct clk_hw;
+struct clk_core;
+struct clk_ops;
+struct seq_file;
 struct device;
 struct of_phandle_args;
 
@@ -25,6 +28,10 @@ struct clk_hw *clk_find_hw(const char *dev_id, const char *con_id);
 struct clk *clk_hw_create_clk(struct device *dev, struct clk_hw *hw,
 			      const char *dev_id, const char *con_id);
 void __clk_put(struct clk *clk);
+void clk_debug_print_hw(struct clk_core *core, struct seq_file *s);
+void clk_debug_set_registers(struct clk_hw *hw,
+			     void (*show)(struct seq_file *, struct clk_hw *,
+					  const struct clk_ops *));
 #else
 /* All these casts to avoid ifdefs in clkdev... */
 static inline struct clk *

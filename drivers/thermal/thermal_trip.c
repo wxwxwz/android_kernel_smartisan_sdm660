@@ -14,11 +14,14 @@ static const char *trip_type_names[] = {
 	[THERMAL_TRIP_PASSIVE] = "passive",
 	[THERMAL_TRIP_HOT] = "hot",
 	[THERMAL_TRIP_CRITICAL] = "critical",
+	[THERMAL_TRIP_CONFIGURABLE_HI] = "configurable_hi",
+	[THERMAL_TRIP_CONFIGURABLE_LOW] = "configurable_low",
+	[THERMAL_TRIP_CRITICAL_LOW] = "critical_low",
 };
 
 const char *thermal_trip_type_name(enum thermal_trip_type trip_type)
 {
-	if (trip_type < THERMAL_TRIP_ACTIVE || trip_type > THERMAL_TRIP_CRITICAL)
+	if (trip_type < THERMAL_TRIP_ACTIVE || trip_type > THERMAL_TRIP_CRITICAL_LOW)
 		return "unknown";
 
 	return trip_type_names[trip_type];

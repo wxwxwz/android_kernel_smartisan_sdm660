@@ -292,7 +292,8 @@ static void thermal_zone_broken_disable(struct thermal_zone_device *tz)
 	thermal_notify_tz_disable(tz);
 
 	for_each_trip_desc(tz, td) {
-		if (td->trip.type == THERMAL_TRIP_CRITICAL &&
+		if ((td->trip.type == THERMAL_TRIP_CRITICAL ||
+		     (tz->osborn_sensor && td->trip.type == THERMAL_TRIP_CRITICAL_LOW)) &&
 		    td->trip.temperature > THERMAL_TEMP_INVALID) {
 			dev_crit(&tz->device,
 				 "Disabled thermal zone with critical trip point\n");
@@ -409,7 +410,8 @@ static void handle_critical_trips(struct thermal_zone_device *tz,
 {
 	trace_thermal_zone_trip(tz, thermal_zone_trip_id(tz, trip), trip->type);
 
-	if (trip->type == THERMAL_TRIP_CRITICAL)
+	if (trip->type == THERMAL_TRIP_CRITICAL ||
+	    (tz->osborn_sensor && trip->type == THERMAL_TRIP_CRITICAL_LOW))
 		tz->ops.critical(tz);
 	else if (tz->ops.hot)
 		tz->ops.hot(tz);
@@ -463,6 +465,10 @@ static void thermal_governor_trip_crossed(struct thermal_governor *governor,
 					  bool upward)
 {
 	if (trip->type == THERMAL_TRIP_HOT || trip->type == THERMAL_TRIP_CRITICAL)
+		return;
+	if (tz->osborn_sensor && (trip->type == THERMAL_TRIP_CRITICAL_LOW ||
+				  trip->type == THERMAL_TRIP_CONFIGURABLE_HI ||
+				  trip->type == THERMAL_TRIP_CONFIGURABLE_LOW))
 		return;
 
 	if (governor->trip_crossed)
@@ -562,6 +568,29 @@ void thermal_zone_set_trip_temp(struct thermal_zone_device *tz,
 }
 EXPORT_SYMBOL_GPL(thermal_zone_set_trip_temp);
 
+static void osborn_handle_trip(struct thermal_zone_device *tz,
+			       const struct thermal_trip *trip, int *low)
+{
+	if (trip->temperature <= THERMAL_TEMP_INVALID)
+		return;
+
+	if (trip->type == THERMAL_TRIP_CONFIGURABLE_HI) {
+		if (tz->temperature >= trip->temperature)
+			thermal_sensor_trip(tz, trip->type, tz->temperature);
+		return;
+	}
+	if (trip->type != THERMAL_TRIP_CRITICAL_LOW &&
+	    trip->type != THERMAL_TRIP_CONFIGURABLE_LOW)
+		return;
+
+	if (tz->temperature >= trip->temperature)
+		*low = max(*low, trip->temperature - 1);
+	else if (trip->type == THERMAL_TRIP_CRITICAL_LOW)
+		handle_critical_trips(tz, trip);
+	else
+		thermal_sensor_trip(tz, trip->type, tz->temperature);
+}
+
 static void thermal_zone_handle_trips(struct thermal_zone_device *tz,
 				      struct thermal_governor *governor,
 				      int *low, int *high)
@@ -607,6 +636,16 @@ static void thermal_zone_handle_trips(struct thermal_zone_device *tz,
 		td = list_first_entry(&tz->trips_high,
 				      struct thermal_trip_desc, list_node);
 		*high = td->threshold;
+	}
+
+	/*
+	 * A cold critical trip can already be breached on the first sample
+	 * or on resume. A falling transition alone would miss both cases.
+	 * Use the trip temperature itself, not the high-trip hysteresis.
+	 */
+	if (tz->osborn_sensor) {
+		for_each_trip_desc(tz, td)
+			osborn_handle_trip(tz, &td->trip, low);
 	}
 }
 

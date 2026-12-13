@@ -402,12 +402,23 @@ int thermal_notify_tz_trip_up(const struct thermal_zone_device *tz,
 	return thermal_genl_send_event(THERMAL_GENL_EVENT_TZ_TRIP_UP, &p);
 }
 
+/* Osborn's private sysfs selectors are outside the netlink ABI. */
+static enum thermal_trip_type thermal_genl_trip_type(const struct thermal_trip *trip)
+{
+	if (trip->type == THERMAL_TRIP_CRITICAL_LOW)
+		return THERMAL_TRIP_CRITICAL;
+	if (trip->type == THERMAL_TRIP_CONFIGURABLE_HI ||
+	    trip->type == THERMAL_TRIP_CONFIGURABLE_LOW)
+		return THERMAL_TRIP_ACTIVE;
+	return trip->type;
+}
+
 int thermal_notify_tz_trip_change(const struct thermal_zone_device *tz,
 				  const struct thermal_trip *trip)
 {
 	struct param p = { .tz_id = tz->id,
 			   .trip_id = thermal_zone_trip_id(tz, trip),
-			   .trip_type = trip->type,
+			   .trip_type = thermal_genl_trip_type(trip),
 			   .trip_temp = trip->temperature,
 			   .trip_hyst = trip->hysteresis };
 
@@ -556,7 +567,8 @@ static int thermal_genl_cmd_tz_get_trip(struct param *p)
 
 		if (nla_put_u32(msg, THERMAL_GENL_ATTR_TZ_TRIP_ID,
 				thermal_zone_trip_id(tz, trip)) ||
-		    nla_put_u32(msg, THERMAL_GENL_ATTR_TZ_TRIP_TYPE, trip->type) ||
+		    nla_put_u32(msg, THERMAL_GENL_ATTR_TZ_TRIP_TYPE,
+				thermal_genl_trip_type(trip)) ||
 		    nla_put_u32(msg, THERMAL_GENL_ATTR_TZ_TRIP_TEMP, trip->temperature) ||
 		    nla_put_u32(msg, THERMAL_GENL_ATTR_TZ_TRIP_HYST, trip->hysteresis))
 			return -EMSGSIZE;

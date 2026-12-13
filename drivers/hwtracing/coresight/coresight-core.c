@@ -1355,9 +1355,6 @@ struct coresight_device *coresight_register(struct coresight_desc *desc)
 
 	if (csdev->type == CORESIGHT_DEV_TYPE_SINK ||
 	    csdev->type == CORESIGHT_DEV_TYPE_LINKSINK) {
-		if (of_machine_is_compatible("smartisan,osborn") &&
-		    device_property_present(desc->dev, "arm,default-sink"))
-			csdev->sysfs_sink_activated = true;
 		raw_spin_lock_init(&csdev->perf_sink_id_map.lock);
 		csdev->perf_sink_id_map.cpu_map = alloc_percpu(atomic_t);
 		if (!csdev->perf_sink_id_map.cpu_map) {
@@ -1405,6 +1402,12 @@ struct coresight_device *coresight_register(struct coresight_desc *desc)
 	ret = coresight_create_conns_sysfs_group(csdev);
 	if (!ret)
 		ret = coresight_fixup_orphan_conns(csdev);
+
+	if (!ret && (csdev->type == CORESIGHT_DEV_TYPE_SINK ||
+		     csdev->type == CORESIGHT_DEV_TYPE_LINKSINK) &&
+	    of_machine_is_compatible("smartisan,osborn") &&
+	    device_property_present(desc->dev, "arm,default-sink"))
+		coresight_set_default_sink(csdev);
 
 out_unlock:
 	mutex_unlock(&coresight_mutex);
@@ -1544,10 +1547,12 @@ char *coresight_alloc_device_name(struct coresight_dev_list *dict,
 	struct fwnode_handle **list;
 	const char *legacy;
 
-	if (of_machine_is_compatible("smartisan,osborn") &&
-	    !device_property_read_string(dev, "coresight-name", &legacy) &&
-	    *legacy && !strchr(legacy, '/'))
+	if (dev->of_node && of_machine_is_compatible("smartisan,osborn")) {
+		if (device_property_read_string(dev, "coresight-name", &legacy) ||
+		    !*legacy || strchr(legacy, '/'))
+			legacy = dev_name(dev);
 		return devm_kstrdup(dev, legacy, GFP_KERNEL);
+	}
 
 	mutex_lock(&coresight_mutex);
 

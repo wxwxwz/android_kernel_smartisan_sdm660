@@ -9,6 +9,7 @@
 #include <linux/bsearch.h>
 #include <linux/device.h>
 #include <linux/export.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 
@@ -813,6 +814,58 @@ static int regcache_sync_block_raw_flush(struct regmap *map, const void **data,
 	return ret;
 }
 
+/* Sparse register/value pairs. The caller holds the map lock. */
+static int regcache_sync_block_raw_multi_reg(struct regmap *map, void *block,
+					     unsigned long *cache_present,
+					     unsigned int block_base,
+					     unsigned int start, unsigned int end)
+{
+	struct reg_sequence *regs;
+	unsigned int i, n = 0, limit;
+	int ret = 0;
+
+	/* Bound the linearization buffer even for a very sparse cache. */
+	limit = min(end - start, 128U);
+	if (map->max_raw_write) {
+		size_t pair = map->format.reg_bytes + map->format.pad_bytes +
+			      map->format.val_bytes;
+
+		limit = min_t(size_t, limit, map->max_raw_write / pair);
+		if (!limit)
+			return regcache_sync_block_single(map, block, cache_present,
+							  block_base, start, end);
+	}
+
+	regs = kcalloc(limit, sizeof(*regs), GFP_KERNEL);
+	if (!regs)
+		return -ENOMEM;
+
+	for (i = start; i < end; i++) {
+		unsigned int reg = block_base + i * map->reg_stride;
+		unsigned int val;
+
+		if (!regcache_reg_present(cache_present, i))
+			continue;
+		val = regcache_get_val(map, block, i);
+		if (!regcache_reg_needs_sync(map, reg, val))
+			continue;
+
+		regs[n].reg = reg;
+		regs[n++].def = val;
+		if (n == limit) {
+			ret = _regmap_raw_multi_reg_write(map, regs, n);
+			if (ret)
+				goto out;
+			n = 0;
+		}
+	}
+	if (n)
+		ret = _regmap_raw_multi_reg_write(map, regs, n);
+out:
+	kfree(regs);
+	return ret;
+}
+
 static int regcache_sync_block_raw(struct regmap *map, void *block,
 			    unsigned long *cache_present,
 			    unsigned int block_base, unsigned int start,
@@ -860,6 +913,16 @@ int regcache_sync_block(struct regmap *map, void *block,
 			unsigned int block_base, unsigned int start,
 			unsigned int end)
 {
+	if (start >= end)
+		return 0;
+
+	/* Raw pairs cannot cross a paged window or sleep under a spinlock. */
+	if (map->can_multi_write && map->can_sleep && !map->use_single_write &&
+	    RB_EMPTY_ROOT(&map->range_tree) && regmap_can_raw_write(map) &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		return regcache_sync_block_raw_multi_reg(map, block, cache_present,
+							 block_base, start, end);
+
 	if (regmap_can_raw_write(map) && !map->use_single_write)
 		return regcache_sync_block_raw(map, block, cache_present,
 					       block_base, start, end);

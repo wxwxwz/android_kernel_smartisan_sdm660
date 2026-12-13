@@ -231,7 +231,9 @@ static int sdio_read_cccr(struct mmc_card *card, u32 ocr)
 			if (ret)
 				goto out;
 
-			if (data & SDIO_INTERRUPT_EXT_SAI) {
+			if ((data & SDIO_INTERRUPT_EXT_SAI) &&
+			    (!mmc_is_osborn ||
+			     (card->host->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE))) {
 				data |= SDIO_INTERRUPT_EXT_EAI;
 				ret = mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_INTERRUPT_EXT,
 						       data, NULL);
@@ -874,6 +876,8 @@ try_again:
 	if (oldcard) {
 		if (card->cis.vendor == oldcard->cis.vendor &&
 		    card->cis.device == oldcard->cis.device) {
+			if (mmc_is_osborn)
+				oldcard->cccr.enable_async_irq = card->cccr.enable_async_irq;
 			mmc_remove_card(card);
 			card = oldcard;
 		} else {
@@ -1095,8 +1099,18 @@ static int mmc_sdio_suspend(struct mmc_host *host)
 
 	mmc_claim_host(host);
 
-	if (mmc_card_keep_power(host) && mmc_card_wake_sdio_irq(host))
+	if (mmc_card_keep_power(host) && mmc_card_wake_sdio_irq(host) &&
+	    !mmc_card_and_host_support_async_int(host))
 		sdio_disable_wide_bus(host->card);
+
+	/* Keep the requested rate for resume while stopping only SDCLK. */
+	if (mmc_card_keep_power(host) && host->ios.clock &&
+	    mmc_card_and_host_support_async_int(host)) {
+		struct mmc_ios ios = host->ios;
+
+		ios.clock = 0;
+		host->ops->set_ios(host, &ios);
+	}
 
 	if (!mmc_card_keep_power(host)) {
 		mmc_power_off(host);
@@ -1138,6 +1152,8 @@ static int mmc_sdio_resume(struct mmc_host *host)
 			pm_runtime_enable(&host->card->dev);
 		}
 		err = mmc_sdio_reinit_card(host);
+	} else if (mmc_card_and_host_support_async_int(host)) {
+		host->ops->set_ios(host, &host->ios);
 	} else if (mmc_card_wake_sdio_irq(host)) {
 		/*
 		 * We may have switched to 1-bit mode during suspend,

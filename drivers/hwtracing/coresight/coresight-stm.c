@@ -25,6 +25,7 @@
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/moduleparam.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/perf_event.h>
 #include <linux/pm_runtime.h>
@@ -851,6 +852,9 @@ static int __stm_probe(struct device *dev, struct resource *res)
 	base = devm_ioremap_resource(dev, res);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    !coresight_authstatus_enabled(base))
+		return -EPERM;
 	drvdata->base = base;
 	desc.access = CSDEV_ACCESS_IOMEM(base);
 

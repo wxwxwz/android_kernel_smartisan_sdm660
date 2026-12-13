@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pmic-voter.h>
 #include <linux/pm.h>
 #include <linux/jiffies.h>
 #include <linux/of.h>
@@ -419,6 +420,8 @@ struct pm660_skin {
 	unsigned int level, daemon_level;
 	bool battery_policy;
 	bool warm_pause;
+	bool high_ocv;
+	struct votable *fcc_votable;
 	enum osborn_jeita jeita;
 	int source, generation;
 	atomic_t plug_events;
@@ -1414,6 +1417,7 @@ put:
 	power_supply_put(battery);
 done:
 	caps = osborn_charge_caps(skin->jeita, temp, ocv, valid);
+	skin->high_ocv = valid && ocv >= 4095000;
 	WRITE_ONCE(skin->warm_pause, valid && caps.state == OSBORN_WARM && caps.inhibit);
 	if (valid)
 		skin->jeita = caps.state;
@@ -1899,6 +1903,38 @@ static int pm660_apply_heat(struct smb_chip *chip, unsigned int level,
 	return pm660_charge_gate(chip, inhibit);
 }
 
+/*
+ * Elect in microamps before checking parallel eligibility. Keep the
+ * hardware writes in pm660_apply_heat(), after its safety checks, so a
+ * transient election while updating several clients cannot raise FCC.
+ */
+static int pm660_fcc_votes(struct pm660_skin *skin, struct osborn_charge_caps *caps,
+			   unsigned int level, bool lit)
+{
+	struct votable *fcc = skin->fcc_votable;
+	bool jeita = caps->state == OSBORN_COOL || caps->state == OSBORN_WARM;
+	int ret, result;
+
+	ret = vote(fcc, "HIGH_OCV_VOTER", true, skin->high_ocv ? 2400000 : 3400000);
+	if (ret)
+		return ret;
+	ret = vote(fcc, "JEITA_VOTER", jeita, jeita ? caps->fcc_ua : 0);
+	if (ret)
+		return ret;
+	ret = vote(fcc, "THERMAL_DAEMON_VOTER", level && !lit,
+		   level && !lit ? skin->fcc[level] * 1000 : 0);
+	if (ret)
+		return ret;
+
+	result = get_effective_result(fcc);
+	if (result < 0)
+		return result;
+
+	/* Never relax the existing JEITA, OCV or hardware ceilings. */
+	caps->fcc_ua = min_t(unsigned int, caps->fcc_ua, result);
+	return 0;
+}
+
 static void pm660_skin_work(struct work_struct *work)
 {
 	struct smb_chip *chip = container_of(to_delayed_work(work), struct smb_chip,
@@ -1971,6 +2007,8 @@ static void pm660_skin_work(struct work_struct *work)
 	}
 	if (skin->battery_policy) {
 		caps = pm660_battery_caps(chip);
+		if (!ret)
+			ret = pm660_fcc_votes(skin, &caps, level, lit);
 		/* Pause through the existing, health-checked charge gate. */
 		if (hold_ms)
 			caps.inhibit = true;
@@ -2035,6 +2073,11 @@ static void pm660_skin_stop(void *data)
 		pm660_pl_stop(chip, false);
 }
 
+static void pm660_destroy_fcc(void *data)
+{
+	destroy_votable(data);
+}
+
 static int pm660_skin_init(struct smb_chip *chip)
 {
 	static const char * const rows[] = {
@@ -2088,6 +2131,19 @@ static int pm660_skin_init(struct smb_chip *chip)
 				return -EINVAL;
 		if (s->icl[i][10])
 			return -EINVAL;
+	}
+	if (s->battery_policy) {
+		s->fcc_votable = create_votable("FCC", VOTE_MIN, NULL, NULL);
+		if (IS_ERR(s->fcc_votable))
+			return PTR_ERR(s->fcc_votable);
+
+		/* The later pm660_skin_stop action drains work before teardown. */
+		ret = devm_add_action_or_reset(dev, pm660_destroy_fcc, s->fcc_votable);
+		if (ret)
+			return ret;
+		ret = vote(s->fcc_votable, "BATT_PROFILE_VOTER", true, 3400000);
+		if (ret)
+			return ret;
 	}
 	chip->skin = s;
 	INIT_DELAYED_WORK(&chip->status_change_work, pm660_skin_work);

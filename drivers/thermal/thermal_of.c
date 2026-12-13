@@ -51,6 +51,11 @@ static int thermal_of_get_trip_type(struct device_node *np,
 	if (err < 0)
 		return err;
 
+	if (!strcasecmp(t, "critical_low") && of_machine_is_compatible("smartisan,osborn")) {
+		*type = THERMAL_TRIP_CRITICAL_LOW;
+		return 0;
+	}
+
 	for (i = 0; i < ARRAY_SIZE(trip_types); i++)
 		if (!strcasecmp(t, trip_types[i])) {
 			*type = i;
@@ -86,7 +91,13 @@ static int thermal_of_populate_trip(struct device_node *np,
 		return ret;
 	}
 
-	trip->flags = THERMAL_TRIP_FLAG_RW_TEMP;
+	if (trip->type == THERMAL_TRIP_CRITICAL_LOW) {
+		if (trip->temperature <= THERMAL_TEMP_INVALID)
+			return -EINVAL;
+		trip->flags = 0;
+	} else {
+		trip->flags = THERMAL_TRIP_FLAG_RW_TEMP;
+	}
 
 	trip->priv = np;
 

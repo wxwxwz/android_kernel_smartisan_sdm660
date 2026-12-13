@@ -14,12 +14,41 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/of.h>
+#include <linux/of_gpio.h>
 
 #include <ufs/ufshcd.h>
 #include "ufshcd-pltfrm.h"
 #include <ufs/unipro.h>
 
 #define UFSHCD_DEFAULT_LANES_PER_DIRECTION		2
+
+/*
+ * The legacy underscore property encodes a raw high output even when the
+ * GPIO flags say active low. The ACK fixed regulator owns the pin when a
+ * supply is present. Never acquire the same physical GPIO a second time.
+ */
+static int ufshcd_parse_gpiopower_info(struct ufs_hba *hba)
+{
+	struct device *dev = hba->dev;
+	struct device_node *np = dev->of_node;
+
+	if (!of_property_present(np, "vccq2_gpios") ||
+	    of_property_present(np, "vccq2-supply"))
+		return 0;
+
+#ifdef CONFIG_GPIOLIB_LEGACY
+	{
+		int gpio = of_get_named_gpio(np, "vccq2_gpios", 0);
+
+		if (gpio < 0)
+			return gpio == -ENOENT ? 0 : gpio;
+		return devm_gpio_request_one(dev, gpio, GPIOF_OUT_INIT_HIGH,
+					     "UFS_VCCQ2_POWER_ON");
+	}
+#else
+	return -EOPNOTSUPP;
+#endif
+}
 
 static int ufshcd_parse_clock_info(struct ufs_hba *hba)
 {
@@ -673,6 +702,15 @@ int ufshcd_pltfrm_init(struct platform_device *pdev,
 	}
 
 	hba->vops = vops;
+
+	if (of_machine_is_compatible("smartisan,osborn") &&
+	    of_device_is_compatible(dev->of_node, "qcom,sdm660-ufshc")) {
+		err = ufshcd_parse_gpiopower_info(hba);
+		if (err == -EPROBE_DEFER)
+			return err;
+		if (err)
+			dev_warn(dev, "VCCQ2 GPIO setup failed: %d\n", err);
+	}
 
 	err = ufshcd_parse_clock_info(hba);
 	if (err) {

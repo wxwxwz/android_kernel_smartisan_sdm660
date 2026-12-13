@@ -33,6 +33,18 @@ static inline void osborn_ufs_stats_complete(struct ufs_hba *hba,
 					     struct ufshcd_lrb *lrb) {}
 #endif
 
+/* Preserve the original clock diagnostics' numeric context codes. */
+enum ufshcd_ctx {
+	QUEUE_CMD,
+	ERR_HNDLR_WORK,
+	H8_EXIT_WORK,
+	UIC_CMD_SEND,
+	PWRCTL_CMD_SEND,
+	TM_CMD_SEND,
+	XFR_REQ_COMPL,
+	CLK_SCALE_WORK,
+};
+
 enum osborn_ufs_error {
 	OSB_H8_EXIT, OSB_VOPS_SUSPEND, OSB_EH, OSB_CLEAR_PENDING, OSB_FATAL,
 	OSB_UIC, OSB_CRYPTO, OSB_H8_ENTER, OSB_RESUME, OSB_SUSPEND,
@@ -69,6 +81,7 @@ struct ufs_hba_priv {
 	u32 osborn_irq_status;
 	ktime_t osborn_hold_ts, osborn_release_ts;
 	unsigned long osborn_hold_ip, osborn_release_ip;
+	enum ufshcd_ctx clk_hold_ctx, clk_rel_ctx;
 #ifdef CONFIG_DEBUG_FS
 	struct osborn_ufs_stats *osborn_stats;
 	u32 osborn_dbg_mask;

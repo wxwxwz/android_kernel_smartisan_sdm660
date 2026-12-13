@@ -13,6 +13,7 @@
 #include <linux/pm_runtime.h>
 
 extern struct mutex coresight_mutex;
+void coresight_set_default_sink(struct coresight_device *csdev);
 extern const struct device_type coresight_dev_type[];
 
 /*
@@ -30,6 +31,22 @@ extern const struct device_type coresight_dev_type[];
 #define CORESIGHT_DEVID		0xfc8
 #define CORESIGHT_DEVTYPE	0xfcc
 
+
+static inline bool coresight_authstatus_enabled(void __iomem *addr)
+{
+	u32 auth;
+	int shift;
+
+	if (!addr)
+		return false;
+
+	auth = readl_relaxed(addr + CORESIGHT_AUTHSTATUS);
+	/* A two-bit field of 10 means implemented but disabled. */
+	for (shift = 0; shift < 8; shift += 2)
+		if (((auth >> shift) & 3) == 2)
+			return false;
+	return true;
+}
 
 /*
  * Coresight device CLAIM protocol.

@@ -24,13 +24,15 @@
 
 /* RTC_CTRL register bit fields */
 #define PM8xxx_RTC_ENABLE		BIT(7)
+#define BIT_RTC_ABORT_ENABLE		BIT(0)
 #define PM8xxx_RTC_ALARM_CLEAR		BIT(0)
 #define PM8xxx_RTC_ALARM_ENABLE		BIT(7)
 
 #define NUM_8_BIT_RTC_REGS		0x4
 
 /* Original factory driver exposed this explicit shutdown-retention switch. */
-static bool poweron_alarm;
+bool poweron_alarm;
+EXPORT_SYMBOL(poweron_alarm);
 module_param(poweron_alarm, bool, 0644);
 MODULE_PARM_DESC(poweron_alarm, "Retain the Osborn PMIC RTC alarm at shutdown");
 
@@ -63,6 +65,7 @@ struct qcom_uefi_rtc_info {
  * struct pm8xxx_rtc -  RTC driver internal structure
  * @rtc:		RTC device
  * @regmap:		regmap used to access registers
+ * @osborn:		Use the PM660 factory alarm and time-write policy
  * @allow_set_time:	whether the time can be set
  * @use_uefi:		use UEFI variable as fallback for offset
  * @alarm_irq:		alarm irq number
@@ -77,6 +80,7 @@ struct qcom_uefi_rtc_info {
 struct pm8xxx_rtc {
 	struct rtc_device *rtc;
 	struct regmap *regmap;
+	bool osborn;
 	bool allow_set_time;
 	bool use_uefi;
 	int alarm_irq;
@@ -481,6 +485,13 @@ static int pm8xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
 	return 0;
 }
 
+static const struct rtc_class_ops qpnp_rtc_ro_ops = {
+	.read_time	= pm8xxx_rtc_read_time,
+	.set_alarm	= pm8xxx_rtc_set_alarm,
+	.read_alarm	= pm8xxx_rtc_read_alarm,
+	.alarm_irq_enable = pm8xxx_rtc_alarm_irq_enable,
+};
+
 static const struct rtc_class_ops pm8xxx_rtc_ops = {
 	.read_time	= pm8xxx_rtc_read_time,
 	.set_time	= pm8xxx_rtc_set_time,
@@ -511,9 +522,13 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 	if (rc)
 		return IRQ_NONE;
 
-	/* Clear alarm status */
-	rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
-				PM8xxx_RTC_ALARM_CLEAR, 0);
+	/* PM660 ALARM_CLR is a write-one command on Osborn. */
+	if (rtc_dd->osborn)
+		rc = regmap_write(rtc_dd->regmap, regs->alarm_ctrl2,
+				  PM8xxx_RTC_ALARM_CLEAR);
+	else
+		rc = regmap_update_bits(rtc_dd->regmap, regs->alarm_ctrl2,
+					PM8xxx_RTC_ALARM_CLEAR, 0);
 	if (rc)
 		return IRQ_NONE;
 
@@ -523,6 +538,22 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 static int pm8xxx_rtc_enable(struct pm8xxx_rtc *rtc_dd)
 {
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
+
+	if (rtc_dd->osborn) {
+		unsigned int ctrl;
+		int ret;
+
+		/* Boot firmware owns the RTC counter. Never start it from zero. */
+		ret = regmap_read(rtc_dd->regmap, regs->ctrl, &ctrl);
+		if (ret)
+			return ret;
+		if (!(ctrl & PM8xxx_RTC_ENABLE))
+			return -ENODEV;
+		if (!rtc_dd->alarm_irq)
+			return 0;
+		return regmap_set_bits(rtc_dd->regmap, regs->alarm_ctrl,
+				       BIT_RTC_ABORT_ENABLE);
+	}
 
 	return regmap_update_bits(rtc_dd->regmap, regs->ctrl, PM8xxx_RTC_ENABLE,
 				  PM8xxx_RTC_ENABLE);
@@ -635,9 +666,18 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 			return -ENXIO;
 	}
 
+	rtc_dd->osborn = rtc_dd->regs == &pm8941_regs &&
+			 of_machine_is_compatible("smartisan,osborn");
 	rtc_dd->allow_set_time = of_property_read_bool(pdev->dev.of_node,
 						      "allow-set-time");
-	if (!rtc_dd->allow_set_time) {
+	if (rtc_dd->osborn) {
+		u32 rtc_write_enable = 0;
+
+		/* Both production boards use a read-only RTC without an offset. */
+		of_property_read_u32(pdev->dev.of_node, "qcom,qpnp-rtc-write",
+				     &rtc_write_enable);
+		rtc_dd->allow_set_time = rtc_write_enable == 1;
+	} else if (!rtc_dd->allow_set_time) {
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
 		if (rc)
 			return rc;
@@ -653,13 +693,14 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	if (IS_ERR(rtc_dd->rtc))
 		return PTR_ERR(rtc_dd->rtc);
 
-	rtc_dd->rtc->ops = &pm8xxx_rtc_ops;
+	if (rtc_dd->osborn && !rtc_dd->allow_set_time)
+		rtc_dd->rtc->ops = &qpnp_rtc_ro_ops;
+	else
+		rtc_dd->rtc->ops = &pm8xxx_rtc_ops;
 	rtc_dd->rtc->range_max = U32_MAX;
 
 	if (rtc_dd->alarm_irq) {
-		if (IS_ENABLED(CONFIG_PM_SLEEP) &&
-		    of_machine_is_compatible("smartisan,osborn") &&
-		    of_device_is_compatible(pdev->dev.of_node, "qcom,pm8941-rtc")) {
+		if (IS_ENABLED(CONFIG_PM_SLEEP) && rtc_dd->osborn) {
 			rtc_dd->alarm_ws = wakeup_source_register(&pdev->dev,
 								  "osborn-rtc-alarm");
 			if (!rtc_dd->alarm_ws)
@@ -700,13 +741,12 @@ static void pm8xxx_shutdown(struct platform_device *pdev)
 	u32 alarm_pwrup = 0;
 	int ret;
 
-	if (of_machine_is_compatible("smartisan,osborn") &&
-	    of_device_is_compatible(pdev->dev.of_node, "qcom,pm8941-rtc") &&
-	    rtc_dd->alarm_irq) {
+	if (rtc_dd->osborn && rtc_dd->alarm_irq) {
 		of_property_read_u32(pdev->dev.of_node,
 				     "qcom,qpnp-rtc-alarm-pwrup", &alarm_pwrup);
-		if (!alarm_pwrup && !READ_ONCE(poweron_alarm) &&
-		    !alarmtimer_poweroff_should_persist(rtc_dd->rtc)) {
+		/* Drain any queued clock-12 update even if retention is forced. */
+		if (!alarmtimer_poweroff_should_persist(rtc_dd->rtc) &&
+		    !alarm_pwrup && !READ_ONCE(poweron_alarm)) {
 			ret = pm8xxx_rtc_alarm_irq_enable(&pdev->dev, 0);
 			if (ret)
 				dev_warn(&pdev->dev, "failed to clear shutdown alarm: %d\n", ret);

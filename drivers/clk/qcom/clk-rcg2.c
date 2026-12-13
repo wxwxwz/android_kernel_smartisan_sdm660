@@ -24,6 +24,7 @@
 
 #include <asm/div64.h>
 
+#include "../clk.h"
 #include "clk-rcg.h"
 #include "common.h"
 
@@ -71,37 +72,10 @@ enum freq_policy {
 #ifdef CONFIG_DEBUG_FS
 static int osborn_rcg_regs_show(struct seq_file *s, void *unused)
 {
-	static const char * const names[] = {
-		"CMD_RCGR", "CFG_RCGR", "M_VAL", "N_VAL", "D_VAL",
-	};
 	struct clk_hw *hw = s->private;
-	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
-	struct device *dev = clk_hw_get_dev(hw);
-	unsigned int regs[] = {
-		rcg->cmd_rcgr + CMD_REG, RCG_CFG_OFFSET(rcg),
-		RCG_M_OFFSET(rcg), RCG_N_OFFSET(rcg), RCG_D_OFFSET(rcg),
-	};
-	unsigned int i, value, num = rcg->mnd_width ? ARRAY_SIZE(regs) : 2;
-	int ret, active = 0;
 
-	/* A diagnostic read must not wake a suspended display controller. */
-	if (pm_runtime_enabled(dev)) {
-		active = pm_runtime_get_if_active(dev);
-		if (active <= 0)
-			return active ?: -EAGAIN;
-	}
-
-	seq_printf(s, "%s\n", clk_hw_get_name(hw));
-	for (i = 0; i < num; i++) {
-		ret = regmap_read(rcg->clkr.regmap, regs[i], &value);
-		if (ret)
-			break;
-		seq_printf(s, "%20s: 0x%08x\n", names[i], value);
-	}
-
-	if (active)
-		pm_runtime_put(dev);
-	return ret;
+	clk_debug_print_hw(hw->core, s);
+	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(osborn_rcg_regs);
 
@@ -211,6 +185,7 @@ static int rcg2_commit(struct clk_rcg2 *rcg, const u32 *old_cfg)
 
 	if (old_cfg && of_machine_is_compatible("smartisan,osborn"))
 		pr_err("%s: CFG_RCGR old frequency configuration 0x%x\n", name, *old_cfg);
+	clk_debug_print_hw(hw->core, NULL);
 	WARN(1, "%s: rcg didn't update its configuration.", name);
 	return -EBUSY;
 }

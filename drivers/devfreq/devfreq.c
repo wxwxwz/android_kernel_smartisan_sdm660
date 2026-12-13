@@ -1727,7 +1727,7 @@ static ssize_t available_frequencies_show(struct device *d,
 
 	mutex_lock(&df->lock);
 
-	if (osborn_devfreq && df->opp_table) {
+	if (osborn_devfreq && df->opp_table && dev_pm_opp_get_opp_count(df->dev.parent) > 0) {
 		struct dev_pm_opp *opp;
 		unsigned long freq = 0;
 

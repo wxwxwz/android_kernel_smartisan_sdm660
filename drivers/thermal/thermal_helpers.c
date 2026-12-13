@@ -82,7 +82,7 @@ EXPORT_SYMBOL_GPL(thermal_trip_is_bound_to_cdev);
 int __thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	const struct thermal_trip_desc *td;
-	int crit_temp = INT_MAX;
+	int crit_temp = INT_MAX, crit_low = THERMAL_TEMP_INVALID;
 	int ret = -EINVAL;
 
 	lockdep_assert_held(&tz->lock);
@@ -94,8 +94,13 @@ int __thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp)
 			const struct thermal_trip *trip = &td->trip;
 
 			if (trip->type == THERMAL_TRIP_CRITICAL) {
-				crit_temp = trip->temperature;
-				break;
+				if (!tz->osborn_sensor) {
+					crit_temp = trip->temperature;
+					break;
+				}
+				crit_temp = min(crit_temp, trip->temperature);
+			} else if (tz->osborn_sensor && trip->type == THERMAL_TRIP_CRITICAL_LOW) {
+				crit_low = max(crit_low, trip->temperature);
 			}
 		}
 
@@ -104,7 +109,8 @@ int __thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp)
 		 * is below the critical temperature so that the emulation code
 		 * cannot hide critical conditions.
 		 */
-		if (!ret && *temp < crit_temp)
+		if (!ret && *temp < crit_temp &&
+		    (!tz->osborn_sensor || (*temp > THERMAL_TEMP_INVALID && *temp >= crit_low)))
 			*temp = tz->emul_temperature;
 	}
 

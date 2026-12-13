@@ -782,6 +782,8 @@ static void ufshcd_print_host_state(struct ufs_hba *hba)
 		spin_unlock_irqrestore(&priv->osborn_irq_lock, flags);
 		dev_err(hba->dev, "last interrupt 0x%08x at %lld us\n", status,
 			ktime_to_us(ts));
+		dev_err(hba->dev, "last clock context hold=%u release=%u\n",
+			READ_ONCE(priv->clk_hold_ctx), READ_ONCE(priv->clk_rel_ctx));
 		/* Error reporting may already hold host_lock. Do not nest gate.lock. */
 		dev_err(hba->dev, "last clock hold %lld us (%pS), gate request %lld us (%pS)\n",
 			ktime_to_us(READ_ONCE(priv->osborn_hold_ts)),
@@ -1608,6 +1610,8 @@ static int ufshcd_clock_scaling_prepare(struct ufs_hba *hba, u64 timeout_us)
 	}
 
 	/* let's not get into low power until clock scaling is completed */
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_hold_ctx, CLK_SCALE_WORK);
 	ufshcd_hold(hba);
 
 out:
@@ -1626,6 +1630,8 @@ static void ufshcd_clock_scaling_unprepare(struct ufs_hba *hba, int err)
 
 	blk_mq_unquiesce_tagset(&hba->host->tag_set);
 	mutex_unlock(&hba->host->scan_mutex);
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_rel_ctx, CLK_SCALE_WORK);
 	ufshcd_release(hba);
 }
 
@@ -2686,6 +2692,33 @@ static void osborn_latency_complete(struct ufs_hba_priv *priv,
 	spin_unlock_irqrestore(&priv->latency_hist_lock, flags);
 }
 
+/* Record every selected command while the request and bio are still live. */
+static void ufshcd_rw_log(struct ufs_hba *hba, unsigned int tag)
+{
+	struct ufshcd_lrb *lrbp = &hba->lrb[tag];
+	struct scsi_cmnd *cmd = lrbp->cmd;
+	struct request *rq;
+	u32 bytes;
+	u64 lba;
+	u8 opcode;
+
+	if (!cmd)
+		return;
+	opcode = cmd->cmnd[0];
+	if (opcode != READ_10 && opcode != WRITE_10)
+		return;
+
+	rq = scsi_cmd_to_rq(cmd);
+	bytes = be32_to_cpu(lrbp->ucd_req_ptr->sc.exp_data_transfer_len);
+	lba = rq->bio ? rq->bio->bi_iter.bi_sector : U64_MAX;
+	if (to_hba_priv(hba)->osborn)
+		dev_info(hba->dev, "opcode=0x%x, lba=%llu, len=%u\n",
+			 opcode, lba, bytes >> SECTOR_SHIFT);
+	else
+		dev_info_ratelimited(hba->dev, "opcode=0x%x, lba=%llu, len=%u\n",
+				     opcode, lba, bytes >> SECTOR_SHIFT);
+}
+
 /**
  * ufshcd_send_command - Send SCSI or device management commands
  * @hba: per adapter instance
@@ -2706,20 +2739,8 @@ void ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag,
 		lrbp->compl_time_stamp_local_clock = 0;
 	}
 	trace_android_vh_ufs_send_command(hba, lrbp);
-	if (unlikely(osborn_fs_log(FS_LOG_UFS_RW)) && lrbp->cmd) {
-		struct scsi_cmnd *cmd = lrbp->cmd;
-		u8 opcode = cmd->cmnd[0];
-
-		if (opcode == READ_10 || opcode == WRITE_10) {
-			struct request *rq = scsi_cmd_to_rq(cmd);
-			u32 bytes = be32_to_cpu(lrbp->ucd_req_ptr->sc.exp_data_transfer_len);
-
-			dev_info_ratelimited(hba->dev, "opcode=0x%x, lba=%llu, len=%u\n",
-					     opcode, rq->bio ?
-					     (unsigned long long)rq->bio->bi_iter.bi_sector :
-					     U64_MAX, bytes >> SECTOR_SHIFT);
-		}
-	}
+	if (unlikely(osborn_fs_log(FS_LOG_UFS_RW)))
+		ufshcd_rw_log(hba, task_tag);
 	ufshcd_add_command_trace(hba, task_tag, UFS_CMD_SEND);
 	if (lrbp->cmd)
 		ufshcd_clk_scaling_start_busy(hba);
@@ -3025,6 +3046,8 @@ int ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_UIC_CMD)
 		return 0;
 
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_hold_ctx, UIC_CMD_SEND);
 	ufshcd_hold(hba);
 	mutex_lock(&hba->uic_cmd_mutex);
 	ufshcd_add_delay_before_dme_cmd(hba);
@@ -3041,6 +3064,8 @@ int ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 	mutex_unlock(&hba->uic_cmd_mutex);
 
 	ufshcd_release(hba);
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_rel_ctx, UIC_CMD_SEND);
 	if (!ret)
 		ret = ufs_osborn_inject(hba, OSB_INJECT_UIC);
 	return ret;
@@ -3523,6 +3548,8 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 
 	hba->req_abort_count = 0;
 
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_hold_ctx, QUEUE_CMD);
 	ufshcd_hold(hba);
 
 	/* A PM transition may leave the link asleep after the clock hold.
@@ -3531,6 +3558,7 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	if (to_hba_priv(hba)->osborn && ufshcd_is_link_hibern8(hba) &&
 	    ufshcd_is_clkgating_allowed(hba) && hba->clk_gating.is_initialized) {
 		guard(spinlock_irqsave)(&hba->clk_gating.lock);
+		WRITE_ONCE(to_hba_priv(hba)->clk_rel_ctx, QUEUE_CMD);
 		__ufshcd_release(hba, _RET_IP_, true);
 		err = SCSI_MLQUEUE_HOST_BUSY;
 		goto out;
@@ -3565,6 +3593,8 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 unvote:
 	lrbp->lat_hist_io_start = 0;
 	ufs_osborn_qos_end(hba, tag);
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_rel_ctx, QUEUE_CMD);
 	ufshcd_release(hba);
 out:
 	if (has_read_lock)
@@ -5105,8 +5135,12 @@ int ufshcd_uic_change_pwr_mode(struct ufs_hba *hba, u8 mode)
 		}
 	}
 
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_hold_ctx, PWRCTL_CMD_SEND);
 	ufshcd_hold(hba);
 	ret = ufshcd_uic_pwr_ctrl(hba, &uic_cmd);
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_rel_ctx, PWRCTL_CMD_SEND);
 	ufshcd_release(hba);
 
 out:
@@ -6429,6 +6463,8 @@ void ufshcd_release_scsi_cmd(struct ufs_hba *hba,
 	ufs_osborn_qos_end(hba, lrbp->task_tag);
 	scsi_dma_unmap(cmd);
 	ufshcd_crypto_clear_prdt(hba, lrbp);
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_rel_ctx, XFR_REQ_COMPL);
 	ufshcd_release(hba);
 	ufshcd_clk_scaling_update_busy(hba);
 }
@@ -7361,12 +7397,16 @@ static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
 		ufshcd_setup_vreg(hba, true);
 		ufshcd_config_vreg_hpm(hba, ufshcd_active_vccq(hba));
 		ufshcd_config_vreg_hpm(hba, hba->vreg_info.vccq2);
+		if (to_hba_priv(hba)->osborn)
+			WRITE_ONCE(to_hba_priv(hba)->clk_hold_ctx, ERR_HNDLR_WORK);
 		ufshcd_hold(hba);
 		if (!ufshcd_is_clkgating_allowed(hba))
 			ufshcd_setup_clocks(hba, true);
 		pm_op = hba->is_sys_suspended ? UFS_SYSTEM_PM : UFS_RUNTIME_PM;
 		ufshcd_vops_resume(hba, pm_op);
 	} else {
+		if (to_hba_priv(hba)->osborn)
+			WRITE_ONCE(to_hba_priv(hba)->clk_hold_ctx, ERR_HNDLR_WORK);
 		ufshcd_hold(hba);
 		if (ufshcd_is_clkscaling_supported(hba) &&
 		    hba->clk_scaling.is_enabled)
@@ -7381,6 +7421,8 @@ static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
 static void ufshcd_err_handling_unprepare(struct ufs_hba *hba)
 {
 	blk_mq_unquiesce_tagset(&hba->host->tag_set);
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_rel_ctx, ERR_HNDLR_WORK);
 	ufshcd_release(hba);
 	if (ufshcd_is_clkscaling_supported(hba))
 		ufshcd_clk_scaling_suspend(hba, false);
@@ -8151,6 +8193,8 @@ static int __ufshcd_issue_tm_cmd(struct ufs_hba *hba,
 		return PTR_ERR(req);
 
 	req->end_io_data = &wait;
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_hold_ctx, TM_CMD_SEND);
 	ufshcd_hold(hba);
 
 	spin_lock_irqsave(host->host_lock, flags);
@@ -8198,6 +8242,8 @@ static int __ufshcd_issue_tm_cmd(struct ufs_hba *hba,
 	__clear_bit(task_tag, &hba->outstanding_tasks);
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
+	if (to_hba_priv(hba)->osborn)
+		WRITE_ONCE(to_hba_priv(hba)->clk_rel_ctx, TM_CMD_SEND);
 	ufshcd_release(hba);
 	blk_mq_free_request(req);
 

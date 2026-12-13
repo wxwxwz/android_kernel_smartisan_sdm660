@@ -18,6 +18,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 
+#include "../clk.h"
 #include "clk-branch.h"
 
 static bool osborn_voted_delay __ro_after_init;
@@ -103,6 +104,7 @@ static int clk_branch_wait(const struct clk_branch *br, bool enabling,
 				return 0;
 			udelay(1);
 		}
+		clk_debug_print_hw(br->clkr.hw.core, NULL);
 		WARN(1, "%s status stuck at 'o%s'", name,
 				enabling ? "ff" : "n");
 		return -EBUSY;
@@ -232,23 +234,8 @@ EXPORT_SYMBOL_GPL(clk_branch2_mem_ops);
 static int osborn_branch_regs_show(struct seq_file *s, void *unused)
 {
 	struct clk_hw *hw = s->private;
-	struct clk_branch *br = to_clk_branch(hw);
-	struct device *dev = clk_hw_get_dev(hw);
-	int ret, active = 0;
-	u32 val;
 
-	if (pm_runtime_enabled(dev)) {
-		active = pm_runtime_get_if_active(dev);
-		if (active <= 0)
-			return active ?: -EAGAIN;
-	}
-	ret = regmap_read(br->clkr.regmap, br->halt_reg, &val);
-	if (active)
-		pm_runtime_put(dev);
-	if (ret)
-		return ret;
-
-	seq_printf(s, "%s\n%20s: 0x%08x\n", clk_hw_get_name(hw), "CBCR", val);
+	clk_debug_print_hw(hw->core, s);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(osborn_branch_regs);
