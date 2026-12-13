@@ -856,6 +856,16 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 	drvdata->pid = -1;
 	drvdata->etr_mode = ETR_MODE_AUTO;
 	drvdata->osborn = of_machine_is_compatible("smartisan,osborn");
+	if (drvdata->osborn && dev->of_node &&
+	    of_property_present(dev->of_node, "coresight-ctis")) {
+		struct coresight_cti_data *ctidata;
+
+		ctidata = of_get_coresight_cti_data(dev, dev->of_node);
+		if (IS_ERR_OR_NULL(ctidata) || ctidata->nr_ctis != 2)
+			dev_warn(dev, "invalid cti data\n");
+		else
+			drvdata->ctidata = ctidata;
+	}
 
 	if (drvdata->config_type == TMC_CONFIG_TYPE_ETR) {
 		drvdata->size = tmc_etr_get_default_buffer_size(dev);

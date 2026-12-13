@@ -226,6 +226,8 @@ struct tmc_resrv_buf {
  * @osborn: Use the factory TMC sysfs and read semantics.
  * @osborn_read_lock: Serializes first open and last release.
  * @osborn_readers: Number of files sharing a frozen sysfs snapshot.
+ * @aborting: Osborn SYSFS snapshot is frozen until the last path detaches.
+ * @ctidata: Legacy flush and reset CTI names in firmware order.
  * @osborn_captured: A sysfs sink has successfully started at least once.
  * @stop_on_flush: Stop on flush trigger user configuration.
  * @buf:	Snapshot of the trace data for ETF/ETB.
@@ -263,6 +265,8 @@ struct tmc_drvdata {
 	bool			stop_on_flush;
 	bool			osborn;
 	bool			osborn_captured;
+	bool			aborting;
+	struct coresight_cti_data *ctidata;
 	struct mutex		osborn_read_lock;
 	unsigned int		osborn_readers;
 	union {

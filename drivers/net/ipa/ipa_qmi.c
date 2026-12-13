@@ -5,6 +5,7 @@
  */
 
 #include <linux/of.h>
+#include <linux/ipa_qmi_service_v01.h>
 #include <linux/qrtr.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -13,6 +14,11 @@
 #include "ipa_mem.h"
 #include "ipa_modem.h"
 #include "ipa_qmi_msg.h"
+
+static_assert(IPA_QMI_INDICATION_REGISTER == QMI_IPA_INDICATION_REGISTER_REQ_V01);
+static_assert(IPA_QMI_INIT_DRIVER == QMI_IPA_INIT_MODEM_DRIVER_REQ_V01);
+static_assert(IPA_QMI_INIT_COMPLETE == QMI_IPA_MASTER_DRIVER_INIT_COMPLETE_IND_V01);
+static_assert(IPA_QMI_DRIVER_INIT_COMPLETE == QMI_IPA_INIT_MODEM_DRIVER_CMPLT_REQ_V01);
 
 /**
  * DOC: AP/Modem QMI Handshake
@@ -278,141 +284,127 @@ static const struct qmi_msg_handler ipa_client_msg_handlers[] = {
 	{ },
 };
 
-/* Return a pointer to an init modem driver request structure, which contains
- * configuration parameters for the modem.  The modem may be started multiple
- * times, but generally these parameters don't change so we can reuse the
- * request structure once it's initialized.  The only exception is the
- * skip_uc_load field, which will be set only after the microcontroller has
- * reported it has completed its initialization.
- */
-static const struct ipa_init_modem_driver_req *
-init_modem_driver_req(struct ipa_qmi *ipa_qmi)
+/* Rebuild offsets and optional TLVs from this instance on every modem boot. */
+static void init_modem_driver_req(struct ipa *ipa, struct ipa_init_modem_driver_req *req)
 {
-	struct ipa *ipa = container_of(ipa_qmi, struct ipa, qmi);
 	u32 modem_route_count = ipa->modem_route_count;
-	static struct ipa_init_modem_driver_req req;
 	const struct ipa_mem *mem;
 
 	/* The microcontroller is initialized on the first boot */
-	req.skip_uc_load = ipa->uc_loaded ? 1 : 0;
+	req->skip_uc_load = ipa->uc_loaded ? 1 : 0;
 	/* Osborn's QMI v01 is_ssr_bootup TLV (0x18) is absent on cold boot. */
-	req.skip_uc_load_valid = req.skip_uc_load ||
+	req->skip_uc_load_valid = req->skip_uc_load ||
 				 !of_machine_is_compatible("smartisan,osborn");
 
-	/* We only have to initialize most of it once */
-	if (req.platform_type_valid)
-		return &req;
-
-	req.platform_type_valid = 1;
-	req.platform_type = IPA_QMI_PLATFORM_TYPE_MSM_ANDROID;
+	req->platform_type_valid = 1;
+	req->platform_type = IPA_QMI_PLATFORM_TYPE_MSM_ANDROID;
 
 	mem = ipa_mem_find(ipa, IPA_MEM_MODEM_HEADER);
 	if (mem->size) {
-		req.hdr_tbl_info_valid = 1;
-		req.hdr_tbl_info.start = ipa->mem_offset + mem->offset;
-		req.hdr_tbl_info.end = req.hdr_tbl_info.start + mem->size - 1;
+		req->hdr_tbl_info_valid = 1;
+		req->hdr_tbl_info.start = ipa->mem_offset + mem->offset;
+		req->hdr_tbl_info.end = req->hdr_tbl_info.start + mem->size - 1;
 	}
 
 	mem = ipa_mem_find(ipa, IPA_MEM_V4_ROUTE);
-	req.v4_route_tbl_info_valid = 1;
-	req.v4_route_tbl_info.start = ipa->mem_offset + mem->offset;
-	req.v4_route_tbl_info.end = modem_route_count - 1;
+	req->v4_route_tbl_info_valid = 1;
+	req->v4_route_tbl_info.start = ipa->mem_offset + mem->offset;
+	req->v4_route_tbl_info.end = modem_route_count - 1;
 
 	mem = ipa_mem_find(ipa, IPA_MEM_V6_ROUTE);
-	req.v6_route_tbl_info_valid = 1;
-	req.v6_route_tbl_info.start = ipa->mem_offset + mem->offset;
-	req.v6_route_tbl_info.end = modem_route_count - 1;
+	req->v6_route_tbl_info_valid = 1;
+	req->v6_route_tbl_info.start = ipa->mem_offset + mem->offset;
+	req->v6_route_tbl_info.end = modem_route_count - 1;
 
 	mem = ipa_mem_find(ipa, IPA_MEM_V4_FILTER);
-	req.v4_filter_tbl_start_valid = 1;
-	req.v4_filter_tbl_start = ipa->mem_offset + mem->offset;
+	req->v4_filter_tbl_start_valid = 1;
+	req->v4_filter_tbl_start = ipa->mem_offset + mem->offset;
 
 	mem = ipa_mem_find(ipa, IPA_MEM_V6_FILTER);
-	req.v6_filter_tbl_start_valid = 1;
-	req.v6_filter_tbl_start = ipa->mem_offset + mem->offset;
+	req->v6_filter_tbl_start_valid = 1;
+	req->v6_filter_tbl_start = ipa->mem_offset + mem->offset;
 
 	mem = ipa_mem_find(ipa, IPA_MEM_MODEM);
 	if (mem->size) {
-		req.modem_mem_info_valid = 1;
-		req.modem_mem_info.start = ipa->mem_offset + mem->offset;
-		req.modem_mem_info.size = mem->size;
+		req->modem_mem_info_valid = 1;
+		req->modem_mem_info.start = ipa->mem_offset + mem->offset;
+		req->modem_mem_info.size = mem->size;
 	}
 
-	req.ctrl_comm_dest_end_pt_valid = 1;
-	req.ctrl_comm_dest_end_pt =
+	req->ctrl_comm_dest_end_pt_valid = 1;
+	req->ctrl_comm_dest_end_pt =
 		ipa->name_map[IPA_ENDPOINT_AP_MODEM_RX]->endpoint_id;
 
 	/* skip_uc_load_valid and skip_uc_load are set above */
 
 	mem = ipa_mem_find(ipa, IPA_MEM_MODEM_PROC_CTX);
 	if (mem->size) {
-		req.hdr_proc_ctx_tbl_info_valid = 1;
-		req.hdr_proc_ctx_tbl_info.start =
+		req->hdr_proc_ctx_tbl_info_valid = 1;
+		req->hdr_proc_ctx_tbl_info.start =
 			ipa->mem_offset + mem->offset;
-		req.hdr_proc_ctx_tbl_info.end =
-			req.hdr_proc_ctx_tbl_info.start + mem->size - 1;
+		req->hdr_proc_ctx_tbl_info.end =
+			req->hdr_proc_ctx_tbl_info.start + mem->size - 1;
 	}
 
 	/* Nothing to report for the compression table (zip_tbl_info) */
 
 	mem = ipa_mem_find(ipa, IPA_MEM_V4_ROUTE_HASHED);
 	if (mem->size) {
-		req.v4_hash_route_tbl_info_valid = 1;
-		req.v4_hash_route_tbl_info.start =
+		req->v4_hash_route_tbl_info_valid = 1;
+		req->v4_hash_route_tbl_info.start =
 				ipa->mem_offset + mem->offset;
-		req.v4_hash_route_tbl_info.end = modem_route_count - 1;
+		req->v4_hash_route_tbl_info.end = modem_route_count - 1;
 	}
 
 	mem = ipa_mem_find(ipa, IPA_MEM_V6_ROUTE_HASHED);
 	if (mem->size) {
-		req.v6_hash_route_tbl_info_valid = 1;
-		req.v6_hash_route_tbl_info.start =
+		req->v6_hash_route_tbl_info_valid = 1;
+		req->v6_hash_route_tbl_info.start =
 			ipa->mem_offset + mem->offset;
-		req.v6_hash_route_tbl_info.end = modem_route_count - 1;
+		req->v6_hash_route_tbl_info.end = modem_route_count - 1;
 	}
 
 	mem = ipa_mem_find(ipa, IPA_MEM_V4_FILTER_HASHED);
 	if (mem->size) {
-		req.v4_hash_filter_tbl_start_valid = 1;
-		req.v4_hash_filter_tbl_start = ipa->mem_offset + mem->offset;
+		req->v4_hash_filter_tbl_start_valid = 1;
+		req->v4_hash_filter_tbl_start = ipa->mem_offset + mem->offset;
 	}
 
 	mem = ipa_mem_find(ipa, IPA_MEM_V6_FILTER_HASHED);
 	if (mem->size) {
-		req.v6_hash_filter_tbl_start_valid = 1;
-		req.v6_hash_filter_tbl_start = ipa->mem_offset + mem->offset;
+		req->v6_hash_filter_tbl_start_valid = 1;
+		req->v6_hash_filter_tbl_start = ipa->mem_offset + mem->offset;
 	}
 
 	/* The stats fields are only valid for IPA v4.0+ */
 	if (ipa->version >= IPA_VERSION_4_0) {
 		mem = ipa_mem_find(ipa, IPA_MEM_STATS_QUOTA_MODEM);
 		if (mem->size) {
-			req.hw_stats_quota_base_addr_valid = 1;
-			req.hw_stats_quota_base_addr =
+			req->hw_stats_quota_base_addr_valid = 1;
+			req->hw_stats_quota_base_addr =
 				ipa->mem_offset + mem->offset;
-			req.hw_stats_quota_size_valid = 1;
-			req.hw_stats_quota_size = ipa->mem_offset + mem->size;
+			req->hw_stats_quota_size_valid = 1;
+			req->hw_stats_quota_size = ipa->mem_offset + mem->size;
 		}
 
 		/* If the DROP stats region is defined, include it */
 		mem = ipa_mem_find(ipa, IPA_MEM_STATS_DROP);
 		if (mem && mem->size) {
-			req.hw_stats_drop_base_addr_valid = 1;
-			req.hw_stats_drop_base_addr =
+			req->hw_stats_drop_base_addr_valid = 1;
+			req->hw_stats_drop_base_addr =
 				ipa->mem_offset + mem->offset;
-			req.hw_stats_drop_size_valid = 1;
-			req.hw_stats_drop_size = ipa->mem_offset + mem->size;
+			req->hw_stats_drop_size_valid = 1;
+			req->hw_stats_drop_size = ipa->mem_offset + mem->size;
 		}
 	}
-
-	return &req;
 }
 
 /* Send an INIT_DRIVER request to the modem, and wait for it to complete. */
 static void ipa_client_init_driver_work(struct work_struct *work)
 {
 	unsigned long timeout = msecs_to_jiffies(QMI_INIT_DRIVER_TIMEOUT);
-	const struct ipa_init_modem_driver_req *req;
+	struct ipa_init_modem_driver_req req = {};
+	size_t req_size = IPA_QMI_INIT_DRIVER_REQ_SZ;
 	struct ipa_qmi *ipa_qmi;
 	struct qmi_handle *qmi;
 	struct qmi_txn txn;
@@ -433,10 +425,13 @@ static void ipa_client_init_driver_work(struct work_struct *work)
 	}
 
 	/* Send the request, and if successful wait for its response */
-	req = init_modem_driver_req(ipa_qmi);
+	init_modem_driver_req(ipa, &req);
+	/* The 3.1 modem accepts the v01 layout through TLV 0x1e. */
+	if (ipa->version == IPA_VERSION_3_1 && of_machine_is_compatible("smartisan,osborn"))
+		req_size = QMI_IPA_INIT_MODEM_DRIVER_REQ_MAX_MSG_LEN_V01;
 	ret = qmi_send_request(qmi, &ipa_qmi->modem_sq, &txn,
-			       IPA_QMI_INIT_DRIVER, IPA_QMI_INIT_DRIVER_REQ_SZ,
-			       ipa_init_modem_driver_req_ei, req);
+			       IPA_QMI_INIT_DRIVER, req_size,
+			       ipa_init_modem_driver_req_ei, &req);
 	if (ret) {
 		dev_err(dev, "error %d sending init driver request\n", ret);
 		qmi_txn_cancel(&txn);

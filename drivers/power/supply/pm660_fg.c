@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
+#include <linux/qpnp/qpnp-revid.h>
 #include <linux/regmap.h>
 #include <linux/unaligned.h>
 
@@ -1913,6 +1914,9 @@ static int pm660_fg_probe(struct platform_device *pdev)
 	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
 	if (!fg)
 		return -ENOMEM;
+	ret = qpnp_revid_validate(dev, PM660_SUBTYPE);
+	if (ret)
+		return dev_err_probe(dev, ret, "Invalid fuel gauge PMIC revision source\n");
 	fg->map = dev_get_regmap(dev->parent, NULL);
 	if (!fg->map)
 		return -ENODEV;

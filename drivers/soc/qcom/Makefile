@@ -42,3 +42,8 @@ qcom_ice-objs			+= ice.o
 obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
 obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
 obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
+
+obj-$(CONFIG_TRACER_PKT) += tracer_pkt.o
+CFLAGS_tracer_pkt.o += -I$(src)
+obj-$(CONFIG_MSM_BOOT_STATS) += boot_stats.o
+obj-$(CONFIG_QCOM_IRQ_HELPER) += irq-helper.o

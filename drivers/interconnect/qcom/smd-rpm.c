@@ -8,6 +8,7 @@
 
 #include <linux/interconnect-provider.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/soc/qcom/smd-rpm.h>
 
@@ -17,6 +18,7 @@
 #define QCOM_RPM_SMD_KEY_RATE	0x007a484b
 
 static struct qcom_smd_rpm *icc_smd_rpm;
+static bool osborn_bw64;
 
 struct icc_rpm_smd_req {
 	__le32 key;
@@ -42,6 +44,25 @@ int qcom_icc_rpm_smd_send(int ctx, int rsc_type, int id, u32 val)
 				  sizeof(req));
 }
 EXPORT_SYMBOL_GPL(qcom_icc_rpm_smd_send);
+
+/* Osborn uses an eight-byte BW KVP for both master and slave votes. */
+int qcom_icc_rpm_smd_send_bw(int ctx, int rsc_type, int id, u64 val)
+{
+	struct {
+		__le32 key;
+		__le32 nbytes;
+		__le64 value;
+	} req = {
+		.key = cpu_to_le32(RPM_KEY_BW),
+		.nbytes = cpu_to_le32(sizeof(u64)),
+		.value = cpu_to_le64(val),
+	};
+
+	if (!osborn_bw64)
+		return qcom_icc_rpm_smd_send(ctx, rsc_type, id, val);
+
+	return qcom_rpm_smd_write(icc_smd_rpm, ctx, rsc_type, id, &req, sizeof(req));
+}
 
 int qcom_icc_rpm_set_bus_rate(const struct rpm_clk_resource *clk, int ctx, u32 rate)
 {
@@ -70,6 +91,7 @@ static void qcom_icc_rpm_smd_remove(struct platform_device *pdev)
 
 static int qcom_icc_rpm_smd_probe(struct platform_device *pdev)
 {
+	osborn_bw64 = of_machine_is_compatible("smartisan,osborn");
 	icc_smd_rpm = dev_get_drvdata(pdev->dev.parent);
 
 	if (!icc_smd_rpm) {

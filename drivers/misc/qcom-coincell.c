@@ -83,27 +83,41 @@ static int qcom_coincell_chgr_config(struct qcom_coincell *chgr, int rset,
 }
 
 /* The QPNP binding allows each setting to be omitted independently. */
-static int osborn_coincell_set(struct qcom_coincell *chgr, const char *prop,
-			      u32 offset, const int *map, size_t count)
+static int osborn_coincell_parse(struct qcom_coincell *chgr, const char *prop,
+				const int *map, size_t count, int *index)
 {
+	struct device_node *node = chgr->dev->of_node;
 	u32 value;
 	size_t i;
 
-	if (of_property_read_u32(chgr->dev->of_node, prop, &value))
+	*index = -1;
+	if (!of_property_present(node, prop))
 		return 0;
+	if (of_property_count_u32_elems(node, prop) != 1 ||
+	    of_property_read_u32(node, prop, &value))
+		return -EINVAL;
 
-	for (i = 0; i < count; i++)
-		if (map[i] == value)
-			return regmap_write(chgr->regmap, chgr->base_addr + offset, i);
-
+	for (i = 0; i < count; i++) {
+		if (map[i] == value) {
+			*index = i;
+			return 0;
+		}
+	}
 	return dev_err_probe(chgr->dev, -EINVAL, "invalid %s: %u\n", prop, value);
+}
+
+static int osborn_coincell_set(struct qcom_coincell *chgr, u32 offset, int index)
+{
+	if (index < 0)
+		return 0;
+	return regmap_write(chgr->regmap, chgr->base_addr + offset, index);
 }
 
 static int osborn_coincell_config(struct qcom_coincell *chgr)
 {
 	u8 type[2], regs[3];
-	u32 enable;
-	int ret;
+	static const int enable_map[] = { 0, 1 };
+	int ret, rset, vset, enable;
 
 	ret = regmap_bulk_read(chgr->regmap, chgr->base_addr + QCOM_COINCELL_REG_TYPE,
 			       type, sizeof(type));
@@ -113,18 +127,30 @@ static int osborn_coincell_config(struct qcom_coincell *chgr)
 		return dev_err_probe(chgr->dev, -ENODEV,
 				     "invalid type %#x or subtype %#x\n", type[0], type[1]);
 
+	/* Validate the complete request before changing any charge setting. */
+	ret = osborn_coincell_parse(chgr, "qcom,rset-ohms", qcom_rset_map,
+				     ARRAY_SIZE(qcom_rset_map), &rset);
+	if (ret)
+		return ret;
+	ret = osborn_coincell_parse(chgr, "qcom,vset-millivolts", qcom_vset_map,
+				     ARRAY_SIZE(qcom_vset_map), &vset);
+	if (ret)
+		return ret;
+	ret = osborn_coincell_parse(chgr, "qcom,charge-enable", enable_map,
+				     ARRAY_SIZE(enable_map), &enable);
+	if (ret)
+		return ret;
+
 	/* Neither stock Osborn DT sets these. Preserve the boot values in that case. */
-	ret = osborn_coincell_set(chgr, "qcom,rset-ohms", QCOM_COINCELL_REG_RSET,
-				  qcom_rset_map, ARRAY_SIZE(qcom_rset_map));
+	ret = osborn_coincell_set(chgr, QCOM_COINCELL_REG_RSET, rset);
 	if (ret)
 		return ret;
-	ret = osborn_coincell_set(chgr, "qcom,vset-millivolts", QCOM_COINCELL_REG_VSET,
-				  qcom_vset_map, ARRAY_SIZE(qcom_vset_map));
+	ret = osborn_coincell_set(chgr, QCOM_COINCELL_REG_VSET, vset);
 	if (ret)
 		return ret;
-	if (!of_property_read_u32(chgr->dev->of_node, "qcom,charge-enable", &enable)) {
-		ret = regmap_write(chgr->regmap, chgr->base_addr + QCOM_COINCELL_REG_ENABLE,
-				   enable ? QCOM_COINCELL_ENABLE : 0);
+	if (enable >= 0) {
+		ret = osborn_coincell_set(chgr, QCOM_COINCELL_REG_ENABLE,
+					   enable ? QCOM_COINCELL_ENABLE : 0);
 		if (ret)
 			return ret;
 	}

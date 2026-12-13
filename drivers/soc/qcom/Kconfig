@@ -4,6 +4,36 @@
 #
 menu "Qualcomm SoC drivers"
 
+config QCOM_IRQ_HELPER
+	bool "QCOM Irq Helper"
+	depends on ARCH_QCOM && SYSFS && OF
+	default y if OSBORN_CORE_COMPAT
+	help
+	  Notify the IRQ balancer of the first and last request via the
+	  read-only irq_blacklist_on attribute in /sys/kernel/irq_helper.
+	  Requests are reference counted. The attribute reports policy to
+	  userspace and does not mask any interrupts in the kernel.
+
+config TRACER_PKT
+	bool "Tracer Packet"
+	depends on ARM64 && ARM_ARCH_TIMER && ARCH_QCOM
+	default y if OSBORN_CORE_COMPAT
+	help
+	  Profile interprocessor events using the factory packet format
+	  or the tracer_pkt_event tracepoint. Packet timestamps use the
+	  virtual system counter. Enable this for in-kernel clients that
+	  create local packets with the Qualcomm tracing interface.
+
+config MSM_BOOT_STATS
+	bool "Use MSM boot stats reporting"
+	depends on ARM64 && OSBORN_HWINFO && MFD_SYSCON
+	default y if OSBORN_CORE_COMPAT
+	help
+	  Read the Osborn bootloader and MPM sleep-clock counters. Firmware
+	  cookies and log pointers are never written by this driver.
+	  The reported start, display, load and end counts are in sleep
+	  clock cycles. The log also includes the clock rate in Hz.
+
 config QCOM_AOSS_QMP
 	tristate "Qualcomm AOSS Driver"
 	depends on ARCH_QCOM || COMPILE_TEST

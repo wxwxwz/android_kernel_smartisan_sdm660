@@ -1008,15 +1008,33 @@ struct dwc3_scratchpad_array {
 	__le64	dma_adr[DWC3_MAX_HIBER_SCRATCHBUFS];
 };
 
+#define DWC3_CONTROLLER_ERROR_EVENT			0
+#define DWC3_CONTROLLER_RESET_EVENT			1
+#define DWC3_CONTROLLER_POST_RESET_EVENT		2
+#define DWC3_CORE_PM_SUSPEND_EVENT			3
+#define DWC3_CORE_PM_RESUME_EVENT			4
+#define DWC3_CONTROLLER_CONNDONE_EVENT			5
+#define DWC3_CONTROLLER_NOTIFY_OTG_EVENT		6
+#define DWC3_CONTROLLER_SET_CURRENT_DRAW_EVENT		7
+#define DWC3_CONTROLLER_RESTART_USB_SESSION		8
+#define DWC3_CONTROLLER_NOTIFY_DISABLE_UPDXFER		9
+#define MAX_INTR_STATS					10
+
+int dwc3_set_notifier(struct device *parent,
+		      void (*notify)(struct dwc3 *, unsigned int, unsigned int));
+int dwc3_notify_event(struct dwc3 *dwc, unsigned int event, unsigned int value);
+
 /**
  * struct dwc3_glue_ops - The ops indicate the notifications that
  *				need to be passed on to glue layer
  * @pre_set_role: Notify glue of role switch notifications
  * @pre_run_stop: Notify run stop enable/disable information to glue
+ * @notify_event: optional legacy controller notifications
  */
 struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+	void	(*notify_event)(struct dwc3 *dwc, unsigned int event, unsigned int value);
 };
 
 /* Four-bit hardware event codes followed by two EP0 subcounters. */
@@ -1027,7 +1045,7 @@ struct dwc3_int_counts {
 	u64 dev[16];
 };
 
-#define DWC3_IRQ_HISTORY 10
+#define DWC3_IRQ_HISTORY MAX_INTR_STATS
 
 struct dwc3_irq_batch {
 	u64 start_ns;
@@ -1069,6 +1087,7 @@ struct dwc3_int_stats {
  * @sysdev: pointer to the DMA-capable device
  * @xhci: pointer to our xHCI child
  * @xhci_resources: struct resources for our @xhci child
+ * @reg_phys: factory name for the physical base before the globals offset
  * @ev_buf: struct dwc3_event_buffer pointer
  * @eps: endpoint array
  * @gadget: device side representation of the peripheral controller
@@ -1260,7 +1279,11 @@ struct dwc3 {
 	struct device		*sysdev;
 
 	struct platform_device	*xhci;
-	struct resource		xhci_resources[DWC3_XHCI_RESOURCES_NUM];
+	union {
+		struct resource	xhci_resources[DWC3_XHCI_RESOURCES_NUM];
+		/* xhci_resources[0].start is the unadjusted DWC3 base. */
+		phys_addr_t	reg_phys;
+	};
 
 	struct dwc3_event_buffer *ev_buf;
 	struct dwc3_ep		*eps[DWC3_ENDPOINTS_NUM];
@@ -1731,6 +1754,7 @@ int dwc3_send_gadget_ep_cmd(struct dwc3_ep *dep, unsigned int cmd,
 int dwc3_send_gadget_generic_command(struct dwc3 *dwc, unsigned int cmd,
 		u32 param);
 void dwc3_gadget_clear_tx_fifos(struct dwc3 *dwc);
+void dwc3_osborn_reserve_tx_fifos(struct dwc3 *dwc);
 void dwc3_remove_requests(struct dwc3 *dwc, struct dwc3_ep *dep, int status);
 #else
 static inline int dwc3_gadget_init(struct dwc3 *dwc)

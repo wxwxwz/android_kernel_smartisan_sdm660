@@ -783,6 +783,7 @@ enum etm_impdef_type {
  *		the TRCCCCTLR register.
  * @ccctlr:	Sets the threshold value for cycle counting.
  * @vinst_ctrl:	Controls instruction trace filtering.
+ * @osborn_text_range: Program kernel text at enable, never publish it in sysfs.
  * @viiectlr:	Set or read, the address range comparators.
  * @vissctlr:	Set, or read, the single address comparators that control the
  *		ViewInst start-stop logic.
@@ -860,6 +861,7 @@ struct etmv4_config {
 	u32				vmid_mask1;
 	u32				ext_inp;
 	u8				s_ex_level;
+	bool				osborn_text_range;
 };
 
 /**
@@ -953,6 +955,7 @@ struct etmv4_save_state {
  *		supported for the corresponding Exception level.
  * @sticky_enable: true if ETM base configuration has been done.
  * @boot_enable:True if we should start tracing at boot time.
+ * @osborn: Use the Osborn MMIO lock sequence.
  * @os_unlock:  True if access to management registers is allowed.
  * @instrp0:	Tracing of load and store instructions
  *		as P0 elements is supported.
@@ -1019,6 +1022,7 @@ struct etmv4_drvdata {
 	u8				os_lock_model;
 	bool				sticky_enable;
 	bool				boot_enable;
+	bool				osborn;
 	bool				os_unlock;
 	bool				instrp0;
 	bool				q_filt;

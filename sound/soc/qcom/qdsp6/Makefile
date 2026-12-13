@@ -2,6 +2,9 @@
 snd-q6dsp-common-y := q6dsp-common.o q6dsp-lpass-ports.o q6dsp-lpass-clocks.o
 ifneq ($(CONFIG_SND_SOC_OSBORN),)
 snd-q6dsp-common-y += adsp_err.o q6audio-v2.o
+ifeq ($(CONFIG_DMABUF_OSBORN_ION)$(CONFIG_IOMMU_API),yy)
+obj-$(CONFIG_SND_SOC_QDSP6_ASM_DAI) += msm_audio_ion.o
+endif
 endif
 snd-q6apm-y := q6apm.o audioreach.o topology.o
 

@@ -9,12 +9,12 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/qpnp/qpnp-revid.h>
 #include <linux/regmap.h>
 
 #define SMB138X_REVID_TYPE	0x0104
 #define SMB138X_REVID_SUBTYPE	0x0105
 #define SMB138X_PMIC_TYPE	0x51
-#define SMB1381_SUBTYPE		0x17
 #define SMB138X_STATUS		0x1006
 #define SMB138X_FAULT		0x1007
 #define SMB138X_FCC		0x1061
@@ -226,6 +226,18 @@ static int smb138x_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 	dev_info(&client->dev, "SMB1381 REVID %*ph, read-only\n", (int)sizeof(revision), revision);
+	/* Publish the already validated tuple without extending the read whitelist. */
+	ret = devm_qpnp_revid_register(&client->dev, &(struct pmic_revid_data) {
+		.rev1 = revision[0],
+		.rev2 = revision[1],
+		.rev3 = revision[2],
+		.rev4 = revision[3],
+		.pmic_type = type,
+		.pmic_subtype = subtype,
+		.fab_id = -EINVAL,
+	});
+	if (ret)
+		return dev_err_probe(&client->dev, ret, "Cannot publish SMB1381 revision\n");
 	cfg.drv_data = map;
 	psy = devm_power_supply_register(&client->dev, &smb138x_desc, &cfg);
 	return PTR_ERR_OR_ZERO(psy);

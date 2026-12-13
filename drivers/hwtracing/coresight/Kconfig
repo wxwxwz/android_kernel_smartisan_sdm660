@@ -20,6 +20,15 @@ menuconfig CORESIGHT
 	  module will be called coresight.
 
 if CORESIGHT
+config CORESIGHT_EVENT
+	tristate "CoreSight Event driver"
+	depends on ARM64 && OSBORN_DIAGNOSTICS && TRACEPOINTS
+	help
+	  Stop a running Osborn SYSFS trace after a user exception. Set
+	  coresight_event.event_abort_enable=1 to register the callbacks.
+	  Panic capture remains under the CoreSight panic notifier.
+	  Leave this disabled for normal operation and perf sessions.
+
 config CORESIGHT_LINKS_AND_SINKS
 	tristate "CoreSight Link and Sink drivers"
 	help

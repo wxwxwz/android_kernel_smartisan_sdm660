@@ -7,7 +7,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/of_platform.h>
-#include <linux/io.h>
+#include <linux/unaligned.h>
 #include <linux/interrupt.h>
 #include <linux/slab.h>
 
@@ -22,6 +22,9 @@
  * @dev:		rpm device
  * @ack:		completion for acks
  * @lock:		mutual exclusion around the send/complete pair
+ * @ack_lock:		serialize completion with timeout and request publication
+ * @pending_id:		outstanding request, zero when idle
+ * @osborn:		require a matching RPM v0 message ID
  * @ack_status:		result of the rpm request
  */
 struct qcom_smd_rpm {
@@ -30,6 +33,9 @@ struct qcom_smd_rpm {
 
 	struct completion ack;
 	struct mutex lock;
+	spinlock_t ack_lock;
+	u32 pending_id;
+	bool osborn;
 	int ack_status;
 };
 
@@ -62,7 +68,7 @@ struct qcom_rpm_request {
 /**
  * struct qcom_rpm_message - response message from the rpm
  * @msg_type:	indicator of the type of message
- * @length:	the size of this message, including the message header
+ * @length:	the size of this message, excluding the message header
  * @msg_id:	message id
  * @message:	textual message from the rpm
  *
@@ -82,6 +88,20 @@ struct qcom_rpm_message {
 #define RPM_MSG_TYPE_ERR		0x00727265 /* "err\0" */
 #define RPM_MSG_TYPE_MSG_ID		0x2367736d /* "msg#" */
 
+static atomic_t msm_rpm_msg_id = ATOMIC_INIT(0);
+
+static u32 msm_rpm_get_next_msg_id(bool osborn)
+{
+	u32 id;
+
+	/* Zero means failure and the downstream driver reserves 1 for no-op votes. */
+	do {
+		id = atomic_inc_return(&msm_rpm_msg_id);
+	} while (!id || (osborn && id == 1));
+
+	return id;
+}
+
 /**
  * qcom_rpm_smd_write - write @buf to @type:@id
  * @rpm:	rpm handle
@@ -97,7 +117,8 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
 		       void *buf,
 		       size_t count)
 {
-	static unsigned msg_id = 1;
+	unsigned long flags;
+	u32 msg_id;
 	int left;
 	int ret;
 	struct {
@@ -105,12 +126,13 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
 		struct qcom_rpm_request req;
 		u8 payload[];
 	} *pkt;
-	size_t size = sizeof(*pkt) + count;
+	size_t size;
 
 	/* SMD packets to the RPM may not exceed 256 bytes */
-	if (WARN_ON(size >= 256))
+	if (WARN_ON(count >= 256 - sizeof(*pkt)))
 		return -EINVAL;
 
+	size = sizeof(*pkt) + count;
 	pkt = kmalloc(size, GFP_ATOMIC);
 	if (!pkt)
 		return -ENOMEM;
@@ -120,12 +142,18 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
 	pkt->hdr.service_type = cpu_to_le32(RPM_SERVICE_TYPE_REQUEST);
 	pkt->hdr.length = cpu_to_le32(sizeof(struct qcom_rpm_request) + count);
 
-	pkt->req.msg_id = cpu_to_le32(msg_id++);
+	msg_id = msm_rpm_get_next_msg_id(rpm->osborn);
+	pkt->req.msg_id = cpu_to_le32(msg_id);
 	pkt->req.flags = cpu_to_le32(state);
 	pkt->req.type = cpu_to_le32(type);
 	pkt->req.id = cpu_to_le32(id);
 	pkt->req.data_len = cpu_to_le32(count);
 	memcpy(pkt->payload, buf, count);
+
+	spin_lock_irqsave(&rpm->ack_lock, flags);
+	reinit_completion(&rpm->ack);
+	rpm->pending_id = msg_id;
+	spin_unlock_irqrestore(&rpm->ack_lock, flags);
 
 	ret = rpmsg_send(rpm->rpm_channel, pkt, size);
 	if (ret)
@@ -138,6 +166,9 @@ int qcom_rpm_smd_write(struct qcom_smd_rpm *rpm,
 		ret = rpm->ack_status;
 
 out:
+	spin_lock_irqsave(&rpm->ack_lock, flags);
+	rpm->pending_id = 0;
+	spin_unlock_irqrestore(&rpm->ack_lock, flags);
 	kfree(pkt);
 	mutex_unlock(&rpm->lock);
 	return ret;
@@ -151,31 +182,50 @@ static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
 				 u32 addr)
 {
 	const struct qcom_rpm_header *hdr = data;
-	size_t hdr_length = le32_to_cpu(hdr->length);
-	const struct qcom_rpm_message *msg;
 	struct qcom_smd_rpm *rpm = dev_get_drvdata(&rpdev->dev);
-	const u8 *buf = data + sizeof(struct qcom_rpm_header);
-	const u8 *end = buf + hdr_length;
+	const struct qcom_rpm_message *msg;
+	const size_t prefix = offsetof(struct qcom_rpm_message, msg_id);
+	unsigned long flags;
+	const u8 *buf;
+	size_t remaining;
 	char msgbuf[32];
 	int status = 0;
+	u32 msg_id = 0;
 	u32 len, msg_length;
 
-	if (le32_to_cpu(hdr->service_type) != RPM_SERVICE_TYPE_REQUEST ||
-	    hdr_length < sizeof(struct qcom_rpm_message)) {
-		dev_err(rpm->dev, "invalid request\n");
+	if (!rpm || count < (int)sizeof(*hdr))
 		return 0;
-	}
 
-	while (buf < end) {
-		msg = (struct qcom_rpm_message *)buf;
-		msg_length = le32_to_cpu(msg->length);
-		switch (le32_to_cpu(msg->msg_type)) {
+	remaining = get_unaligned_le32(&hdr->length);
+	if (get_unaligned_le32(&hdr->service_type) != RPM_SERVICE_TYPE_REQUEST ||
+	    remaining < sizeof(*msg) || remaining > count - sizeof(*hdr))
+		return 0;
+
+	buf = data + sizeof(*hdr);
+	while (remaining) {
+		if (remaining < prefix)
+			return 0;
+
+		msg = (const struct qcom_rpm_message *)buf;
+		msg_length = get_unaligned_le32(&msg->length);
+		remaining -= prefix;
+		if (msg_length > remaining)
+			return 0;
+
+		switch (get_unaligned_le32(&msg->msg_type)) {
 		case RPM_MSG_TYPE_MSG_ID:
+			if (rpm->osborn) {
+				if (msg_id || msg_length != sizeof(msg->msg_id))
+					return 0;
+				msg_id = get_unaligned_le32(&msg->msg_id);
+				if (!msg_id)
+					return 0;
+			}
 			break;
 		case RPM_MSG_TYPE_ERR:
-			len = min_t(u32, ALIGN(msg_length, 4), sizeof(msgbuf));
-			memcpy_fromio(msgbuf, msg->message, len);
-			msgbuf[len - 1] = 0;
+			len = min_t(u32, msg_length, sizeof(msgbuf) - 1);
+			memcpy(msgbuf, msg->message, len);
+			msgbuf[len] = 0;
 
 			if (!strcmp(msgbuf, "resource does not exist"))
 				status = -ENXIO;
@@ -184,11 +234,20 @@ static int qcom_smd_rpm_callback(struct rpmsg_device *rpdev,
 			break;
 		}
 
-		buf = PTR_ALIGN(buf + 2 * sizeof(u32) + msg_length, 4);
+		/* The last KVP may omit trailing alignment bytes. */
+		len = min_t(size_t, ALIGN(msg_length, 4), remaining);
+		buf += prefix + len;
+		remaining -= len;
 	}
 
-	rpm->ack_status = status;
-	complete(&rpm->ack);
+	/* A delayed or duplicate reply must not complete the next vote. */
+	spin_lock_irqsave(&rpm->ack_lock, flags);
+	if (rpm->pending_id && (!rpm->osborn || msg_id == rpm->pending_id)) {
+		rpm->pending_id = 0;
+		rpm->ack_status = status;
+		complete(&rpm->ack);
+	}
+	spin_unlock_irqrestore(&rpm->ack_lock, flags);
 	return 0;
 }
 
@@ -200,6 +259,8 @@ static int qcom_smd_rpm_probe(struct rpmsg_device *rpdev)
 	if (!rpm)
 		return -ENOMEM;
 
+	rpm->osborn = of_machine_is_compatible("smartisan,osborn");
+	spin_lock_init(&rpm->ack_lock);
 	mutex_init(&rpm->lock);
 	init_completion(&rpm->ack);
 

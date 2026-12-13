@@ -761,6 +761,47 @@ static int dwc3_gadget_calc_ram_depth(struct dwc3 *dwc)
 	return ram_depth;
 }
 
+static bool dwc3_osborn_offload_fifo(struct dwc3_ep *dep)
+{
+	return dep->endpoint.ep_type == EP_TYPE_GSI || dep->endpoint.endless;
+}
+
+/* Allocate only unused FIFOs. Do not move a running endpoint when another
+ * function selects a later alternate setting. EP0 is always left intact.
+ */
+static int dwc3_osborn_resize_tx_fifo(struct dwc3_ep *dep, bool enabling)
+{
+	struct dwc3 *dwc = dep->dwc;
+	const struct usb_endpoint_descriptor *desc = enabling ? dep->endpoint.desc : NULL;
+	unsigned int mdwidth = dwc3_mdwidth(dwc) >> 3;
+	unsigned int mult = 1;
+	u32 depth, start;
+	int ram_depth;
+
+	if (!mdwidth)
+		return -EINVAL;
+	if (dwc3_osborn_offload_fifo(dep) ||
+	    (desc && (usb_endpoint_xfer_isoc(desc) ||
+		      (usb_endpoint_xfer_bulk(desc) && dep->endpoint.maxburst > 1))))
+		mult = 3;
+
+	depth = DIV_ROUND_UP(mult * (1024 + mdwidth) + mdwidth, mdwidth);
+	ram_depth = dwc3_gadget_calc_ram_depth(dwc);
+	if (ram_depth <= dwc->last_fifo_depth || depth >= ram_depth - dwc->last_fifo_depth)
+		return -ENOMEM;
+
+	start = DWC3_GTXFIFOSIZ_TXFSTADDR(dwc3_readl(dwc, DWC3_GTXFIFOSIZ(0))) >> 16;
+	start += dwc->last_fifo_depth;
+	if (start + depth > BIT(16))
+		return -ENOMEM;
+
+	dwc3_writel(dwc, DWC3_GTXFIFOSIZ(dep->number >> 1), (start << 16) | depth);
+	dwc->last_fifo_depth += depth;
+	dwc->num_ep_resized++;
+	dep->flags |= DWC3_EP_TXFIFO_RESIZED;
+	return 0;
+}
+
 /**
  * dwc3_gadget_clear_tx_fifos - Clears txfifo allocation
  * @dwc: pointer to the DWC3 context
@@ -802,6 +843,38 @@ void dwc3_gadget_clear_tx_fifos(struct dwc3 *dwc)
 		dep->flags &= ~DWC3_EP_TXFIFO_RESIZED;
 	}
 	dwc->num_ep_resized = 0;
+
+	/* Reserve three packets for offload endpoints before set_alt(). */
+	if (dwc->is_osborn && DWC3_IP_IS(DWC3)) {
+		for (num = 3; num < min_t(int, dwc->num_eps, DWC3_ENDPOINTS_NUM); num += 2) {
+			dep = dwc->eps[num];
+			if (!dep || !dwc3_osborn_offload_fifo(dep))
+				continue;
+			if (dwc3_osborn_resize_tx_fifo(dep, false))
+				break; /* Retry at enable time and propagate failure there. */
+		}
+	}
+}
+
+/* SET_CONFIGURATION has enabled the initial alternate settings. Assign
+ * any remaining IN endpoints a FIFO without moving those already in use.
+ * The normal enable path retries an unallocated endpoint and reports ENOMEM.
+ */
+void dwc3_osborn_reserve_tx_fifos(struct dwc3 *dwc)
+{
+	struct dwc3_ep *dep;
+	int num;
+
+	if (!dwc->is_osborn || !dwc->do_fifo_resize || !DWC3_IP_IS(DWC3))
+		return;
+
+	for (num = 3; num < min_t(int, dwc->num_eps, DWC3_ENDPOINTS_NUM); num += 2) {
+		dep = dwc->eps[num];
+		if (!dep || (dep->flags & DWC3_EP_TXFIFO_RESIZED))
+			continue;
+		if (dwc3_osborn_resize_tx_fifo(dep, false))
+			break;
+	}
 }
 
 /*
@@ -848,6 +921,9 @@ static int dwc3_gadget_resize_tx_fifos(struct dwc3_ep *dep)
 	/* bail if already resized */
 	if (dep->flags & DWC3_EP_TXFIFO_RESIZED)
 		return 0;
+
+	if (dwc->is_osborn && DWC3_IP_IS(DWC3))
+		return dwc3_osborn_resize_tx_fifo(dep, true);
 
 	ram_depth = dwc3_gadget_calc_ram_depth(dwc);
 
@@ -4503,6 +4579,9 @@ void dwc3_stop_active_transfer(struct dwc3_ep *dep, bool force,
 	 * remove requests attempts to unmap USB request buffers.
 	 */
 
+	if (dwc->is_osborn && dep->endpoint.endless && dep->resource_index)
+		dwc3_notify_event(dwc, DWC3_CONTROLLER_NOTIFY_DISABLE_UPDXFER, dep->number);
+
 	__dwc3_stop_active_transfer(dep, force, interrupt);
 }
 
@@ -4798,6 +4877,9 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 		dev_err(dwc->dev, "failed to enable %s\n", dep->name);
 		return;
 	}
+
+	if (dwc->is_osborn)
+		dwc3_notify_event(dwc, DWC3_CONTROLLER_CONNDONE_EVENT, 0);
 
 	/* Peripheral-only boards have no PM660 CC provider. */
 	if (dwc->osborn_wake && dwc->pullups_connected && dwc->gadget_driver)

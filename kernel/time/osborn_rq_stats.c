@@ -231,6 +231,7 @@ static int __init osborn_stats_init(void)
 {
 	struct device *cpu;
 	struct kobject *dir;
+	bool freq_registered;
 	int state, ret;
 
 	if (!of_machine_is_compatible("smartisan,osborn"))
@@ -243,7 +244,13 @@ static int __init osborn_stats_init(void)
 	if (state < 0)
 		return state;
 	ret = cpufreq_register_notifier(&freq_nb, CPUFREQ_TRANSITION_NOTIFIER);
-	if (ret)
+	/*
+	 * Fast-switch policies reject transition notifiers. Keep the tick
+	 * and suspend counters available and use the policy frequency at
+	 * read time for the load estimate on those systems.
+	 */
+	freq_registered = !ret;
+	if (ret && ret != -EBUSY)
 		goto remove_state;
 	ret = register_pm_notifier(&pm_nb);
 	if (ret)
@@ -265,7 +272,8 @@ static int __init osborn_stats_init(void)
 remove_pm:
 	unregister_pm_notifier(&pm_nb);
 remove_freq:
-	cpufreq_unregister_notifier(&freq_nb, CPUFREQ_TRANSITION_NOTIFIER);
+	if (freq_registered)
+		cpufreq_unregister_notifier(&freq_nb, CPUFREQ_TRANSITION_NOTIFIER);
 remove_state:
 	cpuhp_remove_state(state);
 	return ret;

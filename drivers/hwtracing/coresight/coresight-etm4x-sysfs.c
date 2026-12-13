@@ -217,6 +217,7 @@ static ssize_t reset_store(struct device *dev,
 
 	/* No address range filtering for ViewInst */
 	config->viiectlr = 0x0;
+	config->osborn_text_range = false;
 
 	/* No start-stop filtering for ViewInst */
 	config->vissctlr = 0x0;
@@ -1012,6 +1013,8 @@ static ssize_t addr_range_store(struct device *dev,
 		return -EPERM;
 	}
 
+	if (!idx)
+		config->osborn_text_range = false;
 	config->addr_val[idx] = (u64)val1;
 	config->addr_type[idx] = ETM_ADDR_TYPE_RANGE;
 	config->addr_val[idx + 1] = (u64)val2;

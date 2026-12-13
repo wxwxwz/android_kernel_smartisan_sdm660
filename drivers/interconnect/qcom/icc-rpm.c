@@ -216,24 +216,24 @@ static int qcom_icc_rpm_set(struct qcom_icc_node *qn, u64 *bw)
 		bw_bps = icc_units_to_bps(bw[rpm_ctx]);
 
 		if (qn->mas_rpm_id != -1) {
-			ret = qcom_icc_rpm_smd_send(rpm_ctx,
-						    RPM_BUS_MASTER_REQ,
-						    qn->mas_rpm_id,
-						    bw_bps);
+			ret = qcom_icc_rpm_smd_send_bw(rpm_ctx,
+						       RPM_BUS_MASTER_REQ,
+						       qn->mas_rpm_id,
+						       bw_bps);
 			if (ret) {
-				pr_err("qcom_icc_rpm_smd_send mas %d error %d\n",
+				pr_err("qcom_icc_rpm_smd_send_bw mas %d error %d\n",
 				qn->mas_rpm_id, ret);
 				return ret;
 			}
 		}
 
 		if (qn->slv_rpm_id != -1) {
-			ret = qcom_icc_rpm_smd_send(rpm_ctx,
-						    RPM_BUS_SLAVE_REQ,
-						    qn->slv_rpm_id,
-						    bw_bps);
+			ret = qcom_icc_rpm_smd_send_bw(rpm_ctx,
+						       RPM_BUS_SLAVE_REQ,
+						       qn->slv_rpm_id,
+						       bw_bps);
 			if (ret) {
-				pr_err("qcom_icc_rpm_smd_send slv %d error %d\n",
+				pr_err("qcom_icc_rpm_smd_send_bw slv %d error %d\n",
 				qn->slv_rpm_id, ret);
 				return ret;
 			}

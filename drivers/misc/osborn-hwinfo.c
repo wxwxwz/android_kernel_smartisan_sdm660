@@ -6,6 +6,7 @@
 #include <linux/regmap.h>
 #include <linux/osborn_hwinfo.h>
 #include <smartisan/hwinfo.h>
+#include <soc/qcom/boot_stats.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -182,6 +183,38 @@ u32 get_ufs_flag(void)
 	return flag == 0x01 || flag == 0x11 ? flag : 0;
 }
 EXPORT_SYMBOL(get_ufs_flag);
+
+#ifdef CONFIG_MSM_BOOT_STATS
+static_assert(offsetof(struct boot_shared_imem_cookie_type, pon_reason) ==
+	      offsetof(struct osborn_boot_cookie, pon));
+static_assert(offsetof(struct boot_shared_imem_cookie_type, is_enable_secure_boot) ==
+	      offsetof(struct osborn_boot_cookie, secure_boot));
+static_assert(offsetof(struct boot_shared_imem_cookie_type, if_has_ufs) ==
+	      offsetof(struct osborn_boot_cookie, if_has_ufs));
+
+u64 get_boot_reason(void)
+{
+	struct regmap *map = hwinfo_boot_cookie_map();
+	u32 words[2];
+
+	if (IS_ERR(map) ||
+	    regmap_bulk_read(map, offsetof(struct osborn_boot_cookie, pon),
+			     words, ARRAY_SIZE(words)))
+		return 0;
+	return (u64)words[1] << 32 | words[0];
+}
+
+u32 get_secure_boot_value(void)
+{
+	struct regmap *map = hwinfo_boot_cookie_map();
+	u32 secure;
+
+	if (IS_ERR(map) ||
+	    regmap_read(map, offsetof(struct osborn_boot_cookie, secure_boot), &secure))
+		return U32_MAX;
+	return secure;
+}
+#endif
 
 static void hwinfo_read_boot_cookie(void)
 {

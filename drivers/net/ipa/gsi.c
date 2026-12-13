@@ -9,6 +9,8 @@
 #include <linux/completion.h>
 #include <linux/interrupt.h>
 #include <linux/mutex.h>
+#include <linux/msm_ipa.h>
+#include <linux/of.h>
 #include <linux/netdevice.h>
 #include <linux/platform_device.h>
 #include <linux/types.h>
@@ -19,6 +21,7 @@
 #include "gsi_trans.h"
 #include "ipa_data.h"
 #include "ipa_gsi.h"
+#include "ipa_trace.h"
 #include "ipa_version.h"
 #include "reg.h"
 
@@ -1331,10 +1334,14 @@ static void gsi_isr_ieob(struct gsi *gsi)
 
 	while (event_mask) {
 		u32 evt_ring_id = __ffs(event_mask);
+		struct gsi_channel *channel = gsi->evt_ring[evt_ring_id].channel;
 
 		event_mask ^= BIT(evt_ring_id);
-
-		napi_schedule(&gsi->evt_ring[evt_ring_id].channel->napi);
+		if (napi_schedule_prep(&channel->napi)) {
+			if (channel->trace_client)
+				trace_intr_to_poll3(channel->trace_client);
+			__napi_schedule(&channel->napi);
+		}
 	}
 }
 
@@ -1685,8 +1692,11 @@ static int gsi_channel_poll(struct napi_struct *napi, int budget)
 		gsi_trans_complete(trans);
 	}
 
-	if (count < budget && napi_complete(napi))
+	if (count < budget && napi_complete(napi)) {
+		if (channel->trace_client)
+			trace_poll_to_intr3(channel->trace_client);
 		gsi_irq_ieob_enable_one(channel->gsi, channel->evt_ring_id);
+	}
 
 	return count;
 }
@@ -2241,6 +2251,7 @@ static int gsi_channel_init_one(struct gsi *gsi,
 	channel->gsi = gsi;
 	channel->toward_ipa = data->toward_ipa;
 	channel->command = command;
+	channel->trace_client = 0;
 	channel->trans_tre_max = data->channel.tlv_count;
 	channel->tre_count = tre_count;
 	channel->event_count = data->channel.event_count;
@@ -2324,6 +2335,17 @@ static int gsi_channel_init(struct gsi *gsi, u32 count,
 		ret = gsi_channel_init_one(gsi, &data[i], command);
 		if (ret)
 			goto err_unwind;
+
+		/* Trace the factory client ID, not the hardware channel ID. */
+		if (gsi->version == IPA_VERSION_3_1 &&
+		    of_machine_is_compatible("smartisan,osborn")) {
+			struct gsi_channel *channel = &gsi->channel[data[i].channel_id];
+
+			if (i == IPA_ENDPOINT_AP_MODEM_RX)
+				channel->trace_client = IPA_CLIENT_APPS_WAN_CONS;
+			else if (i == IPA_ENDPOINT_AP_LAN_RX)
+				channel->trace_client = IPA_CLIENT_APPS_LAN_CONS;
+		}
 	}
 
 	return ret;
