@@ -9,6 +9,7 @@
 
 #include <linux/kallsyms.h>
 #include <linux/kernel.h>
+#include <linux/limits.h>
 #include <linux/slab.h>
 #include <linux/module.h>
 #include <linux/device.h>
@@ -1042,6 +1043,8 @@ static void reset_config(struct usb_composite_dev *cdev)
 
 		bitmap_zero(f->endpoints, 32);
 	}
+	cdev->config->num_ineps_used = 0;
+	cdev->config->num_outeps_used = 0;
 	cdev->config = NULL;
 	android_set_unconfigured(&cdev->android_opts);
 	cdev->delayed_status = 0;
@@ -1116,6 +1119,8 @@ static int set_config(struct usb_composite_dev *cdev,
 
 	usb_gadget_set_state(gadget, USB_STATE_CONFIGURED);
 	cdev->config = c;
+	c->num_ineps_used = 0;
+	c->num_outeps_used = 0;
 
 	/* Initialize all interfaces by setting them to altsetting zero. */
 	for (tmp = 0; tmp < MAX_CONFIG_INTERFACES; tmp++) {
@@ -1135,6 +1140,7 @@ static int set_config(struct usb_composite_dev *cdev,
 
 		for (; *descriptors; ++descriptors) {
 			struct usb_endpoint_descriptor *ep;
+			u16 *count;
 			int addr;
 
 			if ((*descriptors)->bDescriptorType != USB_DT_ENDPOINT)
@@ -1144,6 +1150,12 @@ static int set_config(struct usb_composite_dev *cdev,
 			addr = ((ep->bEndpointAddress & 0x80) >> 3)
 			     |  usb_endpoint_num(ep);
 			set_bit(addr, f->endpoints);
+
+			/* A multi-interface function can repeat a descriptor list. */
+			count = usb_endpoint_dir_in(ep) ? &c->num_ineps_used :
+							  &c->num_outeps_used;
+			if (*count < U16_MAX)
+				(*count)++;
 		}
 
 		result = f->set_alt(f, tmp, 0);

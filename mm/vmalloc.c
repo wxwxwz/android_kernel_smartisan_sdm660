@@ -3110,6 +3110,29 @@ static inline void set_vm_area_page_order(struct vm_struct *vm, unsigned int ord
 #endif
 }
 
+/* Find the sorted insertion slot without forming a wrapping end address. */
+static struct vm_struct ** __init vm_area_slot_early(const struct vm_struct *vm)
+{
+	struct vm_struct *tmp, **p;
+	unsigned long addr = (unsigned long)vm->addr;
+
+	BUG_ON(vmap_initialized);
+	for (p = &vmlist; (tmp = *p) != NULL; p = &tmp->next) {
+		unsigned long start = (unsigned long)tmp->addr;
+
+		if (start >= addr)
+			return start - addr < vm->size ? NULL : p;
+		if (addr - start < tmp->size)
+			return NULL;
+	}
+	return p;
+}
+
+int __init vm_area_check_early(struct vm_struct *vm)
+{
+	return !vm_area_slot_early(vm);
+}
+
 /**
  * vm_area_add_early - add vmap area early during boot
  * @vm: vm_struct to add
@@ -3122,16 +3145,9 @@ static inline void set_vm_area_page_order(struct vm_struct *vm, unsigned int ord
  */
 void __init vm_area_add_early(struct vm_struct *vm)
 {
-	struct vm_struct *tmp, **p;
+	struct vm_struct **p = vm_area_slot_early(vm);
 
-	BUG_ON(vmap_initialized);
-	for (p = &vmlist; (tmp = *p) != NULL; p = &tmp->next) {
-		if (tmp->addr >= vm->addr) {
-			BUG_ON(tmp->addr < vm->addr + vm->size);
-			break;
-		} else
-			BUG_ON(tmp->addr + tmp->size > vm->addr);
-	}
+	BUG_ON(!p);
 	vm->next = *p;
 	*p = vm;
 }

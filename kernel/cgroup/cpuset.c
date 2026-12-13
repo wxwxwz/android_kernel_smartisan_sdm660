@@ -26,6 +26,8 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/hrtimer.h>
+#include <linux/timer.h>
+#include <linux/tick.h>
 #include <linux/kernel.h>
 #include <linux/mempolicy.h>
 #include <linux/mm.h>
@@ -1443,6 +1445,13 @@ static bool partition_xcpus_del(int old_prs, struct cpuset *parent,
 }
 
 #if defined(CONFIG_OSBORN_CPU_QOS) && defined(CONFIG_HOTPLUG_CPU)
+static void osborn_quiesce_timers(void *cpup)
+{
+	/* Complete each migration before taking the other timer class locks. */
+	hrtimer_quiesce_cpu(cpup);
+	timer_quiesce_cpu(cpup);
+}
+
 static void osborn_quiesce_hrtimers(void)
 {
 	static cpumask_t quiesced;
@@ -1454,10 +1463,7 @@ static void osborn_quiesce_hrtimers(void)
 
 	/* Only drain a newly isolated CPU once, not on unrelated changes. */
 	cpumask_and(&quiesced, &quiesced, isolated_cpus);
-	for_each_cpu_and(dst, cpu_active_mask, housekeeping_cpumask(HK_TYPE_TIMER)) {
-		if (!cpu_is_isolated(dst))
-			break;
-	}
+	dst = tick_housekeeping_any_cpu(cpu_active_mask);
 	if (dst >= nr_cpu_ids)
 		return;
 
@@ -1467,7 +1473,7 @@ static void osborn_quiesce_hrtimers(void)
 	 */
 	for_each_cpu_andnot(src, isolated_cpus, &quiesced) {
 		if (cpu_active(src) && housekeeping_cpu(src, HK_TYPE_DOMAIN) &&
-		    !smp_call_function_single(dst, hrtimer_quiesce_cpu, &src, 1))
+		    !smp_call_function_single(dst, osborn_quiesce_timers, &src, 1))
 			cpumask_set_cpu(src, &quiesced);
 	}
 }

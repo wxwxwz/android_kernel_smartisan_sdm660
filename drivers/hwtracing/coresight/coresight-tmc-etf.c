@@ -680,7 +680,27 @@ out:
 	return 0;
 }
 
+/* Keep session ownership and normal path teardown with the core. */
+static void tmc_abort(struct coresight_device *csdev)
+{
+	struct tmc_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
+	unsigned long flags;
+
+	if (!raw_spin_trylock_irqsave(&drvdata->spinlock, flags))
+		return;
+	if (!drvdata->reading && coresight_get_mode(csdev) == CS_MODE_SYSFS &&
+	    drvdata->buf &&
+	    readl_relaxed(drvdata->base + TMC_MODE) == TMC_MODE_CIRCULAR_BUFFER) {
+		CS_UNLOCK(drvdata->base);
+		if (readl_relaxed(drvdata->base + TMC_CTL) & TMC_CTL_CAPT_EN)
+			tmc_flush_and_stop(drvdata);
+		CS_LOCK(drvdata->base);
+	}
+	raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
+}
+
 static const struct coresight_ops_sink tmc_etf_sink_ops = {
+	.abort		= tmc_abort,
 	.enable		= tmc_enable_etf_sink,
 	.disable	= tmc_disable_etf_sink,
 	.alloc_buffer	= tmc_alloc_etf_buffer,

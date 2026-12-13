@@ -344,6 +344,9 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	void *p;
 	int ret, pkt_size;
 
+	if (afe_port < 0)
+		return afe_port;
+
 	pkt_size = APR_HDR_SIZE + sizeof(*open);
 	p = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)

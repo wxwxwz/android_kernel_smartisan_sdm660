@@ -7,6 +7,8 @@
 #ifndef LINUX_MMC_HOST_H
 #define LINUX_MMC_HOST_H
 
+#define MMC_AUTOSUSPEND_DELAY_MS	3000
+
 #include <linux/sched.h>
 #include <linux/device.h>
 #include <linux/fault-inject.h>
@@ -777,5 +779,13 @@ int mmc_send_tuning(struct mmc_host *host, u32 opcode, int *cmd_error);
 int mmc_send_abort_tuning(struct mmc_host *host, u32 opcode);
 int mmc_get_ext_csd(struct mmc_card *card, u8 **new_ext_csd);
 int mmc_read_tuning(struct mmc_host *host, unsigned int blksz, unsigned int blocks);
+
+#define MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE BIT(29)
+
+static inline bool mmc_card_and_host_support_async_int(struct mmc_host *host)
+{
+	return (host->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE) &&
+	       host->card && mmc_card_enable_async_irq(host->card);
+}
 
 #endif /* LINUX_MMC_HOST_H */

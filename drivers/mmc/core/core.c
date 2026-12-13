@@ -2307,6 +2307,18 @@ int mmc_hw_reset(struct mmc_card *card)
 }
 EXPORT_SYMBOL(mmc_hw_reset);
 
+/* CQE recovery holds the host claim through reset and partition restore. */
+int mmc_cmdq_hw_reset(struct mmc_host *host)
+{
+	if (!host->claimed)
+		return -EPERM;
+	if (!host->card || !host->bus_ops || !host->bus_ops->hw_reset)
+		return -EOPNOTSUPP;
+
+	return mmc_hw_reset(host->card);
+}
+EXPORT_SYMBOL_GPL(mmc_cmdq_hw_reset);
+
 int mmc_sw_reset(struct mmc_card *card)
 {
 	struct mmc_host *host = card->host;

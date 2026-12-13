@@ -774,6 +774,17 @@ int usb_flush_root_hub_events(struct usb_device *hdev, void *root)
 	return 0;
 }
 
+/*
+ * Process context only, with hub event work runnable and no USB locks
+ * held. HCD suspend uses the narrower per-bus wait to avoid unrelated hubs.
+ */
+void usb_flush_hub_wq(void)
+{
+	if (hub_wq)
+		flush_workqueue(hub_wq);
+}
+EXPORT_SYMBOL(usb_flush_hub_wq);
+
 void usb_kick_hub_wq(struct usb_device *hdev)
 {
 	struct usb_hub *hub = usb_hub_to_struct_hub(hdev);
@@ -6142,6 +6153,7 @@ int usb_hub_init(void)
 void usb_hub_cleanup(void)
 {
 	destroy_workqueue(hub_wq);
+	hub_wq = NULL;
 
 	/*
 	 * Hub resources are freed for us by usb_deregister. It calls

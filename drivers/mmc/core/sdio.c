@@ -534,9 +534,7 @@ static int sdio_osborn_qca_setup(struct mmc_card *card)
 	u8 val;
 	int ret;
 
-	if (card->cis.vendor != SDIO_VENDOR_ID_ATHEROS ||
-	    (card->cis.device != SDIO_DEVICE_ID_ATHEROS_AR6005 &&
-	     card->cis.device != SDIO_DEVICE_ID_ATHEROS_QCA9377))
+	if (!mmc_enable_qca6574_settings(card) && !mmc_enable_qca9377_settings(card))
 		return 0;
 
 	ret = mmc_io_rw_direct(card, 1, 0, 0xf2, 0x0f, NULL);
@@ -887,6 +885,8 @@ try_again:
 	}
 
 	mmc_fixup_device(card, sdio_fixup_methods);
+	if (mmc_is_osborn)
+		mmc_fixup_device(card, sdio_osborn_fixups);
 
 	if (mmc_card_sd_combo(card)) {
 		err = mmc_sd_setup_card(host, card, oldcard != NULL);

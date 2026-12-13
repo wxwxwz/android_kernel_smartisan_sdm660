@@ -46,6 +46,8 @@ enum mmc_poweroff_type {
 
 static bool mmc_osborn_cache_allowed(const struct mmc_card *card)
 {
+	if (card->quirks & MMC_QUIRK_CACHE_DISABLE)
+		return false;
 	return !of_machine_is_compatible("smartisan,osborn") || card->ext_csd.hpi_en;
 }
 
@@ -429,6 +431,8 @@ static int mmc_decode_ext_csd(struct mmc_card *card, u8 *ext_csd)
 
 	/* fixup device after ext_csd revision field is updated */
 	mmc_fixup_device(card, mmc_ext_csd_fixups);
+	if (osborn)
+		mmc_fixup_device(card, mmc_osborn_fixups);
 
 	card->ext_csd.raw_sectors[0] = ext_csd[EXT_CSD_SEC_CNT + 0];
 	card->ext_csd.raw_sectors[1] = ext_csd[EXT_CSD_SEC_CNT + 1];
@@ -1729,7 +1733,8 @@ static void mmc_osborn_auto_bkops(struct mmc_card *card)
 	u8 *ext, mode;
 	int err;
 
-	if (!of_machine_is_compatible("smartisan,osborn") || card->ext_csd.rev < 8)
+	if (!of_machine_is_compatible("smartisan,osborn") ||
+	    !mmc_card_support_auto_bkops(card))
 		return;
 
 	card->ext_csd.auto_bkops_en = false;

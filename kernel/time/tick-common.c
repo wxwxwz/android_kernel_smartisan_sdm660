@@ -16,6 +16,8 @@
 #include <linux/percpu.h>
 #include <linux/profile.h>
 #include <linux/sched.h>
+#include <linux/sched/isolation.h>
+#include <linux/osborn_idle.h>
 #include <linux/module.h>
 #include <trace/events/power.h>
 #include <trace/hooks/sched.h>
@@ -385,6 +387,27 @@ int tick_broadcast_oneshot_control(enum tick_broadcast_state state)
 EXPORT_SYMBOL_GPL(tick_broadcast_oneshot_control);
 
 #ifdef CONFIG_HOTPLUG_CPU
+#ifdef CONFIG_OSBORN_CPU_QOS
+bool is_housekeeping_cpu(int cpu)
+{
+	return housekeeping_cpu(cpu, HK_TYPE_TIMER) && !cpu_is_isolated(cpu);
+}
+
+/*
+ * The historic current-CPU fallback cannot be used if it is dying.
+ * Return nr_cpu_ids so that each caller can retain its safe fallback.
+ */
+int tick_housekeeping_any_cpu(const struct cpumask *mask)
+{
+	int cpu;
+
+	for_each_cpu_and(cpu, mask, cpu_online_mask)
+		if (is_housekeeping_cpu(cpu))
+			return cpu;
+	return nr_cpu_ids;
+}
+#endif
+
 void tick_assert_timekeeping_handover(void)
 {
 	WARN_ON_ONCE(tick_do_timer_cpu == smp_processor_id());
@@ -400,8 +423,19 @@ int tick_cpu_dying(unsigned int dying_cpu)
 	 * machine, guaranteed not to be idle, therefore there is no
 	 * concurrency and it's safe to pick any online successor.
 	 */
-	if (tick_do_timer_cpu == dying_cpu)
-		tick_do_timer_cpu = cpumask_first(cpu_online_mask);
+	if (tick_do_timer_cpu == dying_cpu) {
+		int next = cpumask_first(cpu_online_mask);
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+		if (osborn_track_idle) {
+			int cpu = tick_housekeeping_any_cpu(cpu_active_mask);
+
+			if (cpu < nr_cpu_ids && cpu != dying_cpu)
+				next = cpu;
+		}
+#endif
+		WRITE_ONCE(tick_do_timer_cpu, next);
+	}
 
 	/* Make sure the CPU won't try to retake the timekeeping duty */
 	tick_sched_timer_dying(dying_cpu);

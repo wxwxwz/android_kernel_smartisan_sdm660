@@ -1192,7 +1192,7 @@ static void add_to_avail_list(struct swap_info_struct *si, bool swapon)
 	if (swapon) {
 		lockdep_assert_held(&si->lock);
 		si->flags |= SWP_WRITEOK;
-		osborn_reset_quota(si->prio);
+		setup_swap_ratio(si, si->prio);
 	} else {
 		if (!(READ_ONCE(si->flags) & SWP_WRITEOK))
 			goto skip;
@@ -1361,19 +1361,27 @@ static bool swap_alloc_slow(swp_entry_t *entry,
 			    int order)
 {
 	int node;
+	unsigned int *quota;
 	unsigned long offset;
 	struct swap_info_struct *si, *next;
 
 	node = numa_node_id();
 	spin_lock(&swap_avail_lock);
-	osborn_pick_swap(node, order);
+	quota = osborn_pick_swap(node);
 start_over:
 	plist_for_each_entry_safe(si, next, &swap_avail_heads[node], avail_lists[node]) {
 		bool bypass = false;
 
 		trace_android_vh_pick_swap_device_bypass(entry, si, &bypass);
-		if (bypass)
+		if (bypass) {
+			quota = NULL;
 			continue;
+		}
+		/* Charge once, only for the selected device, under swap_avail_lock. */
+		if (quota) {
+			*quota -= min(*quota, 1U << order);
+			quota = NULL;
+		}
 		/* Rotate the device and switch to a new cluster */
 		plist_requeue(&si->avail_lists[node], &swap_avail_heads[node]);
 		spin_unlock(&swap_avail_lock);
@@ -3633,6 +3641,9 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 
 	if (si->bdev && bdev_synchronous(si->bdev))
 		si->flags |= SWP_SYNCHRONOUS_IO;
+
+	if (osborn_zram_swap(si))
+		si->flags |= SWP_FAST;
 
 	trace_android_vh_adjust_swap_info_flags(&si->flags);
 

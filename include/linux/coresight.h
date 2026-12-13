@@ -39,6 +39,13 @@
 
 extern const struct bus_type coresight_bustype;
 
+enum coresight_clk_rate {
+	CORESIGHT_CLK_RATE_OFF,
+	CORESIGHT_CLK_RATE_TRACE = 1000,
+	CORESIGHT_CLK_RATE_HSTRACE = 2000,
+	CORESIGHT_CLK_RATE_FIXED = 3000,
+};
+
 enum coresight_dev_type {
 	CORESIGHT_DEV_TYPE_SINK,
 	CORESIGHT_DEV_TYPE_LINK,
@@ -363,6 +370,7 @@ enum cs_mode {
  * Operations available for sinks
  * @enable:		enables the sink.
  * @disable:		disables the sink.
+ * @abort:		capture sink trace on abort.
  * @alloc_buffer:	initialises perf's ring buffer for trace collection.
  * @free_buffer:	release memory allocated in @get_config.
  * @update_buffer:	update buffer pointers after a trace session.
@@ -378,7 +386,7 @@ struct coresight_ops_sink {
 	unsigned long (*update_buffer)(struct coresight_device *csdev,
 			      struct perf_output_handle *handle,
 			      void *sink_config);
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, void (*abort)(struct coresight_device *csdev));
 };
 
 /**
@@ -655,6 +663,12 @@ static inline void coresight_set_mode(struct coresight_device *csdev,
 
 	atomic_set_release(&csdev->mode, new_mode);
 }
+
+#if IS_REACHABLE(CONFIG_CORESIGHT)
+void coresight_abort(void);
+#else
+static inline void coresight_abort(void) { }
+#endif
 
 struct coresight_device *coresight_register(struct coresight_desc *desc);
 void coresight_unregister(struct coresight_device *csdev);

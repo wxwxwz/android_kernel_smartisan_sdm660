@@ -26,6 +26,10 @@
 #include <linux/kernel.h>
 #include <linux/cpumask.h>
 
+#ifdef CONFIG_OSBORN_HWINFO
+extern const char *machine_name;
+#endif
+
 /*
  * CPU feature register tracking
  *

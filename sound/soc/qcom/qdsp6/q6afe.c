@@ -20,6 +20,7 @@
 #include <sound/soc-dai.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
+#include <sound/q6audio-v2.h>
 #include "q6dsp-errno.h"
 #include "q6core.h"
 #include "q6afe.h"
@@ -1069,6 +1070,27 @@ int q6afe_get_port_id(int index)
 	if (index < 0 || index >= AFE_PORT_MAX)
 		return -EINVAL;
 
+	if (IS_ENABLED(CONFIG_SND_SOC_OSBORN) &&
+	    of_machine_is_compatible("smartisan,osborn")) {
+		u16 id = port_maps[index].port_id;
+
+		/* Only apply legacy validation to the wired Osborn backends.
+		 * Device tree indices remain the APR response tokens.
+		 */
+		switch (index) {
+		case SECONDARY_MI2S_RX:
+		case SECONDARY_MI2S_TX:
+		case LPI_MI2S_RX_0:
+		case LPI_MI2S_TX_3:
+			if (q6audio_is_digital_pcm_interface(id))
+				return -EINVAL;
+			fallthrough;
+		case USB_RX:
+			if (q6audio_validate_port(id))
+				return -EINVAL;
+			return q6audio_get_port_id(id);
+		}
+	}
 	return port_maps[index].port_id;
 }
 EXPORT_SYMBOL_GPL(q6afe_get_port_id);
@@ -1835,7 +1857,9 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		return port;
 	}
 
-	port_id = port_maps[id].port_id;
+	port_id = q6afe_get_port_id(id);
+	if (port_id < 0)
+		return ERR_PTR(port_id);
 
 	switch (port_id) {
 	case AFE_PORT_ID_MULTICHAN_HDMI_RX:

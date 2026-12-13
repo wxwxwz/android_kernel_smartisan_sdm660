@@ -3,7 +3,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
-#include <linux/remoteproc/qcom_rproc.h>
+#include <linux/qdsp6v2/audio_notifier.h>
 #include <sound/info.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
@@ -146,7 +146,7 @@ static const struct snd_soc_ops osborn_codec_ops = {
 /* Keep the legacy state file scoped to this card and its ALSA lifetime. */
 struct osborn_card_state {
 	struct notifier_block notifier;
-	void *ssr;
+	char ssr[32];
 	wait_queue_head_t wait;
 	struct snd_card *card;
 };
@@ -157,10 +157,10 @@ static int osborn_state_event(struct notifier_block *nb, unsigned long event,
 	struct osborn_card_state *state =
 		container_of(nb, struct osborn_card_state, notifier);
 
-	if (event != QCOM_SSR_BEFORE_SHUTDOWN && event != QCOM_SSR_AFTER_POWERUP)
+	if (event != AUDIO_NOTIFIER_SERVICE_DOWN && event != AUDIO_NOTIFIER_SERVICE_UP)
 		return NOTIFY_DONE;
 
-	snd_card_change_online_state(state->card, event == QCOM_SSR_AFTER_POWERUP);
+	snd_card_change_online_state(state->card, event == AUDIO_NOTIFIER_SERVICE_UP);
 	return NOTIFY_OK;
 }
 
@@ -194,7 +194,7 @@ static void osborn_state_free(struct snd_info_entry *entry)
 {
 	struct osborn_card_state *state = entry->private_data;
 
-	qcom_unregister_ssr_notifier(state->ssr, &state->notifier);
+	audio_notifier_deregister(state->ssr);
 	RCU_INIT_POINTER(state->card->offline_poll_wait, NULL);
 	/* Drain potential codec wakeups before notifying epoll of teardown. */
 	synchronize_rcu();
@@ -207,6 +207,7 @@ static int osborn_state_init(struct snd_soc_card *card)
 {
 	struct osborn_card_state *state;
 	struct snd_info_entry *entry;
+	int ret;
 
 	state = kzalloc(sizeof(*state), GFP_KERNEL);
 	if (!state)
@@ -215,18 +216,16 @@ static int osborn_state_init(struct snd_soc_card *card)
 	init_waitqueue_head(&state->wait);
 	state->card = card->snd_card;
 	state->notifier.notifier_call = osborn_state_event;
-	/* SDM660 ADSP uses "lpass" for SSR, "adsp" for sysmon. */
-	state->ssr = qcom_register_ssr_notifier("lpass", &state->notifier);
-	if (IS_ERR(state->ssr)) {
-		int ret = PTR_ERR(state->ssr);
-
+	snprintf(state->ssr, sizeof(state->ssr), "osborn-card-%d", state->card->number);
+	ret = audio_notifier_register(state->ssr, AUDIO_NOTIFIER_ADSP_DOMAIN, &state->notifier);
+	if (ret) {
 		kfree(state);
 		return ret;
 	}
 
 	entry = snd_info_create_card_entry(card->snd_card, "state", NULL);
 	if (!entry) {
-		qcom_unregister_ssr_notifier(state->ssr, &state->notifier);
+		audio_notifier_deregister(state->ssr);
 		kfree(state);
 		return -ENOMEM;
 	}
@@ -314,7 +313,8 @@ static int osborn_audio_probe(struct platform_device *pdev)
 		case LPI_MI2S_TX_3:
 			link->be_hw_params_fixup = osborn_be_params;
 			link->ops = &osborn_codec_ops;
-			link->async_ops = ASYNC_DPCM_SND_SOC_HW_PARAMS;
+			link->async_ops = ASYNC_DPCM_SND_SOC_HW_PARAMS |
+					  ASYNC_DPCM_SND_SOC_PREPARE;
 			break;
 		default:
 			return -EINVAL;

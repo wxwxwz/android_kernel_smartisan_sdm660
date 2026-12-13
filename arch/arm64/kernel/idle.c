@@ -13,8 +13,23 @@
 #include <asm/sysreg.h>
 
 #ifdef CONFIG_OSBORN_CPU_QOS
+/* cpuidle resets the state index before arch_cpu_idle_exit(). */
+static DEFINE_PER_CPU(bool, osborn_idle_notified);
+
+void osborn_idle_notify_enter(void)
+{
+	if (READ_ONCE(osborn_track_idle)) {
+		this_cpu_write(osborn_idle_notified, true);
+		idle_notifier_call_chain(IDLE_START);
+	}
+}
+
 void arch_cpu_idle_exit(void)
 {
+	if (this_cpu_read(osborn_idle_notified)) {
+		this_cpu_write(osborn_idle_notified, false);
+		idle_notifier_call_chain(IDLE_END);
+	}
 	osborn_idle_record(-1);
 }
 #endif

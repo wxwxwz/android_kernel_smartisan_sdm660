@@ -2,6 +2,14 @@
 #ifndef _UFS_TRACE_TYPES_H_
 #define _UFS_TRACE_TYPES_H_
 
+enum ufshcd_hibern8_on_idle_state {
+	HIBERN8_ENTERED,
+	HIBERN8_EXITED,
+	REQ_HIBERN8_ENTER,
+	REQ_HIBERN8_EXIT,
+	AUTO_HIBERN8,
+};
+
 enum ufs_trace_str_t {
 	UFS_CMD_SEND,
 	UFS_CMD_COMP,

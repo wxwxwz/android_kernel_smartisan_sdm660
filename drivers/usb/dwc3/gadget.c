@@ -23,6 +23,7 @@
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
+#include <linux/usb/msm_hsusb.h>
 
 #include "../phy/otg-wakelock.h"
 #include "debug.h"
@@ -2051,6 +2052,10 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 	/* An offload endpoint is owned by its data path, not usb_ep_queue(). */
 	if (dwc->is_osborn && (dep->endpoint.endless || dep->endpoint.ep_type == EP_TYPE_GSI))
 		return -EPERM;
+
+	/* A pipe ID describes a BAM transfer, never a normal DMA buffer. */
+	if (dwc->is_osborn && (req->request.udc_priv & MSM_SPS_MODE))
+		return -EOPNOTSUPP;
 
 	/* Match the factory return code before taking a second PM reference. */
 	if (dwc->is_osborn && req->request.status == -EINPROGRESS) {

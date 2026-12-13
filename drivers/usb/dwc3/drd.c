@@ -11,6 +11,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/usb/msm_hsusb.h>
 
 #include "debug.h"
 #include "core.h"
@@ -415,17 +416,21 @@ void dwc3_otg_update(struct dwc3 *dwc, bool ignore_idstatus)
 	}
 }
 
+/* EXTCON_USB_HOST is asserted when the physical ID pin is low. */
+static void dwc3_drd_set_id(struct dwc3 *dwc, enum usb_id_state id)
+{
+	dwc3_set_mode(dwc, id == USB_ID_GROUND ?
+		      DWC3_GCTL_PRTCAP_HOST :
+		      DWC3_GCTL_PRTCAP_DEVICE);
+}
+
 static void dwc3_drd_update(struct dwc3 *dwc)
 {
-	int id;
+	int host;
 
 	if (dwc->edev) {
-		id = extcon_get_state(dwc->edev, EXTCON_USB_HOST);
-		if (id < 0)
-			id = 0;
-		dwc3_set_mode(dwc, id ?
-			      DWC3_GCTL_PRTCAP_HOST :
-			      DWC3_GCTL_PRTCAP_DEVICE);
+		host = extcon_get_state(dwc->edev, EXTCON_USB_HOST);
+		dwc3_drd_set_id(dwc, host > 0 ? USB_ID_GROUND : USB_ID_FLOAT);
 	}
 }
 
@@ -434,9 +439,7 @@ static int dwc3_drd_notifier(struct notifier_block *nb,
 {
 	struct dwc3 *dwc = container_of(nb, struct dwc3, edev_nb);
 
-	dwc3_set_mode(dwc, event ?
-		      DWC3_GCTL_PRTCAP_HOST :
-		      DWC3_GCTL_PRTCAP_DEVICE);
+	dwc3_drd_set_id(dwc, event ? USB_ID_GROUND : USB_ID_FLOAT);
 
 	return NOTIFY_DONE;
 }

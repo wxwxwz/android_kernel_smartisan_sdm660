@@ -27,6 +27,10 @@ static inline void tick_resume_local(void) { }
 #endif /* !CONFIG_GENERIC_CLOCKEVENTS */
 
 #if defined(CONFIG_GENERIC_CLOCKEVENTS) && defined(CONFIG_HOTPLUG_CPU)
+#ifdef CONFIG_OSBORN_CPU_QOS
+bool is_housekeeping_cpu(int cpu);
+int tick_housekeeping_any_cpu(const struct cpumask *mask);
+#endif
 extern int tick_cpu_dying(unsigned int cpu);
 extern void tick_assert_timekeeping_handover(void);
 #else

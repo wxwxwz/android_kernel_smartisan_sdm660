@@ -69,6 +69,17 @@
  *
  *		Clean D-cache region to the Point of Unification.
  */
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+void __dma_inv_range(const void *start, const void *end);
+void __dma_clean_range(const void *start, const void *end);
+void __dma_flush_range(const void *start, const void *end);
+void __clean_dcache_area_pou(void *addr, size_t len);
+
+#define dmac_inv_range		__dma_inv_range
+#define dmac_clean_range	__dma_clean_range
+#define dmac_flush_range	__dma_flush_range
+#endif
+
 extern void caches_clean_inval_pou(unsigned long start, unsigned long end);
 extern void icache_inval_pou(unsigned long start, unsigned long end);
 extern void dcache_clean_inval_poc(unsigned long start, unsigned long end);

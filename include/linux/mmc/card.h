@@ -10,6 +10,10 @@
 #include <linux/device.h>
 #include <linux/mod_devicetable.h>
 #include <linux/android_kabi.h>
+#include <linux/mmc/mmc.h>
+#include <linux/notifier.h>
+
+#define MMC_CARD_CMDQ_BLK_SIZE 512
 
 struct mmc_cid {
 	unsigned int		manfid;
@@ -336,6 +340,11 @@ struct mmc_card {
 #define MMC_QUIRK_BROKEN_MDT    (1<<19) /* Wrong manufacturing year */
 #define MMC_QUIRK_FIXED_SECURE_ERASE_TRIM_TIME	(1<<20) /* Secure erase/trim time is fixed regardless of size */
 #define MMC_QUIRK_INAND_DATA_TIMEOUT	(1<<21) /* Factory SEM04G timeout quirk */
+#define MMC_QUIRK_CACHE_DISABLE		(1 << 22)
+#define MMC_QUIRK_QCA6574_SETTINGS	(1 << 23)
+#define MMC_QUIRK_QCA9377_SETTINGS	(1 << 24)
+#define MMC_QUIRK_CMDQ_EMPTY_BEFORE_DCMD (1 << 25)
+#define MMC_QUIRK_CMDQ_DELAY_BEFORE_DCMD 6 /* us */
 
 	bool			written_flag;	/* Indicates eMMC has been written since power on */
 	bool			reenable_cmdq;	/* Re-enable Command Queue */
@@ -388,6 +397,34 @@ struct mmc_card {
 	ANDROID_KABI_USE(1, struct mmc_osborn_card *osborn);
 	ANDROID_KABI_USE(2, struct mmc_devfeq_clk_scaling *clk_scaling);
 };
+
+static inline bool mmc_card_support_auto_bkops(const struct mmc_card *c)
+{
+	return c->ext_csd.rev >= 8;
+}
+
+static inline bool mmc_card_configured_manual_bkops(const struct mmc_card *c)
+{
+	return c->ext_csd.man_bkops_en;
+}
+
+static inline bool mmc_card_configured_auto_bkops(const struct mmc_card *c)
+{
+	return c->ext_csd.auto_bkops_en;
+}
+
+static inline bool mmc_enable_qca6574_settings(const struct mmc_card *c)
+{
+	return c->quirks & MMC_QUIRK_QCA6574_SETTINGS;
+}
+
+static inline bool mmc_enable_qca9377_settings(const struct mmc_card *c)
+{
+	return c->quirks & MMC_QUIRK_QCA9377_SETTINGS;
+}
+
+#define mmc_get_drvdata(c)	dev_get_drvdata(&(c)->dev)
+#define mmc_set_drvdata(c, d)	dev_set_drvdata(&(c)->dev, (d))
 
 static inline bool mmc_large_sector(struct mmc_card *card)
 {

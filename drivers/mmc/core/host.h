@@ -10,15 +10,6 @@
 
 #include <linux/mmc/host.h>
 
-/* Private to the Osborn SDCC and SDIO core. */
-#define MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE BIT(29)
-
-static inline bool mmc_card_and_host_support_async_int(struct mmc_host *host)
-{
-	return (host->caps2 & MMC_CAP2_ASYNC_SDIO_IRQ_4BIT_MODE) &&
-	       host->card && mmc_card_enable_async_irq(host->card);
-}
-
 int mmc_register_host_class(void);
 void mmc_unregister_host_class(void);
 

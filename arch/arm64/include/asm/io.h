@@ -10,6 +10,9 @@
 
 #include <linux/types.h>
 #include <linux/pgtable.h>
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+#include <linux/msm_rtb.h>
+#endif
 
 #include <asm/byteorder.h>
 #include <asm/barrier.h>
@@ -94,6 +97,63 @@ static __always_inline u64 __raw_readq(const volatile void __iomem *addr)
 		     : "=r" (val) : "r" (addr));
 	return val;
 }
+
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+/*
+ * The arm64 raw accessors do not call the generic MMIO tracepoints.
+ * Keep these paths separate from readl()/writel() even with tracing on.
+ */
+#define __raw_readb_no_log	__raw_readb
+#define __raw_readw_no_log	__raw_readw
+#define __raw_readl_no_log	__raw_readl
+#define __raw_readq_no_log	__raw_readq
+#define __raw_writeb_no_log	__raw_writeb
+#define __raw_writew_no_log	__raw_writew
+#define __raw_writel_no_log	__raw_writel
+#define __raw_writeq_no_log	__raw_writeq
+
+#define readb_relaxed_no_log(addr)	\
+	__raw_readb_no_log(addr)
+#define readw_relaxed_no_log(addr)	\
+	le16_to_cpu((__force __le16)__raw_readw_no_log(addr))
+#define readl_relaxed_no_log(addr)	\
+	le32_to_cpu((__force __le32)__raw_readl_no_log(addr))
+#define readq_relaxed_no_log(addr)	\
+	le64_to_cpu((__force __le64)__raw_readq_no_log(addr))
+
+#define writeb_relaxed_no_log(val, addr)	\
+	__raw_writeb_no_log((val), (addr))
+#define writew_relaxed_no_log(val, addr)	\
+	__raw_writew_no_log((__force u16)cpu_to_le16(val), (addr))
+#define writel_relaxed_no_log(val, addr)	\
+	__raw_writel_no_log((__force u32)cpu_to_le32(val), (addr))
+#define writeq_relaxed_no_log(val, addr)	\
+	__raw_writeq_no_log((__force u64)cpu_to_le64(val), (addr))
+
+#define __osborn_read_no_log(op, addr)				\
+({								\
+	typeof(op(addr)) __osborn_val = op(addr);		\
+	/* Order subsequent reads after the device read. */	\
+	rmb();							\
+	__osborn_val;						\
+})
+
+#define __osborn_write_no_log(op, val, addr)			\
+do {								\
+	/* Order earlier writes before the device write. */	\
+	wmb();							\
+	op(val, addr);						\
+} while (0)
+
+#define readb_no_log(addr)	__osborn_read_no_log(readb_relaxed_no_log, addr)
+#define readw_no_log(addr)	__osborn_read_no_log(readw_relaxed_no_log, addr)
+#define readl_no_log(addr)	__osborn_read_no_log(readl_relaxed_no_log, addr)
+#define readq_no_log(addr)	__osborn_read_no_log(readq_relaxed_no_log, addr)
+#define writeb_no_log(v, addr)	__osborn_write_no_log(writeb_relaxed_no_log, v, addr)
+#define writew_no_log(v, addr)	__osborn_write_no_log(writew_relaxed_no_log, v, addr)
+#define writel_no_log(v, addr)	__osborn_write_no_log(writel_relaxed_no_log, v, addr)
+#define writeq_no_log(v, addr)	__osborn_write_no_log(writeq_relaxed_no_log, v, addr)
+#endif
 
 /* IO barriers */
 #define __io_ar(v)							\

@@ -1040,10 +1040,10 @@ static int mmc_read_bkops_status(struct mmc_card *card)
 */
 void mmc_run_bkops(struct mmc_card *card)
 {
-	bool auto_mode = card->ext_csd.auto_bkops_en;
+	bool auto_mode = mmc_card_configured_auto_bkops(card);
 	int err;
 
-	if (!card->ext_csd.man_bkops_en && !auto_mode)
+	if (!mmc_card_configured_manual_bkops(card) && !auto_mode)
 		return;
 
 	err = mmc_read_bkops_status(card);
