@@ -37,6 +37,9 @@ extern struct clock_read_data *sched_clock_read_begin(unsigned int *seq);
 extern int sched_clock_read_retry(unsigned int seq);
 
 extern void generic_sched_clock_init(void);
+#ifdef CONFIG_OSBORN_PM_DIAGNOSTICS
+int sched_clock_initialized(void);
+#endif
 
 extern void sched_clock_register(u64 (*read)(void), int bits,
 				 unsigned long rate);

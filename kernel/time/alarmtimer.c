@@ -243,7 +243,9 @@ fail:
 	pr_warn("poweroff alarm programming failed: %d\n", ret);
 	factory_poweroff_cancel(rtc);
 }
-static DECLARE_WORK(factory_poweroff_work, factory_poweroff_program);
+/* A zero-delay job must run even while userspace is frozen for suspend. */
+static struct workqueue_struct *factory_poweroff_wq;
+static DECLARE_DELAYED_WORK(factory_poweroff_work, factory_poweroff_program);
 
 /* This entry is called from the sleepable timerfd_settime path. */
 void set_power_on_alarm(void)
@@ -251,14 +253,14 @@ void set_power_on_alarm(void)
 	if (!alarmtimer_poweroff_supported())
 		return;
 	atomic_set(&factory_boot_replace, 1);
-	schedule_work(&factory_poweroff_work);
-	flush_work(&factory_poweroff_work);
+	queue_delayed_work(factory_poweroff_wq, &factory_poweroff_work, 0);
+	flush_delayed_work(&factory_poweroff_work);
 }
 
 static void factory_poweroff_queue(void)
 {
 	if (alarmtimer_poweroff_supported())
-		schedule_work(&factory_poweroff_work);
+		queue_delayed_work(factory_poweroff_wq, &factory_poweroff_work, 0);
 }
 
 /* POSIX timer_set holds it_lock and cannot flush a sleepable RTC work item. */
@@ -266,7 +268,7 @@ static void factory_poweroff_replace_queue(void)
 {
 	if (alarmtimer_poweroff_supported()) {
 		atomic_set(&factory_boot_replace, 1);
-		schedule_work(&factory_poweroff_work);
+		queue_delayed_work(factory_poweroff_wq, &factory_poweroff_work, 0);
 	}
 }
 
@@ -277,7 +279,7 @@ bool alarmtimer_poweroff_should_persist(struct rtc_device *rtc)
 
 	if (rtc != alarmtimer_get_rtcdev() || !alarmtimer_poweroff_supported())
 		return false;
-	flush_work(&factory_poweroff_work);
+	flush_delayed_work(&factory_poweroff_work);
 	guard(mutex)(&factory_poweroff_lock);
 	armed = factory_poweroff_owns_alarm(rtc);
 	return armed;
@@ -329,16 +331,24 @@ static struct class_interface alarmtimer_rtc_interface = {
 
 static int alarmtimer_rtc_interface_setup(void)
 {
+	int ret;
+
+	/* add_dev can expose an existing RTC synchronously during registration. */
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		factory_poweroff_wq = alloc_ordered_workqueue("power_off_alarm",
+							      WQ_MEM_RECLAIM);
+		if (!factory_poweroff_wq)
+			return -ENOMEM;
+	}
+
 	alarmtimer_rtc_interface.class = &rtc_class;
-	return class_interface_register(&alarmtimer_rtc_interface);
-}
-static void alarmtimer_rtc_interface_remove(void)
-{
-	class_interface_unregister(&alarmtimer_rtc_interface);
+	ret = class_interface_register(&alarmtimer_rtc_interface);
+	if (ret && factory_poweroff_wq)
+		destroy_workqueue(factory_poweroff_wq);
+	return ret;
 }
 #else
 static inline int alarmtimer_rtc_interface_setup(void) { return 0; }
-static inline void alarmtimer_rtc_interface_remove(void) { }
 static inline void alarmtimer_rtc_timer_init(void) { }
 static inline void factory_poweroff_queue(void) { }
 static inline void factory_poweroff_replace_queue(void) { }
@@ -444,7 +454,7 @@ static int alarmtimer_suspend(struct device *dev)
 		return 0;
 
 	if (alarmtimer_poweroff_supported())
-		flush_work(&factory_poweroff_work);
+		flush_delayed_work(&factory_poweroff_work);
 
 	/* Find the soonest timer to expire*/
 	for (i = 0; i < ALARM_NUMTYPE; i++) {
@@ -1138,17 +1148,14 @@ static int __init alarmtimer_init(void)
 		spin_lock_init(&alarm_bases[i].lock);
 	}
 
-	error = alarmtimer_rtc_interface_setup();
+	/* Publish the RTC only after its suspend driver is ready. */
+	error = platform_driver_register(&alarmtimer_driver);
 	if (error)
 		return error;
 
-	error = platform_driver_register(&alarmtimer_driver);
+	error = alarmtimer_rtc_interface_setup();
 	if (error)
-		goto out_if;
-
-	return 0;
-out_if:
-	alarmtimer_rtc_interface_remove();
+		platform_driver_unregister(&alarmtimer_driver);
 	return error;
 }
 device_initcall(alarmtimer_init);

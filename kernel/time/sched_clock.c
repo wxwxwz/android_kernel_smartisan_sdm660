@@ -252,6 +252,17 @@ void sched_clock_register(u64 (*read)(void), int bits, unsigned long rate)
 }
 EXPORT_SYMBOL_GPL(sched_clock_register);
 
+#ifdef CONFIG_OSBORN_PM_DIAGNOSTICS
+static bool osborn_clock_ready __ro_after_init;
+static u64 osborn_suspend_ns, osborn_suspend_cycles, osborn_resume_cycles;
+
+int sched_clock_initialized(void)
+{
+	/* Pair with publication after the first timer start. */
+	return smp_load_acquire(&osborn_clock_ready);
+}
+#endif
+
 void __init generic_sched_clock_init(void)
 {
 	/*
@@ -269,6 +280,10 @@ void __init generic_sched_clock_init(void)
 	 */
 	hrtimer_setup(&sched_clock_timer, sched_clock_poll, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
 	hrtimer_start(&sched_clock_timer, cd.wrap_kt, HRTIMER_MODE_REL_HARD);
+#ifdef CONFIG_OSBORN_PM_DIAGNOSTICS
+	/* Publish the initialized epoch and timer to sched_clock_initialized(). */
+	smp_store_release(&osborn_clock_ready, true);
+#endif
 }
 
 /*
@@ -299,9 +314,14 @@ int sched_clock_suspend(void)
 	hrtimer_cancel(&sched_clock_timer);
 	rd->read_sched_clock = suspended_sched_clock_read;
 	trace_android_vh_show_suspend_epoch_val(rd->epoch_ns, rd->epoch_cyc);
-	if (IS_ENABLED(CONFIG_OSBORN_PM_DIAGNOSTICS) && osborn_show_epoch)
+#ifdef CONFIG_OSBORN_PM_DIAGNOSTICS
+	if (osborn_show_epoch) {
+		WRITE_ONCE(osborn_suspend_ns, rd->epoch_ns);
+		WRITE_ONCE(osborn_suspend_cycles, rd->epoch_cyc);
 		pr_info("suspend ns:%17llu\tsuspend cycles:%17llu\n",
-			rd->epoch_ns, rd->epoch_cyc);
+			osborn_suspend_ns, osborn_suspend_cycles);
+	}
+#endif
 
 	return 0;
 }
@@ -314,8 +334,12 @@ void sched_clock_resume(void)
 	hrtimer_start(&sched_clock_timer, cd.wrap_kt, HRTIMER_MODE_REL_HARD);
 	rd->read_sched_clock = cd.actual_read_sched_clock;
 	trace_android_vh_show_resume_epoch_val(rd->epoch_cyc);
-	if (IS_ENABLED(CONFIG_OSBORN_PM_DIAGNOSTICS) && osborn_show_epoch)
-		pr_info("resume cycles:%17llu\n", rd->epoch_cyc);
+#ifdef CONFIG_OSBORN_PM_DIAGNOSTICS
+	if (osborn_show_epoch) {
+		WRITE_ONCE(osborn_resume_cycles, rd->epoch_cyc);
+		pr_info("resume cycles:%17llu\n", osborn_resume_cycles);
+	}
+#endif
 }
 
 static struct syscore_ops sched_clock_ops = {

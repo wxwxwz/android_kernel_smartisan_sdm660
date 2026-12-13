@@ -349,6 +349,8 @@ struct ufs_qcom_host {
 	struct gpio_desc *device_reset;
 	bool osborn;
 	bool osborn_disable_lpm;
+	struct regulator *osborn_vddp;
+	bool osborn_vddp_on;
 	struct pinctrl *osborn_reset_pins;
 	struct pinctrl_state *osborn_reset_assert, *osborn_reset_deassert;
 

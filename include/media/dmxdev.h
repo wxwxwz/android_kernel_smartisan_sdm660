@@ -94,6 +94,10 @@ struct dmxdev_feed {
 	u16 pid;
 	struct dmx_ts_feed *ts;
 	struct list_head next;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	struct osborn_dmx_cipher_operations osborn_cipher;
+	struct osborn_dmx_indexing_params osborn_index;
+#endif
 };
 
 /**
@@ -160,6 +164,7 @@ struct dmxdev_filter {
 	int todo;
 	u8 secheader[3];
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+	struct osborn_dmx_cipher_operations osborn_sec_cipher;
 	struct osborn_event_queue *osborn_events;
 	struct list_head osborn_insertions;
 	struct osborn_dmx_output osborn;

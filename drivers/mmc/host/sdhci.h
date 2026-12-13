@@ -15,6 +15,7 @@
 #include <linux/types.h>
 #include <linux/io.h>
 #include <linux/leds.h>
+#include <linux/ratelimit.h>
 #include <linux/interrupt.h>
 #include <linux/android_kabi.h>
 
@@ -428,6 +429,12 @@ enum sdhci_cookie {
 	COOKIE_MAPPED,		/* mapped by sdhci_prepare_data() */
 };
 
+struct sdhci_osborn_diag {
+	ktime_t data_start;
+	struct ratelimit_state dump_rs;
+	bool sdr104_wa;
+};
+
 struct sdhci_host {
 	/* Data set by hardware interface driver */
 	const char *hw_name;	/* Hardware bus name */
@@ -683,7 +690,7 @@ struct sdhci_host {
 
 	u64			data_timeout;
 
-	ANDROID_KABI_USE(1, ktime_t osborn_data_start);
+	ANDROID_KABI_USE(1, struct sdhci_osborn_diag *osborn_diag);
 
 	unsigned long private[] ____cacheline_aligned;
 };

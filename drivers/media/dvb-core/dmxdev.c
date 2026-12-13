@@ -45,6 +45,9 @@ static void *dmx_alloc_output(unsigned long size)
 
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 #include <linux/compat.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
+#include <media/dvb_demux.h>
 #include <linux/workqueue.h>
 #include "dmxdev-osborn-events.h"
 #include "dmxdev-osborn.h"
@@ -555,9 +558,8 @@ static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
 						  buffer_flags, false);
 	} else {
 		if (buffer->error) {
-			spin_unlock(&dmxdevfilter->dev->lock);
-			wake_up(&buffer->queue);
-			return 0;
+			ret = buffer->error;
+			goto unlock;
 		}
 		ret = dvb_dmxdev_buffer_write(buffer, buffer1, buffer1_len);
 		if (ret == buffer1_len)
@@ -566,8 +568,13 @@ static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
 	}
 	if (ret < 0)
 		buffer->error = ret;
+unlock:
 	spin_unlock(&dmxdevfilter->dev->lock);
 	wake_up(&buffer->queue);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (dmxdevfilter->dev->osborn_source && ret < 0)
+		return ret;
+#endif
 	return 0;
 }
 
@@ -736,6 +743,12 @@ static int dvb_dmxdev_start_feed(struct dmxdev *dmxdev,
 	struct dmx_ts_feed *tsfeed;
 
 	feed->ts = NULL;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	/* Never silently stream a requested secure or indexed feed as plain TS. */
+	if (dmxdev->osborn_source &&
+	    (feed->osborn_cipher.operations_count || feed->osborn_index.enable))
+		return -EOPNOTSUPP;
+#endif
 	otype = para->output;
 
 	ts_pes = para->pes_type;
@@ -836,6 +849,10 @@ static int dvb_dmxdev_filter_start(struct dmxdev_filter *filter)
 
 		*secfilter = NULL;
 		*secfeed = NULL;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+		if (dmxdev->osborn_source && filter->osborn_sec_cipher.operations_count)
+			return -EOPNOTSUPP;
+#endif
 
 
 		/* find active filter/feed with same PID */
@@ -1085,6 +1102,11 @@ static int dvb_dmxdev_add_pid(struct dmxdev *dmxdev,
 		return -ENOMEM;
 
 	feed->pid = pid;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	/* kzalloc leaves cipher operations and indexing disabled for this PID. */
+	feed->osborn_cipher.pid = pid;
+	feed->osborn_index.pid = pid;
+#endif
 	if (filter->state >= DMXDEV_STATE_GO) {
 		if (!of_machine_is_compatible("smartisan,osborn")) {
 			list_add(&feed->next, &filter->feed.ts);
@@ -1146,6 +1168,11 @@ static int dvb_dmxdev_filter_set(struct dmxdev *dmxdev,
 	memcpy(&dmxdevfilter->params.sec,
 	       params, sizeof(struct dmx_sct_filter_params));
 	invert_mode(&dmxdevfilter->params.sec.filter);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	dmxdevfilter->osborn_sec_cipher = (struct osborn_dmx_cipher_operations) {
+		.pid = params->pid,
+	};
+#endif
 	dvb_dmxdev_filter_state_set(dmxdevfilter, DMXDEV_STATE_SET);
 
 	if (params->flags & DMX_IMMEDIATE_START)
@@ -1355,6 +1382,33 @@ static int osborn_mpq_set_source(struct dmxdev *dev, u32 source)
 	return dmx->connect_frontend(dmx, memory);
 }
 
+/* MPQ reports zero cipher operations. A clear command is valid for a
+ * configured PID, but a nonempty request must never reach the clear path.
+ */
+static int osborn_mpq_clear_cipher(struct dmxdev_filter *filter,
+				   const struct osborn_dmx_cipher_operations *ops)
+{
+	struct dmxdev_feed *feed;
+
+	if (!filter->dev->osborn_source || ops->operations_count)
+		return -EINVAL;
+	if (filter->state < DMXDEV_STATE_SET || filter->state > DMXDEV_STATE_GO)
+		return -EPERM;
+	if (filter->type == DMXDEV_TYPE_SEC && filter->params.sec.pid == ops->pid) {
+		filter->osborn_sec_cipher.operations_count = 0;
+		return 0;
+	}
+	if (filter->type == DMXDEV_TYPE_PES) {
+		list_for_each_entry(feed, &filter->feed.ts, next) {
+			if (feed->pid == ops->pid) {
+				feed->osborn_cipher.operations_count = 0;
+				return 0;
+			}
+		}
+	}
+	return -EINVAL;
+}
+
 static int osborn_mpq_get_caps(struct dmxdev *dev, struct osborn_dmx_caps *caps)
 {
 	struct osborn_dmx_buffer_requirement output = {
@@ -1397,6 +1451,7 @@ static int dvb_demux_do_ioctl(struct file *file,
 
 	switch (cmd) {
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+	case OSBORN_DMX_SET_CIPHER:
 	case OSBORN_DMX_SET_TS_INSERTION:
 	case OSBORN_DMX_ABORT_TS_INSERTION:
 	case OSBORN_DMX_GET_EVENT:
@@ -1422,7 +1477,9 @@ static int dvb_demux_do_ioctl(struct file *file,
 			ret = -EBUSY;
 			break;
 		}
-		if (cmd == OSBORN_DMX_SET_TS_INSERTION) {
+		if (cmd == OSBORN_DMX_SET_CIPHER) {
+			ret = osborn_mpq_clear_cipher(dmxdevfilter, parg);
+		} else if (cmd == OSBORN_DMX_SET_TS_INSERTION) {
 			ret = osborn_set_insertion(dmxdevfilter, parg);
 		} else if (cmd == OSBORN_DMX_ABORT_TS_INSERTION) {
 			ret = osborn_abort_insertion(dmxdevfilter, parg);
@@ -1945,6 +2002,135 @@ static const struct dvb_device dvbdev_dvr = {
 #endif
 	.fops = &dvb_dvr_fops
 };
+
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+/* Hold the control mutex to pin feeds, but do not wait on a blocked reader.
+ * Observe ring state without consuming data, clearing errors or raising events.
+ */
+static int osborn_filters_show(struct seq_file *s, void *unused)
+{
+	static const char * const outputs[] = { "DEC", "PES", "DVR", "REC" };
+	struct dmxdev *dev = s->private;
+	int i, active = 0;
+
+	if (mutex_lock_interruptible(&dev->mutex))
+		return -ERESTARTSYS;
+	for (i = 0; i < dev->filternum; i++) {
+		struct dmxdev_filter *filter = &dev->filter[i];
+		struct dvb_ringbuffer *ring = &filter->buffer;
+		struct osborn_dmx_scrambling_bits bits = {};
+		const char *type;
+		ssize_t size, avail;
+		int error, scramble;
+
+		if (READ_ONCE(filter->state) < DMXDEV_STATE_GO)
+			continue;
+		if (filter->type == DMXDEV_TYPE_SEC) {
+			type = "SEC";
+			bits.pid = filter->params.sec.pid;
+		} else if (filter->type == DMXDEV_TYPE_PES) {
+			unsigned int output = filter->params.pes.output;
+
+			if (output >= ARRAY_SIZE(outputs))
+				continue;
+			type = outputs[output];
+			bits.pid = filter->params.pes.pid;
+			if (output == DMX_OUT_TS_TAP)
+				ring = &dev->dvr_buffer;
+		} else {
+			continue;
+		}
+
+		active++;
+		scramble = osborn_scrambling_bits(filter, &bits) ? -1 : bits.value;
+		spin_lock_irq(&dev->lock);
+		size = ring->size;
+		avail = dvb_ringbuffer_avail(ring);
+		error = ring->error;
+		spin_unlock_irq(&dev->lock);
+
+		/* The MPQ memory plugin only accepts non-secure feeds. */
+		seq_printf(s, "filter_%02d - type: %s, PID: %04u ", i, type, bits.pid);
+		seq_printf(s, "size: %08zd, fullness: %08zd, error: %d, ",
+			   size, avail, error);
+		seq_printf(s, "scramble: %d, secured: 0\n", scramble);
+	}
+	if (!active)
+		seq_puts(s, "No active filters\n");
+	mutex_unlock(&dev->mutex);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_filters);
+
+static int osborn_pes_show(struct seq_file *s, void *unused)
+{
+	struct dvb_demux *demux = s->private;
+	int i;
+
+	/* Feed allocation holds the demux mutex, packet delivery its spinlock. */
+	if (mutex_lock_interruptible(&demux->mutex))
+		return -ERESTARTSYS;
+	for (i = 0; i < demux->feednum; i++) {
+		struct dvb_demux_feed *feed = &demux->feed[i];
+		u32 packets, tei, gaps;
+		u16 pid, len;
+
+		spin_lock_irq(&demux->lock);
+		if (feed->state != DMX_STATE_GO || feed->type != DMX_TYPE_TS ||
+		    !(feed->ts_type & TS_PAYLOAD_ONLY)) {
+			spin_unlock_irq(&demux->lock);
+			continue;
+		}
+		pid = feed->pid;
+		len = feed->peslen;
+		packets = feed->pes_ts_packets_num;
+		tei = feed->pes_tei_counter;
+		gaps = feed->pes_cont_err_counter;
+		spin_unlock_irq(&demux->lock);
+		seq_printf(s, "PID: %04u length: %u packets: %u TEI: %u CC errors: %u\n",
+			   pid, len, packets, tei, gaps);
+	}
+	mutex_unlock(&demux->mutex);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_pes);
+
+/* Accumulate ns so short CRC checks contribute to the exported us count. */
+static int osborn_time_get(void *data, u64 *value)
+{
+	*value = div_u64(atomic64_read((atomic64_t *)data), NSEC_PER_USEC);
+	return 0;
+}
+
+static int osborn_time_set(void *data, u64 value)
+{
+	if (value > U32_MAX)
+		return -ERANGE;
+	atomic64_set((atomic64_t *)data, value * NSEC_PER_USEC);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(osborn_time_fops, osborn_time_get, osborn_time_set, "%llu\n");
+
+static void osborn_dmx_debug_init(struct dmxdev *dev)
+{
+	struct dvb_demux *demux = container_of(dev->demux, struct dvb_demux, dmx);
+	struct dentry *dir;
+	char name[24];
+
+	snprintf(name, sizeof(name), "demux%u", dev->osborn_source - OSBORN_DMX_SOURCE_DVR0);
+	dir = debugfs_create_dir(name, NULL);
+	if (IS_ERR_OR_NULL(dir))
+		return;
+	demux->osborn_debug_dir = dir;
+	debugfs_create_file("filters", 0444, dir, dev, &osborn_filters_fops);
+	debugfs_create_file("pes_stats", 0444, dir, demux, &osborn_pes_fops);
+	debugfs_create_file("total_crc_time", 0644, dir, &demux->osborn_crc_ns,
+			    &osborn_time_fops);
+	debugfs_create_file("total_processing_time", 0644, dir, &demux->osborn_process_ns,
+			    &osborn_time_fops);
+}
+#endif
+
 int dvb_dmxdev_init(struct dmxdev *dmxdev, struct dvb_adapter *dvb_adapter)
 {
 	int i, ret;
@@ -1986,6 +2172,10 @@ int dvb_dmxdev_init(struct dmxdev *dmxdev, struct dvb_adapter *dvb_adapter)
 	if (ret < 0)
 		goto err_register_dvr_dvbdev;
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (dmxdev->osborn_source)
+		osborn_dmx_debug_init(dmxdev);
+#endif
 	return 0;
 
 err_register_dvr_dvbdev:
@@ -2002,6 +2192,14 @@ EXPORT_SYMBOL(dvb_dmxdev_init);
 
 void dvb_dmxdev_release(struct dmxdev *dmxdev)
 {
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+	if (dmxdev->osborn_source) {
+		struct dvb_demux *demux = container_of(dmxdev->demux, struct dvb_demux, dmx);
+
+		debugfs_remove_recursive(demux->osborn_debug_dir);
+		demux->osborn_debug_dir = NULL;
+	}
+#endif
 	mutex_lock(&dmxdev->mutex);
 	dmxdev->exit = 1;
 	mutex_unlock(&dmxdev->mutex);

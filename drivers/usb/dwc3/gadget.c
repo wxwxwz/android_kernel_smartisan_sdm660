@@ -2077,15 +2077,30 @@ static int __dwc3_gadget_ep_queue(struct dwc3_ep *dep, struct dwc3_request *req)
 	 * errors which will force us issue EndTransfer command.
 	 */
 	if (usb_endpoint_xfer_isoc(dep->endpoint.desc)) {
+		/*
+		 * An early XferNotReady belongs to one start only.  Do not
+		 * end a transfer on Osborn until a resource was assigned.
+		 * An empty active transfer must first be retired so that
+		 * the next XferNotReady supplies a fresh frame number.
+		 */
 		if (!(dep->flags & DWC3_EP_TRANSFER_STARTED)) {
-			if ((dep->flags & DWC3_EP_PENDING_REQUEST)) {
-				ret = __dwc3_gadget_start_isoc(dep);
-				if (ret < 0)
-					dwc3_osborn_event(dwc, dep->number, "ISOC QUEUE", ret, 0);
-				return ret;
-			}
+			if (!(dep->flags & DWC3_EP_PENDING_REQUEST))
+				return 0;
 
-			return 0;
+			if (dwc->is_osborn)
+				dep->flags &= ~DWC3_EP_PENDING_REQUEST;
+			ret = __dwc3_gadget_start_isoc(dep);
+			if (ret < 0)
+				dwc3_osborn_event(dwc, dep->number, "ISOC QUEUE", ret, 0);
+			return ret;
+		}
+
+		if (dwc->is_osborn && (dep->flags & DWC3_EP_PENDING_REQUEST)) {
+			dep->flags &= ~DWC3_EP_PENDING_REQUEST;
+			if (dep->resource_index && list_empty(&dep->started_list)) {
+				dwc3_stop_active_transfer(dep, true, true);
+				return 0;
+			}
 		}
 	}
 
@@ -3884,13 +3899,37 @@ out:
 	return ret;
 }
 
-static void dwc3_gadget_ep_cleanup_completed_requests(struct dwc3_ep *dep,
+/*
+ * A late event can race a newly queued Osborn request. Test the first
+ * outstanding TRB, not req->trb, which may already have been recycled for
+ * a long SG request. The remaining TRBs in a short chain may retain HWO.
+ */
+static bool dwc3_osborn_head_owned(struct dwc3_ep *dep)
+{
+	struct dwc3_request *req;
+
+	if (!dep->dwc->is_osborn)
+		return false;
+
+	req = next_request(&dep->started_list);
+	return req && req->num_trbs &&
+	       (READ_ONCE(dep->trb_pool[dep->trb_dequeue].ctrl) & DWC3_TRB_CTRL_HWO);
+}
+
+static bool dwc3_gadget_ep_cleanup_completed_requests(struct dwc3_ep *dep,
 		const struct dwc3_event_depevt *event, int status)
 {
 	struct dwc3_request	*req;
 
+	if (dep->dwc->is_osborn && list_empty(&dep->started_list))
+		dev_err_ratelimited(dep->dwc->dev, "%s: event status %x with no queued request\n",
+				    dep->name, event->status);
+
 	while (!list_empty(&dep->started_list)) {
 		int ret;
+
+		if (dwc3_osborn_head_owned(dep))
+			return false;
 
 		req = next_request(&dep->started_list);
 		ret = dwc3_gadget_ep_cleanup_completed_request(dep, event,
@@ -3904,6 +3943,8 @@ static void dwc3_gadget_ep_cleanup_completed_requests(struct dwc3_ep *dep,
 		if (!dep->endpoint.desc)
 			break;
 	}
+
+	return true;
 }
 
 static bool dwc3_gadget_ep_should_continue(struct dwc3_ep *dep)
@@ -3941,7 +3982,8 @@ static bool dwc3_gadget_endpoint_trbs_complete(struct dwc3_ep *dep,
 	struct dwc3		*dwc = dep->dwc;
 	bool			no_started_trb = true;
 
-	dwc3_gadget_ep_cleanup_completed_requests(dep, event, status);
+	if (!dwc3_gadget_ep_cleanup_completed_requests(dep, event, status))
+		return false;
 
 	if (dep->flags & DWC3_EP_END_TRANSFER_PENDING)
 		goto out;
@@ -4014,6 +4056,9 @@ static void dwc3_gadget_endpoint_transfer_complete(struct dwc3_ep *dep,
 		const struct dwc3_event_depevt *event)
 {
 	int status = 0;
+
+	if (dwc3_osborn_head_owned(dep))
+		return;
 
 	dep->flags &= ~DWC3_EP_TRANSFER_STARTED;
 

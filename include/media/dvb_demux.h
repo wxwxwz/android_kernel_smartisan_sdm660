@@ -156,6 +156,12 @@ struct dvb_demux_feed {
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	bool first_cc;
 	u8 scrambling_bits;
+	bool osborn_secured;
+	bool osborn_index_enabled;
+	u32 osborn_out_format;
+	u32 pes_tei_counter;
+	u32 pes_cont_err_counter;
+	u32 pes_ts_packets_num;
 #endif
 	bool pusi_seen;
 
@@ -238,6 +244,9 @@ struct dvb_demux {
 	u32 ts_packet_size;
 	u8 ts192[188 + DVB_OSBORN_TIMESTAMP_LEN];
 	size_t ts192_pos;
+	struct dentry *osborn_debug_dir;
+	atomic64_t osborn_crc_ns;
+	atomic64_t osborn_process_ns;
 #endif
 
 	struct mutex mutex;

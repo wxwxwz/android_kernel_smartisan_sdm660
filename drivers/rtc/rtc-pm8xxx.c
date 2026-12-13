@@ -66,6 +66,7 @@ struct qcom_uefi_rtc_info {
  * @allow_set_time:	whether the time can be set
  * @use_uefi:		use UEFI variable as fallback for offset
  * @alarm_irq:		alarm irq number
+ * @alarm_ws:		Osborn post-alarm wakeup hold
  * @regs:		register description
  * @dev:		device structure
  * @rtc_info:		qcom uefi rtc-info structure
@@ -79,6 +80,7 @@ struct pm8xxx_rtc {
 	bool allow_set_time;
 	bool use_uefi;
 	int alarm_irq;
+	struct wakeup_source *alarm_ws;
 	const struct pm8xxx_rtc_regs *regs;
 	struct device *dev;
 	struct qcom_uefi_rtc_info rtc_info;
@@ -487,12 +489,20 @@ static const struct rtc_class_ops pm8xxx_rtc_ops = {
 	.alarm_irq_enable = pm8xxx_rtc_alarm_irq_enable,
 };
 
+static void pm8xxx_alarm_ws_release(void *data)
+{
+	wakeup_source_unregister(data);
+}
+
 static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 {
 	struct pm8xxx_rtc *rtc_dd = dev_id;
 	const struct pm8xxx_rtc_regs *regs = rtc_dd->regs;
 	int rc;
 
+	/* RTC core relaxes its own wake source when irqwork finishes. */
+	if (rtc_dd->alarm_ws && rtc_dd->rtc == alarmtimer_get_rtcdev())
+		__pm_wakeup_event(rtc_dd->alarm_ws, 2 * MSEC_PER_SEC);
 	rtc_update_irq(rtc_dd->rtc, 1, RTC_IRQF | RTC_AF);
 
 	/* Disable alarm */
@@ -647,6 +657,21 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	rtc_dd->rtc->range_max = U32_MAX;
 
 	if (rtc_dd->alarm_irq) {
+		if (IS_ENABLED(CONFIG_PM_SLEEP) &&
+		    of_machine_is_compatible("smartisan,osborn") &&
+		    of_device_is_compatible(pdev->dev.of_node, "qcom,pm8941-rtc")) {
+			rtc_dd->alarm_ws = wakeup_source_register(&pdev->dev,
+								  "osborn-rtc-alarm");
+			if (!rtc_dd->alarm_ws)
+				return -ENOMEM;
+
+			/* Devres frees the IRQ before releasing its wake source. */
+			rc = devm_add_action_or_reset(&pdev->dev, pm8xxx_alarm_ws_release,
+						      rtc_dd->alarm_ws);
+			if (rc)
+				return rc;
+		}
+
 		rc = devm_request_any_context_irq(&pdev->dev, rtc_dd->alarm_irq,
 						  pm8xxx_alarm_trigger,
 						  IRQF_TRIGGER_RISING,
