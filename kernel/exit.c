@@ -930,6 +930,10 @@ void __noreturn do_exit(long code)
 
 	io_uring_files_cancel();
 	exit_signals(tsk);  /* sets PF_EXITING */
+#ifdef CONFIG_CGROUP_SCHEDTUNE
+	/* PF_EXITING prevents another task from reattaching the group. */
+	sched_set_group_id(tsk, 0);
+#endif
 
 	trace_android_vh_exit_check(current);
 	seccomp_filter_release(tsk);

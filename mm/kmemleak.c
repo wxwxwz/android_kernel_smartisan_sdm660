@@ -233,7 +233,7 @@ static unsigned long jiffies_last_scan;
 /* delay between automatic memory scannings */
 static unsigned long jiffies_scan_wait;
 /* enables or disables the task stacks scanning */
-static int kmemleak_stack_scan = 1;
+static int kmemleak_stack_scan = !IS_ENABLED(CONFIG_DEBUG_TASK_STACK_SCAN_OFF);
 /* protects the memory scanning, parameters and debug/kmemleak file access */
 static DEFINE_MUTEX(scan_mutex);
 /* setting kmemleak=on, will set this var, skipping the disable */

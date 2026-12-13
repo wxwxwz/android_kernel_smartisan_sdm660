@@ -1339,6 +1339,15 @@ config SCHED_INFO
 	bool
 	default n
 
+config SYSRQ_SCHED_DEBUG
+	bool "Print scheduler details in SysRq task dumps" if OSBORN_CORE_COMPAT
+	default y
+	help
+	  Include the scheduler header and per-CPU runqueue state when
+	  dumping all tasks. Disable to shorten the dump on Osborn.
+	  Task stacks are still printed when this option is disabled.
+	  Leave this enabled to inspect CPU load during scheduler stalls.
+
 config SCHEDSTATS
 	bool "Collect scheduler statistics"
 	depends on PROC_FS

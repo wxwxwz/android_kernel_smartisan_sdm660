@@ -64,6 +64,7 @@
 #include <linux/thread_info.h>
 #include <linux/rcupdate.h>
 #include <linux/netdevice.h>
+#include <linux/osborn_napi.h>
 #include <linux/osborn_seemp.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
@@ -2235,6 +2236,14 @@ int __sys_sendto(int fd, void __user *buff, size_t len, unsigned int flags,
 	struct msghdr msg;
 
 	osborn_seemp_sendto(fd, len);
+#ifdef CONFIG_IP_OSBORN_COMPAT
+	/* Validate the factory range before import_ubuf caps it to MAX_RW_COUNT. */
+	if (osborn_softnet) {
+		len = min_t(size_t, len, INT_MAX);
+		if (unlikely(!access_ok(buff, len)))
+			return -EFAULT;
+	}
+#endif
 	err = import_ubuf(ITER_SOURCE, buff, len, &msg.msg_iter);
 	if (unlikely(err))
 		return err;

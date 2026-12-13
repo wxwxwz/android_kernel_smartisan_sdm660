@@ -1192,6 +1192,9 @@ void sysrq_sched_debug_show(void)
 {
 	int cpu;
 
+	if (!IS_ENABLED(CONFIG_SYSRQ_SCHED_DEBUG))
+		return;
+
 	sched_debug_header(NULL);
 	for_each_online_cpu(cpu) {
 		/*
@@ -1376,11 +1379,13 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	if (osborn_sched_active()) {
 		/* Use the normalized PELT signal in place of the 4.4 WALT window. */
+		unsigned int load_avg;
 		unsigned long load_avg_pct_pelt;
 
-		load_avg_pct_pelt = div_u64((u64)READ_ONCE(p->se.avg.util_avg) * 100,
-					    SCHED_CAPACITY_SCALE);
-
+		load_avg = div_u64((u64)READ_ONCE(p->se.avg.util_avg) * 100,
+				   SCHED_CAPACITY_SCALE);
+		load_avg_pct_pelt = load_avg;
+		__P(load_avg);
 		__P(load_avg_pct_pelt);
 	}
 #endif

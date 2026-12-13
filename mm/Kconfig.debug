@@ -178,6 +178,33 @@ config PAGE_POISONING
 
 	  If unsure, say N
 
+config PAGE_POISONING_ENABLE_DEFAULT
+	bool "Enable page poisoning by default"
+	depends on PAGE_POISONING && OSBORN_CORE_COMPAT
+	help
+	  Start with page poisoning enabled. The page_poison command line
+	  parameter can override this default at boot. Checking starts
+	  before the first allocation from the buddy allocator. This adds
+	  memory traffic to both allocation and free paths.
+
+config PAGE_POISONING_NO_SANITY
+	bool "Skip checking the poison pattern on allocation"
+	depends on PAGE_POISONING && OSBORN_CORE_COMPAT
+	help
+	  Fill freed pages but skip verifying their contents on allocation.
+	  This disables corruption detection by the page poison checker.
+	  The fill still touches each byte when pages are released. This
+	  option has no effect if poisoning is disabled at boot.
+
+config PAGE_POISONING_ZERO
+	bool "Use a zero pattern for page poisoning"
+	depends on PAGE_POISONING && OSBORN_CORE_COMPAT && !HIBERNATION
+	help
+	  Use zero instead of the normal poison byte. Writes of zero to
+	  freed memory cannot be detected with this pattern. Requests for
+	  zeroed allocations still use the normal allocator safeguards.
+	  This option is unavailable with hibernation.
+
 config DEBUG_PAGE_REF
 	bool "Enable tracepoint to track down page reference manipulation"
 	depends on DEBUG_KERNEL
@@ -297,6 +324,15 @@ config DEBUG_KMEMLEAK_DEFAULT_OFF
 	help
 	  Say Y here to disable kmemleak by default. It can then be enabled
 	  on the command line via kmemleak=on.
+
+config DEBUG_TASK_STACK_SCAN_OFF
+	bool "Disable kmemleak task stack scanning by default"
+	depends on DEBUG_KMEMLEAK
+	help
+	  Skip task stacks in the initial scan policy. Write stack=on to
+	  the kmemleak debugfs file to include them in later scans.
+	  Objects referenced only from a stack may be reported as leaks
+	  while stack scanning is disabled.
 
 config DEBUG_KMEMLEAK_AUTO_SCAN
 	bool "Enable kmemleak auto scan thread on boot up"

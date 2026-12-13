@@ -574,6 +574,22 @@ static inline size_t ecryptfs_record_bytes(const struct ecryptfs_crypt_stat *cs)
 		return 64;
 	return 0;
 }
+
+/* Only the Osborn AES-XTS record includes a second, salt-sized half. */
+static inline size_t
+ecryptfs_get_key_size_to_restore_key(size_t stored_key_size,
+				     const struct ecryptfs_crypt_stat *cs)
+{
+	if (!cs || stored_key_size > sizeof(cs->key))
+		return 0;
+	if (!cs->cipher_mode[0])
+		return stored_key_size;
+	if (!ecryptfs_osborn || strcmp(cs->cipher, "aes") ||
+	    strcmp(cs->cipher_mode, "xts") || stored_key_size != 64)
+		return 0;
+	return stored_key_size - 32;
+}
+
 extern const struct address_space_operations ecryptfs_aops;
 extern int ecryptfs_verbosity;
 extern unsigned int ecryptfs_message_buf_len;

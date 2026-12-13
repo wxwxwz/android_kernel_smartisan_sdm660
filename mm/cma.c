@@ -151,6 +151,8 @@ bool cma_validate_zones(struct cma *cma)
 	return true;
 }
 
+static bool osborn_cma_retry __ro_after_init;
+
 static void __init cma_activate_area(struct cma *cma)
 {
 	unsigned long pfn, end_pfn, early_pfn[CMA_MAX_RANGES];
@@ -179,6 +181,12 @@ static void __init cma_activate_area(struct cma *cma)
 		} else {
 			count = 0;
 		}
+
+		/* The early allocations remain reserved and must stay tracked. */
+		if (osborn_cma_retry && count < cmr->count &&
+		    !PageHighMem(pfn_to_page(early_pfn[r])))
+			kmemleak_free_part_phys(PFN_PHYS(early_pfn[r]),
+						(cmr->count - count) << PAGE_SHIFT);
 
 		if (cma->gcma) {
 			register_gcma_area(cma->name, PFN_PHYS(early_pfn[r]),
@@ -224,8 +232,6 @@ cleanup:
 	cma->available_count = cma->count = 0;
 	pr_err("CMA area %s could not be activated\n", cma->name);
 }
-
-static bool osborn_cma_retry __ro_after_init;
 
 static int __init cma_init_reserved_areas(void)
 {

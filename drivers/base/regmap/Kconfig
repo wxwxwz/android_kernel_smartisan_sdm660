@@ -82,6 +82,14 @@ config REGMAP_SOUNDWIRE
 	tristate
 	depends on SOUNDWIRE
 
+config REGMAP_SWR
+	tristate
+	depends on ARCH_QCOM && OF
+	default REGMAP_SOUNDWIRE
+	help
+	  Accept Osborn's 16-bit SoundWire register addresses on the
+	  existing SoundWire bus. Standard 32-bit addresses are unchanged.
+
 config REGMAP_SOUNDWIRE_MBQ
 	tristate
 	depends on SOUNDWIRE

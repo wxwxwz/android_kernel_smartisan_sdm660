@@ -3291,6 +3291,12 @@ extern void cfs_bandwidth_usage_dec(void);
 
 #define NOHZ_KICK_MASK		(NOHZ_BALANCE_KICK | NOHZ_STATS_KICK | NOHZ_NEXT_KICK)
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+/* Idle balancer selection policy, separate from the NOHZ request bits. */
+#define NOHZ_KICK_ANY		0
+#define NOHZ_KICK_RESTRICT	1
+#endif
+
 #define nohz_flags(cpu)		(&cpu_rq(cpu)->nohz_flags)
 
 extern void nohz_balance_exit_idle(struct rq *rq);

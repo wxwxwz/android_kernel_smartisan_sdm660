@@ -142,6 +142,16 @@ source "net/mptcp/Kconfig"
 
 endif # if INET
 
+config SOCKEV_NLMCAST
+	bool "Enable SOCKEV Netlink Multicast"
+	depends on IP_OSBORN_COMPAT && SMC = n
+	default y
+	help
+	  Deliver IPv4 and IPv6 bind and listen notifications to privileged
+	  subscribers in the initial network namespace on Smartisan Osborn.
+	  Protocol 22 is shared with SMC, so the two cannot coexist. Turning
+	  this off leaves the in-kernel socket event notifier available.
+
 config NETWORK_SECMARK
 	bool "Security Marking"
 	help

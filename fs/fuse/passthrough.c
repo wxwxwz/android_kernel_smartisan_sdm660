@@ -8,6 +8,7 @@
 #include "fuse_i.h"
 
 #include <linux/file.h>
+#include <linux/fs_stack.h>
 #include <linux/backing-file.h>
 #include <linux/splice.h>
 #include <linux/pagemap.h>
@@ -99,7 +100,19 @@ static void fuse_passthrough_end_write(struct kiocb *iocb, ssize_t ret)
 	struct file *backing_file = fuse_file_passthrough(ff);
 	struct inode *backing_inode = file_inode(backing_file);
 
-	if (!fc->writeback_cache) {
+	if (fc->osborn_fd) {
+		struct fuse_inode *fi = get_fuse_inode(inode);
+
+		if (ret < 0)
+			return;
+		/* Read the actual size on completion, including async appends. */
+		spin_lock(&fi->lock);
+		fi->attr_version = atomic64_inc_return(&fc->attr_version);
+		fsstack_copy_inode_size(inode, backing_inode);
+		fsstack_copy_attr_times(inode, backing_inode);
+		spin_unlock(&fi->lock);
+		fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
+	} else if (!fc->writeback_cache) {
 		fuse_write_update_attr(inode, iocb->ki_pos, ret);
 	} else {
 		inode_set_mtime_to_ts(inode, inode_get_mtime(backing_inode));
@@ -136,6 +149,8 @@ ssize_t fuse_passthrough_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 	write_inode_now(file_inode(file), 1);
 	ret = backing_file_read_iter(backing_file, iter, iocb, iocb->ki_flags,
 				     &ctx);
+	if (ff->fm->fc->osborn_fd && (ret >= 0 || ret == -EIOCBQUEUED))
+		fsstack_copy_attr_atime(file_inode(file), file_inode(backing_file));
 
 	return ret;
 }

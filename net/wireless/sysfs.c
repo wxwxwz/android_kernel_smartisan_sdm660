@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/nl80211.h>
+#include <linux/of.h>
 #include <linux/rtnetlink.h>
 #include <net/cfg80211.h>
 #include "sysfs.h"
@@ -94,6 +95,7 @@ static void cfg80211_leave_all(struct cfg80211_registered_device *rdev)
 static int wiphy_suspend(struct device *dev)
 {
 	struct cfg80211_registered_device *rdev = dev_to_rdev(dev);
+	struct device *parent = wiphy_dev(&rdev->wiphy);
 	int ret = 0;
 
 	rdev->suspend_at = ktime_get_boottime_seconds();
@@ -101,6 +103,14 @@ static int wiphy_suspend(struct device *dev)
 	rtnl_lock();
 	if (!rdev->wiphy.registered)
 		goto out_unlock_rtnl;
+
+	/*
+	 * An idle Osborn WCN3990 can suspend directly without a WoWLAN
+	 * request. Active mac80211 interfaces still need channel cleanup.
+	 */
+	if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && !rdev->opencount && parent &&
+	    of_device_is_compatible(parent->of_node, "smartisan,osborn-wcn3990-wifi"))
+		goto suspend_no_wowlan;
 
 	if (rdev->wiphy.wowlan_config) {
 		scoped_guard(wiphy, &rdev->wiphy) {
@@ -116,6 +126,7 @@ static int wiphy_suspend(struct device *dev)
 	/* Driver refused to configure wowlan (ret = 1) or no wowlan */
 
 	cfg80211_leave_all(rdev);
+suspend_no_wowlan:
 	scoped_guard(wiphy, &rdev->wiphy) {
 		cfg80211_process_rdev_events(rdev);
 		cfg80211_process_wiphy_works(rdev, NULL);
