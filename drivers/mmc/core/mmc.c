@@ -2344,6 +2344,31 @@ static bool _mmc_cache_enabled(struct mmc_host *host)
 }
 
 /*
+ * Order earlier writes without promising persistence. The caller must claim
+ * the host and drain queued I/O. Never substitute this for a cache flush.
+ */
+int mmc_cache_barrier(struct mmc_card *card)
+{
+	int err;
+
+	if (!mmc_card_mmc(card) || !card->ext_csd.cache_ctrl ||
+	    (card->quirks & MMC_QUIRK_CACHE_DISABLE))
+		return 0;
+	if (!card->osborn || !card->osborn->barrier_enabled)
+		return -EOPNOTSUPP;
+	if (!card->host->claimed || card->ext_csd.cmdq_en)
+		return -EBUSY;
+
+	/* The device can promote a barrier to a full flush. */
+	err = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_FLUSH_CACHE,
+			 0x2, CACHE_FLUSH_TIMEOUT_MS);
+	if (err)
+		pr_err("%s: cache barrier error %d\n", mmc_hostname(card->host), err);
+	return err;
+}
+EXPORT_SYMBOL(mmc_cache_barrier);
+
+/*
  * Flush the internal cache of the eMMC to non-volatile storage.
  */
 static int _mmc_flush_cache(struct mmc_host *host)

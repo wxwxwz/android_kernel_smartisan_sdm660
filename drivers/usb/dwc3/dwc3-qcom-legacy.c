@@ -773,6 +773,14 @@ static void dwc3_msm_notify_event(struct dwc3 *dwc, unsigned int event, unsigned
 		if (qcom->pwr_event_irq)
 			dwc3_qcom_setbits(base, PWR_EVNT_IRQ_MASK_REG, PWR_EVNT_LPM_OUT_L1_MASK);
 		break;
+	case DWC3_CONTROLLER_SET_CURRENT_DRAW_EVENT:
+		if (dwc->usb_psy && !dwc->usb2_phy)
+			schedule_work(&dwc->vbus_draw_work);
+		break;
+	case DWC3_CONTROLLER_NOTIFY_OTG_EVENT:
+		if (!dwc->suspended)
+			pm_request_resume(dwc->dev);
+		break;
 	case DWC3_CONTROLLER_NOTIFY_DISABLE_UPDXFER:
 		dwc3_dbm_disable_update_xfer(qcom->dbm, value);
 		break;

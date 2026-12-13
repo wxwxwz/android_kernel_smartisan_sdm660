@@ -24,7 +24,6 @@
 
 #include <asm/div64.h>
 
-#include "../clk.h"
 #include "clk-rcg.h"
 #include "common.h"
 
@@ -1139,6 +1138,79 @@ static int clk_byte2_determine_rate(struct clk_hw *hw,
 
 	return 0;
 }
+
+/* SDM660 escape clocks round the HID divisor down, unlike byte clocks. */
+static u32 clk_esc_div(struct clk_rcg2 *rcg, unsigned long parent_rate,
+		       unsigned long rate)
+{
+	u64 div = div64_u64(2ULL * parent_rate, rate);
+
+	return clamp_t(u64, div, 1, BIT(rcg->hid_width)) - 1;
+}
+
+static int clk_esc_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	unsigned long parent_rate = req->best_parent_rate;
+	u32 div;
+
+	if (!req->rate || !req->best_parent_hw || !parent_rate)
+		return -EINVAL;
+
+	/* ESC does not propagate its request to the shared DSI byte source. */
+	div = clk_esc_div(rcg, parent_rate, req->rate);
+	req->rate = calc_rate(parent_rate, 0, 0, 0, div);
+	return req->rate > 19200000 ? -ERANGE : 0;
+}
+
+static int clk_esc_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
+				       unsigned long parent_rate, u8 index)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	struct freq_tbl f = {};
+
+	if (!rate || !parent_rate || index >= clk_hw_get_num_parents(hw))
+		return -EINVAL;
+
+	f.src = rcg->parent_map[index].src;
+	f.pre_div = clk_esc_div(rcg, parent_rate, rate);
+	if (calc_rate(parent_rate, 0, 0, 0, f.pre_div) > 19200000)
+		return -ERANGE;
+
+	return clk_rcg2_configure(rcg, &f);
+}
+
+static int clk_esc_set_rate(struct clk_hw *hw, unsigned long rate,
+			    unsigned long parent_rate)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	u32 cfg;
+	int ret, i;
+
+	ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
+	if (ret)
+		return ret;
+	cfg = (cfg & CFG_SRC_SEL_MASK) >> CFG_SRC_SEL_SHIFT;
+	for (i = 0; i < clk_hw_get_num_parents(hw); i++)
+		if (cfg == rcg->parent_map[i].cfg)
+			return clk_esc_set_rate_and_parent(hw, rate, parent_rate, i);
+
+	return -EINVAL;
+}
+
+const struct clk_ops clk_esc_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
+	.is_enabled = clk_rcg2_is_enabled,
+	.get_parent = clk_rcg2_get_parent,
+	.set_parent = clk_rcg2_set_parent,
+	.recalc_rate = clk_rcg2_recalc_rate,
+	.determine_rate = clk_esc_determine_rate,
+	.set_rate = clk_esc_set_rate,
+	.set_rate_and_parent = clk_esc_set_rate_and_parent,
+};
+EXPORT_SYMBOL_GPL(clk_esc_ops);
 
 static int clk_byte2_set_rate(struct clk_hw *hw, unsigned long rate,
 			 unsigned long parent_rate)

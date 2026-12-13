@@ -88,6 +88,18 @@ properties:
       builds.
     type: boolean
 
+  snps,nominal-elastic-buffer:
+    type: boolean
+    description: Use the nominal elastic buffer setting instead of half full.
+
+  snps,usb3-u1u2-disable:
+    type: boolean
+    description: Disable SuperSpeed U1 and U2 link power states.
+
+  snps,bus-suspend-enable:
+    type: boolean
+    description: Allow the controller to enter low power mode during bus suspend.
+
   snps,disable-clk-gating:
     type: boolean
     description:

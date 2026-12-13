@@ -23,6 +23,35 @@ config DVB_OSBORN_COMPAT
 	  Support the Osborn 4.4 demux and DVR output buffer commands.
 	  The internal read-only mmap path is separate from DVB vb2.
 
+config DVB_MPQ
+	bool "Qualcomm MPQ DVB adapter"
+	depends on DVB_OSBORN_COMPAT && ARCH_QCOM
+	default y
+	help
+	  Register the MPQ adapter on Osborn and provide stream interfaces
+	  to the in-kernel decoder clients.
+	  Disable this to retain the generic DVB APIs without advertising
+	  a Qualcomm adapter on the Osborn device.
+
+config DVB_MPQ_DEMUX
+	bool "MPQ software demux"
+	depends on DVB_MPQ
+	default y
+	help
+	  Create software transport stream filters with DVR memory inputs.
+	  No external TSIF or hardware decoder is required.
+	  Disable this to keep the adapter and stream buffer interfaces
+	  without creating memory-backed DVR and demux nodes.
+
+config DVB_MPQ_NUM_DMX_DEVICES
+	int "Number of MPQ software demux devices"
+	depends on DVB_MPQ_DEMUX
+	range 1 4
+	default 4
+	help
+	  Each device uses a separate memory input. The Osborn source ABI
+	  defines the four input identifiers DVR0 through DVR3.
+
 config DVB_NET
 	bool "DVB Network Support"
 	default (NET && INET)

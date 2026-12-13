@@ -137,6 +137,17 @@ static const struct __extcon_info {
 		.name = "SPDIF-OUT",
 	},
 
+	[EXTCON_USB_CC] = {
+		.type = EXTCON_TYPE_USB,
+		.id = EXTCON_USB_CC,
+		.name = "USB-CC",
+	},
+	[EXTCON_USB_SPEED] = {
+		.type = EXTCON_TYPE_USB,
+		.id = EXTCON_USB_SPEED,
+		.name = "USB-SPEED",
+	},
+
 	/* Display external connector */
 	[EXTCON_DISP_HDMI] = {
 		.type = EXTCON_TYPE_DISP,

@@ -1895,6 +1895,22 @@ static int mmc_devfreq_set_target(struct device *dev, unsigned long *freq, u32 f
 	return err == -EAGAIN ? 0 : err;
 }
 
+bool mmc_can_scale_clk(struct mmc_host *host)
+{
+	return mmc_is_osborn && host && host->bus_ops && host->bus_ops->change_bus_speed &&
+	       !host->cqe_enabled && IS_REACHABLE(CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND) &&
+	       of_property_present(mmc_dev(host)->of_node, "qcom,devfreq,freq-table");
+}
+
+unsigned long mmc_get_max_frequency(struct mmc_host *host)
+{
+	struct mmc_card *card = host->card;
+
+	if (card && mmc_card_sd(card))
+		return min(host->f_max, mmc_sd_get_max_clock(card));
+	return host->f_max;
+}
+
 int mmc_init_clk_scaling(struct mmc_host *host, unsigned int floor,
 			 unsigned int ceiling)
 {
@@ -1904,8 +1920,7 @@ int mmc_init_clk_scaling(struct mmc_host *host, unsigned int floor,
 	unsigned int low, high;
 	u32 rates[2];
 
-	if (!mmc_is_osborn || !IS_REACHABLE(CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND) ||
-	    host->cqe_enabled || !host->bus_ops->change_bus_speed ||
+	if (!mmc_can_scale_clk(host) ||
 	    of_property_read_u32_array(mmc_dev(host)->of_node,
 				       "qcom,devfreq,freq-table", rates, 2))
 		return 0;
@@ -2330,7 +2345,7 @@ int mmc_attach_sd(struct mmc_host *host)
 		goto remove_card;
 
 	mmc_claim_host(host);
-	err = mmc_init_clk_scaling(host, host->f_min, mmc_sd_get_max_clock(host->card));
+	err = mmc_init_clk_scaling(host, host->f_min, mmc_get_max_frequency(host));
 	if (err) {
 		mmc_release_host(host);
 		goto remove_card;

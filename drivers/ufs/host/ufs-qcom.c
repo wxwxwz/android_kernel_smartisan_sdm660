@@ -2447,8 +2447,8 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 			 "HCI Vendor Specific Registers ");
 
 	ufs_qcom_print_hw_debug_reg_all(hba, NULL, ufs_qcom_dump_regs_wrapper);
-	if (host->osborn)
-		ufs_qcom_phy_dbg_register_dump(host->generic_phy);
+	if (host->osborn && (!in_task() || irqs_disabled()))
+		return;
 
 	if (hba->mcq_enabled) {
 		reg = ufs_qcom_get_debug_reg_offset(host, UFS_RD_REG_MCQ);
@@ -2465,6 +2465,10 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 		ufshcd_dump_regs(hba, UFS_TEST_BUS, 4, "UFS_TEST_BUS ");
 		cond_resched();
 		ufs_qcom_dump_testbus(hba);
+		if (host->osborn) {
+			cond_resched();
+			ufs_qcom_phy_dbg_register_dump(host->generic_phy);
+		}
 	}
 }
 

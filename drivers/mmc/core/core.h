@@ -123,6 +123,8 @@ static inline void mmc_record_sdio_pm(struct mmc_host *host, bool resume,
 #endif
 
 extern bool mmc_is_osborn;
+bool mmc_can_scale_clk(struct mmc_host *host);
+unsigned long mmc_get_max_frequency(struct mmc_host *host);
 int mmc_init_clk_scaling(struct mmc_host *host, unsigned int floor,
 			 unsigned int ceiling);
 void mmc_exit_clk_scaling(struct mmc_card *card);

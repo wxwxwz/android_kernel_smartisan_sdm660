@@ -385,7 +385,7 @@ void __dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr, size_t size,
 
 	BUG_ON(!valid_dma_direction(dir));
 	if (dma_map_direct(dev, ops))
-		dma_direct_sync_single_for_cpu(dev, addr, size, dir, true);
+		dma_direct_sync_single_for_cpu(dev, addr, size, dir, true, 0);
 	else if (use_dma_iommu(dev))
 		iommu_dma_sync_single_for_cpu(dev, addr, size, dir);
 	else if (ops->sync_single_for_cpu)
@@ -540,7 +540,14 @@ EXPORT_SYMBOL(dma_get_sgtable_attrs);
  */
 pgprot_t dma_pgprot(struct device *dev, pgprot_t prot, unsigned long attrs)
 {
-	if (dev_is_dma_coherent(dev))
+	bool coherent = dev_is_dma_coherent(dev);
+
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	if ((attrs & (DMA_ATTR_FORCE_COHERENT | DMA_ATTR_FORCE_NON_COHERENT)) &&
+	    dma_alloc_direct(dev, get_dma_ops(dev)))
+		coherent = dma_direct_is_coherent(dev, attrs);
+#endif
+	if (coherent)
 		return prot;
 #ifdef CONFIG_ARCH_HAS_DMA_WRITE_COMBINE
 	if (attrs & DMA_ATTR_WRITE_COMBINE)

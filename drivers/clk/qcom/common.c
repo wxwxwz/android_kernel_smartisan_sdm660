@@ -14,8 +14,6 @@
 #include <linux/of.h>
 #include <linux/seq_file.h>
 
-#include "../clk.h"
-
 #include "common.h"
 #include "clk-alpha-pll.h"
 #include "clk-branch.h"
@@ -73,7 +71,7 @@ static void list_registers(struct seq_file *s, struct clk_hw *hw,
 	} else if (ops == &clk_rcg2_ops || ops == &clk_rcg2_floor_ops ||
 		   ops == &clk_osborn_ahb_ops || ops == &clk_osborn_video_ops ||
 		   ops == &clk_osborn_gfx3d_ops || ops == &clk_byte2_ops ||
-		   ops == &clk_pixel_ops || ops == &clk_dp_ops) {
+		   ops == &clk_pixel_ops || ops == &clk_dp_ops || ops == &clk_esc_ops) {
 		static const char * const names[] = {
 			"CMD_RCGR", "CFG_RCGR", "M_VAL", "N_VAL", "D_VAL",
 		};

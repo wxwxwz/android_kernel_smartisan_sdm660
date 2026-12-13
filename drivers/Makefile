@@ -19,6 +19,7 @@ obj-y				+= pwm/
 
 # LEDs must come before PCI, it is needed by NPEM driver
 obj-y				+= leds/
+obj-$(CONFIG_SWITCH)		+= switch/
 
 obj-y				+= pci/
 

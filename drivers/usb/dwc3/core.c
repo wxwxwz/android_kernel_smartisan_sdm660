@@ -112,7 +112,7 @@ static int dwc3_get_dr_mode(struct dwc3 *dwc)
 	return 0;
 }
 
-void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
+void dwc3_usb3_phy_suspend(struct dwc3 *dwc, bool enable)
 {
 	u32 reg;
 	int i;
@@ -126,6 +126,14 @@ void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
 
 		dwc3_writel(dwc, DWC3_GUSB3PIPECTL(i), reg);
 	}
+}
+
+void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
+{
+	u32 reg;
+	int i;
+
+	dwc3_usb3_phy_suspend(dwc, enable);
 
 	for (i = 0; i < dwc->num_usb2_ports; i++) {
 		reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(i));
@@ -2411,7 +2419,7 @@ static void dwc3_vbus_draw_work(struct work_struct *work)
 	union power_supply_propval val = {0};
 	int ret;
 
-	val.intval = 1000 * (dwc->current_limit);
+	val.intval = 1000 * READ_ONCE(dwc->current_limit);
 	ret = power_supply_set_property(dwc->usb_psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);
 
 	if (ret < 0)

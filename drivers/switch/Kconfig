@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menuconfig SWITCH
+	tristate "Switch class support"
+	help
+	  Allow drivers to publish named switch states under /sys/class/switch.
+	  A state change notifies userspace with the SWITCH_NAME and
+	  SWITCH_STATE environment variables. Enable this for Android
+	  applications which use the legacy switch class interface.
+
+config SWITCH_GPIO
+	tristate "GPIO switch support"
+	depends on SWITCH && GPIOLIB
+	help
+	  Report the level of a GPIO input through the switch class.
+	  The platform data supplies the GPIO number, switch name and
+	  optional strings for the two states. Both rising and falling
+	  edges update the reported state.

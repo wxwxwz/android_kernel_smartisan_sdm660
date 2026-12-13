@@ -425,10 +425,14 @@ static void osborn_sync_dump(struct sync_file *sync, int status, int ms)
 	struct dma_fence_unwrap iter;
 	struct dma_fence *fence;
 	unsigned int count = 0;
+	char name[64];
 
 	if (!__ratelimit(&limit))
 		return;
-	pr_info("sync wait %d ms, status %d\n", ms, status);
+	/* Keep the legacy diagnostic name separate from the 32-byte UAPI. */
+	sync_file_get_name(sync, name, sizeof(name));
+	pr_info("sync wait %d ms, status %d, fence %*pE\n",
+		ms, status, (int)strlen(name), name);
 	dma_fence_unwrap_for_each(fence, &iter, sync->fence) {
 		struct sync_fence_info info = {};
 

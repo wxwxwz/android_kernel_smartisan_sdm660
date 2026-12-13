@@ -86,6 +86,12 @@
  */
 #define DMA_ATTR_CPU_CACHE_CLEAN	(1UL << 11)
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+/* Direct DMA only. The matching unmap/free must use the same attributes. */
+#define DMA_ATTR_FORCE_COHERENT		(1UL << 12)
+#define DMA_ATTR_FORCE_NON_COHERENT	(1UL << 13)
+#endif
+
 /*
  * A dma_addr_t can hold any valid DMA or bus address for the platform.  It can
  * be given to a device to use as a DMA source or target.  It is specific to a

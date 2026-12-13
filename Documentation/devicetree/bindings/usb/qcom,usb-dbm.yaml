@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/qcom,usb-dbm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm USB Device Bus Manager
+
+maintainers:
+  - linux-arm-msm@vger.kernel.org
+
+description: |
+  The Device Bus Manager transfers USB endpoint data between the DWC3
+  controller and the Qualcomm Bus Access Manager.
+
+properties:
+  compatible:
+    enum:
+      - qcom,usb-dbm-1p4
+      - qcom,usb-dbm-1p5
+
+  reg:
+    maxItems: 1
+
+  qcom,reset-ep-after-lpm-resume:
+    type: boolean
+    description: Reset DBM endpoints after exiting low power mode.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    dbm@a8f8000 {
+        compatible = "qcom,usb-dbm-1p5";
+        reg = <0x0a8f8000 0x300>;
+        qcom,reset-ep-after-lpm-resume;
+    };

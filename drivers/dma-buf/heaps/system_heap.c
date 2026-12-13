@@ -21,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/printk.h>
 #include <linux/scatterlist.h>
+#include <linux/slab.h>
 #include <linux/swiotlb.h>
 #include <linux/vmalloc.h>
 
@@ -273,33 +274,72 @@ static int system_heap_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 	return 0;
 }
 
+struct pages_mem {
+	struct page **pages;
+	size_t size;
+	void (*free_fn)(const void *addr);
+};
+
+static int __maybe_unused msm_ion_heap_alloc_pages_mem(struct pages_mem *mem)
+{
+	size_t count = mem->size >> PAGE_SHIFT;
+
+	if (!count || count > UINT_MAX)
+		return -EINVAL;
+
+	mem->pages = kvmalloc_array(count, sizeof(*mem->pages), GFP_KERNEL);
+	mem->free_fn = kvfree;
+	return mem->pages ? 0 : -ENOMEM;
+}
+
+static void msm_ion_heap_free_pages_mem(struct pages_mem *mem)
+{
+	mem->free_fn(mem->pages);
+}
+
 static void *system_heap_do_vmap(struct system_heap_buffer *buffer)
 {
 	struct sg_table *table = &buffer->sg_table;
-	int npages = PAGE_ALIGN(buffer->len) / PAGE_SIZE;
-	struct page **pages = vmalloc(sizeof(struct page *) * npages);
-	struct page **tmp = pages;
+	struct pages_mem mem = { .size = PAGE_ALIGN(buffer->len) };
+	size_t npages = mem.size >> PAGE_SHIFT;
 	struct sg_page_iter piter;
 	pgprot_t pgprot = PAGE_KERNEL;
-	void *vaddr;
+	void *vaddr = ERR_PTR(-EINVAL);
+	size_t i = 0;
 
-	if (!pages)
-		return ERR_PTR(-ENOMEM);
+#ifdef CONFIG_DMABUF_OSBORN_ION
+	if (buffer->ion_flags) {
+		int ret = msm_ion_heap_alloc_pages_mem(&mem);
+
+		if (ret)
+			return ERR_PTR(ret);
+	} else
+#endif
+	{
+		if (!npages || npages > UINT_MAX)
+			return ERR_PTR(-EINVAL);
+		mem.pages = vmalloc_array(npages, sizeof(*mem.pages));
+		if (!mem.pages)
+			return ERR_PTR(-ENOMEM);
+		mem.free_fn = vfree;
+	}
 
 	if (buffer->uncached)
 		pgprot = pgprot_writecombine(PAGE_KERNEL);
 
 	for_each_sgtable_page(table, &piter, 0) {
-		WARN_ON(tmp - pages >= npages);
-		*tmp++ = sg_page_iter_page(&piter);
+		if (WARN_ON_ONCE(i >= npages))
+			goto out;
+		mem.pages[i++] = sg_page_iter_page(&piter);
 	}
+	if (WARN_ON_ONCE(i != npages))
+		goto out;
 
-	vaddr = vmap(pages, npages, VM_MAP, pgprot);
-	vfree(pages);
-
+	vaddr = vmap(mem.pages, npages, VM_MAP, pgprot);
 	if (!vaddr)
-		return ERR_PTR(-ENOMEM);
-
+		vaddr = ERR_PTR(-ENOMEM);
+out:
+	msm_ion_heap_free_pages_mem(&mem);
 	return vaddr;
 }
 

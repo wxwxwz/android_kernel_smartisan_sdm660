@@ -1176,6 +1176,9 @@ static int __init osborn_mpq_register(void)
 	if (ret < 0)
 		return ret;
 
+	if (!IS_ENABLED(CONFIG_DVB_MPQ_DEMUX))
+		return 0;
+
 	for (i = 0; i < OSBORN_MPQ_DEMUX_COUNT; i++) {
 		ret = osborn_mpq_init_channel(i);
 		if (ret)
@@ -1225,7 +1228,7 @@ static int __init init_dvbdev(void)
 	dvb_class->devnode = dvb_devnode;
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	/* Built in only. Publish nodes after class and devnode setup. */
-	if (of_machine_is_compatible("smartisan,osborn")) {
+	if (IS_ENABLED(CONFIG_DVB_MPQ) && of_machine_is_compatible("smartisan,osborn")) {
 		retval = osborn_mpq_register();
 		if (retval)
 			pr_err("Osborn software demux registration failed: %d\n", retval);

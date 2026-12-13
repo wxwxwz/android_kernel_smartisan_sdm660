@@ -35,6 +35,7 @@
 #include <linux/cdev.h>
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
+#include <linux/bitops.h>
 #include <linux/string.h>
 #include <linux/string_helpers.h>
 #include <linux/delay.h>
@@ -45,6 +46,8 @@
 #include <linux/idr.h>
 #include <linux/debugfs.h>
 #include <linux/rpmb.h>
+
+#include <trace/events/mmc.h>
 
 #include <linux/mmc/core.h>
 #include <linux/mmc/ioctl.h>
@@ -1028,6 +1031,23 @@ static const struct block_device_operations mmc_bdops = {
 	.alternative_gpt_sector	= mmc_blk_alternative_gpt_sector,
 };
 
+/* The block queue is drained before RPMB or raw ioctl operations. */
+static int mmc_blk_cmdq_switch(struct mmc_card *card, bool enable)
+{
+	int err;
+
+	if (card->ext_csd.cmdq_en == enable)
+		return 0;
+
+	err = enable ? mmc_cmdq_enable(card) : mmc_cmdq_disable(card);
+	if (err && of_machine_is_compatible("smartisan,osborn"))
+		pr_err_ratelimited("%s: cmdq mode %s failed (%d)\n",
+				   mmc_hostname(card->host),
+				   enable ? "enable" : "disable", err);
+
+	return err;
+}
+
 static int mmc_blk_part_switch_pre(struct mmc_card *card,
 				   unsigned int part_type)
 {
@@ -1037,7 +1057,7 @@ static int mmc_blk_part_switch_pre(struct mmc_card *card,
 
 	if ((part_type & mask) == rpmb) {
 		if (card->ext_csd.cmdq_en) {
-			ret = mmc_cmdq_disable(card);
+			ret = mmc_blk_cmdq_switch(card, false);
 			if (ret)
 				return ret;
 		}
@@ -1057,7 +1077,7 @@ static int mmc_blk_part_switch_post(struct mmc_card *card,
 	if ((part_type & mask) == rpmb) {
 		mmc_retune_unpause(card->host);
 		if (card->reenable_cmdq && !card->ext_csd.cmdq_en)
-			ret = mmc_cmdq_enable(card);
+			ret = mmc_blk_cmdq_switch(card, true);
 	}
 
 	return ret;
@@ -1290,7 +1310,7 @@ static void mmc_blk_issue_drv_op(struct mmc_queue *mq, struct request *req)
 	switch (mq_rq->drv_op) {
 	case MMC_DRV_OP_IOCTL:
 		if (card->ext_csd.cmdq_en) {
-			ret = mmc_cmdq_disable(card);
+			ret = mmc_blk_cmdq_switch(card, false);
 			if (ret)
 				break;
 		}
@@ -1309,7 +1329,7 @@ static void mmc_blk_issue_drv_op(struct mmc_queue *mq, struct request *req)
 		if (rpmb_ioctl)
 			mmc_blk_part_switch(card, 0);
 		else if (card->reenable_cmdq && !card->ext_csd.cmdq_en)
-			mmc_cmdq_enable(card);
+			mmc_blk_cmdq_switch(card, true);
 		break;
 	case MMC_DRV_OP_BOOT_WP:
 		ret = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_BOOT_WP,

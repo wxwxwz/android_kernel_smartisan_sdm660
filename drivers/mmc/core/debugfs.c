@@ -880,11 +880,12 @@ void mmc_add_card_debugfs(struct mmc_card *card)
 
 	root = debugfs_create_dir(mmc_card_id(card), host->debugfs_root);
 	card->debugfs_root = root;
-	if (card->osborn)
+	if (card->osborn && mmc_card_mmc(card) && card->ext_csd.rev >= 6 &&
+	    card->osborn->max_packed_writes >= 3 && card->osborn->max_packed_reads >= 5)
 		debugfs_create_file("wr_pack_stats", 0600, root, card->osborn,
 				    &mmc_pack_stats_fops);
 #ifdef CONFIG_MMC_RING_BUFFER
-	if (host->osborn_log && mmc_card_mmc(card) &&
+	if (host->osborn_log && mmc_card_mmc(card) && card->ext_csd.rev >= 5 &&
 	    (card->ext_csd.man_bkops_en || card->ext_csd.auto_bkops_en)) {
 		mmc_osborn_stats_enable(host->osborn_log, false);
 		debugfs_create_file("bkops_stats", 0600, root, host,

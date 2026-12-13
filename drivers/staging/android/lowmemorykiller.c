@@ -40,6 +40,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/mm.h>
 #include <linux/shrinker.h>
+#include <linux/mutex.h>
 #include <linux/swap.h>
 #include <linux/delay.h>
 #include <linux/vmpressure_notifier.h>
@@ -48,6 +49,12 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/almk.h>
 #include "trace/lowmemorykiller.h"
+
+#ifdef CONFIG_HIGHMEM
+#define _ZONE ZONE_HIGHMEM
+#else
+#define _ZONE ZONE_NORMAL
+#endif
 
 static uint32_t lowmem_debug_level = 1;
 static short lowmem_adj[6] = {
@@ -308,7 +315,7 @@ static void tune_lmk_param(long *free, long *file, gfp_t mask)
 			continue;
 		}
 		if (z < idx || (zone == preferred && fast)) {
-			int limit = z < idx ? idx : ZONE_NORMAL;
+			int limit = z < idx ? idx : _ZONE;
 
 			if (!zone_watermark_ok(zone, 0, 0, limit, 0))
 				reserve = pages;
@@ -409,7 +416,9 @@ static unsigned long lowmem_scan(gfp_t mask)
 		goto unlock;
 	}
 	task_lock(selected);
-	if (selected->mm && !fatal_signal_pending(selected) &&
+	/* The OOM killer may have selected this process during the scan. */
+	if (selected->mm && !tsk_is_oom_victim(selected) &&
+	    !fatal_signal_pending(selected) &&
 	    READ_ONCE(selected->signal->oom_score_adj) >= min_adj &&
 	    !send_sig(SIGKILL, selected, 0)) {
 		pending_pid = get_pid(task_pid(selected));

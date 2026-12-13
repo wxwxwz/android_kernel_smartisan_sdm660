@@ -44,6 +44,25 @@ properties:
       - const: qcom,ufshc
       - const: jedec,ufs-2.0
 
+  qcom,disable-lpm:
+    type: boolean
+    description: |
+      Disable runtime autosuspend, automatic Hibern8, clock gating and
+      clock scaling on Osborn hosts with incompatible low power modes.
+
+  rpm-level:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 5
+    description: |
+      Osborn runtime power level. Levels 0 and 1 keep the device active,
+      2 and 3 put it to sleep, and 4 and 5 power it down. The link is
+      active at 0 and 2, in Hibern8 at 1, 3 and 4, and off at 5.
+
+  spm-level:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 5
+    description: Osborn system suspend level with the same encoding as rpm-level.
+
   qcom,ice:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: phandle to the Inline Crypto Engine node

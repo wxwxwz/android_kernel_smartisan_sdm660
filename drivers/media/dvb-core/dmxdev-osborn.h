@@ -22,6 +22,7 @@ static void osborn_replace_output(struct dmxdev *dev, struct dvb_ringbuffer *rin
 	if (owner == &dev->osborn_dvr) {
 		struct dmxdev_feed *feed;
 
+		dev->dvr_notified = 0;
 		list_for_each_entry(feed, &dev->dvr_feeds, dvr_node)
 			feed->ts->buffer.priv_handle = next.buf;
 	}
@@ -136,6 +137,8 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 		ring->error = 0;
 		if (status->error == -EOVERFLOW && dvb_dmxdev_auto_flush_buffer(dev)) {
 			dvb_ringbuffer_flush(ring);
+			if (!filter)
+				dev->dvr_notified = 0;
 			if (filter) {
 				osborn_events_reset(filter->osborn_events);
 				filter->todo = 0;
@@ -150,6 +153,8 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 		DVB_RINGBUFFER_SKIP(ring, count);
 		if (filter)
 			osborn_events_consume(filter->osborn_events, count, ring->size);
+		else
+			dev->dvr_notified -= min_t(u32, dev->dvr_notified, count);
 		break;
 	case OSBORN_DMX_FLUSH_BUFFER:
 		if (filter && filter->state != DMXDEV_STATE_GO) {
@@ -157,6 +162,8 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 			break;
 		}
 		dvb_ringbuffer_flush(ring);
+		if (!filter)
+			dev->dvr_notified = 0;
 		if (filter) {
 			osborn_events_reset(filter->osborn_events);
 			filter->todo = 0;

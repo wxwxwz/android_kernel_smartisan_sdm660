@@ -253,6 +253,17 @@ static inline bool dev_is_dma_coherent(struct device *dev)
 }
 #endif
 
+static inline bool dma_direct_is_coherent(struct device *dev, unsigned long attrs)
+{
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	if (attrs & DMA_ATTR_FORCE_COHERENT)
+		return true;
+	if (attrs & DMA_ATTR_FORCE_NON_COHERENT)
+		return false;
+#endif
+	return dev_is_dma_coherent(dev);
+}
+
 static inline void dma_reset_need_sync(struct device *dev)
 {
 #ifdef CONFIG_DMA_NEED_SYNC
