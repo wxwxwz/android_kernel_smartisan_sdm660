@@ -23,6 +23,8 @@ struct mmc_osborn_pack_stats {
 };
 
 struct mmc_osborn_card {
+	unsigned long clk_scaling_lowest;
+	unsigned long clk_scaling_highest;
 	u8 max_packed_writes;
 	u8 max_packed_reads;
 	u8 barrier_support;

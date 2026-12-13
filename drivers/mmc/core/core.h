@@ -123,6 +123,11 @@ static inline void mmc_record_sdio_pm(struct mmc_host *host, bool resume,
 #endif
 
 extern bool mmc_is_osborn;
+int mmc_init_clk_scaling(struct mmc_host *host, unsigned int floor,
+			 unsigned int ceiling);
+void mmc_exit_clk_scaling(struct mmc_card *card);
+int mmc_suspend_clk_scaling(struct mmc_card *card);
+int mmc_resume_clk_scaling(struct mmc_card *card);
 void mmc_clk_scaling_start_busy(struct mmc_host *host, struct mmc_request *mrq);
 void mmc_clk_scaling_stop_busy(struct mmc_host *host, struct mmc_request *mrq);
 void mmc_deferred_scaling(struct mmc_host *host, struct mmc_request *mrq);

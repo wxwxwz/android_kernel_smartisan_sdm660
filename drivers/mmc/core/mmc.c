@@ -2043,6 +2043,18 @@ reinit:
 		}
 	}
 
+	/* Bound votes by the timing actually negotiated, including fallback. */
+	if (card->osborn) {
+		unsigned int limit = card->csd.max_dtr;
+
+		if (mmc_card_hs200(card) || mmc_card_hs400(card))
+			limit = card->ext_csd.hs200_max_dtr;
+		else if (mmc_card_hs(card) || mmc_card_ddr52(card))
+			limit = card->ext_csd.hs_max_dtr;
+		card->osborn->clk_scaling_lowest = host->f_min;
+		card->osborn->clk_scaling_highest = min(host->f_max, limit);
+	}
+
 	/*
 	 * Choose the power class with selected bus interface
 	 */
@@ -2309,10 +2321,15 @@ static void mmc_detect(struct mmc_host *host)
 	mmc_put_card(host->card, NULL);
 
 	if (err) {
-		mmc_remove_card(host->card);
-		host->card = NULL;
+		struct mmc_card *card = host->card;
+
+		get_device(&card->dev);
+		mmc_exit_clk_scaling(card);
+		mmc_remove_card(card);
 
 		mmc_claim_host(host);
+		host->card = NULL;
+		put_device(&card->dev);
 		mmc_detach_bus(host);
 		mmc_power_off(host);
 		mmc_release_host(host);
@@ -2376,6 +2393,12 @@ static int _mmc_suspend(struct mmc_host *host, enum mmc_poweroff_type pm_type)
 	if (mmc_card_suspended(host->card))
 		goto out;
 
+	if (pm_type == MMC_POWEROFF_SUSPEND) {
+		err = mmc_suspend_clk_scaling(host->card);
+		if (err)
+			goto out;
+	}
+
 	/*
 	 * For the undervoltage case, we care more about device integrity.
 	 * Avoid cache flush and notify the device to power off quickly.
@@ -2399,6 +2422,8 @@ static int _mmc_suspend(struct mmc_host *host, enum mmc_poweroff_type pm_type)
 		mmc_card_set_suspended(host->card);
 	}
 out:
+	if (err && pm_type == MMC_POWEROFF_SUSPEND)
+		mmc_resume_clk_scaling(host->card);
 	mmc_release_host(host);
 	return err;
 }
@@ -2408,13 +2433,18 @@ out:
  */
 static void mmc_remove(struct mmc_host *host)
 {
-	get_device(&host->card->dev);
-	mmc_remove_card(host->card);
+	struct mmc_card *card = host->card;
+
+	get_device(&card->dev);
+	mmc_exit_clk_scaling(card);
+	mmc_remove_card(card);
 
 	_mmc_suspend(host, MMC_POWEROFF_UNBIND);
 
-	put_device(&host->card->dev);
+	mmc_claim_host(host);
 	host->card = NULL;
+	mmc_release_host(host);
+	put_device(&card->dev);
 }
 
 /*
@@ -2477,7 +2507,12 @@ static int _mmc_resume(struct mmc_host *host)
 
 	mmc_power_up(host, host->card->ocr);
 	err = mmc_resume_reinit(host);
-	mmc_card_clr_suspended(host->card);
+	if (!err) {
+		mmc_card_clr_suspended(host->card);
+		err = mmc_resume_clk_scaling(host->card);
+	} else if (!mmc_is_osborn) {
+		mmc_card_clr_suspended(host->card);
+	}
 
 out:
 	mmc_release_host(host);
@@ -2490,6 +2525,8 @@ out:
 static int mmc_shutdown(struct mmc_host *host)
 {
 	int err = 0;
+
+	mmc_exit_clk_scaling(host->card);
 
 	/*
 	 * In case of undervoltage, the card will be powered off (removed) by
@@ -2582,6 +2619,13 @@ static bool mmc_card_can_reset(struct mmc_card *card)
 static int _mmc_hw_reset(struct mmc_host *host)
 {
 	struct mmc_card *card = host->card;
+	int err;
+
+	err = mmc_suspend_clk_scaling(card);
+	if (err) {
+		osborn_mmc_init_error(host, "mmc_suspend_clk_scaling", err);
+		return err;
+	}
 
 	/*
 	 * In the case of recovery, we can't expect flushing the cache to work
@@ -2601,7 +2645,17 @@ static int _mmc_hw_reset(struct mmc_host *host)
 		mmc_power_cycle(host, card->ocr);
 		mmc_pwrseq_reset(host);
 	}
-	return mmc_init_card(host, card->ocr, card);
+	err = mmc_init_card(host, card->ocr, card);
+	if (err) {
+		osborn_mmc_init_error(host, "mmc_init_card", err);
+		return err;
+	}
+
+	err = mmc_resume_clk_scaling(card);
+	if (err)
+		osborn_mmc_init_error(host, "mmc_resume_clk_scaling", err);
+
+	return err;
 }
 
 /**
@@ -2653,7 +2707,55 @@ static int _mmc_handle_undervoltage(struct mmc_host *host)
 	return err;
 }
 
+/* DDR52 and HS400 need separate bus mode transitions. */
+static bool mmc_can_scale_sdr(struct mmc_card *card)
+{
+	struct mmc_host *host = card->host;
+
+	return card->osborn && !mmc_host_is_spi(host) && !host->cqe_enabled &&
+		!card->ext_csd.cmdq_en &&
+		(mmc_card_hs200(card) || host->ios.timing == MMC_TIMING_MMC_HS ||
+		 host->ios.timing == MMC_TIMING_LEGACY);
+}
+
+static int mmc_change_bus_speed(struct mmc_host *host, unsigned long *freq)
+{
+	struct mmc_card *card = host->card;
+	unsigned int previous;
+	u32 status;
+	int err;
+
+	if (!card || !freq || !host->claimed)
+		return -EINVAL;
+	if (!mmc_can_scale_sdr(card) || !host->ios.clock || host->ongoing_mrq ||
+	    host->doing_retune || mmc_card_suspended(card) || mmc_card_removed(card) ||
+	    card->osborn->clk_scaling_lowest >= card->osborn->clk_scaling_highest)
+		return -EAGAIN;
+
+	*freq = clamp(*freq, card->osborn->clk_scaling_lowest,
+		      card->osborn->clk_scaling_highest);
+	if (*freq == host->ios.clock)
+		return 0;
+
+	err = __mmc_send_status(card, &status, 0);
+	if (err || !mmc_ready_for_data(status))
+		return err ?: -EAGAIN;
+
+	previous = host->ios.clock;
+	mmc_set_clock(host, *freq);
+	if (mmc_card_hs200(card)) {
+		err = mmc_execute_tuning(card);
+		if (err) {
+			mmc_set_clock(host, previous);
+			mmc_retune_needed(host);
+			*freq = previous;
+		}
+	}
+	return err;
+}
+
 static const struct mmc_bus_ops mmc_ops = {
+	.change_bus_speed = mmc_change_bus_speed,
 	.remove = mmc_remove,
 	.detect = mmc_detect,
 	.suspend = mmc_suspend,
@@ -2722,6 +2824,16 @@ int mmc_attach_mmc(struct mmc_host *host)
 		goto remove_card;
 
 	mmc_claim_host(host);
+	if (mmc_can_scale_sdr(host->card)) {
+		struct mmc_osborn_card *p = host->card->osborn;
+
+		err = mmc_init_clk_scaling(host, p->clk_scaling_lowest,
+					   p->clk_scaling_highest);
+		if (err) {
+			mmc_release_host(host);
+			goto remove_card;
+		}
+	}
 	return 0;
 
 remove_card:

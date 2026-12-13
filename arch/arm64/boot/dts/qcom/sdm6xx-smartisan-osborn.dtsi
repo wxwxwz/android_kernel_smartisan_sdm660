@@ -319,7 +319,32 @@
 	phy-names = "usb2-phy";
 };
 
+&rpm_msg_ram {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	ranges = <0 0x00778000 0x7000>;
+
+	apss_mpm: sram@1b8 {
+		reg = <0x1b8 0x1000>;
+	};
+};
+
+&rpm {
+	mpm: interrupt-controller {
+		compatible = "qcom,mpm";
+		qcom,rpm-msg-ram = <&apss_mpm>;
+		interrupt-parent = <&intc>;
+		interrupts = <GIC_SPI 171 IRQ_TYPE_EDGE_RISING>;
+		mboxes = <&apcs_glb 1>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#power-domain-cells = <0>;
+		qcom,mpm-pin-count = <96>;
+	};
+};
+
 &tlmm {
+	wakeup-parent = <&mpm>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&osborn_nc>;
 

@@ -5,6 +5,7 @@
 
 #include <linux/acpi.h>
 #include <linux/clk.h>
+#include <linux/clk/msm-clk.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
@@ -159,10 +160,12 @@ static void ufs_qcom_config_ice_allocator(struct ufs_qcom_host *host)
 	ufshcd_writel(hba, config, REG_UFS_MEM_ICE_NUM_CORE);
 }
 
-static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+static inline int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
 	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
-		qcom_ice_enable(host->ice);
+		return qcom_ice_enable(host->ice);
+
+	return 0;
 }
 
 static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops; /* forward decl */
@@ -319,8 +322,9 @@ static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops = {
 
 #else
 
-static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
+static inline int ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
+	return 0;
 }
 
 static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
@@ -588,6 +592,7 @@ out_disable_phy:
  */
 static int ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 {
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	int err;
 
 	/* Enable UTP internal clock gating */
@@ -596,6 +601,10 @@ static int ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 
 	/* Ensure that HW clock gating is enabled before next operations */
 	ufshcd_readl(hba, REG_UFS_CFG2);
+
+	/* Earlier Osborn controllers only support UTP clock gating. */
+	if (host->osborn && !ufs_qcom_cap_qunipro_clk_gating(host))
+		return 0;
 
 	/* Enable Unipro internal clock gating */
 	err = ufshcd_dme_rmw(hba, DL_VS_CLK_CFG_MASK,
@@ -617,6 +626,25 @@ out:
 	return err;
 }
 
+static void ufs_qcom_force_mem_config(struct ufs_hba *hba)
+{
+	struct ufs_clk_info *clki;
+
+	/* Preserve ICE keys across clock stops. Only branch clocks support flags. */
+	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (IS_ERR_OR_NULL(clki->clk) || !clki->name)
+			continue;
+		/* The shared QCOM ICE driver uses ice_core_clk. */
+		if (!strcmp(clki->name, "core_clk_ice") ||
+		    !strcmp(clki->name, "ice_core_clk"))
+			clk_set_flags(clki->clk, CLKFLAG_RETAIN_MEM);
+		else
+			clk_set_flags(clki->clk, CLKFLAG_NORETAIN_MEM);
+		clk_set_flags(clki->clk, CLKFLAG_NORETAIN_PERIPH);
+		clk_set_flags(clki->clk, CLKFLAG_PERIPH_OFF_CLEAR);
+	}
+}
+
 static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 				      enum ufs_notify_change_status status)
 {
@@ -625,6 +653,8 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 
 	switch (status) {
 	case PRE_CHANGE:
+		if (host->osborn)
+			ufs_qcom_force_mem_config(hba);
 		err = ufs_qcom_power_up_sequence(hba);
 		if (err)
 			return err;
@@ -640,9 +670,18 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
 		/* Osborn gates Qunipro only after the link timer is programmed. */
-		if (!host->osborn)
+		if (host->osborn) {
+			if (err)
+				return err;
+			err = ufs_qcom_ice_enable(host);
+			if (err) {
+				dev_err(hba->dev, "ICE enable failed (%d)\n", err);
+				return -EINVAL;
+			}
+		} else {
 			ufs_qcom_enable_hw_clk_gating(hba);
-		ufs_qcom_ice_enable(host);
+			ufs_qcom_ice_enable(host);
+		}
 		ufs_qcom_config_ice_allocator(host);
 		break;
 	default:
@@ -1503,6 +1542,8 @@ static void ufs_qcom_set_host_caps(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
+	if (host->osborn && host->hw_ver.major >= 0x3)
+		host->caps |= UFS_QCOM_CAP_QUNIPRO_CLK_GATING;
 	if (host->hw_ver.major >= 0x5)
 		host->caps |= UFS_QCOM_CAP_ICE_CONFIG;
 }

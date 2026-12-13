@@ -439,9 +439,9 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 	priv->mbox_client.knows_txdone = true;
 	priv->mbox_chan = mbox_request_channel(&priv->mbox_client, 0);
 	if (IS_ERR(priv->mbox_chan)) {
-		ret = PTR_ERR(priv->mbox_chan);
-		dev_err(dev, "failed to acquire IPC channel: %d\n", ret);
-		return ret;
+		ret = dev_err_probe(dev, PTR_ERR(priv->mbox_chan),
+				    "failed to acquire IPC channel\n");
+		goto remove_provider;
 	}
 
 	parent_domain = irq_find_host(parent);
@@ -475,6 +475,8 @@ remove_domain:
 	irq_domain_remove(priv->domain);
 free_mbox:
 	mbox_free_channel(priv->mbox_chan);
+remove_provider:
+	of_genpd_del_provider(np);
 remove_genpd:
 	pm_genpd_remove(genpd);
 	return ret;

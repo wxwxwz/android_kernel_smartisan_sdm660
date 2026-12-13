@@ -1708,7 +1708,7 @@ static int osborn_sd_init_card(struct mmc_host *host, u32 ocr,
 #define MMC_DEVFRQ_DEFAULT_DOWN_THRESHOLD	5
 #define MMC_DEVFRQ_DEFAULT_POLLING_MSEC	100
 
-/* One independent load sample and frequency table per removable SD card. */
+/* One independent load sample and frequency table per SD or MMC card. */
 struct mmc_devfeq_clk_scaling {
 	struct devfreq *devfreq;
 	struct devfreq_dev_profile devfreq_profile;
@@ -1895,7 +1895,8 @@ static int mmc_devfreq_set_target(struct device *dev, unsigned long *freq, u32 f
 	return err == -EAGAIN ? 0 : err;
 }
 
-static int mmc_init_clk_scaling(struct mmc_host *host)
+int mmc_init_clk_scaling(struct mmc_host *host, unsigned int floor,
+			 unsigned int ceiling)
 {
 	struct mmc_card *card = host->card;
 	struct mmc_devfeq_clk_scaling *scaling;
@@ -1909,10 +1910,10 @@ static int mmc_init_clk_scaling(struct mmc_host *host)
 				       "qcom,devfreq,freq-table", rates, 2))
 		return 0;
 
-	high = min(host->f_max, mmc_sd_get_max_clock(card));
+	high = min(host->f_max, ceiling);
 	if (high <= host->f_min || !rates[0] || rates[0] >= rates[1])
 		return 0;
-	low = max(host->f_min, rates[0]);
+	low = max(floor, rates[0]);
 	high = min(high, rates[1]);
 	if (low >= high)
 		return 0;
@@ -1945,7 +1946,7 @@ static int mmc_init_clk_scaling(struct mmc_host *host)
 	return 0;
 }
 
-static void mmc_exit_clk_scaling(struct mmc_card *card)
+void mmc_exit_clk_scaling(struct mmc_card *card)
 {
 	struct mmc_devfeq_clk_scaling *scaling = card->clk_scaling;
 	struct devfreq *df;
@@ -1957,7 +1958,7 @@ static void mmc_exit_clk_scaling(struct mmc_card *card)
 		devfreq_remove_device(df);
 }
 
-static int mmc_suspend_clk_scaling(struct mmc_card *card)
+int mmc_suspend_clk_scaling(struct mmc_card *card)
 {
 	struct mmc_devfeq_clk_scaling *scaling = card->clk_scaling;
 	int err;
@@ -1973,7 +1974,7 @@ static int mmc_suspend_clk_scaling(struct mmc_card *card)
 	return err;
 }
 
-static int mmc_resume_clk_scaling(struct mmc_card *card)
+int mmc_resume_clk_scaling(struct mmc_card *card)
 {
 	struct mmc_devfeq_clk_scaling *scaling = card->clk_scaling;
 	unsigned long flags;
@@ -2329,7 +2330,7 @@ int mmc_attach_sd(struct mmc_host *host)
 		goto remove_card;
 
 	mmc_claim_host(host);
-	err = mmc_init_clk_scaling(host);
+	err = mmc_init_clk_scaling(host, host->f_min, mmc_sd_get_max_clock(host->card));
 	if (err) {
 		mmc_release_host(host);
 		goto remove_card;

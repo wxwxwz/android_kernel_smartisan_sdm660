@@ -3573,6 +3573,22 @@ static void sdhci_cmd_irq(struct sdhci_host *host, u32 intmask, u32 *intmask_p,
 			if (!mmc_op_tuning(host->cmd->opcode))
 				sdhci_err_stats_inc(host, CMD_CRC);
 		}
+		/*
+		 * On Osborn a bad response CRC, index or end bit does not
+		 * mean the card rejected the command. Let the data IRQ or
+		 * its timer finish the transfer before releasing the DMA map.
+		 */
+		if ((host->flags & SDHCI_OSBORN_SDCC) &&
+		    host->cmd->error == -EILSEQ && host->data &&
+		    host->cmd == host->data_cmd &&
+		    !(intmask & SDHCI_INT_AUTO_CMD_ERR) &&
+		    !mmc_op_tuning(host->cmd->opcode)) {
+			host->cmd = NULL;
+			if (host->data_early)
+				sdhci_finish_data(host);
+			return;
+		}
+
 		/* Treat data command CRC error the same as data CRC error */
 		if (host->cmd->data &&
 		    (intmask & (SDHCI_INT_CRC | SDHCI_INT_TIMEOUT)) ==

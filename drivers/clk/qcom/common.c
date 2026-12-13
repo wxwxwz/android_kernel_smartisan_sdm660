@@ -488,9 +488,14 @@ int qcom_cc_really_probe(struct device *dev,
 	qcom_cc_drop_protected(dev, cc);
 
 	for (i = 0; i < num_clk_hws; i++) {
+		if (!clk_hws[i])
+			continue;
+
 		ret = devm_clk_hw_register(dev, clk_hws[i]);
 		if (ret)
 			goto put_rpm;
+		dev_dbg(dev, "Index for hw_clocks %d added %s\n", i,
+			clk_hw_get_name(clk_hws[i]));
 	}
 
 	for (i = 0; i < num_clks; i++) {
@@ -500,6 +505,8 @@ int qcom_cc_really_probe(struct device *dev,
 		ret = devm_clk_register_regmap(dev, rclks[i]);
 		if (ret)
 			goto put_rpm;
+		dev_dbg(dev, "Index for Regmap clocks %d added %s\n", i,
+			clk_hw_get_name(&rclks[i]->hw));
 		clk_debug_set_registers(&rclks[i]->hw, list_registers);
 	}
 
