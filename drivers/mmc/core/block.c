@@ -2288,6 +2288,7 @@ static int mmc_blk_busy_cb(void *cb_data, bool *busy)
 
 static int mmc_blk_card_busy(struct mmc_card *card, struct request *req)
 {
+	struct mmc_queue *mq = req->q->queuedata;
 	struct mmc_queue_req *mqrq = req_to_mmc_queue_req(req);
 	struct mmc_blk_busy_data cb_data;
 	int err;
@@ -2317,9 +2318,13 @@ static int mmc_blk_card_busy(struct mmc_card *card, struct request *req)
 		err = err ? err : -EIO;
 	}
 
-	/* Copy the exception bit so it will be seen later on */
-	if (mmc_card_mmc(card) && cb_data.status & R1_EXCEPTION_EVENT)
-		mqrq->brq.cmd.resp[0] |= R1_EXCEPTION_EVENT;
+	/* Preserve a CMD13 exception without treating it as a data response. */
+	if (mmc_card_mmc(card) && (cb_data.status & R1_EXCEPTION_EVENT)) {
+		if (mq->osborn)
+			mqrq->brq.bkops_exception = true;
+		else
+			mqrq->brq.cmd.resp[0] |= R1_EXCEPTION_EVENT;
+	}
 
 	return err;
 }
@@ -2355,12 +2360,29 @@ static void mmc_blk_mq_complete_rq(struct mmc_queue *mq, struct request *req)
 	}
 }
 
-static bool mmc_blk_urgent_bkops_needed(struct mmc_queue *mq,
-					struct mmc_queue_req *mqrq)
+/* The generic request payload is re-used after retry. Only trust valid R1. */
+static bool mmc_blk_bkops_r1_exception(const struct mmc_command *cmd)
 {
-	return mmc_card_mmc(mq->card) && !mmc_host_is_spi(mq->card->host) &&
-	       (mqrq->brq.cmd.resp[0] & R1_EXCEPTION_EVENT ||
-		mqrq->brq.stop.resp[0] & R1_EXCEPTION_EVENT);
+	unsigned int type = mmc_resp_type(cmd);
+
+	return !cmd->error && (type == MMC_RSP_R1 || type == MMC_RSP_R1B) &&
+	       (cmd->resp[0] & R1_EXCEPTION_EVENT);
+}
+
+static bool mmc_blk_urgent_bkops_needed(struct mmc_queue *mq,
+				       struct mmc_queue_req *mqrq)
+{
+	struct mmc_blk_request *brq = &mqrq->brq;
+
+	if (!mmc_card_mmc(mq->card) || mmc_host_is_spi(mq->card->host))
+		return false;
+	if (mq->osborn)
+		return brq->bkops_exception ||
+		       mmc_blk_bkops_r1_exception(&brq->cmd) ||
+		       mmc_blk_bkops_r1_exception(&brq->stop);
+
+	return brq->cmd.resp[0] & R1_EXCEPTION_EVENT ||
+	       brq->stop.resp[0] & R1_EXCEPTION_EVENT;
 }
 
 static void mmc_blk_urgent_bkops(struct mmc_queue *mq,

@@ -14,6 +14,7 @@
 #include <linux/mmc/host.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mmc/ring_buffer.h>
 
 #include "core.h"
 #include "card.h"
@@ -1031,34 +1032,31 @@ static int mmc_read_bkops_status(struct mmc_card *card)
 	return 0;
 }
 
-/**
- *	mmc_run_bkops - Run BKOPS for supported cards
- *	@card: MMC card to run BKOPS for
- *
- *	Run background operations synchronously for cards having manual BKOPS
- *	enabled and in case it reports urgent BKOPS level.
-*/
-void mmc_run_bkops(struct mmc_card *card)
+/* Check the event in sleepable context without issuing START_BKOPS. */
+static int mmc_check_bkops(struct mmc_card *card)
 {
-	bool auto_mode = mmc_card_configured_auto_bkops(card);
-	int err;
+	int err = mmc_read_bkops_status(card);
 
-	if (!mmc_card_configured_manual_bkops(card) && !auto_mode)
-		return;
-
-	err = mmc_read_bkops_status(card);
 	if (err) {
 		pr_err("%s: Failed to read bkops status: %d\n",
 		       mmc_hostname(card->host), err);
-		return;
+		return err;
 	}
 
 	if (card->ext_csd.raw_bkops_status < 4)
 		mmc_osborn_bkops_count(card, MMC_OSB_LEVEL + card->ext_csd.raw_bkops_status);
+	if (card->osborn)
+		MMC_TRACE(card->host, "BKOPS check: level=%u exception=%#x auto=%d",
+			  card->ext_csd.raw_bkops_status, card->ext_csd.raw_exception_status,
+			  mmc_card_configured_auto_bkops(card));
 
-	if (auto_mode || !card->ext_csd.raw_bkops_status ||
-	    card->ext_csd.raw_bkops_status < EXT_CSD_BKOPS_LEVEL_2)
-		return;
+	return card->ext_csd.raw_bkops_status;
+}
+
+/* Synchronous urgent service retains ACK's existing timeout/HPI policy. */
+static void mmc_start_manual_bkops(struct mmc_card *card)
+{
+	int err;
 
 	mmc_retune_hold(card->host);
 
@@ -1085,6 +1083,27 @@ void mmc_run_bkops(struct mmc_card *card)
 	}
 
 	mmc_retune_release(card->host);
+}
+
+/**
+ * mmc_run_bkops - inspect a completed request's BKOPS exception
+ * @card: card with the host claimed by the request completion path
+ *
+ * Auto mode is observed but not started by the host. Manual execution is
+ * restricted to a fresh urgent status, not to the exception bit alone.
+ */
+void mmc_run_bkops(struct mmc_card *card)
+{
+	bool auto_mode = mmc_card_configured_auto_bkops(card);
+	int level;
+
+	if (mmc_card_removed(card) ||
+	    (!mmc_card_configured_manual_bkops(card) && !auto_mode))
+		return;
+
+	level = mmc_check_bkops(card);
+	if (!auto_mode && level >= EXT_CSD_BKOPS_LEVEL_2)
+		mmc_start_manual_bkops(card);
 }
 EXPORT_SYMBOL(mmc_run_bkops);
 

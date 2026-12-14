@@ -1213,14 +1213,24 @@ static int msm_gpio_irq_set_wake(struct irq_data *d, unsigned int on)
 		return irq_chip_set_wake_parent(d, on);
 
 	if (msm_gpio_has_mpm_extn(pctrl, d)) {
-		int ret;
+		int ret, rollback;
 
+		/*
+		 * Preserve the TLMM summary while the child is wake-armed.
+		 * The MPM chip can opt out of a separate set_wake operation;
+		 * its mask/unmask then follows the irq core's suspend state.
+		 */
 		ret = irq_set_irq_wake(pctrl->irq, on);
 		if (ret)
 			return ret;
 		ret = irq_chip_set_wake_parent(d, on);
-		if (ret)
-			irq_set_irq_wake(pctrl->irq, !on);
+		if (ret) {
+			rollback = irq_set_irq_wake(pctrl->irq, !on);
+			if (rollback)
+				dev_warn_ratelimited(pctrl->dev,
+						     "GPIO %lu: summary wake rollback failed: %d\n",
+						     d->hwirq, rollback);
+		}
 		return ret;
 	}
 
@@ -1447,6 +1457,7 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 		if (of_machine_is_compatible("smartisan,osborn") &&
 		    of_device_is_compatible(np, "qcom,mpm") &&
 		    chip->irq.parent_domain &&
+		    (chip->irq.parent_domain->flags & IRQ_DOMAIN_FLAG_QCOM_MPM_WAKEUP) &&
 		    !irq_domain_qcom_handle_wakeup(chip->irq.parent_domain))
 			pctrl->irq_chip_extn = chip->irq.parent_domain;
 		of_node_put(np);

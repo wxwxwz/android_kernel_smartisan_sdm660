@@ -141,6 +141,7 @@ struct spmi_pmic_arb;
  * @cnfg:		address of the PMIC Arbiter configuration registers.
  * @spmic:		spmi controller registered for this bus
  * @lock:		lock to synchronize accesses.
+ * @map_lock:		serialize Osborn lazy lookup before the transaction lock
  * @base_apid:		on v7: minimum APID associated with the particular SPMI
  *			bus instance
  * @apid_count:		on v5 and v7: number of APIDs associated with the
@@ -164,6 +165,7 @@ struct spmi_pmic_arb_bus {
 	void __iomem		*cnfg;
 	struct spmi_controller	*spmic;
 	raw_spinlock_t		lock;
+	raw_spinlock_t		map_lock;
 	u16			base_apid;
 	int			apid_count;
 	u32			*mapping_table;
@@ -711,12 +713,23 @@ static int periph_interrupt(struct spmi_pmic_arb_bus *bus, u16 apid, bool report
 	return handled;
 }
 
+static bool pmic_arb_foreign_irq(struct spmi_pmic_arb_bus *bus, int i)
+{
+	struct spmi_pmic_arb *pmic_arb = bus->pmic_arb;
+
+	if (!pmic_arb->osborn)
+		return bus->apid_data[i].irq_ee != pmic_arb->ee;
+
+	/* Paired with the owner publication in pmic_arb_find_apid(). */
+	return smp_load_acquire(&bus->apid_data[i].irq_ee) != pmic_arb->ee;
+}
+
 static u32 pmic_arb_scan_irqs(struct spmi_pmic_arb_bus *bus, bool report)
 {
 	struct spmi_pmic_arb *pmic_arb = bus->pmic_arb;
 	const struct pmic_arb_ver_ops *ver_ops = pmic_arb->ver_ops;
-	int first = bus->min_apid;
-	int last = bus->max_apid;
+	int first = READ_ONCE(bus->min_apid);
+	int last = READ_ONCE(bus->max_apid);
 	/*
 	 * acc_offset will be non-zero for the secondary SPMI bus instance on
 	 * v7 controllers.
@@ -750,6 +763,10 @@ static u32 pmic_arb_scan_irqs(struct spmi_pmic_arb_bus *bus, bool report)
 					apid);
 				continue;
 			}
+			/* Holes and foreign owners must never reach cleanup_irq(). */
+			if (pmic_arb->osborn && pmic_arb_foreign_irq(bus, apid))
+				continue;
+
 			enable = readl_relaxed(
 					ver_ops->acc_enable(bus, apid));
 			if (enable & SPMI_PIC_ACC_ENABLE_BIT)
@@ -762,8 +779,7 @@ static u32 pmic_arb_scan_irqs(struct spmi_pmic_arb_bus *bus, bool report)
 	if (!acc_valid) {
 		for (i = first; i <= last; i++) {
 			/* skip if APPS is not irq owner */
-			if (i == bus->reserved_chan ||
-			    bus->apid_data[i].irq_ee != pmic_arb->ee)
+			if (i == bus->reserved_chan || pmic_arb_foreign_irq(bus, i))
 				continue;
 
 			irq_status = readl_relaxed(
@@ -798,17 +814,19 @@ static void pmic_arb_chained_irq(struct irq_desc *desc)
 }
 
 #ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
-/* The legacy DT has a single PMIC arbiter. Registration follows bus lifetime. */
-static struct spmi_pmic_arb_bus *osborn_resume_bus;
+/* Only the single-bus Osborn controller can own the resume callback. */
+static struct spmi_pmic_arb *the_pa;
 
-static void osborn_spmi_resume(void)
+static void spmi_pmic_arb_resume(void)
 {
-	if (spmi_show_resume_irq())
-		pmic_arb_scan_irqs(osborn_resume_bus, true);
+	struct spmi_pmic_arb *pa = READ_ONCE(the_pa);
+
+	if (pa && spmi_show_resume_irq())
+		pmic_arb_scan_irqs(pa->buses[0], true);
 }
 
-static struct syscore_ops osborn_spmi_syscore_ops = {
-	.resume = osborn_spmi_resume,
+static struct syscore_ops spmi_pmic_arb_syscore_ops = {
+	.resume = spmi_pmic_arb_resume,
 };
 #endif
 
@@ -994,9 +1012,9 @@ static int qpnpint_irq_domain_translate(struct irq_domain *d,
 
 	/* Keep track of {max,min}_apid for bounding search during interrupt */
 	if (apid > bus->max_apid)
-		bus->max_apid = apid;
+		WRITE_ONCE(bus->max_apid, apid);
 	if (apid < bus->min_apid)
-		bus->min_apid = apid;
+		WRITE_ONCE(bus->min_apid, apid);
 
 	*out_hwirq = spec_to_hwirq(intspec[0], intspec[1], intspec[2], apid);
 	*out_type  = intspec[3] & IRQ_TYPE_SENSE_MASK;
@@ -1159,6 +1177,7 @@ static u16 pmic_arb_find_apid(struct spmi_pmic_arb_bus *bus, u16 ppid)
 	struct apid_data *apidd = &bus->apid_data[bus->last_apid];
 	u32 regval, offset;
 	u16 id, apid;
+	u8 owner;
 
 	for (apid = bus->last_apid; apid < pmic_arb->max_periphs; apid++, apidd++) {
 		if (apid == bus->reserved_chan)
@@ -1170,22 +1189,32 @@ static u16 pmic_arb_find_apid(struct spmi_pmic_arb_bus *bus, u16 ppid)
 
 		regval = readl_relaxed(pmic_arb->ver_ops->apid_owner(bus,
 								     apid));
-		apidd->irq_ee = SPMI_OWNERSHIP_PERIPH2OWNER(regval);
-		apidd->write_ee = apidd->irq_ee;
+		owner = SPMI_OWNERSHIP_PERIPH2OWNER(regval);
+		if (!pmic_arb->osborn) {
+			apidd->irq_ee = owner;
+			apidd->write_ee = owner;
+		}
 
 		regval = readl_relaxed(pmic_arb->core + offset);
 		if (!regval)
 			continue;
 
 		id = (regval >> 8) & PMIC_ARB_PPID_MASK;
-		bus->ppid_to_apid[id] = apid | PMIC_ARB_APID_VALID;
 		apidd->ppid = id;
+		if (pmic_arb->osborn) {
+			apidd->write_ee = owner;
+			/* Publish a complete channel to the lockless IRQ scan. */
+			smp_store_release(&apidd->irq_ee, owner);
+		}
+		bus->ppid_to_apid[id] = apid | PMIC_ARB_APID_VALID;
 		if (id == ppid) {
 			apid |= PMIC_ARB_APID_VALID;
 			break;
 		}
 	}
 	bus->last_apid = apid & ~PMIC_ARB_APID_VALID;
+	if (pmic_arb->osborn && (apid & PMIC_ARB_APID_VALID))
+		bus->last_apid++;
 
 	return apid;
 }
@@ -1225,7 +1254,7 @@ static int pmic_arb_get_core_resources_v2(struct platform_device *pdev,
 	return pmic_arb_get_obsrvr_chnls_v2(pdev);
 }
 
-static int pmic_arb_ppid_to_apid_v2(struct spmi_pmic_arb_bus *bus, u16 ppid)
+static int pmic_arb_lookup_apid_v2(struct spmi_pmic_arb_bus *bus, u16 ppid)
 {
 	u16 apid_valid;
 
@@ -1236,6 +1265,20 @@ static int pmic_arb_ppid_to_apid_v2(struct spmi_pmic_arb_bus *bus, u16 ppid)
 		return -ENODEV;
 
 	return apid_valid & ~PMIC_ARB_APID_VALID;
+}
+
+static int pmic_arb_ppid_to_apid_v2(struct spmi_pmic_arb_bus *bus, u16 ppid)
+{
+	if (!bus->pmic_arb->osborn)
+		return pmic_arb_lookup_apid_v2(bus, ppid);
+
+	/*
+	 * IRQ translation and transfer setup can race to advance last_apid.
+	 * Transfers also look up the channel while polling with bus->lock
+	 * held, so the map must have an independent lock.
+	 */
+	guard(raw_spinlock_irqsave)(&bus->map_lock);
+	return pmic_arb_lookup_apid_v2(bus, ppid);
 }
 
 static int pmic_arb_read_apid_map_v5(struct spmi_pmic_arb_bus *bus)
@@ -1803,6 +1846,7 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	pmic_arb->buses[bus_index] = bus;
 
 	raw_spin_lock_init(&bus->lock);
+	raw_spin_lock_init(&bus->map_lock);
 
 	bus->ppid_to_apid = devm_kcalloc(dev, PMIC_ARB_MAX_PPID,
 					 sizeof(*bus->ppid_to_apid),
@@ -1815,6 +1859,14 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 				      GFP_KERNEL);
 	if (!bus->apid_data)
 		return -ENOMEM;
+
+	/* A zero-filled hole would otherwise be mistaken for APPS (EE 0). */
+	if (pmic_arb->osborn && pmic_arb->ver_ops != &pmic_arb_v1) {
+		for (index = 0; index < pmic_arb->max_periphs; index++) {
+			bus->apid_data[index].irq_ee = INVALID_EE;
+			bus->apid_data[index].write_ee = INVALID_EE;
+		}
+	}
 
 	index = of_property_match_string(node, "reg-names", "cnfg");
 	if (index < 0) {
@@ -1847,8 +1899,7 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 	bus->spmic = ctrl;
 	bus->id = bus_index;
 	bus->reserved_chan = U32_MAX;
-	if (of_machine_is_compatible("smartisan,osborn") &&
-	    of_property_present(node, "qcom,reserved-chan")) {
+	if (pmic_arb->osborn && of_property_present(node, "qcom,reserved-chan")) {
 		ret = of_property_read_u32(node, "qcom,reserved-chan",
 					   &bus->reserved_chan);
 		/* The board reserves 511 even if the V5 map ends earlier. */
@@ -1889,8 +1940,8 @@ static int spmi_pmic_arb_bus_init(struct platform_device *pdev,
 		else
 			dev_warn(dev, "PMIC parent IRQ wake failed: %d\n", ret);
 #ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
-		if (!cmpxchg(&osborn_resume_bus, NULL, bus))
-			register_syscore_ops(&osborn_spmi_syscore_ops);
+		if (!bus_index && !cmpxchg(&the_pa, NULL, pmic_arb))
+			register_syscore_ops(&spmi_pmic_arb_syscore_ops);
 #endif
 	}
 
@@ -1929,9 +1980,9 @@ static void spmi_pmic_arb_deregister_buses(struct spmi_pmic_arb *pmic_arb)
 		struct spmi_pmic_arb_bus *bus = pmic_arb->buses[i];
 
 #ifdef CONFIG_QCOM_SHOW_RESUME_IRQ
-		if (READ_ONCE(osborn_resume_bus) == bus) {
-			unregister_syscore_ops(&osborn_spmi_syscore_ops);
-			WRITE_ONCE(osborn_resume_bus, NULL);
+		if (!i && READ_ONCE(the_pa) == pmic_arb) {
+			unregister_syscore_ops(&spmi_pmic_arb_syscore_ops);
+			WRITE_ONCE(the_pa, NULL);
 		}
 #endif
 		if (bus->parent_wake)

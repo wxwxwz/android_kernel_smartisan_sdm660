@@ -104,14 +104,6 @@ static int wiphy_suspend(struct device *dev)
 	if (!rdev->wiphy.registered)
 		goto out_unlock_rtnl;
 
-	/*
-	 * An idle Osborn WCN3990 can suspend directly without a WoWLAN
-	 * request. Active mac80211 interfaces still need channel cleanup.
-	 */
-	if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && !rdev->opencount && parent &&
-	    of_device_is_compatible(parent->of_node, "smartisan,osborn-wcn3990-wifi"))
-		goto suspend_no_wowlan;
-
 	if (rdev->wiphy.wowlan_config) {
 		scoped_guard(wiphy, &rdev->wiphy) {
 			cfg80211_process_wiphy_works(rdev, NULL);
@@ -121,6 +113,11 @@ static int wiphy_suspend(struct device *dev)
 			if (ret <= 0)
 				goto out_unlock_rtnl;
 		}
+	} else if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && !rdev->opencount &&
+		   parent && of_device_is_compatible(parent->of_node,
+						     "smartisan,osborn-wcn3990-wifi")) {
+		/* Only an idle device without a wake request can skip leave. */
+		goto suspend_no_wowlan;
 	}
 
 	/* Driver refused to configure wowlan (ret = 1) or no wowlan */

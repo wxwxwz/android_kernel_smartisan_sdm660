@@ -82,6 +82,7 @@ struct qcom_mpm_priv {
 	struct mbox_chan *mbox_chan;
 	struct mpm_gic_map *maps;
 	unsigned int map_cnt;
+	unsigned int pin_count;
 	unsigned int reg_stride;
 	struct irq_domain *domain;
 	struct generic_pm_domain genpd;
@@ -229,6 +230,8 @@ static int qcom_mpm_alloc(struct irq_domain *domain, unsigned int virq,
 
 	if (pin == GPIO_NO_WAKE_IRQ)
 		return irq_domain_disconnect_hierarchy(domain, virq);
+	if (pin >= priv->pin_count)
+		return -EINVAL;
 
 	ret = irq_domain_set_hwirq_and_chip(domain, virq, pin,
 					    &qcom_mpm_chip, priv);
@@ -279,7 +282,11 @@ static irqreturn_t qcom_mpm_handler(int irq, void *dev_id)
 
 		for_each_set_bit(j, &pending, 32) {
 			unsigned int pin = 32 * i + j;
-			struct irq_desc *desc = irq_resolve_mapping(priv->domain, pin);
+			struct irq_desc *desc;
+
+			if (pin >= priv->pin_count)
+				continue;
+			desc = irq_resolve_mapping(priv->domain, pin);
 			/* A pin can be unmapped while a wake event is pending. */
 			if (!desc)
 				continue;
@@ -347,6 +354,10 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 		return ret;
 	}
 
+	if (!pin_cnt)
+		return -EINVAL;
+
+	priv->pin_count = pin_cnt;
 	priv->reg_stride = DIV_ROUND_UP(pin_cnt, 32);
 
 	ret = of_property_count_u32_elems(np, "qcom,mpm-pin-map");
@@ -371,6 +382,9 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 
 		of_property_read_u32_index(np, "qcom,mpm-pin-map", i * 2, &pin);
 		of_property_read_u32_index(np, "qcom,mpm-pin-map", i * 2 + 1, &hwirq);
+
+		if (pin >= priv->pin_count)
+			return dev_err_probe(dev, -EINVAL, "invalid MPM pin %u\n", pin);
 
 		if (gic_hwirq_is_mapped(priv->maps, i, hwirq)) {
 			dev_warn(dev, "failed to map pin %d as GIC hwirq %d is already mapped\n",

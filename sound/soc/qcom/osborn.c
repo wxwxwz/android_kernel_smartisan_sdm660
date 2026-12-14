@@ -239,6 +239,27 @@ static int osborn_state_init(struct snd_soc_card *card)
 }
 #endif
 
+/* These stream widgets already connect to the Q6ASM MM_DL/MM_UL AIFs. */
+static int osborn_media_dapm_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dapm_widget *widget;
+
+	/* Factory FE probe marked the stream ends, not the whole DPCM link. */
+	if (!rtd->dai_link->capture_only) {
+		widget = snd_soc_dai_get_widget_playback(dai);
+		if (widget)
+			widget->ignore_suspend = 1;
+	}
+	if (!rtd->dai_link->playback_only) {
+		widget = snd_soc_dai_get_widget_capture(dai);
+		if (widget)
+			widget->ignore_suspend = 1;
+	}
+
+	return 0;
+}
+
 /* Original SDM660 media links trigger only after their back ends. */
 static void osborn_media_link(struct snd_soc_dai_link *link)
 {
@@ -246,6 +267,7 @@ static void osborn_media_link(struct snd_soc_dai_link *link)
 	    link->id > MSM_FRONTEND_DAI_MULTIMEDIA8)
 		return;
 
+	link->init = osborn_media_dapm_init;
 	link->trigger[SNDRV_PCM_STREAM_PLAYBACK] = SND_SOC_DPCM_TRIGGER_POST;
 	link->trigger[SNDRV_PCM_STREAM_CAPTURE] = SND_SOC_DPCM_TRIGGER_POST;
 	link->ignore_pmdown_time = link->id != MSM_FRONTEND_DAI_MULTIMEDIA7;
