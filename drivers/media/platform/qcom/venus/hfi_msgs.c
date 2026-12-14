@@ -639,6 +639,20 @@ static void hfi_session_ftb_done(struct venus_core *core,
 	if (hfi_flags & HFI_BUFFERFLAG_EOS)
 		flags |= V4L2_BUF_FLAG_LAST;
 
+	/* Only copy vendor capture bits that do not overlap standard flags. */
+	if (core->is_osborn) {
+		if (hfi_flags & HFI_BUFFERFLAG_EOS)
+			flags |= V4L2_QCOM_BUF_FLAG_EOS;
+		if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
+			flags |= V4L2_QCOM_BUF_DATA_CORRUPT;
+
+		/* An ordinary I picture is not necessarily an IDR picture. */
+		if (error == HFI_ERR_NONE && filled_len &&
+		    (pic_type == HFI_PICTURE_IDR ||
+		     (!pic_type && (hfi_flags & HFI_BUFFERFLAG_SYNCFRAME))))
+			flags |= V4L2_QCOM_BUF_FLAG_IDRFRAME;
+	}
+
 	switch (pic_type) {
 	case HFI_PICTURE_IDR:
 	case HFI_PICTURE_I:
