@@ -1562,7 +1562,9 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		vbuf->sequence = inst->sequence_out++;
 	}
 
-	venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
+	/* Empty-buffer completions have no timestamp for a decoded frame. */
+	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || !inst->core->is_osborn)
+		venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 
 	if (hfi_flags & HFI_BUFFERFLAG_READONLY)
 		venus_helper_acquire_buf_ref(vbuf);

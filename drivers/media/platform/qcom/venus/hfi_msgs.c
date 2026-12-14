@@ -581,10 +581,35 @@ static void hfi_session_etb_done(struct venus_core *core,
 				 struct venus_inst *inst, void *packet)
 {
 	struct hfi_msg_session_empty_buffer_done_pkt *pkt = packet;
+	u32 flags = 0;
+
+	/* Preserve the Osborn decoder's input completion status on DQBUF. */
+	if (core->is_osborn && inst->session_type == VIDC_SESSION_TYPE_DEC) {
+		switch (pkt->error_type) {
+		case HFI_ERR_SYS_INSUFFICIENT_RESOURCES:
+		case HFI_ERR_SYS_UNSUPPORTED_DOMAIN:
+		case HFI_ERR_SYS_UNSUPPORTED_CODEC:
+		case HFI_ERR_SESSION_UNSUPPORTED_PROPERTY:
+		case HFI_ERR_SESSION_UNSUPPORTED_SETTING:
+		case HFI_ERR_SESSION_INSUFFICIENT_RESOURCES:
+		case HFI_ERR_SESSION_UNSUPPORTED_STREAM:
+			flags = V4L2_QCOM_BUF_INPUT_UNSUPPORTED;
+			break;
+		case HFI_ERR_SESSION_STREAM_CORRUPT:
+		case HFI_ERR_SESSION_STREAM_CORRUPT_OUTPUT_STALLED:
+			flags = V4L2_QCOM_BUF_DATA_CORRUPT;
+			break;
+		case HFI_ERR_SESSION_START_CODE_NOT_FOUND:
+			flags = V4L2_MSM_VIDC_BUF_START_CODE_NOT_FOUND;
+			break;
+		default:
+			break;
+		}
+	}
 
 	inst->error = pkt->error_type;
 	inst->ops->buf_done(inst, HFI_BUFFER_INPUT, pkt->input_tag,
-			    pkt->filled_len, pkt->offset, 0, 0, 0);
+			    pkt->filled_len, pkt->offset, flags, 0, 0);
 }
 
 static void hfi_session_ftb_done(struct venus_core *core,
@@ -647,6 +672,9 @@ static void hfi_session_ftb_done(struct venus_core *core,
 			flags |= V4L2_QCOM_BUF_DATA_CORRUPT;
 		if (hfi_flags & HFI_BUFFERFLAG_DECODEONLY)
 			flags |= V4L2_QCOM_BUF_FLAG_DECODEONLY;
+		if (session_type == VIDC_SESSION_TYPE_DEC &&
+		    (hfi_flags & HFI_BUFFERFLAG_MBAFF))
+			flags |= V4L2_MSM_BUF_FLAG_MBAFF;
 
 		/* An ordinary I picture is not necessarily an IDR picture. */
 		if (error == HFI_ERR_NONE && filled_len &&
