@@ -621,9 +621,15 @@ static void hfi_session_ftb_done(struct venus_core *core,
 	unsigned int error;
 	u32 flags = 0, hfi_flags = 0, offset = 0, filled_len = 0;
 	u32 pic_type = 0, buffer_type = 0, output_tag = -1;
+	/* Validate the fixed prefix for the codec session that owns the buffer. */
+	bool check_prefix = core->is_osborn &&
+			    core->res->hfi_version == HFI_VERSION_3XX;
 
 	if (session_type == VIDC_SESSION_TYPE_ENC) {
 		struct hfi_msg_session_fbd_compressed_pkt *pkt = packet;
+
+		if (check_prefix && pkt->shdr.hdr.size < sizeof(*pkt))
+			return;
 
 		timestamp_hi = pkt->time_stamp_hi;
 		timestamp_lo = pkt->time_stamp_lo;
@@ -638,6 +644,9 @@ static void hfi_session_ftb_done(struct venus_core *core,
 	} else if (session_type == VIDC_SESSION_TYPE_DEC) {
 		struct hfi_msg_session_fbd_uncompressed_plane0_pkt *pkt =
 			packet;
+
+		if (check_prefix && pkt->shdr.hdr.size < sizeof(*pkt))
+			return;
 
 		timestamp_hi = pkt->time_stamp_hi;
 		timestamp_lo = pkt->time_stamp_lo;
