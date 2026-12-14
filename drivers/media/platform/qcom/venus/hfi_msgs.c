@@ -916,6 +916,12 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 	if (!found)
 		return hdr->pkt_type;
 
+	/* HFI3 EBD fixed fields precede any optional picture data. */
+	if (core->is_osborn && core->res->hfi_version == HFI_VERSION_3XX &&
+	    hdr->pkt_type == HFI_MSG_SESSION_EMPTY_BUFFER &&
+	    hdr->size < sizeof(struct hfi_msg_session_empty_buffer_done_pkt))
+		return hdr->pkt_type;
+
 	if (hdr->size && hdr->size < handler->pkt_sz &&
 	    hdr->size < handler->pkt_sz2) {
 		dev_err(dev, "bad packet size (%d should be %d, pkt type:%x)\n",
