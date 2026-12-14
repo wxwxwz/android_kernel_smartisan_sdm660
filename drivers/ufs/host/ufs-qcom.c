@@ -1677,6 +1677,10 @@ static void ufs_qcom_set_host_caps(struct ufs_hba *hba)
 
 	if (host->osborn && host->hw_ver.major >= 0x3)
 		host->caps |= UFS_QCOM_CAP_QUNIPRO_CLK_GATING;
+	/* Only the qualified Osborn revision uses the SVS2 policy here. */
+	if (host->osborn && host->hw_ver.major == 3 &&
+	    host->hw_ver.minor == 1 && host->hw_ver.step == 1)
+		host->caps |= UFS_QCOM_CAP_SVS2;
 	if (host->hw_ver.major >= 0x5)
 		host->caps |= UFS_QCOM_CAP_ICE_CONFIG;
 }
@@ -1708,6 +1712,9 @@ static void ufs_qcom_set_caps(struct ufs_hba *hba)
 		hba->caps |= UFSHCD_CAP_TX_EQUALIZATION;
 
 	ufs_qcom_set_host_caps(hba);
+	if (ufs_qcom_cap_svs2(host) && (hba->caps & UFSHCD_CAP_CLK_SCALING) &&
+	    !hba->clk_scaling.min_gear)
+		hba->clk_scaling.min_gear = UFS_HS_G1;
 }
 
 /**
@@ -2130,7 +2137,7 @@ static int ufs_qcom_set_clk_40ns_cycles(struct ufs_hba *hba,
 static u32 ufs_qcom_core_cycles(struct ufs_qcom_host *host, unsigned long rate)
 {
 	/* The v3.1.1 SVS2 setting is 37 cycles, not a rounded-up 38. */
-	if (host->osborn && rate == 37500000)
+	if (ufs_qcom_cap_svs2(host) && rate == 37500000)
 		return 37;
 
 	return ceil(rate, HZ_PER_MHZ);

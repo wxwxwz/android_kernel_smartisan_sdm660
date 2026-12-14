@@ -194,6 +194,7 @@ enum {
 /* bit definition for UFS Shared ICE config */
 #define UFS_QCOM_CAP_ICE_CONFIG BIT(0)
 #define UFS_QCOM_CAP_QUNIPRO_CLK_GATING BIT(2)
+#define UFS_QCOM_CAP_SVS2 BIT(3)
 
 #define REG_UFS_CFG2_CGC_EN_ALL (UAWM_HW_CGC_EN | UARM_HW_CGC_EN |\
 				 TXUC_HW_CGC_EN | RXUC_HW_CGC_EN |\
@@ -374,6 +375,11 @@ struct ufs_qcom_host {
 static inline bool ufs_qcom_cap_qunipro_clk_gating(struct ufs_qcom_host *host)
 {
 	return !!(host->caps & UFS_QCOM_CAP_QUNIPRO_CLK_GATING);
+}
+
+static inline bool ufs_qcom_cap_svs2(struct ufs_qcom_host *host)
+{
+	return !!(host->caps & UFS_QCOM_CAP_SVS2);
 }
 
 struct ufs_qcom_drvdata {
