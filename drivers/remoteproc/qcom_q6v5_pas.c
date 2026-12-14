@@ -396,15 +396,18 @@ static int qcom_pas_stop(struct rproc *rproc)
 	int ret;
 
 	ret = qcom_q6v5_request_stop(&pas->q6v5, pas->sysmon);
-	if (ret == -ETIMEDOUT)
+	if (!pas->q6v5.osborn_adsp_stop && ret == -ETIMEDOUT)
 		dev_err(pas->dev, "timed out on wait\n");
 
+	/* Secure power-down is independent of the firmware stop response. */
 	ret = qcom_scm_pas_shutdown(pas->pas_id);
 	if (ret && pas->decrypt_shutdown)
 		ret = qcom_pas_shutdown_poll_decrypt(pas);
 
 	if (ret)
 		dev_err(pas->dev, "failed to shutdown: %d\n", ret);
+	else if (pas->q6v5.osborn_adsp_stop)
+		dev_dbg(pas->dev, "ADSP PAS secure shutdown completed\n");
 
 	if (pas->dtb_pas_id) {
 		ret = qcom_scm_pas_shutdown(pas->dtb_pas_id);

@@ -129,7 +129,10 @@ void osborn_group_tick(struct task_struct *p)
 /* Called with both p->pi_lock and rq->lock. A move must pass through 0. */
 static void __sched_set_group_id(struct task_struct *p, unsigned int id)
 {
-	if ((current != p && (READ_ONCE(p->flags) & PF_EXITING)) || !!id == !!p->osborn_group_id)
+	/* An exiting task may clear its own group, but cannot rejoin one. */
+	if ((READ_ONCE(p->flags) & PF_EXITING) && (id || current != p))
+		return;
+	if (!!id == !!p->osborn_group_id)
 		return;
 
 	osborn_group_account(p, 0);

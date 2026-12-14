@@ -141,6 +141,7 @@ static int rmnet_newlink(struct net_device *dev,
 	int mode = RMNET_EPMODE_VND;
 	struct rmnet_endpoint *ep;
 	struct rmnet_port *port;
+	bool had_port;
 	int err = 0;
 	u16 mux_id;
 
@@ -161,6 +162,7 @@ static int rmnet_newlink(struct net_device *dev,
 
 	mux_id = nla_get_u16(data[IFLA_RMNET_MUX_ID]);
 
+	had_port = rmnet_is_real_dev_registered(real_dev);
 	err = rmnet_register_real_device(real_dev, extack);
 	if (err)
 		goto err0;
@@ -196,7 +198,9 @@ err2:
 	unregister_netdevice(dev);
 	rmnet_vnd_dellink(mux_id, port, ep);
 err1:
-	rmnet_unregister_real_device(real_dev);
+	/* A pre-existing association may be owned by the control plane. */
+	if (!had_port)
+		rmnet_unregister_real_device(real_dev);
 err0:
 	kfree(ep);
 	return err;

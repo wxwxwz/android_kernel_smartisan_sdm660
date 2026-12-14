@@ -133,6 +133,7 @@ struct smp2p_entry {
  * @received: observed interrupts
  * @sent: outgoing notifications
  * @valid_entries: already scanned inbound entries
+ * @initial_notify_pending: initial publication still needs a local doorbell
  * @ssr_ack_enabled: SMP2P_FEATURE_SSR_ACK feature is supported and was enabled
  * @ssr_ack: current cached state of the local ack bit
  * @ssr_ack_pending: published ACK whose doorbell still needs notification
@@ -166,6 +167,7 @@ struct qcom_smp2p {
 	atomic_t received;
 	atomic_t sent;
 
+	unsigned long initial_notify_pending;
 	bool ssr_ack_enabled;
 	bool ssr_ack;
 	bool ssr_ack_pending;
@@ -644,6 +646,7 @@ static int smp2p_update_bits(void *data, u32 mask, u32 value)
 {
 	struct smp2p_entry *entry = data;
 	unsigned long flags;
+	bool initial, pending;
 	u32 orig;
 	u32 val;
 	int ret;
@@ -661,11 +664,17 @@ static int smp2p_update_bits(void *data, u32 mask, u32 value)
 		trace_smp2p_update_bits(entry, orig, val);
 
 	/* Retry a failed doorbell even if the state word did not change. */
-	if (!test_and_clear_bit(0, &entry->notify_pending))
+	pending = test_and_clear_bit(0, &entry->notify_pending);
+	initial = test_and_clear_bit(0, &entry->smp2p->initial_notify_pending);
+	if (!pending && !initial)
 		return 0;
 	ret = qcom_smp2p_kick(entry->smp2p);
-	if (ret)
-		set_bit(0, &entry->notify_pending);
+	if (ret) {
+		if (pending)
+			set_bit(0, &entry->notify_pending);
+		if (initial)
+			set_bit(0, &entry->smp2p->initial_notify_pending);
+	}
 	return ret;
 }
 
@@ -952,8 +961,10 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 
 	/* Install the RX handler before asking the peer to respond. */
 	ret = qcom_smp2p_kick(smp2p);
-	if (ret)
+	if (ret) {
+		set_bit(0, &smp2p->initial_notify_pending);
 		dev_warn(smp2p->dev, "failed to notify initial SMP2P state: %d\n", ret);
+	}
 	return 0;
 
 set_wake_irq_fail:
