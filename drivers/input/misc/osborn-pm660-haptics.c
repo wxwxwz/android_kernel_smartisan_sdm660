@@ -35,6 +35,7 @@ struct osborn_haptics {
 	unsigned int duration_ms;
 	bool playing;
 	bool fault;
+	bool suspended;
 };
 
 struct haptic_setting {
@@ -140,6 +141,10 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
 		return count;
 	ms = osborn_haptics_duration(ms);
 	mutex_lock(&hap->lock);
+	if (ms && hap->suspended) {
+		mutex_unlock(&hap->lock);
+		return -EBUSY;
+	}
 	if (!ms) {
 		hrtimer_cancel(&hap->timer);
 		hap->expires = ktime_get();
@@ -216,11 +221,26 @@ static void osborn_haptics_quiesce(void *data)
 
 static int osborn_haptics_suspend(struct device *dev)
 {
-	osborn_haptics_quiesce(dev_get_drvdata(dev));
+	struct osborn_haptics *hap = dev_get_drvdata(dev);
+
+	mutex_lock(&hap->lock);
+	hap->suspended = true;
+	mutex_unlock(&hap->lock);
+	osborn_haptics_quiesce(hap);
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(osborn_haptics_pm, osborn_haptics_suspend, NULL);
+static int osborn_haptics_resume(struct device *dev)
+{
+	struct osborn_haptics *hap = dev_get_drvdata(dev);
+
+	guard(mutex)(&hap->lock);
+	hap->suspended = false;
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(osborn_haptics_pm, osborn_haptics_suspend,
+			       osborn_haptics_resume);
 
 static void osborn_haptics_unregister(void *data)
 {
