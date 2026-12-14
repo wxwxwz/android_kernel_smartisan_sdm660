@@ -969,24 +969,31 @@ static struct miscdevice mtp_device = {
 	.fops = &mtp_fops,
 };
 
-static int mtp_create_bulk_endpoints(struct mtp_dev *dev,
+static int mtp_create_bulk_endpoints(struct mtp_dev *dev, struct usb_gadget *g,
 		struct usb_endpoint_descriptor *in, struct usb_endpoint_descriptor *out,
 		struct usb_endpoint_descriptor *intr)
 {
-	struct usb_gadget *g = dev->cdev->gadget;
+	struct usb_ep *ep_in, *ep_out, *ep_intr;
 
-	dev->ep_in = usb_ep_autoconfig(g, in);
-	if (!dev->ep_in)
+	ep_in = usb_ep_autoconfig(g, in);
+	if (!ep_in)
 		return -ENODEV;
-	dev->ep_out = usb_ep_autoconfig(g, out);
-	if (!dev->ep_out)
-		goto fail;
-	dev->ep_intr = usb_ep_autoconfig(g, intr);
-	if (dev->ep_intr)
-		return 0;
-	usb_ep_autoconfig_release(dev->ep_out);
-fail:
-	usb_ep_autoconfig_release(dev->ep_in);
+	ep_out = usb_ep_autoconfig(g, out);
+	if (!ep_out)
+		goto release_in;
+	ep_intr = usb_ep_autoconfig(g, intr);
+	if (!ep_intr)
+		goto release_out;
+
+	dev->ep_in = ep_in;
+	dev->ep_out = ep_out;
+	dev->ep_intr = ep_intr;
+	return 0;
+
+release_out:
+	usb_ep_autoconfig_release(ep_out);
+release_in:
+	usb_ep_autoconfig_release(ep_in);
 	return -ENODEV;
 }
 
@@ -1100,29 +1107,20 @@ mtp_function_bind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct usb_composite_dev *cdev = c->cdev;
 	struct mtp_dev	*dev = func_to_mtp(f);
-	int			id;
-	int			ret;
 	struct mtp_instance *fi_mtp;
+	int id, ret, string_id;
 
-	dev->cdev = cdev;
 	DBG(cdev, "mtp_function_bind dev: %pK\n", dev);
 
-	/* allocate interface ID(s) */
 	id = usb_interface_id(c, f);
 	if (id < 0)
 		return id;
-	mtp_interface_desc.bInterfaceNumber = id;
-	ptp_interface_desc.bInterfaceNumber = id;
-	mtp_ext_config_desc.function.bFirstInterfaceNumber = id;
-	ptp_ext_config_desc.function.bFirstInterfaceNumber = id;
 
-	if (mtp_string_defs[INTERFACE_STRING_INDEX].id == 0) {
-		ret = usb_string_id(c->cdev);
-		if (ret < 0)
-			return ret;
-		mtp_string_defs[INTERFACE_STRING_INDEX].id = ret;
-		mtp_interface_desc.iInterface = ret;
-		ptp_interface_desc.iInterface = ret;
+	string_id = mtp_string_defs[INTERFACE_STRING_INDEX].id;
+	if (!string_id) {
+		string_id = usb_string_id(cdev);
+		if (string_id < 0)
+			return string_id;
 	}
 
 	fi_mtp = container_of(f->fi, struct mtp_instance, func_inst);
@@ -1138,14 +1136,24 @@ mtp_function_bind(struct usb_configuration *c, struct usb_function *f)
 	}
 
 	/* allocate endpoints */
-	ret = mtp_create_bulk_endpoints(dev, &mtp_fullspeed_in_desc,
-			&mtp_fullspeed_out_desc, &mtp_intr_desc);
+	ret = mtp_create_bulk_endpoints(dev, cdev->gadget, &mtp_fullspeed_in_desc,
+					&mtp_fullspeed_out_desc, &mtp_intr_desc);
 	if (ret) {
 		kfree(f->os_desc_table);
 		f->os_desc_table = NULL;
 		f->os_desc_n = 0;
 		return ret;
 	}
+
+	/* A failed function bind does not get an unbind callback. */
+	dev->cdev = cdev;
+	mtp_string_defs[INTERFACE_STRING_INDEX].id = string_id;
+	mtp_interface_desc.iInterface = string_id;
+	ptp_interface_desc.iInterface = string_id;
+	mtp_interface_desc.bInterfaceNumber = id;
+	ptp_interface_desc.bInterfaceNumber = id;
+	mtp_ext_config_desc.function.bFirstInterfaceNumber = id;
+	ptp_ext_config_desc.function.bFirstInterfaceNumber = id;
 
 	/* support high speed hardware */
 	if (gadget_is_dualspeed(c->cdev->gadget)) {
