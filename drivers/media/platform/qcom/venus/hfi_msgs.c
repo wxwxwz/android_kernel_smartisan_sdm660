@@ -537,7 +537,10 @@ static void hfi_session_flush_done(struct venus_core *core,
 	if (pkt->shdr.hdr.size < sizeof(*pkt))
 		return;
 	if (core->is_osborn && inst->session_type == VIDC_SESSION_TYPE_ENC) {
-		/* The private encoder command must not complete START/STOP waiters. */
+		/* Only FLUSH_ALL can answer the private encoder command. */
+		if (pkt->flush_type != HFI_FLUSH_ALL)
+			return;
+		/* Do not complete generic START/STOP waiters. */
 		if (atomic_xchg(&inst->osborn_encoder_flush_pending, 0) &&
 		    inst->ops->flush_done)
 			inst->ops->flush_done(inst, pkt->flush_type, pkt->error_type);

@@ -1018,6 +1018,7 @@ static int fuse_readpages_replace_cma(struct folio **foliop)
 
 	if (folio_test_large(old) || !is_migrate_cma_page(&old->page) ||
 	    folio_mapped(old) || folio_has_private(old) ||
+	    folio_maybe_dma_pinned(old) ||
 	    folio_test_dirty(old) || folio_test_writeback(old) ||
 	    folio_test_mlocked(old) || folio_test_uptodate(old))
 		return 0;

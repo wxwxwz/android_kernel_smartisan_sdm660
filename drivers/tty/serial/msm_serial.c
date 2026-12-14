@@ -187,6 +187,7 @@ struct msm_port {
 	bool			break_at_irq;
 	bool			pm_clocks;
 	bool			osborn;
+	bool			shutting_down;
 	unsigned int		tx_timeout_us;
 	u32			tx_stall[7];
 	bool			tx_stalled;
@@ -272,7 +273,7 @@ static void msm_serial_set_mnd_regs(struct uart_port *port)
 static void msm_handle_tx(struct uart_port *port);
 static void msm_start_rx_dma(struct msm_port *msm_port);
 
-static void msm_stop_dma(struct uart_port *port, struct msm_dma *dma)
+static void msm_stop_dma(struct uart_port *port, struct msm_dma *dma, bool sync)
 {
 	struct device *dev = port->dev;
 	unsigned int mapped;
@@ -285,7 +286,8 @@ static void msm_stop_dma(struct uart_port *port, struct msm_dma *dma)
 		dma->rx.count = 0;
 	}
 
-	dmaengine_terminate_all(dma->chan);
+	if (!sync)
+		dmaengine_terminate_all(dma->chan);
 
 	/*
 	 * DMA Stall happens if enqueue and flush command happens concurrently.
@@ -298,6 +300,13 @@ static void msm_stop_dma(struct uart_port *port, struct msm_dma *dma)
 	val &= ~dma->enable_bit;
 	msm_write(port, val, UARTDM_DMEN);
 
+	if (sync) {
+		/* Stop requests to BAM before it resets the pipe on shutdown. */
+		msm_read(port, UARTDM_DMEN);
+		dmaengine_terminate_all(dma->chan);
+		dmaengine_synchronize(dma->chan);
+	}
+
 	if (mapped) {
 		if (dma->dir == DMA_TO_DEVICE) {
 			dma_unmap_sg(dev, &dma->tx_sg, 1, dma->dir);
@@ -309,11 +318,12 @@ static void msm_stop_dma(struct uart_port *port, struct msm_dma *dma)
 
 static void msm_release_dma(struct msm_port *msm_port)
 {
+	bool sync = msm_port->osborn && msm_port->is_uartdm >= UARTDM_1P4;
 	struct msm_dma *dma;
 
 	dma = &msm_port->tx_dma;
 	if (dma->chan) {
-		msm_stop_dma(&msm_port->uart, dma);
+		msm_stop_dma(&msm_port->uart, dma, sync);
 		dma_release_channel(dma->chan);
 	}
 
@@ -321,7 +331,7 @@ static void msm_release_dma(struct msm_port *msm_port)
 
 	dma = &msm_port->rx_dma;
 	if (dma->chan) {
-		msm_stop_dma(&msm_port->uart, dma);
+		msm_stop_dma(&msm_port->uart, dma, sync);
 		dma_release_channel(dma->chan);
 		kfree(dma->rx.virt);
 	}
@@ -514,8 +524,8 @@ static void msm_start_tx(struct uart_port *port)
 	struct msm_port *msm_port = to_msm_port(port);
 	struct msm_dma *dma = &msm_port->tx_dma;
 
-	/* Already started in DMA mode */
-	if (sg_dma_len(&dma->tx_sg))
+	/* Already started in DMA mode or tearing down. */
+	if (msm_port->shutting_down || sg_dma_len(&dma->tx_sg))
 		return;
 
 	msm_port->imr |= MSM_UART_IMR_TXLEV;
@@ -543,7 +553,7 @@ static void msm_complete_tx_dma(void *args)
 	uart_port_lock_irqsave(port, &flags);
 
 	/* Already stopped */
-	if (!sg_dma_len(&dma->tx_sg))
+	if (msm_port->shutting_down || !sg_dma_len(&dma->tx_sg))
 		goto done;
 
 	dmaengine_tx_status(dma->chan, dma->cookie, &state);
@@ -650,7 +660,7 @@ static void msm_complete_rx_dma(void *args)
 	uart_port_lock_irqsave(port, &flags);
 
 	/* Already stopped */
-	if (!dma->rx.count)
+	if (msm_port->shutting_down || !dma->rx.count)
 		goto done;
 
 	val = msm_read(port, UARTDM_DMEN);
@@ -705,7 +715,7 @@ static void msm_start_rx_dma(struct msm_port *msm_port)
 	u32 val;
 	int ret;
 
-	if (IS_ENABLED(CONFIG_CONSOLE_POLL))
+	if (IS_ENABLED(CONFIG_CONSOLE_POLL) || msm_port->shutting_down)
 		return;
 
 	if (!dma->chan)
@@ -793,7 +803,7 @@ static void msm_stop_rx(struct uart_port *port)
 	msm_write(port, msm_port->imr, MSM_UART_IMR);
 
 	if (dma->chan)
-		msm_stop_dma(port, dma);
+		msm_stop_dma(port, dma, false);
 }
 
 static void msm_enable_ms(struct uart_port *port)
@@ -1039,6 +1049,10 @@ static irqreturn_t msm_uart_irq(int irq, void *dev_id)
 	u32 val;
 
 	uart_port_lock(port);
+	if (msm_port->shutting_down) {
+		uart_port_unlock(port);
+		return IRQ_HANDLED;
+	}
 	misr = msm_read(port, MSM_UART_MISR);
 	msm_write(port, 0, MSM_UART_IMR); /* disable interrupt */
 
@@ -1312,6 +1326,7 @@ static int msm_startup(struct uart_port *port)
 {
 	struct msm_port *msm_port = to_msm_port(port);
 	unsigned int data, rfr_level, mask;
+	unsigned long flags;
 	int ret;
 
 	snprintf(msm_port->name, sizeof(msm_port->name),
@@ -1346,6 +1361,10 @@ static int msm_startup(struct uart_port *port)
 		msm_request_rx_dma(msm_port, msm_port->uart.mapbase);
 	}
 
+	uart_port_lock_irqsave(port, &flags);
+	msm_port->shutting_down = false;
+	uart_port_unlock_irqrestore(port, flags);
+
 	ret = request_irq(port->irq, msm_uart_irq, IRQF_TRIGGER_HIGH,
 			  msm_port->name, port);
 	if (unlikely(ret))
@@ -1365,6 +1384,21 @@ err_irq:
 static void msm_shutdown(struct uart_port *port)
 {
 	struct msm_port *msm_port = to_msm_port(port);
+	unsigned long flags;
+
+	if (msm_port->osborn && msm_port->is_uartdm >= UARTDM_1P4) {
+		uart_port_lock_irqsave(port, &flags);
+		msm_port->shutting_down = true;
+		msm_port->imr = 0;
+		msm_write(port, 0, MSM_UART_IMR);
+		msm_read(port, MSM_UART_MISR);
+		uart_port_unlock_irqrestore(port, flags);
+
+		free_irq(port->irq, port);
+		msm_release_dma(msm_port);
+		msm_disable_clocks(port);
+		return;
+	}
 
 	msm_port->imr = 0;
 	msm_write(port, 0, MSM_UART_IMR); /* disable interrupts */
@@ -1387,7 +1421,7 @@ static void msm_set_termios(struct uart_port *port, struct ktermios *termios,
 	uart_port_lock_irqsave(port, &flags);
 
 	if (dma->chan) /* Terminate if any */
-		msm_stop_dma(port, dma);
+		msm_stop_dma(port, dma, false);
 
 	/* calculate and set baud rate */
 	baud = uart_get_baud_rate(port, termios, old, 300, 4000000);
@@ -1978,7 +2012,7 @@ static int msm_serial_probe(struct platform_device *pdev)
 
 	irq = platform_get_irq(pdev, 0);
 	if (unlikely(irq < 0))
-		return -ENXIO;
+		return msm_port->osborn ? irq : -ENXIO;
 	port->irq = irq;
 	port->has_sysrq = IS_ENABLED(CONFIG_SERIAL_MSM_CONSOLE);
 

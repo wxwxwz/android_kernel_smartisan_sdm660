@@ -299,6 +299,12 @@ static int osborn_rmi_set_glove(void *context, int lcd_id, bool enable)
 	return rmi_write(rmi_dev, addr, enable ? 0x25 : 0x05);
 }
 
+static void rmi_i2c_invalidate_page(struct rmi_i2c_xport *rmi_i2c)
+{
+	guard(mutex)(&rmi_i2c->page_mutex);
+	rmi_i2c->page = -1;
+}
+
 static int rmi_i2c_panel_enabled(struct drm_panel_follower *follower)
 {
 	struct rmi_i2c_xport *rmi_i2c = container_of(follower, struct rmi_i2c_xport,
@@ -331,8 +337,7 @@ static int rmi_i2c_panel_enabled(struct drm_panel_follower *follower)
 		}
 	} else {
 		/* A panel reset also returns the I2C page selector to its default. */
-		scoped_guard(mutex, &rmi_i2c->page_mutex)
-			rmi_i2c->page = -1;
+		rmi_i2c_invalidate_page(rmi_i2c);
 
 		guard(device)(&rmi_dev->dev);
 		if (device_is_bound(&rmi_dev->dev))
@@ -520,6 +525,8 @@ static int rmi_i2c_resume(struct device *dev)
 		return ret;
 
 	msleep(rmi_i2c->startup_delay);
+	/* Restoring the supplies can reset the hardware's page selector. */
+	rmi_i2c_invalidate_page(rmi_i2c);
 
 	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, true);
 	if (ret)
@@ -562,6 +569,8 @@ static int rmi_i2c_runtime_resume(struct device *dev)
 		return ret;
 
 	msleep(rmi_i2c->startup_delay);
+	/* Restoring the supplies can reset the hardware's page selector. */
+	rmi_i2c_invalidate_page(rmi_i2c);
 
 	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, false);
 	if (ret)
