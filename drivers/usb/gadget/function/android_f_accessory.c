@@ -16,6 +16,8 @@
 #include <linux/kthread.h>
 #include <linux/freezer.h>
 #include <linux/kref.h>
+#include <linux/of.h>
+#include <linux/string.h>
 #include <linux/kernel.h>
 
 #include <linux/types.h>
@@ -389,6 +391,12 @@ static void acc_free_all_requests(struct acc_dev *dev)
 	}
 }
 
+static void acc_set_disconnected(struct acc_dev *dev)
+{
+	WRITE_ONCE(dev->online, false);
+	WRITE_ONCE(dev->disconnected, true);
+}
+
 static void acc_complete_in(struct usb_ep *ep, struct usb_request *req)
 {
 	struct acc_dev *dev = get_acc_dev();
@@ -398,7 +406,7 @@ static void acc_complete_in(struct usb_ep *ep, struct usb_request *req)
 
 	if (req->status == -ESHUTDOWN) {
 		pr_debug("set disconnected\n");
-		dev->disconnected = true;
+		acc_set_disconnected(dev);
 	}
 
 	req_put(dev, &dev->tx_idle, req);
@@ -417,7 +425,7 @@ static void acc_complete_out(struct usb_ep *ep, struct usb_request *req)
 	dev->rx_done = 1;
 	if (req->status == -ESHUTDOWN) {
 		pr_debug("set disconnected\n");
-		dev->disconnected = true;
+		acc_set_disconnected(dev);
 	}
 
 	wake_up(&dev->read_wq);
@@ -1250,8 +1258,7 @@ static void acc_function_disable(struct usb_function *f)
 	struct acc_dev *dev = func_to_dev(f);
 	struct usb_composite_dev *cdev = dev->cdev;
 
-	dev->disconnected = true;
-	dev->online = false; /* so now need to clear online flag here too */
+	acc_set_disconnected(dev);
 	usb_ep_disable(dev->ep_in);
 	usb_ep_disable(dev->ep_out);
 
@@ -1557,6 +1564,12 @@ static int __acc_setup(struct usb_composite_dev *cdev,
 			memset(dev->serial, 0, sizeof(dev->serial));
 			dev->start_requested = 0;
 			dev->audio_mode = 0;
+			if (IS_ENABLED(CONFIG_USB_OSBORN_CONFIG_COMPAT) &&
+			    of_machine_is_compatible("smartisan,osborn")) {
+				strscpy(dev->manufacturer, "Android",
+					sizeof(dev->manufacturer));
+				strscpy(dev->model, "Android", sizeof(dev->model));
+			}
 		}
 	}
 

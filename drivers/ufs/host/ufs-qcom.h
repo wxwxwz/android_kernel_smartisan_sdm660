@@ -342,6 +342,9 @@ struct ufs_qcom_host {
 	u32 dev_ref_clk_en_mask;
 
 	struct ufs_qcom_testbus testbus;
+	struct mutex testbus_lock;
+	spinlock_t debug_cfg1_lock;
+	struct dentry *qcom_debugfs_root;
 
 	/* Reset control of HCI */
 	struct reset_control *core_reset;
@@ -389,6 +392,8 @@ ufs_qcom_get_debug_reg_offset(struct ufs_qcom_host *host, u32 reg)
 #define ceil(freq, div) ((freq) % (div) == 0 ? ((freq)/(div)) : ((freq)/(div) + 1))
 
 #define UFS_QCOM_DBG_PRINT_REGS_EN BIT(0)
+#define UFS_QCOM_DBG_PRINT_TEST_BUS_EN BIT(2)
+#define UFS_QCOM_DBG_PRINT_SUPPORTED (UFS_QCOM_DBG_PRINT_REGS_EN | UFS_QCOM_DBG_PRINT_TEST_BUS_EN)
 void ufs_qcom_print_hw_debug_reg_all(struct ufs_hba *hba, void *priv,
 		void (*print_fn)(struct ufs_hba *hba, int offset, int num_regs,
 				 char *str, void *priv));

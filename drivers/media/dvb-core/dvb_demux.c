@@ -440,6 +440,30 @@ static int dvb_dmx_swfilter_section_one_packet(struct dvb_demux_feed *feed,
 	return 0;
 }
 
+int dvb_dmx_swfilter_section_packet(struct dvb_demux_feed *feed, const u8 *buf,
+				    int should_lock)
+{
+	struct dvb_demux *demux;
+	int ret;
+
+	if (!feed || !buf || feed->type != DMX_TYPE_SEC || buf[0] != 0x47)
+		return -EINVAL;
+
+	demux = feed->demux;
+	if (should_lock) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&demux->lock, flags);
+		ret = dvb_dmx_swfilter_section_one_packet(feed, buf);
+		spin_unlock_irqrestore(&demux->lock, flags);
+		return ret;
+	}
+
+	lockdep_assert_held(&demux->lock);
+	return dvb_dmx_swfilter_section_one_packet(feed, buf);
+}
+EXPORT_SYMBOL(dvb_dmx_swfilter_section_packet);
+
 static void dvb_dmx_swfilter_output_packet(struct dvb_demux_feed *feed,
 					    const u8 *buf, const u8 *stamp)
 {
@@ -487,7 +511,7 @@ static inline void dvb_dmx_swfilter_packet_type(struct dvb_demux_feed *feed,
 	case DMX_TYPE_SEC:
 		if (!feed->feed.sec.is_filtering)
 			break;
-		if (dvb_dmx_swfilter_section_one_packet(feed, buf) < 0)
+		if (dvb_dmx_swfilter_section_packet(feed, buf, 0) < 0)
 			feed->feed.sec.seclen = feed->feed.sec.secbufp = 0;
 		break;
 

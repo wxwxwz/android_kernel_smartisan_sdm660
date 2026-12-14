@@ -326,17 +326,15 @@ int tc_qdisc_flow_control(struct net_device *dev, u32 tcm_handle, int enable_flo
 {
 	struct {
 		struct nlattr attr;
-		struct tc_prio_qopt standard;
-		u8 enable;
-		u8 pad[3];
+		struct osborn_prio_qopt options;
 	} req = {
 		.attr = { .nla_len = sizeof(req), .nla_type = TCA_OPTIONS },
-		.standard = {
+		.options.standard = {
 			.bands = 3,
 			.priomap = { 1, 2, 2, 2, 1, 2, 0, 0,
 				     1, 1, 1, 1, 1, 1, 1, 1 },
 		},
-		.enable = !!enable_flow,
+		.options.enable_flow = !!enable_flow,
 	};
 	struct Qdisc *q;
 	int qlen, ret;

@@ -78,6 +78,14 @@ enum {
 
 #define FRA_MAX (__FRA_MAX - 1)
 
+/*
+ * Osborn 4.4 input only: both attributes carry native-endian u32 values.
+ * The modern attributes at these indices have different payload lengths.
+ * Rule dumps keep FRA_UID_RANGE, never reinterpret a modern L3MDEV flag.
+ */
+#define FRA_UID_START	FRA_PAD
+#define FRA_UID_END	FRA_L3MDEV
+
 enum {
 	FR_ACT_UNSPEC,
 	FR_ACT_TO_TBL,		/* Pass to fixed table */

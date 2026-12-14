@@ -822,7 +822,12 @@ static int __clk_alpha_pll_set_rate(struct clk_hw *hw, unsigned long rate,
 	u32 l, alpha_width = pll_alpha_width(pll);
 	u64 a;
 
+	if (!prate)
+		return -EINVAL;
+
 	rate = alpha_pll_round_rate(rate, prate, &l, &a, alpha_width);
+	if (pll->rate_max && rate > pll->rate_max)
+		return -ERANGE;
 	vco = alpha_pll_find_vco(pll, rate);
 	if (pll->vco_table && !vco) {
 		pr_err("%s: alpha pll not in a valid vco range\n",
@@ -857,10 +862,18 @@ static int clk_alpha_pll_determine_rate(struct clk_hw *hw,
 	u64 a;
 	unsigned long min_freq, max_freq;
 
+	if (!req->best_parent_rate)
+		return -EINVAL;
+
 	req->rate = alpha_pll_round_rate(req->rate, req->best_parent_rate, &l,
 					 &a, alpha_width);
+	if (pll->rate_max && req->rate > pll->rate_max)
+		return -ERANGE;
 	if (!pll->vco_table || alpha_pll_find_vco(pll, req->rate))
 		return 0;
+
+	if (pll->rate_max)
+		return -ERANGE;
 
 	min_freq = pll->vco_table[0].min_freq;
 	max_freq = pll->vco_table[pll->num_vco - 1].max_freq;

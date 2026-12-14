@@ -218,21 +218,22 @@ static int uid_range_set(struct fib_kuid_range *range)
 /*
  * Android 4.4 sent UID_START and UID_END as separate native u32s.
  * The same slots now hold zero-length padding and a u8 L3MDEV flag.
- * Reject ambiguous requests before either add or delete can accidentally
- * apply a rule without its UID filter. Dumps always use FRA_UID_RANGE.
+ * An add needs both endpoints; a delete can filter by either endpoint.
+ * Reject mixed formats before applying a rule. Dumps use FRA_UID_RANGE.
  */
-static int fib_osborn_uid_attrs(struct nlattr **tb, bool *legacy)
+static int fib_osborn_uid_attrs(struct nlattr **tb, bool deleting, bool *legacy)
 {
 #ifdef CONFIG_IP_OSBORN_COMPAT
-	const struct nlattr *start = tb[FRA_PAD], *end = tb[FRA_L3MDEV];
+	const struct nlattr *start = tb[FRA_UID_START], *end = tb[FRA_UID_END];
 
 	static_assert(FRA_PAD == 18 && FRA_L3MDEV == 19);
 	if (!osborn_softnet || ((!start || !nla_len(start)) &&
 			       (!end || nla_len(end) == sizeof(u8))))
 		return 0;
 
-	if (!start || !end || tb[FRA_UID_RANGE] ||
-	    nla_len(start) != sizeof(u32) || nla_len(end) != sizeof(u32))
+	if ((!deleting && (!start || !end)) || tb[FRA_UID_RANGE] ||
+	    (start && nla_len(start) != sizeof(u32)) ||
+	    (end && nla_len(end) != sizeof(u32)))
 		return -EINVAL;
 
 	*legacy = true;
@@ -246,8 +247,13 @@ static struct fib_kuid_range nla_get_kuid_range(struct nlattr **tb, bool legacy)
 	struct fib_kuid_range out;
 
 	if (legacy) {
-		out.start = make_kuid(current_user_ns(), nla_get_u32(tb[FRA_PAD]));
-		out.end = make_kuid(current_user_ns(), nla_get_u32(tb[FRA_L3MDEV]));
+		const struct nlattr *start = tb[FRA_UID_START], *end = tb[FRA_UID_END];
+
+		/* Keep a singleton valid for validation only. The delete matcher
+		 * tests only supplied endpoints, never inserts this range.
+		 */
+		out.start = make_kuid(current_user_ns(), nla_get_u32(start ?: end));
+		out.end = make_kuid(current_user_ns(), nla_get_u32(end ?: start));
 		return out;
 	}
 
@@ -473,7 +479,7 @@ static struct fib_rule *rule_find(struct fib_rules_ops *ops,
 				  struct fib_rule_hdr *frh,
 				  struct nlattr **tb,
 				  struct fib_rule *rule,
-				  bool user_priority)
+				  bool user_priority, bool legacy_uid)
 {
 	struct fib_rule *r;
 
@@ -515,10 +521,20 @@ static struct fib_rule *rule_find(struct fib_rules_ops *ops,
 		if (rule->l3mdev && r->l3mdev != rule->l3mdev)
 			continue;
 
-		if (uid_range_set(&rule->uid_range) &&
-		    (!uid_eq(r->uid_range.start, rule->uid_range.start) ||
-		    !uid_eq(r->uid_range.end, rule->uid_range.end)))
+		if (legacy_uid) {
+			if (!uid_range_set(&r->uid_range))
+				continue;
+			if (tb[FRA_UID_START] &&
+			    !uid_eq(r->uid_range.start, rule->uid_range.start))
+				continue;
+			if (tb[FRA_UID_END] &&
+			    !uid_eq(r->uid_range.end, rule->uid_range.end))
+				continue;
+		} else if (uid_range_set(&rule->uid_range) &&
+			   (!uid_eq(r->uid_range.start, rule->uid_range.start) ||
+			    !uid_eq(r->uid_range.end, rule->uid_range.end))) {
 			continue;
+		}
 
 		if (rule->ip_proto && r->ip_proto != rule->ip_proto)
 			continue;
@@ -603,17 +619,19 @@ static int fib_nl2rule(struct net *net, struct nlmsghdr *nlh,
 		       struct fib_rules_ops *ops,
 		       struct nlattr *tb[],
 		       struct fib_rule **rule,
-		       bool *user_priority)
+		       bool *user_priority, bool *legacy_delete)
 {
 	struct fib_rule_hdr *frh = nlmsg_data(nlh);
 	struct fib_rule *nlrule = NULL;
 	bool legacy_uid = false;
 	int err = -EINVAL;
 
-	if (fib_osborn_uid_attrs(tb, &legacy_uid)) {
-		NL_SET_ERR_MSG(extack, "Expected two legacy UID attributes");
+	if (fib_osborn_uid_attrs(tb, !!legacy_delete, &legacy_uid)) {
+		NL_SET_ERR_MSG(extack, "Invalid legacy UID attributes");
 		goto errout;
 	}
+	if (legacy_delete)
+		*legacy_delete = legacy_uid;
 
 	if (frh->src_len)
 		if (!tb[FRA_SRC] ||
@@ -945,7 +963,7 @@ int fib_newrule(struct net *net, struct sk_buff *skb, struct nlmsghdr *nlh,
 		goto errout;
 	}
 
-	err = fib_nl2rule(net, nlh, extack, ops, tb, &rule, &user_priority);
+	err = fib_nl2rule(net, nlh, extack, ops, tb, &rule, &user_priority, NULL);
 	if (err)
 		goto errout;
 
@@ -1048,6 +1066,7 @@ int fib_delrule(struct net *net, struct sk_buff *skb, struct nlmsghdr *nlh,
 		struct netlink_ext_ack *extack, bool rtnl_held)
 {
 	struct fib_rule *rule = NULL, *nlrule = NULL;
+	bool legacy_uid = false;
 	struct fib_rules_ops *ops = NULL;
 	struct nlattr *tb[FRA_MAX+1];
 	bool user_priority = false;
@@ -1074,7 +1093,8 @@ int fib_delrule(struct net *net, struct sk_buff *skb, struct nlmsghdr *nlh,
 		goto errout;
 	}
 
-	err = fib_nl2rule(net, nlh, extack, ops, tb, &nlrule, &user_priority);
+	err = fib_nl2rule(net, nlh, extack, ops, tb, &nlrule, &user_priority,
+			  &legacy_uid);
 	if (err)
 		goto errout;
 
@@ -1085,7 +1105,7 @@ int fib_delrule(struct net *net, struct sk_buff *skb, struct nlmsghdr *nlh,
 	if (err)
 		goto errout_free;
 
-	rule = rule_find(ops, frh, tb, nlrule, user_priority);
+	rule = rule_find(ops, frh, tb, nlrule, user_priority, legacy_uid);
 	if (!rule) {
 		err = -ENOENT;
 		goto errout_free;

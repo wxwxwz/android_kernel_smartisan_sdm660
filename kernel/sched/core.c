@@ -11482,7 +11482,12 @@ EXPORT_SYMBOL_GPL(sched_prio_to_wmult);
 
 void call_trace_sched_update_nr_running(struct rq *rq, int count)
 {
-        trace_sched_update_nr_running_tp(rq, count);
+	trace_sched_update_nr_running_tp(rq, count);
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (count && trace_sched_nr_running_enabled() && osborn_sched_active())
+		trace_sched_nr_running(cpu_of(rq), count, rq->nr_running,
+				       rq->clock_task);
+#endif
 }
 
 #ifdef CONFIG_SCHED_MM_CID

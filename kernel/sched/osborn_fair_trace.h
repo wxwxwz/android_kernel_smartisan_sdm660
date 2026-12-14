@@ -116,6 +116,44 @@ TRACE_EVENT(sched_load_avg_cpu,
 		  __entry->cpu, __entry->load_avg, __entry->util_avg)
 );
 
+#ifdef CONFIG_CFS_BANDWIDTH
+/* The sampled load is PELT, not the legacy HMP demand window. */
+TRACE_EVENT(sched_cfs_bandwidth,
+
+	TP_PROTO(int cpu, u64 cgroup, bool throttled, s64 runtime_remaining,
+		 unsigned int rq_nr_running, unsigned int group_nr_runnable,
+		 unsigned long group_runnable_avg_pelt),
+
+	TP_ARGS(cpu, cgroup, throttled, runtime_remaining, rq_nr_running,
+		group_nr_runnable, group_runnable_avg_pelt),
+
+	TP_STRUCT__entry(
+		__field(int, cpu)
+		__field(u64, cgroup)
+		__field(bool, throttled)
+		__field(s64, runtime_remaining)
+		__field(unsigned int, rq_nr_running)
+		__field(unsigned int, group_nr_runnable)
+		__field(unsigned long, group_runnable_avg_pelt)
+	),
+
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->cgroup = cgroup;
+		__entry->throttled = throttled;
+		__entry->runtime_remaining = runtime_remaining;
+		__entry->rq_nr_running = rq_nr_running;
+		__entry->group_nr_runnable = group_nr_runnable;
+		__entry->group_runnable_avg_pelt = group_runnable_avg_pelt;
+	),
+
+	TP_printk("cpu=%d cgroup=%llu throttled=%d runtime_remaining_ns=%lld rq_nr_running=%u group_nr_runnable=%u runnable_avg_pelt=%lu",
+		  __entry->cpu, __entry->cgroup, __entry->throttled,
+		  __entry->runtime_remaining, __entry->rq_nr_running,
+		  __entry->group_nr_runnable, __entry->group_runnable_avg_pelt)
+);
+#endif
+
 #endif
 
 #undef TRACE_INCLUDE_PATH

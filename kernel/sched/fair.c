@@ -6316,6 +6316,24 @@ static int tg_throttle_down(struct task_group *tg, void *data)
 	return 0;
 }
 
+static inline void trace_osborn_cfs_bandwidth(struct cfs_rq *cfs_rq)
+{
+#ifdef CONFIG_OSBORN_CPU_QOS
+	struct cgroup *cgrp;
+	struct rq *rq;
+
+	if (!trace_sched_cfs_bandwidth_enabled() || !osborn_sched_active())
+		return;
+
+	rq = rq_of(cfs_rq);
+	cgrp = cfs_rq->tg->css.cgroup;
+	trace_sched_cfs_bandwidth(cpu_of(rq), cgrp ? cgroup_id(cgrp) : 0,
+				  cfs_rq->throttled, cfs_rq->runtime_remaining,
+				  rq->nr_running, cfs_rq->h_nr_runnable,
+				  cfs_rq->avg.runnable_avg);
+#endif
+}
+
 static bool throttle_cfs_rq(struct cfs_rq *cfs_rq)
 {
 	struct rq *rq = rq_of(cfs_rq);
@@ -6354,6 +6372,7 @@ static bool throttle_cfs_rq(struct cfs_rq *cfs_rq)
 	 */
 	cfs_rq->throttled = 1;
 	WARN_ON_ONCE(cfs_rq->throttled_clock);
+	trace_osborn_cfs_bandwidth(cfs_rq);
 	return true;
 }
 
@@ -6389,6 +6408,7 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
 
 	/* update hierarchical throttle state */
 	walk_tg_tree_from(cfs_rq->tg, tg_nop, tg_unthrottle_up, (void *)rq);
+	trace_osborn_cfs_bandwidth(cfs_rq);
 
 	if (!cfs_rq->load.weight) {
 		if (!cfs_rq->on_list)

@@ -324,6 +324,18 @@ int dvb_dmx_init(struct dvb_demux *demux);
 void dvb_dmx_release(struct dvb_demux *demux);
 
 /**
+ * dvb_dmx_swfilter_section_packet - process one 188-byte TS packet for a section feed
+ * @feed: initialized section feed
+ * @buf: aligned MPEG-TS packet
+ * @should_lock: acquire the demux lock instead of using the caller's lock
+ *
+ * If @should_lock is zero, the caller must already hold the demux lock.
+ * Return: zero on success or a negative error.
+ */
+int dvb_dmx_swfilter_section_packet(struct dvb_demux_feed *feed, const u8 *buf,
+				    int should_lock);
+
+/**
  * dvb_dmx_swfilter_packets - use dvb software filter for a buffer with
  *	multiple MPEG-TS packets with 188 bytes each.
  *

@@ -7,6 +7,8 @@
 #include <linux/clk.h>
 #include <linux/clk/msm-clk.h>
 #include <linux/cleanup.h>
+#include <linux/dcache.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
 #include <linux/gpio/consumer.h>
@@ -19,7 +21,9 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset-controller.h>
+#include <linux/seq_file.h>
 #include <linux/time.h>
+#include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
 
@@ -29,8 +33,9 @@
 #include <ufs/ufshci.h>
 #include <ufs/ufs_quirks.h>
 #include <ufs/unipro.h>
-#include "ufshcd-pltfrm.h"
+#include "ufs-qcom-debugfs.h"
 #include "ufs-qcom.h"
+#include "ufshcd-pltfrm.h"
 
 #define MCQ_QCFGPTR_MASK	GENMASK(7, 0)
 #define MCQ_QCFGPTR_UNIT	0x200
@@ -1777,11 +1782,14 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	/* Make a two way bind between the qcom host and the hba */
 	host->hba = hba;
 	host->dbg_print_en = UFS_QCOM_DBG_PRINT_REGS_EN;
+	mutex_init(&host->testbus_lock);
+	spin_lock_init(&host->debug_cfg1_lock);
 	host->osborn = of_machine_is_compatible("smartisan,osborn") &&
 		       of_device_is_compatible(dev->of_node, "qcom,sdm660-ufshc");
 	if (host->osborn) {
 		u32 level;
 
+		host->dbg_print_en |= UFS_QCOM_DBG_PRINT_TEST_BUS_EN;
 		host->osborn_disable_lpm = device_property_read_bool(dev, "qcom,disable-lpm");
 		/* Only the first six levels have a legacy representation. */
 		if (!device_property_read_u32(dev, "rpm-level", &level) && level <= UFS_PM_LVL_5)
@@ -2167,10 +2175,31 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 	return 0;
 }
 
+/* Testbus debugfs and an IRQ-time HCI dump share REG_UFS_CFG1. */
+static void ufs_qcom_debug_cfg1_rmwl(struct ufs_qcom_host *host, u32 mask, u32 val)
+{
+	unsigned long flags;
+
+	if (!host->osborn) {
+		ufshcd_rmwl(host->hba, mask, val, REG_UFS_CFG1);
+		return;
+	}
+	spin_lock_irqsave(&host->debug_cfg1_lock, flags);
+	ufshcd_rmwl(host->hba, mask, val, REG_UFS_CFG1);
+	spin_unlock_irqrestore(&host->debug_cfg1_lock, flags);
+}
+
 static void ufs_qcom_enable_test_bus(struct ufs_qcom_host *host)
 {
-	ufshcd_rmwl(host->hba, UFS_REG_TEST_BUS_EN,
-			UFS_REG_TEST_BUS_EN, REG_UFS_CFG1);
+	u32 mask = UFS_REG_TEST_BUS_EN | TEST_BUS_EN;
+	bool enabled = !host->osborn ||
+		(READ_ONCE(host->dbg_print_en) & UFS_QCOM_DBG_PRINT_TEST_BUS_EN);
+
+	if (host->osborn) {
+		ufs_qcom_debug_cfg1_rmwl(host, mask, enabled ? mask : 0);
+		return;
+	}
+	ufshcd_rmwl(host->hba, UFS_REG_TEST_BUS_EN, UFS_REG_TEST_BUS_EN, REG_UFS_CFG1);
 	ufshcd_rmwl(host->hba, TEST_BUS_EN, TEST_BUS_EN, REG_UFS_CFG1);
 }
 
@@ -2262,9 +2291,8 @@ int ufs_qcom_testbus_config(struct ufs_qcom_host *host)
 	 */
 	}
 	mask <<= offset;
-	ufshcd_rmwl(host->hba, TEST_BUS_SEL,
-		    (u32)host->testbus.select_major << 19,
-		    REG_UFS_CFG1);
+	ufs_qcom_debug_cfg1_rmwl(host, TEST_BUS_SEL,
+				 (u32)host->testbus.select_major << 19);
 	ufshcd_rmwl(host->hba, mask,
 		    (u32)host->testbus.select_minor << offset,
 		    reg);
@@ -2279,7 +2307,7 @@ int ufs_qcom_testbus_config(struct ufs_qcom_host *host)
 static void ufs_qcom_dump_testbus(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	struct ufs_qcom_testbus saved = host->testbus;
+	struct ufs_qcom_testbus saved;
 	int i, j, nminor = 0, testbus_len = 0;
 	u32 *testbus __free(kfree) = NULL;
 	char *prefix;
@@ -2287,6 +2315,10 @@ static void ufs_qcom_dump_testbus(struct ufs_hba *hba)
 	testbus = kmalloc_array(256, sizeof(u32), GFP_KERNEL);
 	if (!testbus)
 		return;
+
+	if (host->osborn && !mutex_trylock(&host->testbus_lock))
+		return;
+	saved = host->testbus;
 
 	for (j = 0; j < TSTBUS_MAX; j++) {
 		/* Factory dumps walk all 256 UniPro selectors only. */
@@ -2307,6 +2339,7 @@ static void ufs_qcom_dump_testbus(struct ufs_hba *hba)
 	if (host->osborn) {
 		host->testbus = saved;
 		ufs_qcom_testbus_config(host);
+		mutex_unlock(&host->testbus_lock);
 	}
 }
 
@@ -2377,15 +2410,13 @@ void ufs_qcom_print_hw_debug_reg_all(struct ufs_hba *hba, void *priv,
 	if (!hba || !print_fn)
 		return;
 	host = ufshcd_get_variant(hba);
-	if (!host || !(host->dbg_print_en & UFS_QCOM_DBG_PRINT_REGS_EN))
+	if (!host || !(READ_ONCE(host->dbg_print_en) & UFS_QCOM_DBG_PRINT_REGS_EN))
 		return;
 
 	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_REG_OCSC);
 	print_fn(hba, reg, 44, "UFS_UFS_DBG_RD_REG_OCSC ", priv);
 
-	reg = ufshcd_readl(hba, REG_UFS_CFG1);
-	reg |= UTP_DBG_RAMS_EN;
-	ufshcd_writel(hba, reg, REG_UFS_CFG1);
+	ufs_qcom_debug_cfg1_rmwl(host, UTP_DBG_RAMS_EN, UTP_DBG_RAMS_EN);
 
 	reg = ufs_qcom_get_debug_reg_offset(host, UFS_UFS_DBG_RD_EDTL_RAM);
 	print_fn(hba, reg, 32, "UFS_UFS_DBG_RD_EDTL_RAM ", priv);
@@ -2397,7 +2428,7 @@ void ufs_qcom_print_hw_debug_reg_all(struct ufs_hba *hba, void *priv,
 	print_fn(hba, reg, 64, "UFS_UFS_DBG_RD_PRDT_RAM ", priv);
 
 	/* clear bit 17 - UTP_DBG_RAMS_EN */
-	ufshcd_rmwl(hba, UTP_DBG_RAMS_EN, 0, REG_UFS_CFG1);
+	ufs_qcom_debug_cfg1_rmwl(host, UTP_DBG_RAMS_EN, 0);
 
 	reg = ufs_qcom_get_debug_reg_offset(host, UFS_DBG_RD_REG_UAWM);
 	print_fn(hba, reg, 4, "UFS_DBG_RD_REG_UAWM ", priv);
@@ -2447,7 +2478,10 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 			 "HCI Vendor Specific Registers ");
 
 	ufs_qcom_print_hw_debug_reg_all(hba, NULL, ufs_qcom_dump_regs_wrapper);
-	if (host->osborn && (!in_task() || irqs_disabled()))
+	/* Never try to take the testbus mutex in an atomic context. Without
+	 * preemption accounting, limit Osborn dumps to the registers above.
+	 */
+	if (host->osborn && (!in_task() || !preemptible()))
 		return;
 
 	if (hba->mcq_enabled) {
@@ -2462,9 +2496,12 @@ static void ufs_qcom_dump_dbg_regs(struct ufs_hba *hba)
 			ufs_qcom_dump_mcq_hci_regs(hba);
 
 		/* voluntarily yield the CPU as we are dumping too much data */
-		ufshcd_dump_regs(hba, UFS_TEST_BUS, 4, "UFS_TEST_BUS ");
-		cond_resched();
-		ufs_qcom_dump_testbus(hba);
+		if (!host->osborn ||
+		    (READ_ONCE(host->dbg_print_en) & UFS_QCOM_DBG_PRINT_TEST_BUS_EN)) {
+			ufshcd_dump_regs(hba, UFS_TEST_BUS, 4, "UFS_TEST_BUS ");
+			cond_resched();
+			ufs_qcom_dump_testbus(hba);
+		}
 		if (host->osborn) {
 			cond_resched();
 			ufs_qcom_phy_dbg_register_dump(host->generic_phy);
@@ -3175,6 +3212,223 @@ static const struct ufs_hba_variant_ops ufs_hba_qcom_vops = {
 	.tx_eqtr_notify		= ufs_qcom_tx_eqtr_notify,
 };
 
+#ifdef CONFIG_DEBUG_FS
+static int ufs_qcom_dbg_get_access(struct ufs_qcom_host *host)
+{
+	struct ufs_hba *hba = host->hba;
+	int ret;
+
+	down(&hba->host_sem);
+	if (!hba->is_powered || hba->shutting_down || hba->is_sys_suspended) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = pm_runtime_resume_and_get(hba->dev);
+	if (ret < 0)
+		goto unlock;
+
+	ufshcd_hold(hba);
+	if (READ_ONCE(hba->ufshcd_state) == UFSHCD_STATE_OPERATIONAL)
+		return 0;
+
+	ufshcd_release(hba);
+	pm_runtime_put(hba->dev);
+	ret = -EBUSY;
+unlock:
+	up(&hba->host_sem);
+	return ret;
+}
+
+static void ufs_qcom_dbg_put_access(struct ufs_qcom_host *host)
+{
+	ufshcd_release(host->hba);
+	pm_runtime_put(host->hba->dev);
+	up(&host->hba->host_sem);
+}
+
+static int ufs_qcom_dbg_print_en_read(void *data, u64 *value)
+{
+	struct ufs_qcom_host *host = data;
+
+	*value = READ_ONCE(host->dbg_print_en);
+	return 0;
+}
+
+static int ufs_qcom_dbg_update_mask(struct ufs_qcom_host *host, u32 mask, u32 value)
+{
+	int ret = ufs_qcom_dbg_get_access(host);
+
+	if (ret)
+		return ret;
+	mutex_lock(&host->testbus_lock);
+	WRITE_ONCE(host->dbg_print_en, (host->dbg_print_en & ~mask) | value);
+	ufs_qcom_enable_test_bus(host);
+	/* Order the MMIO update before the debug vote on clocks is dropped. */
+	mb();
+	mutex_unlock(&host->testbus_lock);
+	ufs_qcom_dbg_put_access(host);
+	return 0;
+}
+
+static int ufs_qcom_dbg_print_en_set(void *data, u64 value)
+{
+	if (value & ~(u64)UFS_QCOM_DBG_PRINT_SUPPORTED)
+		return -EINVAL;
+	return ufs_qcom_dbg_update_mask(data, UFS_QCOM_DBG_PRINT_SUPPORTED, value);
+}
+DEFINE_DEBUGFS_ATTRIBUTE(ufs_qcom_dbg_print_en_ops, ufs_qcom_dbg_print_en_read,
+			 ufs_qcom_dbg_print_en_set, "%llu\n");
+
+static int ufs_qcom_dbg_testbus_en_read(void *data, u64 *value)
+{
+	struct ufs_qcom_host *host = data;
+
+	*value = !!(READ_ONCE(host->dbg_print_en) & UFS_QCOM_DBG_PRINT_TEST_BUS_EN);
+	return 0;
+}
+
+static int ufs_qcom_dbg_testbus_en_set(void *data, u64 value)
+{
+	if (value > 1)
+		return -EINVAL;
+	return ufs_qcom_dbg_update_mask(data, UFS_QCOM_DBG_PRINT_TEST_BUS_EN,
+				value ? UFS_QCOM_DBG_PRINT_TEST_BUS_EN : 0);
+}
+DEFINE_DEBUGFS_ATTRIBUTE(ufs_qcom_dbg_testbus_en_ops, ufs_qcom_dbg_testbus_en_read,
+			 ufs_qcom_dbg_testbus_en_set, "%llu\n");
+
+static int ufs_qcom_dbg_testbus_cfg_show(struct seq_file *s, void *unused)
+{
+	struct ufs_qcom_host *host = s->private;
+
+	mutex_lock(&host->testbus_lock);
+	seq_printf(s, "Current configuration: major=%u, minor=%u\n",
+		   host->testbus.select_major, host->testbus.select_minor);
+	mutex_unlock(&host->testbus_lock);
+	seq_puts(s, "Write MAJ,MIN to select a test bus.\n");
+	return 0;
+}
+
+static int ufs_qcom_dbg_testbus_cfg_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ufs_qcom_dbg_testbus_cfg_show, inode->i_private);
+}
+
+static ssize_t ufs_qcom_dbg_testbus_cfg_write(struct file *file,
+					    const char __user *buf, size_t count,
+					    loff_t *pos)
+{
+	struct ufs_qcom_host *host = file_inode(file)->i_private;
+	struct ufs_qcom_testbus saved;
+	char input[32], *minor_text;
+	unsigned int major, minor;
+	int ret;
+
+	if (!count || count >= sizeof(input))
+		return -EINVAL;
+	if (copy_from_user(input, buf, count))
+		return -EFAULT;
+	if (memchr(input, '\0', count))
+		return -EINVAL;
+	input[count] = '\0';
+	minor_text = strchr(input, ',');
+	if (!minor_text)
+		return -EINVAL;
+	*minor_text++ = '\0';
+	if (kstrtouint(strim(input), 0, &major) ||
+	    kstrtouint(strim(minor_text), 0, &minor) ||
+	    major >= TSTBUS_MAX || minor >= testbus_info[major].nminor)
+		return -EINVAL;
+
+	ret = ufs_qcom_dbg_get_access(host);
+	if (ret)
+		return ret;
+	mutex_lock(&host->testbus_lock);
+	saved = host->testbus;
+	host->testbus.select_major = major;
+	host->testbus.select_minor = minor;
+	ret = ufs_qcom_testbus_config(host);
+	if (ret)
+		host->testbus = saved;
+	mutex_unlock(&host->testbus_lock);
+	ufs_qcom_dbg_put_access(host);
+	return ret ? ret : count;
+}
+
+static const struct file_operations ufs_qcom_dbg_testbus_cfg_ops = {
+	.owner		= THIS_MODULE,
+	.open		= ufs_qcom_dbg_testbus_cfg_open,
+	.read		= seq_read,
+	.write		= ufs_qcom_dbg_testbus_cfg_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int ufs_qcom_dbg_testbus_bus_read(void *data, u64 *value)
+{
+	struct ufs_qcom_host *host = data;
+	int ret = ufs_qcom_dbg_get_access(host);
+
+	if (ret)
+		return ret;
+	mutex_lock(&host->testbus_lock);
+	*value = ufshcd_readl(host->hba, UFS_TEST_BUS);
+	mutex_unlock(&host->testbus_lock);
+	ufs_qcom_dbg_put_access(host);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(ufs_qcom_dbg_testbus_bus_ops, ufs_qcom_dbg_testbus_bus_read,
+			 NULL, "%llu\n");
+
+static int ufs_qcom_dbg_dbg_regs_show(struct seq_file *s, void *unused)
+{
+	struct ufs_qcom_host *host = s->private;
+	int ret = ufs_qcom_dbg_get_access(host);
+	unsigned int i;
+
+	if (ret)
+		return ret;
+	for (i = 0; i < 16; i++)
+		seq_printf(s, "%03x: %08x\n", REG_UFS_SYS1CLK_1US + i * 4,
+			   ufshcd_readl(host->hba, REG_UFS_SYS1CLK_1US + i * 4));
+	ufs_qcom_dbg_put_access(host);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ufs_qcom_dbg_dbg_regs);
+
+void ufs_qcom_dbg_add_debugfs(struct ufs_hba *hba, struct dentry *root)
+{
+	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	struct dentry *dir, *bus, *qos;
+
+	if (!host->osborn || IS_ERR_OR_NULL(root))
+		return;
+	dir = debugfs_create_dir("qcom", root);
+	if (IS_ERR_OR_NULL(dir))
+		return;
+	host->qcom_debugfs_root = dir;
+	debugfs_create_file("dbg_print_en", 0600, dir, host, &ufs_qcom_dbg_print_en_ops);
+	debugfs_create_file("debug-regs", 0400, dir, host, &ufs_qcom_dbg_dbg_regs_fops);
+	qos = debugfs_lookup("pm_qos", root);
+	if (qos) {
+		dput(qos);
+		debugfs_create_symlink("pm_qos", dir, "../pm_qos");
+	}
+	bus = debugfs_create_dir("testbus", dir);
+	if (IS_ERR_OR_NULL(bus))
+		return;
+	debugfs_create_file("enable", 0600, bus, host, &ufs_qcom_dbg_testbus_en_ops);
+	debugfs_create_file("configuration", 0600, bus, host, &ufs_qcom_dbg_testbus_cfg_ops);
+	debugfs_create_file("TEST_BUS", 0400, bus, host, &ufs_qcom_dbg_testbus_bus_ops);
+}
+
+static void ufs_qcom_dbg_remove_debugfs(struct ufs_qcom_host *host)
+{
+	debugfs_remove_recursive(host->qcom_debugfs_root);
+	host->qcom_debugfs_root = NULL;
+}
+#endif
+
 /**
  * ufs_qcom_probe - probe routine of the driver
  * @pdev: pointer to Platform device handle
@@ -3193,6 +3447,9 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, err, "ufshcd_pltfrm_init() failed\n");
 
 	host = ufshcd_get_variant(platform_get_drvdata(pdev));
+#ifdef CONFIG_DEBUG_FS
+	ufs_qcom_dbg_add_debugfs(host->hba, host->hba->debugfs_root);
+#endif
 	if (host->osborn_disable_lpm)
 		pm_runtime_forbid(dev);
 
@@ -3210,6 +3467,9 @@ static void ufs_qcom_remove(struct platform_device *pdev)
 	struct ufs_hba *hba =  platform_get_drvdata(pdev);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
+#ifdef CONFIG_DEBUG_FS
+	ufs_qcom_dbg_remove_debugfs(host);
+#endif
 	ufshcd_pltfrm_remove(pdev);
 	if (host->osborn_disable_lpm)
 		pm_runtime_allow(&pdev->dev);

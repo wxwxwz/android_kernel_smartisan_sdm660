@@ -2826,14 +2826,22 @@ static inline int sched_tick_offload_init(void) { return 0; }
 static inline void sched_update_tick_dependency(struct rq *rq) { }
 #endif /* !CONFIG_NO_HZ_FULL */
 
+static inline bool sched_nr_running_trace_enabled(void)
+{
+#ifdef CONFIG_OSBORN_CPU_QOS
+	return trace_sched_nr_running_enabled();
+#else
+	return false;
+#endif
+}
+
 static inline void add_nr_running(struct rq *rq, unsigned count)
 {
 	unsigned prev_nr = rq->nr_running;
 
 	rq->nr_running = prev_nr + count;
-	if (trace_sched_update_nr_running_tp_enabled()) {
+	if (trace_sched_update_nr_running_tp_enabled() || sched_nr_running_trace_enabled())
 		call_trace_sched_update_nr_running(rq, count);
-	}
 
 	if (prev_nr < 2 && rq->nr_running >= 2)
 		set_rd_overloaded(rq->rd, 1);
@@ -2844,9 +2852,8 @@ static inline void add_nr_running(struct rq *rq, unsigned count)
 static inline void sub_nr_running(struct rq *rq, unsigned count)
 {
 	rq->nr_running -= count;
-	if (trace_sched_update_nr_running_tp_enabled()) {
+	if (trace_sched_update_nr_running_tp_enabled() || sched_nr_running_trace_enabled())
 		call_trace_sched_update_nr_running(rq, -count);
-	}
 
 	/* Check if we still need preemption */
 	sched_update_tick_dependency(rq);

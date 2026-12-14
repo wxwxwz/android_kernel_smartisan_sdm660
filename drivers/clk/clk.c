@@ -2513,6 +2513,8 @@ static struct clk_core *clk_calc_new_rates(struct clk_core *core,
 	} else {
 		/* pass-through clock with adjustable parent */
 		top = clk_calc_new_rates(parent, rate);
+		if (!top)
+			return NULL;
 		new_rate = parent->new_rate;
 		goto out;
 	}
@@ -2540,6 +2542,13 @@ static struct clk_core *clk_calc_new_rates(struct clk_core *core,
 		top = clk_calc_new_rates(parent, best_parent_rate);
 
 out:
+	if (!top)
+		return NULL;
+	/* A pass-through clock also has its own consumer bounds. */
+	if (core->osborn_rate_errors &&
+	    (new_rate < min_rate || new_rate > max_rate))
+		return NULL;
+
 	clk_calc_subtree(core, new_rate, parent, p_index);
 
 	return top;

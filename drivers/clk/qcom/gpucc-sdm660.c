@@ -331,8 +331,15 @@ static int gpucc_sdm660_probe(struct platform_device *pdev)
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
 
-	if (of_machine_is_compatible("smartisan,osborn"))
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		bool is_630 = of_device_is_compatible(pdev->dev.of_node,
+						       "qcom,gpucc-sdm630");
+
 		gfx3d_clk_src_init.ops = &clk_osborn_gfx3d_ops;
+		/* Preserve the factory LOW_L1 ceiling, not a voltage vote. */
+		gpu_pll0_pll_out_main.rate_max = is_630 ? 1550000000 : 1500000000;
+		gpu_pll1_pll_out_main.rate_max = gpu_pll0_pll_out_main.rate_max;
+	}
 
 
 	/* 800MHz configuration for GPU PLL0 */

@@ -230,6 +230,25 @@ static struct dmx_frontend *get_fe(struct dmx_demux *demux, int type)
 	return NULL;
 }
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+/* Writers and buffer swaps hold dev->mutex. Poll takes only dvr_in_lock. */
+static void osborn_dvr_replace_input(struct dmxdev *dev, void *data, size_t size)
+{
+	struct dvb_ringbuffer *ring = &dev->dvr_input_buffer;
+	void *old;
+
+	lockdep_assert_held(&dev->mutex);
+	spin_lock_irq(&dev->dvr_in_lock);
+	old = ring->data;
+	ring->data = data;
+	ring->size = size;
+	dvb_ringbuffer_reset(ring);
+	spin_unlock_irq(&dev->dvr_in_lock);
+	vfree(old);
+	wake_up_all(&ring->queue);
+}
+#endif
+
 static int dvb_dvr_open(struct inode *inode, struct file *file)
 {
 	struct dvb_device *dvbdev = file->private_data;
@@ -321,20 +340,21 @@ static int dvb_dvr_open(struct inode *inode, struct file *file)
 		}
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 		if (dmxdev->osborn_source) {
+			void *mem;
+
 			/* MPQ already has its own connected memory frontend. */
 			if (dmxdev->demux->frontend != front) {
 				mutex_unlock(&dmxdev->mutex);
 				return -ENODEV;
 			}
-			dmxdev->dvr_input_buffer.data = vmalloc_user(DVR_BUFFER_SIZE);
-			if (!dmxdev->dvr_input_buffer.data) {
+			mem = vmalloc_user(DVR_BUFFER_SIZE);
+			if (!mem) {
 				mutex_unlock(&dmxdev->mutex);
 				return -ENOMEM;
 			}
-			dmxdev->dvr_input_buffer.size = DVR_BUFFER_SIZE;
+			osborn_dvr_replace_input(dmxdev, mem, DVR_BUFFER_SIZE);
 			dmxdev->demux->dvr_input.priv_handle = NULL;
 			dmxdev->demux->dvr_input_protected = false;
-			dvb_ringbuffer_reset(&dmxdev->dvr_input_buffer);
 			dmxdev->demux->dvr_input.ringbuff = &dmxdev->dvr_input_buffer;
 			dmxdev->osborn_writing = true;
 		} else
@@ -360,9 +380,9 @@ static int dvb_dvr_release(struct inode *inode, struct file *file)
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 		if (dmxdev->osborn_source) {
 			dmxdev->demux->write_cancel(dmxdev->demux);
-			dmxdev->demux->dvr_input.ringbuff = NULL;
-			vfree(dmxdev->dvr_input_buffer.data);
-			dmxdev->dvr_input_buffer.data = NULL;
+			dmxdev->demux->dvr_input = (struct data_buffer){};
+			dmxdev->demux->dvr_input_protected = false;
+			osborn_dvr_replace_input(dmxdev, NULL, 0);
 		}
 #endif
 		dmxdev->demux->disconnect_frontend(dmxdev->demux);
@@ -422,10 +442,12 @@ static ssize_t osborn_dvr_write(struct dmxdev *dev, const char __user *buf, size
 	struct dvb_ringbuffer *ring = &dev->dvr_input_buffer;
 	size_t done = 0;
 
-	if (!dev->osborn_writing || !ring->data || dev->demux->dvr_input_protected)
+	lockdep_assert_held(&dev->mutex);
+	if (!dev->osborn_writing || !ring->data || ring->size < 2 ||
+	    dev->demux->dvr_input_protected)
 		return -EINVAL;
 	while (done < count) {
-		size_t n = min_t(size_t, count - done, SZ_32K);
+		size_t n = min3(count - done, (size_t)SZ_32K, (size_t)ring->size - 1);
 		int ret;
 
 		if (signal_pending(current))
@@ -2340,6 +2362,56 @@ static int dvb_dvr_get_event(struct dmxdev *dev, struct osborn_dmx_filter_event 
 }
 #endif
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+/* Internal PUSH input only: nothing can inject bytes into this ring except write(). */
+static int osborn_dvr_input_ioctl(struct dmxdev *dev, unsigned int cmd, void *arg)
+{
+	struct dvb_ringbuffer *ring = &dev->dvr_input_buffer;
+	struct osborn_dmx_buffer_status *status = arg;
+	unsigned long size = (unsigned long)arg;
+	void *data;
+
+	lockdep_assert_held(&dev->mutex);
+	if (dev->exit)
+		return -ENODEV;
+	if (!dev->osborn_source || !dev->osborn_writing || !ring->data)
+		return -EOPNOTSUPP;
+
+	switch (cmd) {
+	case OSBORN_DMX_GET_BUFFER_STATUS:
+		spin_lock_irq(&dev->dvr_in_lock);
+		*status = (struct osborn_dmx_buffer_status) {
+			.error = ring->error,
+			.fullness = dvb_ringbuffer_avail(ring),
+			.free_bytes = dvb_ringbuffer_free(ring),
+			.read_offset = ring->pread,
+			.write_offset = ring->pwrite,
+			.size = ring->size,
+		};
+		ring->error = 0;
+		spin_unlock_irq(&dev->dvr_in_lock);
+		return 0;
+	case OSBORN_DMX_SET_BUFFER_MODE:
+		if (*(u32 *)arg > OSBORN_DMX_BUFFER_MODE_EXTERNAL)
+			return -EINVAL;
+		return *(u32 *)arg == OSBORN_DMX_BUFFER_MODE_INTERNAL ? 0 : -EOPNOTSUPP;
+	case DMX_SET_BUFFER_SIZE:
+		/* Reserve a ring sentinel and bound the software staging allocation. */
+		if (size < 2 || size > SZ_8M)
+			return -EINVAL;
+		if (size == ring->size)
+			return 0;
+		data = vmalloc_user(size);
+		if (!data)
+			return -ENOMEM;
+		osborn_dvr_replace_input(dev, data, size);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+#endif
+
 static int dvb_dvr_do_ioctl(struct file *file,
 			    unsigned int cmd, void *parg)
 {
@@ -2381,6 +2453,10 @@ static int dvb_dvr_do_ioctl(struct file *file,
 	case DMX_SET_BUFFER_SIZE:
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 		if (osborn_dmx_compat()) {
+			if ((file->f_flags & O_ACCMODE) == O_WRONLY) {
+				ret = osborn_dvr_input_ioctl(dmxdev, cmd, parg);
+				break;
+			}
 			if ((file->f_flags & O_ACCMODE) != O_RDONLY) {
 				ret = -EOPNOTSUPP;
 				break;
@@ -2459,7 +2535,7 @@ static __poll_t dvb_dvr_poll(struct file *file, poll_table *wait)
 			spin_lock_irq(&dmxdev->dvr_in_lock);
 			if (ring->error)
 				mask |= EPOLLOUT | EPOLLRDNORM | EPOLLPRI | EPOLLERR;
-			if (dvb_ringbuffer_free(ring))
+			if (ring->data && dvb_ringbuffer_free(ring) > 0)
 				mask |= EPOLLOUT | EPOLLRDNORM | EPOLLPRI;
 			spin_unlock_irq(&dmxdev->dvr_in_lock);
 			return mask;

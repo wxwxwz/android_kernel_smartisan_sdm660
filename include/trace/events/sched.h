@@ -1170,6 +1170,37 @@ TRACE_EVENT(sched_finish_task_selection,
 		  __entry->cpu)
 );
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+/*
+ * Observable nr_running changes, with the same task-clock units as the runqueue.
+ * The emitting CPU need not be the CPU of the runqueue being sampled.
+ */
+TRACE_EVENT(sched_nr_running,
+
+	TP_PROTO(int cpu, int delta, unsigned int nr_running, u64 rq_clock_task_ns),
+
+	TP_ARGS(cpu, delta, nr_running, rq_clock_task_ns),
+
+	TP_STRUCT__entry(
+		__field(int, cpu)
+		__field(int, delta)
+		__field(unsigned int, nr_running)
+		__field(u64, rq_clock_task_ns)
+	),
+
+	TP_fast_assign(
+		__entry->cpu = cpu;
+		__entry->delta = delta;
+		__entry->nr_running = nr_running;
+		__entry->rq_clock_task_ns = rq_clock_task_ns;
+	),
+
+	TP_printk("cpu=%d delta=%d nr_running=%u rq_clock_task_ns=%llu",
+		  __entry->cpu, __entry->delta, __entry->nr_running,
+		  __entry->rq_clock_task_ns)
+);
+#endif
+
 /*
  * Following tracepoints are not exported in tracefs and provide hooking
  * mechanisms only for testing and debugging purposes.
