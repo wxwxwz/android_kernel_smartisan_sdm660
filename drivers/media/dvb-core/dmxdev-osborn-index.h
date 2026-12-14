@@ -189,7 +189,7 @@ static bool osborn_record_index_supported(struct dmxdev_filter *f)
 	       f->type == DMXDEV_TYPE_PES &&
 	       f->params.pes.output == DMX_OUT_TSDEMUX_TAP &&
 	       f->params.pes.pes_type == DMX_PES_OTHER &&
-	       f->osborn_out_format == OSBORN_DMX_TSP_FORMAT_188 &&
+	       f->osborn_out_format <= OSBORN_DMX_TSP_FORMAT_192_HEAD &&
 	       !f->sec_mode.is_secured && !f->osborn.external &&
 	       !dvb_vb2_is_streaming(&f->vb2_ctx) &&
 	       list_empty(&f->osborn_insertions);

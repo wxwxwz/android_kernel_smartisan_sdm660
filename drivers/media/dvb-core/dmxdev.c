@@ -295,24 +295,36 @@ static int osborn_dvr_record_commit(struct dmxdev *dev, const u8 *a,
 }
 
 static int dvb_dmxdev_record_write_indexed(struct dmxdev_filter *f,
-					   const u8 *ts, size_t len, size_t other_len,
+					   const u8 *packet, size_t len, size_t other_len,
 					   struct osborn_index_stamp stamp)
 {
 	struct dvb_ringbuffer *ring = &f->buffer;
 	struct osborn_index_stream *idx = osborn_record_index(f);
-	size_t pos;
+	size_t pos, size = OSBORN_TS_PACKET_SIZE, ts_offset = 0;
 	int ret;
 
 	lockdep_assert_held(&f->dev->lock);
 	if (!ring->data)
 		return 0;
-	if (len != OSBORN_TS_PACKET_SIZE || other_len)
+	switch (f->osborn_out_format) {
+	case OSBORN_DMX_TSP_FORMAT_188:
+		break;
+	case OSBORN_DMX_TSP_FORMAT_192_HEAD:
+		ts_offset = DVB_OSBORN_TIMESTAMP_LEN;
+		fallthrough;
+	case OSBORN_DMX_TSP_FORMAT_192_TAIL:
+		size += DVB_OSBORN_TIMESTAMP_LEN;
+		break;
+	default:
+		goto overflow;
+	}
+	if (len != size || other_len)
 		goto overflow;
 
 	pos = ring->pwrite;
-	ret = dvb_dmxdev_record_write(ring, ts, len, NULL, 0);
+	ret = dvb_dmxdev_record_write(ring, packet, len, NULL, 0);
 	if (!ret)
-		ret = osborn_record_index_packet(f, ts, pos, stamp);
+		ret = osborn_record_index_packet(f, packet + ts_offset, pos, stamp);
 	if (!ret)
 		return 0;
 
@@ -1098,8 +1110,8 @@ static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
 }
 
 /* Keep this one-packet sideband inside the synchronous software callback. */
-bool dmxdev_osborn_output_stamped(struct dvb_demux_feed *feed, const u8 *ts,
-				u32 stc)
+bool dmxdev_osborn_output_stamped(struct dvb_demux_feed *feed, const u8 *packet,
+				 size_t len, u32 stc)
 {
 	struct dmxdev_filter *filter;
 
@@ -1109,8 +1121,12 @@ bool dmxdev_osborn_output_stamped(struct dvb_demux_feed *feed, const u8 *ts,
 	filter = feed->feed.ts.priv;
 	if (!filter->dev->osborn_source)
 		return false;
+	if (len != OSBORN_TS_PACKET_SIZE &&
+	    (len != OSBORN_TS_PACKET_SIZE + DVB_OSBORN_TIMESTAMP_LEN ||
+	     filter->params.pes.output != DMX_OUT_TSDEMUX_TAP))
+		return false;
 
-	dvb_dmxdev_ts_record(ts, OSBORN_TS_PACKET_SIZE, NULL, 0, &feed->feed.ts,
+	dvb_dmxdev_ts_record(packet, len, NULL, 0, &feed->feed.ts,
 			     &feed->buffer_flags,
 			     (struct osborn_index_stamp){ .stc = stc, .valid = true });
 	return true;
@@ -2305,7 +2321,8 @@ static int dvb_demux_do_ioctl(struct file *file,
 				ret = -EBUSY;
 			else if (format > OSBORN_DMX_TSP_FORMAT_192_HEAD)
 				ret = -EINVAL;
-			else if (dmxdevfilter->osborn_idx && format != OSBORN_DMX_TSP_FORMAT_188)
+			else if (dmxdevfilter->osborn_idx &&
+				 format != dmxdevfilter->osborn_out_format)
 				ret = -EOPNOTSUPP;
 			else if (!dmxdev->demux->set_tsp_format)
 				ret = -EOPNOTSUPP;

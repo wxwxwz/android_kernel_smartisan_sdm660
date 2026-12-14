@@ -12,8 +12,8 @@ struct osborn_index_stamp {
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 struct dvb_demux_feed;
 
-bool dmxdev_osborn_output_stamped(struct dvb_demux_feed *feed, const u8 *ts,
-				u32 stc);
+bool dmxdev_osborn_output_stamped(struct dvb_demux_feed *feed, const u8 *packet,
+				 size_t len, u32 stc);
 #endif
 
 #endif

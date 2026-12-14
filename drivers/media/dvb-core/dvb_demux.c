@@ -484,6 +484,10 @@ static void dvb_dmx_swfilter_output_packet(struct dvb_demux_feed *feed,
 			memset(ts, 0, DVB_OSBORN_TIMESTAMP_LEN);
 		memcpy(packet + (head ? DVB_OSBORN_TIMESTAMP_LEN : 0), buf, 188);
 		/* Reserve the complete record in the ring before publishing it. */
+		if (stamp && !feed->osborn_secured &&
+		    dmxdev_osborn_output_stamped(feed, packet, sizeof(packet),
+						get_unaligned_le24(stamp) << 8))
+			return;
 		feed->cb.ts(packet, sizeof(packet), NULL, 0, &feed->feed.ts,
 			    &feed->buffer_flags);
 		return;
@@ -491,7 +495,7 @@ static void dvb_dmx_swfilter_output_packet(struct dvb_demux_feed *feed,
 
 	/* The software DVR uses the factory TCR format: LE24 at 27MHz/256. */
 	if (stamp && feed->demux->osborn && !feed->osborn_secured &&
-	    dmxdev_osborn_output_stamped(feed, buf,
+	    dmxdev_osborn_output_stamped(feed, buf, 188,
 					get_unaligned_le24(stamp) << 8))
 		return;
 #endif
