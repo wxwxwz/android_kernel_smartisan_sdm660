@@ -3234,11 +3234,19 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	 * the run stop sequence, so avoid duplicate operations here.
 	 */
 	ret = pm_runtime_get_sync(dwc->dev);
-	if (!ret || ret < 0) {
-		pm_runtime_put(dwc->dev);
-		if (ret < 0)
+	if (ret < 0) {
+		if (dwc->is_osborn) {
+			/* Keep the requested state for a later resume. */
+			pm_runtime_put_noidle(dwc->dev);
+		} else {
+			pm_runtime_put(dwc->dev);
 			pm_runtime_set_suspended(dwc->dev);
+		}
 		return ret;
+	}
+	if (!ret) {
+		pm_runtime_put(dwc->dev);
+		return 0;
 	}
 
 	if (dwc->pullups_connected == is_on) {

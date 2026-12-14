@@ -461,9 +461,23 @@ static int ufs_qcom_check_hibern8(struct ufs_hba *hba)
 	return err;
 }
 
+/* Serialize the Osborn REG_UFS_CFG1 writers, including the IRQ path. */
+static void ufs_qcom_debug_cfg1_rmwl(struct ufs_qcom_host *host, u32 mask, u32 val)
+{
+	unsigned long flags;
+
+	if (!host->osborn) {
+		ufshcd_rmwl(host->hba, mask, val, REG_UFS_CFG1);
+		return;
+	}
+	spin_lock_irqsave(&host->debug_cfg1_lock, flags);
+	ufshcd_rmwl(host->hba, mask, val, REG_UFS_CFG1);
+	spin_unlock_irqrestore(&host->debug_cfg1_lock, flags);
+}
+
 static void ufs_qcom_select_unipro_mode(struct ufs_qcom_host *host)
 {
-	ufshcd_rmwl(host->hba, QUNIPRO_SEL, QUNIPRO_SEL, REG_UFS_CFG1);
+	ufs_qcom_debug_cfg1_rmwl(host, QUNIPRO_SEL, QUNIPRO_SEL);
 
 	if (host->hw_ver.major >= 0x05)
 		ufshcd_rmwl(host->hba, QUNIPRO_G4_SEL, 0, REG_UFS_CFG0);
@@ -1052,14 +1066,11 @@ static void ufs_qcom_init_dev_ref_clk_ctrl(struct ufs_qcom_host *host)
 
 static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 {
+	guard(mutex)(&host->dev_ref_clk_lock);
 	if (host->dev_ref_clk_ctrl_mmio &&
 	    (enable ^ host->is_dev_ref_clk_enabled)) {
-		u32 temp = readl_relaxed(host->dev_ref_clk_ctrl_mmio);
-
-		if (enable)
-			temp |= host->dev_ref_clk_en_mask;
-		else
-			temp &= ~host->dev_ref_clk_en_mask;
+		unsigned long flags = 0;
+		u32 temp;
 
 		/*
 		 * If we are here to disable this clock it might be immediately
@@ -1086,6 +1097,14 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 			}
 		}
 
+		/* Do not retain a CFG1 snapshot across the sleepable delay. */
+		if (host->osborn)
+			spin_lock_irqsave(&host->debug_cfg1_lock, flags);
+		temp = readl_relaxed(host->dev_ref_clk_ctrl_mmio);
+		if (enable)
+			temp |= host->dev_ref_clk_en_mask;
+		else
+			temp &= ~host->dev_ref_clk_en_mask;
 		writel_relaxed(temp, host->dev_ref_clk_ctrl_mmio);
 
 		/*
@@ -1093,6 +1112,8 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 		 * not stored in a Write Buffer (WB).
 		 */
 		readl(host->dev_ref_clk_ctrl_mmio);
+		if (host->osborn)
+			spin_unlock_irqrestore(&host->debug_cfg1_lock, flags);
 
 		/*
 		 * If we call hibern8 exit after this, we need to make sure that
@@ -1850,6 +1871,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	host->hba = hba;
 	host->dbg_print_en = UFS_QCOM_DBG_PRINT_REGS_EN;
 	mutex_init(&host->testbus_lock);
+	mutex_init(&host->dev_ref_clk_lock);
 	spin_lock_init(&host->debug_cfg1_lock);
 	host->osborn = of_machine_is_compatible("smartisan,osborn") &&
 		       of_device_is_compatible(dev->of_node, "qcom,sdm660-ufshc");
@@ -2238,20 +2260,6 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 	}
 
 	return 0;
-}
-
-/* Testbus debugfs and an IRQ-time HCI dump share REG_UFS_CFG1. */
-static void ufs_qcom_debug_cfg1_rmwl(struct ufs_qcom_host *host, u32 mask, u32 val)
-{
-	unsigned long flags;
-
-	if (!host->osborn) {
-		ufshcd_rmwl(host->hba, mask, val, REG_UFS_CFG1);
-		return;
-	}
-	spin_lock_irqsave(&host->debug_cfg1_lock, flags);
-	ufshcd_rmwl(host->hba, mask, val, REG_UFS_CFG1);
-	spin_unlock_irqrestore(&host->debug_cfg1_lock, flags);
 }
 
 static void ufs_qcom_enable_test_bus(struct ufs_qcom_host *host)

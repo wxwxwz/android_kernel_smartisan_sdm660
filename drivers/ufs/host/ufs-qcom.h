@@ -337,6 +337,7 @@ struct ufs_qcom_host {
 	u32 caps;
 	void __iomem *dev_ref_clk_ctrl_mmio;
 	bool is_dev_ref_clk_enabled;
+	struct mutex dev_ref_clk_lock;
 	struct ufs_hw_version hw_ver;
 
 	u32 dev_ref_clk_en_mask;

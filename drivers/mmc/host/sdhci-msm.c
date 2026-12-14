@@ -2883,6 +2883,13 @@ static void sdhci_msm_remove(struct platform_device *pdev)
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_put_noidle(&pdev->dev);
 
+	/*
+	 * MMC removal can still need power IRQ completions. Once it has
+	 * finished, drain the threaded handler before dropping its clocks.
+	 */
+	if (host->flags & SDHCI_OSBORN_SDCC)
+		devm_free_irq(&pdev->dev, msm_host->pwr_irq, host);
+
 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
 				   msm_host->bulk_clks);
 	if (!IS_ERR(msm_host->bus_clk))

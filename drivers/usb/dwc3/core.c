@@ -295,13 +295,21 @@ static void __dwc3_set_mode(struct work_struct *work)
 	desired_dr_role = dwc->desired_dr_role;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
+	if (dwc->is_osborn) {
+		ret = pm_runtime_resume_and_get(dwc->dev);
+		if (ret < 0)
+			goto unlock;
+	}
+
 	recover = atomic_xchg(&dwc->host_death_pending, 0) &&
 		  dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST &&
 		  desired_dr_role == DWC3_GCTL_PRTCAP_HOST &&
 		  dwc->xhci && !dwc->host_recovery_attempted;
-	ret = pm_runtime_get_sync(dwc->dev);
-	if (recover && ret < 0)
-		goto out;
+	if (!dwc->is_osborn) {
+		ret = pm_runtime_get_sync(dwc->dev);
+		if (recover && ret < 0)
+			goto out;
+	}
 
 	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_OTG)
 		dwc3_otg_update(dwc, 0);
@@ -424,6 +432,7 @@ static void __dwc3_set_mode(struct work_struct *work)
 out:
 	pm_runtime_mark_last_busy(dwc->dev);
 	pm_runtime_put_autosuspend(dwc->dev);
+unlock:
 	mutex_unlock(&dwc->mutex);
 }
 
