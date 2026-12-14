@@ -1977,6 +1977,7 @@ extern int sched_setscheduler_nocheck(struct task_struct *, int, const struct sc
 #ifdef CONFIG_OSBORN_RAVG
 struct osborn_ravg *osborn_ravg_alloc(void);
 bool osborn_ravg_read(struct task_struct *p, u32 *demand, u32 *predicted);
+void osborn_ravg_burst_read(struct task_struct *p, u64 *burst, u64 *sleep);
 #endif
 int sched_set_init_task_load(struct task_struct *p, int init_load_pct);
 u32 sched_get_init_task_load(struct task_struct *p);

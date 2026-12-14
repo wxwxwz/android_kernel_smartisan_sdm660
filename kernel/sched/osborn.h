@@ -28,6 +28,8 @@ void __init osborn_ravg_init(void);
 void osborn_ravg_start(struct rq *rq, struct task_struct *p);
 void osborn_ravg_cancel_start(struct rq *rq, struct task_struct *p);
 void osborn_ravg_retire(struct rq *rq, struct task_struct *p);
+void osborn_ravg_block(struct rq *rq, struct task_struct *p);
+void osborn_ravg_waking(struct rq *rq, struct task_struct *p);
 void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p);
 void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p);
 void osborn_ravg_switch(struct rq *rq, struct task_struct *prev,
@@ -40,6 +42,8 @@ bool osborn_ravg_rq_read(struct rq *rq, u64 *demand);
 static inline void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p) { }
 static inline void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p) { }
 static inline bool osborn_ravg_rq_read(struct rq *rq, u64 *demand) { return false; }
+static inline void osborn_ravg_block(struct rq *rq, struct task_struct *p) { }
+static inline void osborn_ravg_waking(struct rq *rq, struct task_struct *p) { }
 #endif
 
 #ifdef CONFIG_OSBORN_CPU_QOS

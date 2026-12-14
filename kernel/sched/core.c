@@ -2391,6 +2391,7 @@ EXPORT_SYMBOL_GPL(deactivate_task);
 
 static void block_task(struct rq *rq, struct task_struct *p, unsigned long task_state)
 {
+	bool dequeued;
 	int flags = DEQUEUE_NOCLOCK;
 
 	p->sched_contributes_to_load =
@@ -2412,7 +2413,9 @@ static void block_task(struct rq *rq, struct task_struct *p, unsigned long task_
 	 *
 	 * After this, schedule() must not care about p->state any more.
 	 */
-	if (dequeue_task(rq, p, DEQUEUE_SLEEP | flags))
+	dequeued = dequeue_task(rq, p, DEQUEUE_SLEEP | flags);
+	osborn_ravg_block(rq, p);
+	if (dequeued)
 		__block_task(rq, p);
 }
 
@@ -4410,6 +4413,7 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 		atomic_dec(&task_rq(p)->nr_iowait);
 	}
 
+	osborn_ravg_waking(rq, p);
 	activate_task(rq, p, en_flags);
 	wakeup_preempt(rq, p, wake_flags);
 
@@ -4476,6 +4480,7 @@ static int ttwu_runnable(struct task_struct *p, int wake_flags)
 	update_rq_clock(rq);
 	if (p->se.sched_delayed) {
 		proxy_remove_from_sleeping_owner(p);
+		osborn_ravg_waking(rq, p);
 		enqueue_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_DELAYED);
 	}
 	if (proxy_needs_return(rq, p)) {

@@ -412,7 +412,18 @@ static int rmi_i2c_panel_disabling(struct drm_panel_follower *follower)
 
 			error = rmi_driver_suspend(rmi_dev, false);
 			if (data->input && data->input->mt) {
-				input_mt_drop_unused(data->input);
+				if (rmi_i2c->osborn_dsx) {
+					unsigned int slot;
+
+					/* Factory suspend lifts every contact. */
+					for (slot = 0; slot < data->input->mt->num_slots; slot++) {
+						input_mt_slot(data->input, slot);
+						input_mt_report_slot_state(data->input,
+									  MT_TOOL_FINGER, false);
+					}
+				} else {
+					input_mt_drop_unused(data->input);
+				}
 				input_mt_sync_frame(data->input);
 				input_sync(data->input);
 			}

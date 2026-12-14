@@ -12,9 +12,14 @@
 #define RAVG_HISTORY	5
 #define RAVG_BUCKETS	10
 #define RAVG_BIN	(OSBORN_RAVG_WINDOW / RAVG_BUCKETS)
+#define RAVG_SHORT_SLEEP_NS	NSEC_PER_MSEC
 
 struct osborn_ravg {
 	u64 mark_start;
+	u64 last_switch_out;
+	u64 curr_burst;
+	u64 avg_burst;
+	u64 avg_sleep;
 	u32 sum;
 	u32 curr_window;
 	u32 demand;
@@ -25,6 +30,8 @@ struct osborn_ravg {
 	bool queued;
 	bool starting;
 	bool retired;
+	bool blocking;
+	bool sleeping;
 };
 
 struct osborn_ravg_clock {
@@ -43,6 +50,13 @@ struct osborn_ravg_rq {
 static DEFINE_PER_CPU(struct osborn_ravg_clock, osborn_ravg_clocks);
 static DEFINE_PER_CPU(struct osborn_ravg_rq, osborn_ravg_rqs);
 static bool ravg_enabled __ro_after_init;
+
+static bool ravg_has_bursts(void)
+{
+	/* Only account sleep where one runnable task owns its CPU context. */
+	return !IS_ENABLED(CONFIG_SCHED_PROXY_EXEC) && !IS_ENABLED(CONFIG_SCHED_CLASS_EXT) &&
+	       !IS_ENABLED(CONFIG_CFS_BANDWIDTH);
+}
 
 void __init osborn_ravg_init(void)
 {
@@ -168,6 +182,7 @@ struct osborn_ravg *osborn_ravg_alloc(void)
 		return NULL;
 
 	r->demand = osborn_child_load_pct() * OSBORN_RAVG_WINDOW / 100;
+	/* The factory short-burst threshold defaults to zero. */
 	for (i = 0; i < RAVG_HISTORY; i++)
 		r->history[i] = r->demand;
 	return r;
@@ -278,7 +293,7 @@ static void ravg_update(struct rq *rq, struct task_struct *p, u64 now, bool runn
 {
 	struct osborn_ravg *r = p->osborn_ravg;
 	int cpu = cpu_of(rq);
-	u64 start, full;
+	u64 start, full, busy = 0;
 	u32 tail, first, scaled, old_demand, old_predicted;
 
 	lockdep_assert_rq_held(rq);
@@ -295,11 +310,15 @@ static void ravg_update(struct rq *rq, struct task_struct *p, u64 now, bool runn
 	if (r->mark_start < start) {
 		if (r->queued) {
 			full = div_u64_rem(start - r->mark_start, OSBORN_RAVG_WINDOW, &first);
-			r->sum += ravg_scale(cpu, first, now);
+			scaled = ravg_scale(cpu, first, now);
+			r->sum += scaled;
+			busy = scaled;
 			ravg_history(r, min_t(u32, r->sum, OSBORN_RAVG_WINDOW), 1);
-			if (full)
-				ravg_history(r, ravg_scale(cpu, OSBORN_RAVG_WINDOW, now),
-					     min_t(u64, full, RAVG_HISTORY));
+			if (full) {
+				scaled = ravg_scale(cpu, OSBORN_RAVG_WINDOW, now);
+				ravg_history(r, scaled, min_t(u64, full, RAVG_HISTORY));
+				busy += full * scaled;
+			}
 		} else {
 			ravg_history(r, r->sum, 1);
 		}
@@ -313,6 +332,8 @@ static void ravg_update(struct rq *rq, struct task_struct *p, u64 now, bool runn
 		scaled = ravg_scale(cpu, tail, now);
 		r->sum = min_t(u32, OSBORN_RAVG_WINDOW, r->sum + scaled);
 		if (running) {
+			if (ravg_has_bursts())
+				r->curr_burst += min_t(u64, S64_MAX - r->curr_burst, busy + scaled);
 			r->curr_window = min_t(u32, OSBORN_RAVG_WINDOW,
 					       r->curr_window + scaled);
 			if (r->curr_window > r->pred_demand)
@@ -366,8 +387,13 @@ void osborn_ravg_retire(struct rq *rq, struct task_struct *p)
 	 */
 	if (r->queued)
 		ravg_rq_change(rq, -(s64)r->demand, -(s64)r->pred_demand, 0);
-	r->retired = true;
+	WRITE_ONCE(r->retired, true);
 	r->starting = false;
+	r->blocking = false;
+	r->sleeping = false;
+	r->curr_burst = 0;
+	WRITE_ONCE(r->avg_burst, 0);
+	WRITE_ONCE(r->avg_sleep, 0);
 	r->sum = 0;
 	r->curr_window = 0;
 	r->active_windows = 0;
@@ -404,15 +430,103 @@ void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p)
 	r->queued = false;
 }
 
+/*
+ * Logical dequeue has already accounted through mark_start. Account only
+ * the final running tail up to the real switch, not more runnable demand.
+ */
+static u64 ravg_burst_tail(int cpu, u64 from, u64 now)
+{
+	u32 first, tail;
+	u64 start, full;
+
+	if (!from || from >= now)
+		return 0;
+	div_u64_rem(now, OSBORN_RAVG_WINDOW, &tail);
+	start = now - tail;
+	if (from >= start)
+		return ravg_scale(cpu, now - from, now);
+
+	full = div_u64_rem(start - from, OSBORN_RAVG_WINDOW, &first);
+	return ravg_scale(cpu, first, now) + full * ravg_scale(cpu, OSBORN_RAVG_WINDOW, now) +
+	       ravg_scale(cpu, tail, now);
+}
+
+/* Preserve 4.4's signed right-shift rounding for decaying samples. */
+static u64 ravg_average(u64 avg, u64 sample)
+{
+	s64 diff = (s64)sample - (s64)avg;
+
+	return avg + (diff >> 3);
+}
+
+void osborn_ravg_block(struct rq *rq, struct task_struct *p)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+
+	lockdep_assert_rq_held(rq);
+	if (ravg_has_bursts() && r && !r->retired && !(READ_ONCE(p->flags) & PF_EXITING) &&
+	    rq->curr == p && !r->queued)
+		r->blocking = true;
+}
+
+void osborn_ravg_waking(struct rq *rq, struct task_struct *p)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+	u64 now, duration, cap;
+
+	lockdep_assert_rq_held(rq);
+	if (!ravg_has_bursts() || !r || !r->sleeping || r->retired || r->queued)
+		return;
+
+	r->sleeping = false;
+	now = ktime_get_mono_fast_ns();
+	if (rq->curr != p && rq->curr->osborn_ravg && rq->curr->osborn_ravg->queued)
+		ravg_update(rq, rq->curr, now, true);
+	ravg_update(rq, p, now, false);
+	if (now < r->last_switch_out)
+		return;
+
+	cap = 2 * (u64)RAVG_SHORT_SLEEP_NS;
+	duration = min(now - r->last_switch_out, cap);
+	WRITE_ONCE(r->avg_sleep, ravg_average(r->avg_sleep, duration));
+}
+
+void osborn_ravg_burst_read(struct task_struct *p, u64 *burst, u64 *sleep)
+{
+	const struct osborn_ravg *r = p->osborn_ravg;
+
+	*burst = r ? READ_ONCE(r->avg_burst) : 0;
+	*sleep = r ? READ_ONCE(r->avg_sleep) : 0;
+}
+
 void osborn_ravg_switch(struct rq *rq, struct task_struct *prev,
 			struct task_struct *next, u64 wallclock)
 {
-	struct osborn_ravg_clock *clock = &per_cpu(osborn_ravg_clocks, cpu_of(rq));
+	int cpu = cpu_of(rq);
+	struct osborn_ravg_clock *clock = &per_cpu(osborn_ravg_clocks, cpu);
+	struct osborn_ravg *r = prev->osborn_ravg;
 
-	if (prev->osborn_ravg && prev->osborn_ravg->queued)
+	if (r && task_cpu(prev) == cpu && r->queued)
 		ravg_update(rq, prev, wallclock, true);
-	if (prev != next && next->osborn_ravg && next->osborn_ravg->queued)
+	if (prev != next && task_cpu(next) == cpu && next->osborn_ravg && next->osborn_ravg->queued)
 		ravg_update(rq, next, wallclock, false);
+
+	if (ravg_has_bursts() && r && !r->retired && task_cpu(prev) == cpu) {
+		if (prev != next) {
+			r->last_switch_out = wallclock;
+			if (r->blocking && !r->queued) {
+				u64 tail = ravg_burst_tail(cpu, r->mark_start, wallclock);
+				u64 burst = min_t(u64, S64_MAX - r->curr_burst, tail);
+
+				burst += r->curr_burst;
+
+				WRITE_ONCE(r->avg_burst, ravg_average(r->avg_burst, burst));
+				r->curr_burst = 0;
+				r->sleeping = true;
+			}
+		}
+		r->blocking = false;
+	}
 	if (is_idle_task(next)) {
 		clock->last.time = 0;
 		clock->khz = 0;

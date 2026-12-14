@@ -12,13 +12,19 @@
 /* Keep the tracepoint prototype stable for existing consumers. */
 #ifdef CONFIG_OSBORN_RAVG
 #define OSBORN_RAVG_FIELD(name) __field(unsigned int, name)
-#define OSBORN_RAVG_STORE(p)					\
-	osborn_ravg_read(p, &__entry->demand, &__entry->pred_demand)
-#define OSBORN_RAVG_PRINT(fmt, ...)				\
-	TP_printk(fmt " demand=%u pred_demand=%u", __VA_ARGS__,	\
-		  __entry->demand, __entry->pred_demand)
+#define OSBORN_BURST_FIELD(name) __field(u64, name)
+#define OSBORN_RAVG_STORE(p)						\
+	do {								\
+		osborn_ravg_read(p, &__entry->demand, &__entry->pred_demand); \
+		osborn_ravg_burst_read(p, &__entry->avg_burst, &__entry->avg_sleep); \
+	} while (0)
+#define OSBORN_RAVG_PRINT(fmt, ...)					\
+	TP_printk(fmt " demand=%u pred_demand=%u avg_burst=%llu avg_sleep=%llu", \
+		  __VA_ARGS__, __entry->demand, __entry->pred_demand,	\
+		  __entry->avg_burst, __entry->avg_sleep)
 #else
 #define OSBORN_RAVG_FIELD(name)
+#define OSBORN_BURST_FIELD(name)
 #define OSBORN_RAVG_STORE(p)
 #define OSBORN_RAVG_PRINT TP_printk
 #endif
@@ -39,6 +45,8 @@ TRACE_EVENT(sched_enq_deq_task,
 		__field(unsigned int, cpus_allowed)
 		OSBORN_RAVG_FIELD(demand)
 		OSBORN_RAVG_FIELD(pred_demand)
+		OSBORN_BURST_FIELD(avg_burst)
+		OSBORN_BURST_FIELD(avg_sleep)
 	),
 	TP_fast_assign(
 		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
@@ -60,6 +68,7 @@ TRACE_EVENT(sched_enq_deq_task,
 );
 
 #undef OSBORN_RAVG_FIELD
+#undef OSBORN_BURST_FIELD
 #undef OSBORN_RAVG_STORE
 #undef OSBORN_RAVG_PRINT
 #endif
