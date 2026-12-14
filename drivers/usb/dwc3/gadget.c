@@ -3253,7 +3253,11 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	else
 		ret = dwc3_gadget_soft_connect(dwc);
 
-	pm_runtime_put(dwc->dev);
+	/* Match the factory autosuspend timing after a pullup transition. */
+	if (dwc->is_osborn)
+		pm_runtime_put_autosuspend(dwc->dev);
+	else
+		pm_runtime_put(dwc->dev);
 
 	return ret;
 }

@@ -1378,8 +1378,9 @@ static int clk_gfx3d_determine_rate(struct clk_hw *hw,
 		return -EINVAL;
 
 	xo = clk_hw_get_parent_by_index(hw, 0);
-	if (req->rate == clk_hw_get_rate(xo)) {
+	if (xo && req->rate == clk_hw_get_rate(xo)) {
 		req->best_parent_hw = xo;
+		req->best_parent_rate = req->rate;
 		return 0;
 	}
 
@@ -1392,7 +1393,8 @@ static int clk_gfx3d_determine_rate(struct clk_hw *hw,
 	p0_rate = clk_hw_get_rate(p0);
 
 	if (parent_req.rate == p0_rate) {
-		req->rate = req->best_parent_rate = p0_rate;
+		req->best_parent_rate = p0_rate;
+		req->rate = p0_rate / mux_div;
 		req->best_parent_hw = p0;
 		return 0;
 	}
@@ -1437,20 +1439,27 @@ static int clk_gfx3d_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
 	u32 cfg;
 	int ret;
 	u32 old_cfg;
-	bool saved;
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
+
+	if (index >= clk_hw_get_num_parents(hw))
+		return -EINVAL;
 
 	cfg = rcg->parent_map[index].cfg << CFG_SRC_SEL_SHIFT;
 	/* On some targets, the GFX3D RCG may need to divide PLL frequency */
 	if (cgfx->div > 1)
 		cfg |= ((2 * cgfx->div) - 1) << CFG_SRC_DIV_SHIFT;
 
-	saved = of_machine_is_compatible("smartisan,osborn") &&
-		!regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &old_cfg);
-	ret = regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, cfg);
+	if (osborn) {
+		ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &old_cfg);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_write(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), cfg);
 	if (ret)
 		return ret;
 
-	return rcg2_commit(rcg, saved ? &old_cfg : NULL);
+	return rcg2_commit(rcg, osborn ? &old_cfg : NULL);
 }
 
 static int clk_gfx3d_set_rate(struct clk_hw *hw, unsigned long rate,

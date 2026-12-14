@@ -730,6 +730,7 @@ config CHARGER_OSBORN_SMB1381_OBSERVER
 config BATTERY_PM660_FG
 	tristate "Qualcomm PM660 fuel gauge telemetry"
 	depends on MFD_SPMI_PMIC && IIO
+	select OF_BATTERYDATA if OF
 	help
 	  Read battery measurements from the Gen3 fuel gauge running on
 	  the PM660. Uses the characterization retained by the PMIC.

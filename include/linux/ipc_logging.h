@@ -14,6 +14,7 @@
 #define _IPC_LOGGING_H
 
 #include <linux/types.h>
+#include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/sprintf.h>
 
@@ -43,9 +44,18 @@ struct decode_context {
 	int size;               /* size of output buffer */
 };
 
-#if defined(CONFIG_OSBORN_CORE_COMPAT) && defined(CONFIG_TRACING)
 struct dentry;
+
+#if defined(CONFIG_IPC_LOGGING) && defined(CONFIG_DEBUG_FS)
 struct dentry *ipc_log_debugfs_root(void);
+#else
+static inline struct dentry *ipc_log_debugfs_root(void)
+{
+	return ERR_PTR(-ENODEV);
+}
+#endif
+
+#ifdef CONFIG_IPC_LOGGING
 /*
  * ipc_log_context_create: Create a debug log context
  *                         Should not be called from atomic context

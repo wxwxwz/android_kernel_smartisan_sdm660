@@ -564,6 +564,9 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	switch (sub->type) {
 	case V4L2_EVENT_MSM_VIDC_PORT_SETTINGS_CHANGED_SUFFICIENT:
 	case V4L2_EVENT_MSM_VIDC_PORT_SETTINGS_CHANGED_INSUFFICIENT:
+	case V4L2_EVENT_MSM_VIDC_SYS_ERROR:
+	case V4L2_EVENT_MSM_VIDC_MAX_CLIENTS:
+	case V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED:
 		if (!inst->core->is_osborn || sub->id)
 			return -EINVAL;
 		return v4l2_event_subscribe(fh, sub, 30, NULL);

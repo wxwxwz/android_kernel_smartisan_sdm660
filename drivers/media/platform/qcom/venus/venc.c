@@ -513,7 +513,15 @@ static int venc_enum_frameintervals(struct file *file, void *fh,
 static int venc_subscribe_event(struct v4l2_fh *fh,
 				const struct v4l2_event_subscription *sub)
 {
+	struct venus_inst *inst = container_of(fh, struct venus_inst, fh);
+
 	switch (sub->type) {
+	case V4L2_EVENT_MSM_VIDC_SYS_ERROR:
+	case V4L2_EVENT_MSM_VIDC_MAX_CLIENTS:
+	case V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED:
+		if (!inst->core->is_osborn || sub->id)
+			return -EINVAL;
+		return v4l2_event_subscribe(fh, sub, 30, NULL);
 	case V4L2_EVENT_EOS:
 		return v4l2_event_subscribe(fh, sub, 2, NULL);
 	case V4L2_EVENT_CTRL:

@@ -970,7 +970,7 @@ static void fuse_readpages_end(struct fuse_mount *fm, struct fuse_args *args,
 }
 
 static void fuse_send_readpages(struct fuse_io_args *ia, struct file *file,
-				unsigned int count)
+				unsigned int count, bool allow_replace)
 {
 	struct fuse_file *ff = file->private_data;
 	struct fuse_mount *fm = ff->fm;
@@ -981,7 +981,7 @@ static void fuse_send_readpages(struct fuse_io_args *ia, struct file *file,
 
 	ap->args.out_pages = true;
 	ap->args.page_zeroing = true;
-	ap->args.page_replace = true;
+	ap->args.page_replace = allow_replace;
 
 	/* Don't overflow end offset */
 	if (pos + (count - 1) == LLONG_MAX) {
@@ -1003,6 +1003,40 @@ static void fuse_send_readpages(struct fuse_io_args *ia, struct file *file,
 		err = res < 0 ? res : 0;
 	}
 	fuse_readpages_end(fm, &ap->args, err);
+}
+
+/*
+ * The stock readahead path kept its request buffer out of CMA, even when
+ * a CMA page had already entered the page cache. Only replace an unused
+ * order-0 folio: replace_page_cache_folio() transfers one cache reference.
+ */
+static int fuse_readpages_replace_cma(struct folio **foliop)
+{
+#ifdef CONFIG_CMA
+	struct folio *old = *foliop;
+	struct folio *new;
+
+	if (folio_test_large(old) || !is_migrate_cma_page(&old->page) ||
+	    folio_mapped(old) || folio_has_private(old) ||
+	    folio_test_dirty(old) || folio_test_writeback(old) ||
+	    folio_test_mlocked(old) || folio_test_uptodate(old))
+		return 0;
+
+	new = folio_alloc(GFP_HIGHUSER, 0);
+	if (!new)
+		return -ENOMEM;
+
+	__folio_set_locked(new);
+	if (folio_test_readahead(old))
+		folio_set_readahead(new);
+	replace_page_cache_folio(old, new);
+	folio_add_lru(new);
+	*foliop = new;
+	folio_unlock(old);
+	folio_put(old);
+	return 1;
+#endif
+	return 0;
 }
 
 static void fuse_readahead(struct readahead_control *rac)
@@ -1044,6 +1078,7 @@ static void fuse_readahead(struct readahead_control *rac)
 		struct fuse_args_pages *ap;
 		unsigned cur_pages = min(max_pages, nr_pages);
 		unsigned int pages = 0;
+		bool replace_failed = false, allow_replace = true;
 
 		/*
 		 * If max_pages == 0 (e.g. fc->max_read < PAGE_SIZE on a
@@ -1091,13 +1126,31 @@ static void fuse_readahead(struct readahead_control *rac)
 				break;
 			}
 
+			if (fc->is_osborn) {
+				int ret = fuse_readpages_replace_cma(&folio);
+
+				if (ret < 0) {
+					replace_failed = true;
+					break;
+				}
+				/* Do not replace the non-CMA buffer with a pipe folio. */
+				if (ret)
+					allow_replace = false;
+			}
+
 			ap->folios[ap->num_folios] = folio;
 			ap->descs[ap->num_folios].length = folio_size(folio);
 			ap->num_folios++;
 			pages += folio_pages;
 			folio = NULL;
 		}
-		fuse_send_readpages(ia, rac->file, pages << PAGE_SHIFT);
+		if (pages)
+			fuse_send_readpages(ia, rac->file, pages << PAGE_SHIFT,
+					    allow_replace);
+		else
+			fuse_io_free(ia);
+		if (replace_failed || !pages)
+			break;
 		nr_pages -= pages;
 	}
 	if (folio) {

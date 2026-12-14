@@ -7,6 +7,8 @@ struct osborn_event_queue {
 	struct osborn_dmx_events_mask mask;
 	/* GET_EVENT advances notified. Data slots stay until read/release. */
 	u16 head, count, notified;
+	/* Recording chunks refer to unread bytes in the per-filter ring. */
+	u32 rec_chunk_size, rec_notified;
 	bool timed_out, received, eos_state;
 	u16 pending_crc, pending_status, pending_marker, pending_eos;
 	struct {
@@ -24,6 +26,7 @@ static void osborn_events_reset(struct osborn_event_queue *q)
 	q->head = 0;
 	q->count = 0;
 	q->notified = 0;
+	q->rec_notified = 0;
 	q->timed_out = false;
 	q->pending_crc = 0;
 	q->pending_status = 0;
@@ -34,6 +37,12 @@ static void osborn_events_reset(struct osborn_event_queue *q)
 static void osborn_events_consume(struct osborn_event_queue *q,
 				  u32 bytes, size_t ring_size)
 {
+	/* The recording cursor is independent of queued marker/status events. */
+	if (q->rec_chunk_size) {
+		q->rec_notified -= min(q->rec_notified, bytes);
+		return;
+	}
+
 	while (q->count && bytes) {
 		u32 len = q->entries[q->head].length;
 		u16 type = q->entries[q->head].type;
@@ -60,12 +69,42 @@ static void osborn_events_consume(struct osborn_event_queue *q,
 	}
 }
 
-static bool osborn_events_ready(struct osborn_event_queue *q)
+static u32 osborn_rec_chunk_size(u32 requested, size_t size, u32 format)
 {
+	u32 packet = format == OSBORN_DMX_TSP_FORMAT_188 ? 188 : 192;
+	u32 chunk = max_t(u32, requested, OSBORN_DMX_REC_BUFF_CHUNK_MIN_SIZE);
+
+	if (chunk >= size)
+		chunk = size >> 2;
+	return max(packet, rounddown(chunk, packet));
+}
+
+static u32 osborn_rec_chunks_ready(struct dmxdev_filter *f)
+{
+	struct osborn_event_queue *q = f->osborn_events;
+	struct dvb_ringbuffer *ring = &f->buffer;
+	size_t available;
+
+	if (!q->rec_chunk_size || !ring->data ||
+	    (q->mask.disable_mask & OSBORN_DMX_EVENT_NEW_REC_CHUNK))
+		return 0;
+
+	available = dvb_ringbuffer_avail(ring);
+	if (available <= q->rec_notified)
+		return 0;
+	return (available - q->rec_notified) / q->rec_chunk_size;
+}
+
+static bool osborn_events_ready(struct dmxdev_filter *f)
+{
+	struct osborn_event_queue *q = f->osborn_events;
 	unsigned int n = 0;
 
+	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_REC_CHUNK))
+		n = osborn_rec_chunks_ready(f);
+
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_SECTION))
-		n = q->count - q->notified - q->pending_crc - q->pending_status -
+		n += q->count - q->notified - q->pending_crc - q->pending_status -
 		    q->pending_marker - q->pending_eos;
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_MARKER))
 		n += q->pending_marker;
@@ -140,6 +179,12 @@ static int osborn_event_ioctl(struct dmxdev_filter *f, unsigned int cmd, void *a
 		event->type = OSBORN_DMX_EVENT_NEW_SECTION;
 		sec->base_offset = sec->start_offset = q->entries[idx].offset;
 		sec->total_length = sec->actual_length = q->entries[idx].length;
+	} else if (osborn_rec_chunks_ready(f)) {
+		event->type = OSBORN_DMX_EVENT_NEW_REC_CHUNK;
+		event->params.recording_chunk.offset =
+			((size_t)ring->pread + q->rec_notified) % ring->size;
+		event->params.recording_chunk.size = q->rec_chunk_size;
+		q->rec_notified += q->rec_chunk_size;
 	} else if (q->timed_out) {
 		event->type = OSBORN_DMX_EVENT_SECTION_TIMEOUT;
 		q->timed_out = false;

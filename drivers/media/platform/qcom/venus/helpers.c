@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 #include <linux/kernel.h>
 #include <media/videobuf2-dma-contig.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 #include <asm/div64.h>
 
@@ -1607,6 +1608,32 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_stop_streaming);
 
+/* Report the legacy event without changing firmware or vb2 error handling. */
+static void venus_osborn_queue_error_event(struct venus_inst *inst)
+{
+	struct v4l2_event event = {};
+
+	switch (READ_ONCE(inst->error)) {
+	case HFI_ERR_SYS_MAX_SESSIONS_REACHED:
+		event.type = V4L2_EVENT_MSM_VIDC_MAX_CLIENTS;
+		break;
+	case HFI_ERR_SYS_INSUFFICIENT_RESOURCES:
+	case HFI_ERR_SYS_UNSUPPORTED_DOMAIN:
+	case HFI_ERR_SYS_UNSUPPORTED_CODEC:
+	case HFI_ERR_SESSION_UNSUPPORTED_PROPERTY:
+	case HFI_ERR_SESSION_UNSUPPORTED_SETTING:
+	case HFI_ERR_SESSION_INSUFFICIENT_RESOURCES:
+	case HFI_ERR_SESSION_UNSUPPORTED_STREAM:
+		event.type = V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED;
+		break;
+	default:
+		event.type = V4L2_EVENT_MSM_VIDC_SYS_ERROR;
+		break;
+	}
+
+	v4l2_event_queue_fh(&inst->fh, &event);
+}
+
 void venus_helper_vb2_queue_error(struct venus_inst *inst)
 {
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
@@ -1616,6 +1643,8 @@ void venus_helper_vb2_queue_error(struct venus_inst *inst)
 	vb2_queue_error(q);
 	q = v4l2_m2m_get_dst_vq(m2m_ctx);
 	vb2_queue_error(q);
+	if (inst->core->is_osborn)
+		venus_osborn_queue_error_event(inst);
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_queue_error);
 

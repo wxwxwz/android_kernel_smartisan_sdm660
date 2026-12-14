@@ -123,6 +123,12 @@ config OF_OVERLAY_KUNIT_TEST
 
 	  If unsure, say N here, but this option is safe to enable.
 
+config OF_BATTERYDATA
+	bool
+	help
+	  Select Qualcomm battery profiles by resistance or model and read
+	  the optional temperature, capacity and resistance lookup tables.
+
 config OF_NUMA
 	bool
 

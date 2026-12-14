@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/kernel.h>
+#include <linux/bug.h>
 #include <linux/string.h>
 #include <linux/mm.h>
 #include <linux/mmdebug.h>
@@ -72,6 +73,9 @@ static void check_poison_mem(struct page *page, unsigned char *mem, size_t bytes
 
 	print_hex_dump(KERN_ERR, "", DUMP_PREFIX_ADDRESS, 16, 1, start,
 			end - start + 1, 1);
+	/* Retain the factory fatal policy only with the ACK opt-in. */
+	if (IS_ENABLED(CONFIG_OSBORN_CORE_COMPAT))
+		BUG_ON(IS_ENABLED(CONFIG_BUG_ON_DATA_CORRUPTION));
 	dump_stack();
 	dump_page(page, "pagealloc: corrupted page details");
 }

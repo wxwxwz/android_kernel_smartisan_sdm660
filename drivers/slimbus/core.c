@@ -12,6 +12,7 @@
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/slimbus.h>
+#include <linux/unaligned.h>
 #include "slimbus.h"
 
 static DEFINE_IDA(ctrl_ida);
@@ -211,6 +212,24 @@ static void of_register_slim_devices(struct slim_controller *ctrl)
 		compat = of_get_property(node, "compatible", NULL);
 		if (!compat)
 			continue;
+
+		/* Legacy Osborn nodes provide the six wire bytes, not reg. */
+		if (of_machine_is_compatible("smartisan,osborn") &&
+		    of_property_present(node, "elemental-addr")) {
+			u8 ea[6];
+
+			if (!of_device_is_available(node) ||
+			    of_property_count_u8_elems(node, "elemental-addr") != sizeof(ea) ||
+			    of_property_read_u8_array(node, "elemental-addr", ea, sizeof(ea)))
+				continue;
+
+			e_addr.instance = ea[0];
+			e_addr.dev_index = ea[1];
+			e_addr.prod_code = get_unaligned_le16(ea + 2);
+			e_addr.manf_id = get_unaligned_le16(ea + 4);
+			slim_alloc_device(ctrl, &e_addr, node);
+			continue;
+		}
 
 		ret = sscanf(compat, "slim%x,%x", &manf_id, &prod_code);
 		if (ret != 2) {

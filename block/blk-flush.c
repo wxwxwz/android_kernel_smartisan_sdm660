@@ -458,21 +458,55 @@ bool blk_insert_flush(struct request *rq)
 	}
 }
 
+static int __blkdev_issue_flush(struct bio *bio, sector_t *error_sector)
+{
+	int ret = submit_bio_wait(bio);
+
+	if (error_sector)
+		*error_sector = bio->bi_iter.bi_sector;
+	return ret;
+}
+
 /**
  * blkdev_issue_flush - queue a flush
- * @bdev:	blockdev to issue flush for
- *
- * Description:
- *    Issue a flush for the block device in question.
+ * @bdev: block device to issue a flush for
  */
 int blkdev_issue_flush(struct block_device *bdev)
 {
 	struct bio bio;
 
 	bio_init(&bio, bdev, NULL, 0, REQ_OP_WRITE | REQ_PREFLUSH);
-	return submit_bio_wait(&bio);
+	return __blkdev_issue_flush(&bio, NULL);
 }
 EXPORT_SYMBOL(blkdev_issue_flush);
+
+/**
+ * blkdev_issue_barrier - wait until earlier writes are ordered
+ * @bdev: block device to issue a barrier for
+ * @gfp_mask: allocation flags for the bio
+ * @error_sector: optional sector reported by the completing bio
+ *
+ * blk-mq currently advertises no independent cache-barrier capability.
+ * Use the original full-flush fallback, which is at least as strong as
+ * ordering. Never substitute a non-persistent barrier for an ordinary flush.
+ */
+int blkdev_issue_barrier(struct block_device *bdev, gfp_t gfp_mask,
+			 sector_t *error_sector)
+{
+	struct bio *bio;
+	int ret;
+
+	if (!bdev || !bdev->bd_disk || !bdev_get_queue(bdev))
+		return -ENXIO;
+
+	bio = bio_alloc(bdev, 0, REQ_OP_WRITE | REQ_PREFLUSH, gfp_mask);
+	if (!bio)
+		return -ENOMEM;
+	ret = __blkdev_issue_flush(bio, error_sector);
+	bio_put(bio);
+	return ret;
+}
+EXPORT_SYMBOL(blkdev_issue_barrier);
 
 struct blk_flush_queue *blk_alloc_flush_queue(int node, int cmd_size,
 					      gfp_t flags)

@@ -131,6 +131,11 @@ enum {
 #define IPC_LOGGING_MAGIC_NUM 0x52784425
 #define MAX_MSG_DECODED_SIZE (MAX_MSG_SIZE * 4)
 
+#ifdef CONFIG_DEBUG_FS
 void check_and_create_debugfs(void);
 void create_ctx_debugfs(struct ipc_log_context *ctxt, const char *mod_name);
+#else
+static inline void create_ctx_debugfs(struct ipc_log_context *ctxt,
+				     const char *mod_name) { }
+#endif
 #endif

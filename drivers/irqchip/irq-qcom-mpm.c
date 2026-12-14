@@ -280,10 +280,12 @@ static irqreturn_t qcom_mpm_handler(int irq, void *dev_id)
 		for_each_set_bit(j, &pending, 32) {
 			unsigned int pin = 32 * i + j;
 			struct irq_desc *desc = irq_resolve_mapping(priv->domain, pin);
-			struct irq_data *d = &desc->irq_data;
+			/* A pin can be unmapped while a wake event is pending. */
+			if (!desc)
+				continue;
 
-			if (!irqd_is_level_type(d))
-				irq_set_irqchip_state(d->irq,
+			if (!irqd_is_level_type(&desc->irq_data))
+				irq_set_irqchip_state(desc->irq_data.irq,
 						IRQCHIP_STATE_PENDING, true);
 			ret = IRQ_HANDLED;
 		}

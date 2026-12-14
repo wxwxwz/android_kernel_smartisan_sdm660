@@ -823,6 +823,11 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 	struct tmc_drvdata *drvdata;
 	struct coresight_desc desc = { 0 };
 	struct coresight_dev_list *dev_list = NULL;
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
+
+	/* The Osborn block only has a device-tree description. */
+	if (osborn && !dev->of_node)
+		return -ENODEV;
 
 	drvdata = devm_kzalloc(dev, sizeof(*drvdata), GFP_KERNEL);
 	if (!drvdata)
@@ -855,7 +860,7 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 	/* This device is not associated with a session */
 	drvdata->pid = -1;
 	drvdata->etr_mode = ETR_MODE_AUTO;
-	drvdata->osborn = of_machine_is_compatible("smartisan,osborn");
+	drvdata->osborn = osborn;
 	if (drvdata->osborn && dev->of_node &&
 	    of_property_present(dev->of_node, "coresight-ctis")) {
 		struct coresight_cti_data *ctidata;

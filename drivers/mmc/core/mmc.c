@@ -21,6 +21,7 @@
 #include <linux/mmc/host.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mmc/ring_buffer.h>
 
 #include "core.h"
 #include "card.h"
@@ -737,8 +738,10 @@ out:
 
 static void osborn_mmc_init_error(struct mmc_host *host, const char *op, int err)
 {
-	if (of_machine_is_compatible("smartisan,osborn"))
+	if (of_machine_is_compatible("smartisan,osborn")) {
+		MMC_TRACE(host, "%s failed (%d)", op, err);
 		pr_err("%s: %s failed (%d)\n", mmc_hostname(host), op, err);
+	}
 }
 
 static int mmc_read_ext_csd(struct mmc_card *card)

@@ -1014,15 +1014,9 @@ static int dvb_dmxdev_start_feed(struct dmxdev *dmxdev,
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	if (dmxdev->osborn_source && otype == DMX_OUT_TS_TAP) {
 		if (!dmxdev->dvr_feeds_count) {
-			u32 packet = filter->osborn_out_format == OSBORN_DMX_TSP_FORMAT_188 ?
-				188 : 192;
-			u32 size = max_t(u32, filter->rec_chunk_size,
-					 OSBORN_DMX_REC_BUFF_CHUNK_MIN_SIZE);
-
-			if (size >= dmxdev->dvr_buffer.size)
-				size = dmxdev->dvr_buffer.size >> 2;
 			spin_lock_irq(&dmxdev->lock);
-			dmxdev->dvr_chunk_size = max(packet, rounddown(size, packet));
+			dmxdev->dvr_chunk_size = osborn_rec_chunk_size(filter->rec_chunk_size,
+				dmxdev->dvr_buffer.size, filter->osborn_out_format);
 			spin_unlock_irq(&dmxdev->lock);
 		}
 		list_add_tail(&feed->dvr_node, &dmxdev->dvr_feeds);
@@ -1126,8 +1120,15 @@ static int dvb_dmxdev_filter_start(struct dmxdev_filter *filter)
 	dvb_ringbuffer_flush(&filter->buffer);
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	if (filter->osborn_events) {
-		osborn_events_reset(filter->osborn_events);
-		WRITE_ONCE(filter->osborn_events->eos_state, false);
+		struct osborn_event_queue *q = filter->osborn_events;
+
+		osborn_events_reset(q);
+		q->rec_chunk_size = 0;
+		if (dmxdev->osborn_source && filter->type == DMXDEV_TYPE_PES &&
+		    filter->params.pes.output == DMX_OUT_TSDEMUX_TAP)
+			q->rec_chunk_size = osborn_rec_chunk_size(filter->rec_chunk_size,
+				filter->buffer.size, filter->osborn_out_format);
+		WRITE_ONCE(q->eos_state, false);
 	}
 #endif
 	spin_unlock_irq(&dmxdev->lock);
@@ -1662,6 +1663,13 @@ static ssize_t osborn_filter_read(struct dmxdev_filter *filter,
 		ret = dvb_dmxdev_buffer_read(ring, true, buf + done, len, ppos);
 		if (ret <= 0)
 			break;
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+		if (filter->osborn_events && filter->osborn_events->rec_chunk_size) {
+			spin_lock_irq(&filter->dev->lock);
+			osborn_events_consume(filter->osborn_events, ret, ring->size);
+			spin_unlock_irq(&filter->dev->lock);
+		}
+#endif
 		done += ret;
 	}
 
@@ -1910,7 +1918,8 @@ static int dvb_demux_do_ioctl(struct file *file,
 				ret = -EINVAL;
 			else if (p->pes.output == DMX_OUT_DECODER ||
 				 (p->rec_chunk_size && (!dmxdev->osborn_source ||
-						       p->pes.output != DMX_OUT_TS_TAP)) ||
+						       (p->pes.output != DMX_OUT_TS_TAP &&
+						p->pes.output != DMX_OUT_TSDEMUX_TAP))) ||
 				 (p->video_codec && !dmxdev->osborn_source))
 				ret = -EOPNOTSUPP;
 			else
@@ -2130,7 +2139,7 @@ static __poll_t dvb_demux_poll(struct file *file, poll_table *wait)
 		    !dvb_ringbuffer_empty(&dmxdevfilter->buffer))
 			mask |= EPOLLIN | EPOLLRDNORM;
 		if (dmxdevfilter->buffer.error == -EOVERFLOW ||
-		    osborn_events_ready(dmxdevfilter->osborn_events))
+		    osborn_events_ready(dmxdevfilter))
 			mask |= EPOLLPRI;
 		spin_unlock_irq(&dmxdevfilter->dev->lock);
 		return mask;
