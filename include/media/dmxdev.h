@@ -232,6 +232,7 @@ struct dmxdev {
 	u32 dvr_notified;
 	u32 dvr_chunk_size;
 	struct osborn_dvr_events *dvr_events;
+	struct osborn_dvr_index *dvr_index;
 	u64 dvr_produced;
 	u64 dvr_consumed;
 	bool dvr_eos;

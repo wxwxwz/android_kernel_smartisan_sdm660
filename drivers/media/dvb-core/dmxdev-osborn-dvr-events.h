@@ -4,6 +4,7 @@
 
 #include <linux/dvb/dmx.h>
 #include <linux/errno.h>
+#include <linux/math64.h>
 #include <linux/types.h>
 
 #define OSBORN_DVR_EVENTS_MAX 32
@@ -111,6 +112,87 @@ static inline int osborn_dvr_event_get(struct osborn_dvr_events *q,
 	q->head = (q->head + 1) % OSBORN_DVR_EVENTS_MAX;
 	q->count--;
 	return 0;
+}
+
+/* Indexed epochs start at byte zero and commit whole 188-byte packets. */
+static inline bool osborn_dvr_index_cutoff(const struct osborn_dvr_events *q,
+					   u64 produced, u64 *cutoff)
+{
+	u32 rem;
+
+	div_u64_rem(produced, 188, &rem);
+	if (rem)
+		return false;
+	if (!q || !q->count) {
+		*cutoff = U64_MAX;
+		return true;
+	}
+	if (q->fifo[q->head].end > produced)
+		return false;
+	*cutoff = div_u64_rem(q->fifo[q->head].end, 188, &rem);
+	return !rem;
+}
+
+static inline bool osborn_dvr_index_before(struct osborn_index_queue *index,
+					  u64 cutoff)
+{
+	return index && index->ready &&
+	       (cutoff == U64_MAX ||
+		osborn_index_slot(index, 0)->event.match_tsp_num < cutoff);
+}
+
+static inline bool osborn_dvr_index_waiting(const struct osborn_dvr_events *q,
+					   const struct osborn_index_queue *index,
+					   u64 cutoff)
+{
+	return index && q && q->count && index->watermark < cutoff;
+}
+
+static inline bool osborn_dvr_indexed_ready(const struct osborn_dvr_events *q,
+					   u64 consumed, u64 produced, u32 chunk,
+					   u32 notified, struct osborn_index_queue *index)
+{
+	u64 cutoff;
+
+	if (!index)
+		return osborn_dvr_events_ready(q, consumed, produced, chunk, notified);
+	if (consumed > produced || notified > produced - consumed ||
+	    !osborn_dvr_index_cutoff(q, produced, &cutoff))
+		return false;
+	if (osborn_dvr_index_before(index, cutoff))
+		return true;
+	if (osborn_dvr_index_waiting(q, index, cutoff))
+		return osborn_dvr_event_chunk(q, consumed + notified, produced, chunk) != 0;
+	return osborn_dvr_events_ready(q, consumed, produced, chunk, notified);
+}
+
+static inline int osborn_dvr_indexed_get(struct osborn_dvr_events *q,
+					u64 consumed, u64 produced, u32 chunk,
+					u32 pread, u32 ring_size, u32 *notified,
+					struct osborn_dmx_filter_event *event,
+					struct osborn_index_queue *index)
+{
+	u64 cutoff;
+
+	if (!index)
+		return osborn_dvr_event_get(q, consumed, produced, chunk, pread, ring_size,
+					    notified, event);
+	if (!osborn_dvr_index_cutoff(q, produced, &cutoff))
+		return -ERANGE;
+	if (!osborn_dvr_indexed_ready(q, consumed, produced, chunk, *notified, index))
+		return -ENODATA;
+	if (osborn_dvr_index_before(index, cutoff)) {
+		event->type = OSBORN_DMX_EVENT_NEW_INDEX_ENTRY;
+		memcpy(&event->params.index, &osborn_index_slot(index, 0)->event,
+		       sizeof(event->params.index));
+		index->head = (index->head + 1) % OSBORN_INDEX_QUEUE_SIZE;
+		index->count--;
+		index->ready--;
+		return 0;
+	}
+
+	return osborn_dvr_event_get(q, consumed, produced, chunk, pread, ring_size,
+				    notified, event);
 }
 
 #endif

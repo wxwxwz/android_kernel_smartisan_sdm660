@@ -94,21 +94,36 @@ static int osborn_record_index_collect(void *data,
 	return 0;
 }
 
-/* A successful ring write has already published this packet; its ordinal
- * includes unindexed PIDs, but never missing or rejected data.
- */
-static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
-				      size_t offset)
+/* The recorder lock protecting this stream and its queue is held. */
+static void osborn_record_index_stream_advance(struct osborn_index_stream *stream)
 {
-	struct osborn_index_stream *stream = osborn_record_index(f);
+	u64 watermark = stream->packets;
+	unsigned int i;
+
+	for (i = 0; i < stream->used; i++) {
+		struct osborn_index_pid *p = &stream->pids[i];
+
+		if (p->types)
+			watermark = min(watermark, osborn_index_unresolved(&p->parser));
+	}
+	osborn_index_advance(&stream->queue, watermark);
+}
+
+/* A successful ring write has already published this packet; its ordinal
+ * includes unindexed PIDs, but never missing or rejected data. The caller
+ * holds the lock of the recorder ring; a stream belongs to only one ring.
+ */
+static int osborn_record_index_stream_packet(struct osborn_index_stream *stream,
+					    const u8 *ts, size_t offset,
+					    size_t ring_size, u32 disabled_mask)
+{
 	struct osborn_index_packet_events *out;
 	struct osborn_index_queue *q;
 	u16 pid = ((ts[1] & 0x1f) << 8) | ts[2];
-	u64 packet, watermark;
+	u64 packet;
 	unsigned int i;
 	int ret;
 
-	lockdep_assert_held(&f->dev->lock);
 	if (!stream)
 		return -EOVERFLOW;
 
@@ -118,13 +133,12 @@ static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
 	if (stream->packets == U64_MAX)
 		return -EOVERFLOW;
 	packet = stream->packets++;
-	watermark = stream->packets;
 
-	if (!(f->osborn_events->mask.disable_mask & OSBORN_DMX_EVENT_NEW_INDEX_ENTRY)) {
+	if (!(disabled_mask & OSBORN_DMX_EVENT_NEW_INDEX_ENTRY)) {
 		for (i = 0; i < stream->used; i++) {
 			struct osborn_index_pid *p = &stream->pids[i];
 
-			if (p->pid != pid)
+			if (!p->types || p->pid != pid)
 				continue;
 
 			ret = osborn_index_parse(&p->parser, ts, packet, offset, p->types,
@@ -134,7 +148,7 @@ static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
 			break;
 		}
 
-		/* A full queue cannot expose only one event of a two-event packet. */
+		/* A full queue must not expose a partial packet event batch. */
 		if (out->count > OSBORN_INDEX_QUEUE_SIZE - q->count)
 			return -EOVERFLOW;
 		for (i = 0; i < out->count; i++) {
@@ -142,7 +156,7 @@ static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
 
 			if (slot->event.match_tsp_num < q->watermark ||
 			    slot->event.match_tsp_num > packet ||
-			    slot->ring_offset >= f->buffer.size)
+			    slot->ring_offset >= ring_size)
 				return -ERANGE;
 		}
 		for (i = 0; i < out->count; i++) {
@@ -152,12 +166,20 @@ static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
 			if (ret)
 				return ret;
 		}
-		for (i = 0; i < stream->used; i++)
-			watermark = min(watermark,
-					osborn_index_unresolved(&stream->pids[i].parser));
+		osborn_record_index_stream_advance(stream);
+	} else {
+		osborn_index_advance(q, stream->packets);
 	}
-	osborn_index_advance(q, watermark);
 	return 0;
+}
+
+static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
+				      size_t offset)
+{
+	lockdep_assert_held(&f->dev->lock);
+	return osborn_record_index_stream_packet(osborn_record_index(f), ts,
+						 offset, f->buffer.size,
+						 f->osborn_events->mask.disable_mask);
 }
 
 static bool osborn_record_index_supported(struct dmxdev_filter *f)
