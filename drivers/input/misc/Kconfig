@@ -488,6 +488,7 @@ config INPUT_CM109
 config INPUT_OSBORN_HAPTICS
 	tristate "Smartisan osborn PM660 timed vibrator"
 	depends on MFD_SPMI_PMIC
+	select QPNP_MISC
 	help
 	  Expose bounded vibration pulses on the Android timed_output
 	  interface used by osborn recovery.

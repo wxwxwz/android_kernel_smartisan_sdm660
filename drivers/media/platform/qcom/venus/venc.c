@@ -289,9 +289,11 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	inst->width = format.fmt.pix_mp.width;
 	inst->height = format.fmt.pix_mp.height;
 
-	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		inst->fmt_out = fmt;
-	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		if (inst->core->is_osborn)
+			inst->input_buf_size = pixmp->plane_fmt[0].sizeimage;
+	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
 		inst->output_buf_size = pixmp->plane_fmt[0].sizeimage;
 	}
@@ -327,6 +329,12 @@ static int venc_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	}
 
 	venc_try_fmt_common(inst, f);
+	if (inst->core->is_osborn) {
+		u32 size = f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ?
+			inst->output_buf_size : inst->input_buf_size;
+
+		pixmp->plane_fmt[0].sizeimage = max(pixmp->plane_fmt[0].sizeimage, size);
+	}
 
 	return 0;
 }
@@ -1125,6 +1133,8 @@ static int venc_queue_setup(struct vb2_queue *q,
 			    unsigned int sizes[], struct device *alloc_devs[])
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
+	struct hfi_buffer_requirements bufreq;
+	const bool osborn = inst->core->is_osborn;
 	unsigned int num, min = 4;
 	int ret;
 
@@ -1178,16 +1188,31 @@ static int venc_queue_setup(struct vb2_queue *q,
 		sizes[0] = venus_helper_get_framesz(inst->fmt_out->pixfmt,
 						    inst->out_width,
 						    inst->out_height);
+		if (osborn)
+			sizes[0] = max(sizes[0], inst->input_buf_size);
 		inst->input_buf_size = sizes[0];
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		*num_planes = inst->fmt_cap->num_planes;
+		if (osborn) {
+			ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
+			if (ret)
+				break;
+			min = max3(min, bufreq.count_actual,
+				   hfi_bufreq_get_count_min(&bufreq, inst->core->res->hfi_version));
+			if (min > VB2_MAX_FRAME) {
+				ret = -EINVAL;
+				break;
+			}
+		}
 		*num_buffers = max(*num_buffers, min);
 		inst->num_output_bufs = *num_buffers;
 		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
 						    inst->width,
 						    inst->height);
 		sizes[0] = max(sizes[0], inst->output_buf_size);
+		if (osborn)
+			sizes[0] = max(sizes[0], bufreq.size);
 		inst->output_buf_size = sizes[0];
 		break;
 	default:
@@ -1259,7 +1284,8 @@ static int venc_verify_conf(struct venus_inst *inst)
 		return ret;
 
 	if (inst->num_output_bufs < bufreq.count_actual ||
-	    inst->num_output_bufs < hfi_bufreq_get_count_min(&bufreq, ver))
+	    inst->num_output_bufs < hfi_bufreq_get_count_min(&bufreq, ver) ||
+	    (inst->core->is_osborn && inst->output_buf_size < bufreq.size))
 		return -EINVAL;
 
 	ret = venus_helper_get_bufreq(inst, HFI_BUFFER_INPUT, &bufreq);

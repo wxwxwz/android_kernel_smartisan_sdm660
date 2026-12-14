@@ -434,6 +434,8 @@
 			reg = <0xc000>;
 			interrupts = <1 0xc0 0 IRQ_TYPE_EDGE_BOTH>;
 			interrupt-names = "short";
+			qcom,pmic-misc = <&pm660_misc>;
+			qcom,misc-clk-trim-error-reg = <0xf3>;
 		};
 	};
 
@@ -450,6 +452,11 @@
 	};
 
 	pmic@0 {
+		pm660_misc: misc@900 {
+			compatible = "qcom,qpnp-misc";
+			reg = <0x900>;
+		};
+
 		pm660_revid: revid@100 {
 			compatible = "qcom,qpnp-revid";
 			reg = <0x100>;
@@ -774,6 +781,12 @@
 
 &pm660l_flash {
 	status = "okay";
+	interrupts = <3 0xd3 0 IRQ_TYPE_EDGE_RISING>,
+		     <3 0xd3 3 IRQ_TYPE_EDGE_RISING>,
+		     <3 0xd3 4 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "led-fault-irq", "all-ramp-down-done-irq",
+			  "all-ramp-up-done-irq";
+
 	osborn_flash0: led-0 {
 		led-sources = <1>;
 		led-max-microamp = <150000>;

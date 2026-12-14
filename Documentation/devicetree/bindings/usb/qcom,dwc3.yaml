@@ -144,6 +144,15 @@ properties:
     minItems: 2
     maxItems: 18
 
+  qcom,pm-qos-latency:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 2147483647
+    description:
+      CPU latency limit in microseconds for the USB performance vote. The
+      Smartisan Osborn DWC3 child reads the value from this glue node and
+      applies the constraint only while its runtime policy requests it.
+
   qcom,select-utmi-as-pipe-clk:
     description:
       If present, disable USB3 pipe_clk requirement.

@@ -841,6 +841,9 @@ int mmc_add_host(struct mmc_host *host)
 	led_trigger_register_simple(dev_name(&host->class_dev), &host->led);
 
 	mmc_add_host_debugfs(host);
+	err = mmc_clk_scaling_sysfs_init(host);
+	if (err)
+		dev_warn(&host->class_dev, "failed to create clk_scaling controls: %d\n", err);
 
 	mmc_start_host(host);
 	return 0;
@@ -858,6 +861,7 @@ EXPORT_SYMBOL(mmc_add_host);
  */
 void mmc_remove_host(struct mmc_host *host)
 {
+	mmc_clk_scaling_sysfs_exit(host);
 	mmc_stop_host(host);
 
 	mmc_remove_host_debugfs(host);

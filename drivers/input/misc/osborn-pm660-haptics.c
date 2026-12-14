@@ -9,6 +9,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/qpnp-misc.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
 
@@ -18,6 +19,8 @@
 #define HAP_SC_CLEAR		0x59
 #define HAP_MIN_MS		10
 #define HAP_PERIOD_US		4255
+#define HAP_RATE_CFG1		0x54
+#define HAP_RATE_CFG2		0x55
 #define HAP_ENABLE		0x46
 #define HAP_PLAY		0x70
 #define HAP_MAX_MS		15000
@@ -54,8 +57,8 @@ static const struct haptic_setting osborn_settings[] = {
 	{ 0x51, GENMASK(6, 1), (2545 / 116) << 1 }, /* Stock peak, overdrive off */
 	{ 0x52, BIT(0), 0 },			/* Lowest PM660 current-limit selector */
 	{ 0x53, GENMASK(2, 0), 1 },		/* Eight short-circuit debounce cycles */
-	{ 0x54, 0xff, (4255 / 5) & 0xff },	/* LRA period in steps of 5 us */
-	{ 0x55, GENMASK(3, 0), (4255 / 5) >> 8 },
+	{ HAP_RATE_CFG1, 0xff, 0 },		/* Filled from the PMIC trim below */
+	{ HAP_RATE_CFG2, GENMASK(3, 0), 0 },
 	{ 0x56, GENMASK(1, 0), 1 },		/* 505 kHz internal PWM */
 	{ 0x58, GENMASK(1, 0), 1 },
 	{ 0x5c, 0xff, 0x03 },			/* Stock auto-mode long brake [3,0,0,0] */
@@ -229,12 +232,46 @@ static void osborn_haptics_destroy_class(void *data)
 	class_destroy(data);
 }
 
+static int osborn_haptics_rate(struct device *dev, unsigned int *rate)
+{
+	struct device_node *node;
+	u32 offset;
+	u8 trim;
+	int error, ret;
+
+	*rate = HAP_PERIOD_US / 5;
+	if (!of_property_present(dev->of_node, "qcom,pmic-misc"))
+		return 0;
+
+	node = of_parse_phandle(dev->of_node, "qcom,pmic-misc", 0);
+	if (!node)
+		return -EINVAL;
+	ret = of_property_read_u32(dev->of_node, "qcom,misc-clk-trim-error-reg", &offset);
+	if (!ret && (!offset || offset > U8_MAX))
+		ret = -EINVAL;
+	if (!ret)
+		ret = qpnp_misc_read_reg(node, offset, &trim);
+	of_node_put(node);
+	if (ret)
+		return ret;
+
+	/* The stock board overlay removes this flag, retaining 4255 us. */
+	if (of_property_read_bool(dev->of_node, "qcom,correct-lra-drive-freq")) {
+		error = (trim & 0x0f) * 7;
+		if (trim & BIT(7))
+			error = -error;
+		*rate = *rate * (1000 + error) / 1000;
+	}
+	return 0;
+}
+
 static int osborn_haptics_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct osborn_haptics *hap;
 	struct device *vibrator;
 	struct class *class;
+	unsigned int rate;
 	int i, ret, irq;
 
 	hap = devm_kzalloc(dev, sizeof(*hap), GFP_KERNEL);
@@ -246,6 +283,9 @@ static int osborn_haptics_probe(struct platform_device *pdev)
 	ret = device_property_read_u32(dev, "reg", &hap->base);
 	if (ret)
 		return ret;
+	ret = osborn_haptics_rate(dev, &rate);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to read PMIC clock trim\n");
 	mutex_init(&hap->lock);
 	INIT_DELAYED_WORK(&hap->stop_work, osborn_haptics_expire);
 	hrtimer_setup(&hap->timer, osborn_haptics_timer, CLOCK_MONOTONIC,
@@ -255,9 +295,14 @@ static int osborn_haptics_probe(struct platform_device *pdev)
 		return ret;
 	for (i = 0; i < ARRAY_SIZE(osborn_settings); i++) {
 		const struct haptic_setting *cfg = &osborn_settings[i];
+		u8 value = cfg->value;
 
+		if (cfg->offset == HAP_RATE_CFG1)
+			value = rate & 0xff;
+		else if (cfg->offset == HAP_RATE_CFG2)
+			value = rate >> 8;
 		ret = regmap_update_bits(hap->map, hap->base + cfg->offset,
-					 cfg->mask, cfg->value);
+					 cfg->mask, value);
 		if (ret)
 			return dev_err_probe(dev, ret, "Failed to set register %#x\n", cfg->offset);
 	}
