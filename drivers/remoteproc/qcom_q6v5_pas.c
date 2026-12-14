@@ -273,6 +273,8 @@ release_dtb_firmware:
 	return ret;
 }
 
+static void qcom_pas_handover(struct qcom_q6v5 *q6v5);
+
 static int qcom_pas_start(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
@@ -337,8 +339,28 @@ static int qcom_pas_start(struct rproc *rproc)
 
 	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
 	if (ret == -ETIMEDOUT) {
+		int shutdown_ret;
+
 		dev_err(pas->dev, "start timed out\n");
-		qcom_scm_pas_shutdown(pas->pas_id);
+		if (pas->q6v5.osborn_adsp_stop)
+			WRITE_ONCE(pas->q6v5.running, false);
+		shutdown_ret = qcom_scm_pas_shutdown(pas->pas_id);
+		if (pas->q6v5.osborn_adsp_stop) {
+			if (shutdown_ret)
+				dev_err(pas->dev, "ADSP shutdown after start timeout failed: %d\n",
+					shutdown_ret);
+
+			/*
+			 * Handover is independent of READY: it can have already
+			 * dropped the proxy references. Drain its IRQ before
+			 * deciding which side still owns those references.
+			 */
+			if (qcom_q6v5_unprepare(&pas->q6v5))
+				qcom_pas_handover(&pas->q6v5);
+			qcom_scm_pas_metadata_release(&pas->pas_metadata);
+			pas->firmware = NULL;
+			return ret;
+		}
 		goto release_pas_metadata;
 	}
 

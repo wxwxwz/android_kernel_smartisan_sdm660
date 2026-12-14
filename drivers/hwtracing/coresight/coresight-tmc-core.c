@@ -714,6 +714,11 @@ static void tmc_get_reserved_region(struct device *parent)
 	if (of_tmc_get_reserved_resource_by_name(parent, "metadata", &res))
 		return;
 
+	if (resource_size(&res) < sizeof(struct tmc_crash_metadata)) {
+		dev_err(parent, "Reserved trace metadata region is too small\n");
+		return;
+	}
+
 	vaddr = devm_memremap(parent, res.start, resource_size(&res), MEMREMAP_WC);
 	if (IS_ERR(vaddr)) {
 		dev_err(parent, "Metadata memory mapping failed\n");

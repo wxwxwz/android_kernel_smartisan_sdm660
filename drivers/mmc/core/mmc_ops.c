@@ -1027,6 +1027,12 @@ static int mmc_read_bkops_status(struct mmc_card *card)
 		/* Urgency is two bits. Event bit 3 is packed command failure. */
 		card->ext_csd.raw_bkops_status &= GENMASK(1, 0);
 		card->ext_csd.raw_exception_status &= GENMASK(3, 0);
+		if (mmc_card_support_auto_bkops(card)) {
+			u8 mode = ext_csd[EXT_CSD_BKOPS_EN];
+
+			card->ext_csd.auto_bkops_en = !!(mode & EXT_CSD_AUTO_BKOPS_MASK);
+			card->ext_csd.man_bkops_en = !!(mode & EXT_CSD_MANUAL_BKOPS_MASK);
+		}
 	}
 	kfree(ext_csd);
 	return 0;
@@ -1094,15 +1100,21 @@ static void mmc_start_manual_bkops(struct mmc_card *card)
  */
 void mmc_run_bkops(struct mmc_card *card)
 {
-	bool auto_mode = mmc_card_configured_auto_bkops(card);
+	bool refresh_mode = of_machine_is_compatible("smartisan,osborn") &&
+			    mmc_card_support_auto_bkops(card);
 	int level;
 
 	if (mmc_card_removed(card) ||
-	    (!mmc_card_configured_manual_bkops(card) && !auto_mode))
+	    (!refresh_mode && !mmc_card_configured_manual_bkops(card) &&
+	     !mmc_card_configured_auto_bkops(card)))
 		return;
 
 	level = mmc_check_bkops(card);
-	if (!auto_mode && level >= EXT_CSD_BKOPS_LEVEL_2)
+	if (level < EXT_CSD_BKOPS_LEVEL_2)
+		return;
+
+	if (!mmc_card_configured_auto_bkops(card) &&
+	    mmc_card_configured_manual_bkops(card))
 		mmc_start_manual_bkops(card);
 }
 EXPORT_SYMBOL(mmc_run_bkops);
