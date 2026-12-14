@@ -1980,6 +1980,7 @@ bool osborn_ravg_read(struct task_struct *p, u32 *demand, u32 *predicted);
 void osborn_ravg_burst_read(struct task_struct *p, u64 *burst, u64 *sleep);
 void osborn_ravg_exec_trace_read(struct task_struct *p, u64 *curr, u64 *prev);
 void osborn_ravg_nr_trace(int cpu, u64 *avg, unsigned int *peak, bool *valid);
+void osborn_ravg_iowait_trace(int cpu, u64 *avg, unsigned int *peak, bool *valid);
 #endif
 int sched_set_init_task_load(struct task_struct *p, int init_load_pct);
 u32 sched_get_init_task_load(struct task_struct *p);

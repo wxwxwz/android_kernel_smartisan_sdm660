@@ -83,6 +83,12 @@ struct osborn_ravg_nr {
 	bool prev_valid;
 };
 
+struct osborn_ravg_iowait {
+	/* After rq or pi_lock if held; never takes either lock. */
+	raw_spinlock_t lock;
+	struct osborn_ravg_nr counts;
+};
+
 struct osborn_ravg_rq {
 	seqcount_t seq;
 	u64 demand;
@@ -112,6 +118,7 @@ struct osborn_exec_rq {
 static DEFINE_PER_CPU(struct osborn_ravg_clock, osborn_ravg_clocks);
 static DEFINE_PER_CPU(struct osborn_ravg_rq, osborn_ravg_rqs);
 static DEFINE_PER_CPU(struct osborn_ravg_nr, osborn_ravg_nrs);
+static DEFINE_PER_CPU(struct osborn_ravg_iowait, osborn_ravg_iowaits);
 static DEFINE_PER_CPU(struct osborn_exec_rq, osborn_exec_rqs);
 /* Take after the owning rq locks; no path here takes a third rq lock. */
 static DEFINE_RAW_SPINLOCK(osborn_exec_debits_lock);
@@ -129,29 +136,21 @@ void __init osborn_ravg_init(void)
 	int cpu;
 
 	/* Include early kernel threads created before peripheral initcalls. */
-	ravg_enabled = of_machine_is_compatible("smartisan,osborn");
-	if (ravg_enabled)
-		for_each_possible_cpu(cpu)
-			seqcount_init(&per_cpu(osborn_ravg_rqs, cpu).seq);
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return;
+	for_each_possible_cpu(cpu) {
+		seqcount_init(&per_cpu(osborn_ravg_rqs, cpu).seq);
+		raw_spin_lock_init(&per_cpu(osborn_ravg_iowaits, cpu).lock);
+	}
+	ravg_enabled = true;
 }
 
-/*
- * The addition or subtraction has happened under the owning rq lock.
- * Charge the old count up to this boundary, then enter the new count.
- */
-void osborn_ravg_nr_change(struct rq *rq, unsigned int old)
+/* Charge the old count up to this boundary, then enter the new count. */
+static void ravg_nr_edge(struct osborn_ravg_nr *s, u64 now, unsigned int old, unsigned int nr)
 {
-	struct osborn_ravg_nr *s;
-	unsigned int nr;
-	u64 now, tag;
+	u64 tag;
 	u32 phase;
 
-	if (!ravg_enabled)
-		return;
-	lockdep_assert_rq_held(rq);
-	s = &per_cpu(osborn_ravg_nrs, cpu_of(rq));
-	nr = rq->nr_running;
-	now = ktime_get_mono_fast_ns();
 	tag = div_u64_rem(now, OSBORN_RAVG_WINDOW, &phase);
 
 	if (!s->started || now < s->stamp || old != s->nr) {
@@ -186,15 +185,87 @@ void osborn_ravg_nr_change(struct rq *rq, unsigned int old)
 	s->nr = nr;
 }
 
-/* The existing sched_nr_running trace runs synchronously under this rq lock. */
-void osborn_ravg_nr_trace(int cpu, u64 *avg, unsigned int *peak, bool *valid)
+void osborn_ravg_nr_change(struct rq *rq, unsigned int old)
 {
-	const struct osborn_ravg_nr *s = &per_cpu(osborn_ravg_nrs, cpu);
+	struct osborn_ravg_nr *s;
 
-	lockdep_assert_rq_held(cpu_rq(cpu));
+	if (!ravg_enabled)
+		return;
+	lockdep_assert_rq_held(rq);
+	s = &per_cpu(osborn_ravg_nrs, cpu_of(rq));
+	ravg_nr_edge(s, ktime_get_mono_fast_ns(), old, rq->nr_running);
+}
+
+static void ravg_nr_prev(const struct osborn_ravg_nr *s, u64 *avg,
+			 unsigned int *peak, bool *valid)
+{
 	*valid = s->prev_valid;
 	*peak = s->prev_valid ? s->prev_peak : 0;
 	*avg = s->prev_valid ? DIV_ROUND_UP_ULL(s->prev_area * 100, OSBORN_RAVG_WINDOW) : 0;
+}
+
+/* The existing sched_nr_running trace runs synchronously under this rq lock. */
+void osborn_ravg_nr_trace(int cpu, u64 *avg, unsigned int *peak, bool *valid)
+{
+	lockdep_assert_rq_held(cpu_rq(cpu));
+	ravg_nr_prev(&per_cpu(osborn_ravg_nrs, cpu), avg, peak, valid);
+}
+
+static void ravg_iowait_adjust(struct rq *rq, bool inc)
+{
+	if (inc)
+		atomic_inc(&rq->nr_iowait);
+	else
+		atomic_dec(&rq->nr_iowait);
+}
+
+/*
+ * Migrated wakeups adjust the old CPU's atomic count without its rq lock.
+ * Serialize all native changes with that CPU's separate accounting lane.
+ */
+void osborn_ravg_iowait(struct rq *rq, bool inc)
+{
+	struct osborn_ravg_iowait *s;
+	unsigned long flags;
+	int old, nr;
+
+	if (!ravg_enabled) {
+		ravg_iowait_adjust(rq, inc);
+		return;
+	}
+
+	s = &per_cpu(osborn_ravg_iowaits, cpu_of(rq));
+	raw_spin_lock_irqsave(&s->lock, flags);
+	old = atomic_read(&rq->nr_iowait);
+	ravg_iowait_adjust(rq, inc);
+	nr = atomic_read(&rq->nr_iowait);
+	if (old < 0 || nr < 0)
+		s->counts = (struct osborn_ravg_nr) { };
+	else
+		ravg_nr_edge(&s->counts, ktime_get_mono_fast_ns(), old, nr);
+	raw_spin_unlock_irqrestore(&s->lock, flags);
+}
+
+void osborn_ravg_iowait_trace(int cpu, u64 *avg, unsigned int *peak, bool *valid)
+{
+	struct osborn_ravg_nr snapshot = { };
+	struct rq *rq = cpu_rq(cpu);
+	struct osborn_ravg_iowait *s;
+	unsigned long flags;
+	int nr;
+
+	lockdep_assert_rq_held(rq);
+	if (ravg_enabled) {
+		s = &per_cpu(osborn_ravg_iowaits, cpu);
+		raw_spin_lock_irqsave(&s->lock, flags);
+		nr = atomic_read(&rq->nr_iowait);
+		if (nr >= 0 && s->counts.started) {
+			snapshot = s->counts;
+			ravg_nr_edge(&snapshot, ktime_get_mono_fast_ns(), nr, nr);
+		}
+		raw_spin_unlock_irqrestore(&s->lock, flags);
+	}
+	ravg_nr_prev(&snapshot, avg, peak, valid);
 }
 
 /* The holding rq lock excludes the same task changing class or CPU. */

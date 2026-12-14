@@ -1177,13 +1177,20 @@ TRACE_EVENT(sched_finish_task_selection,
  */
 #ifdef CONFIG_OSBORN_RAVG
 #define OSBORN_NR_PREV_FIELD(type, name) __field(type, name)
-#define OSBORN_NR_PREV_ASSIGN(cpu)						\
-	osborn_ravg_nr_trace(cpu, &__entry->nr_prev_avg_x100,			\
-			     &__entry->nr_prev_peak, &__entry->nr_prev_valid)
-#define OSBORN_NR_PREV_PRINT(fmt, ...)						\
-	TP_printk(fmt " valid=%u peak_prev=%u avg_prev_x100=%llu",		\
-		  __VA_ARGS__, __entry->nr_prev_valid, __entry->nr_prev_peak,	\
-		  __entry->nr_prev_avg_x100)
+#define OSBORN_NR_PREV_ASSIGN(cpu)						   \
+	do {									   \
+		osborn_ravg_nr_trace(cpu, &__entry->nr_prev_avg_x100,		   \
+				     &__entry->nr_prev_peak, &__entry->nr_prev_valid);	   \
+		osborn_ravg_iowait_trace(cpu, &__entry->iowait_prev_avg_x100,	   \
+					 &__entry->iowait_prev_peak,		   \
+					 &__entry->iowait_prev_valid);			   \
+	} while (0)
+#define OSBORN_NR_PREV_PRINT(fmt, ...)						   \
+	TP_printk(fmt " valid=%u peak_prev=%u avg_prev_x100=%llu"			   \
+		  " iowait_valid=%u iowait_peak_prev=%u iowait_avg_prev_x100=%llu",   \
+		  __VA_ARGS__, __entry->nr_prev_valid, __entry->nr_prev_peak,	   \
+		  __entry->nr_prev_avg_x100, __entry->iowait_prev_valid,		   \
+		  __entry->iowait_prev_peak, __entry->iowait_prev_avg_x100)
 #else
 #define OSBORN_NR_PREV_FIELD(type, name)
 #define OSBORN_NR_PREV_ASSIGN(cpu)
@@ -1204,6 +1211,9 @@ TRACE_EVENT(sched_nr_running,
 		OSBORN_NR_PREV_FIELD(bool, nr_prev_valid)
 		OSBORN_NR_PREV_FIELD(unsigned int, nr_prev_peak)
 		OSBORN_NR_PREV_FIELD(u64, nr_prev_avg_x100)
+		OSBORN_NR_PREV_FIELD(bool, iowait_prev_valid)
+		OSBORN_NR_PREV_FIELD(unsigned int, iowait_prev_peak)
+		OSBORN_NR_PREV_FIELD(u64, iowait_prev_avg_x100)
 	),
 
 	TP_fast_assign(

@@ -2837,8 +2837,16 @@ static inline bool sched_nr_running_trace_enabled(void)
 
 #ifdef CONFIG_OSBORN_RAVG
 void osborn_ravg_nr_change(struct rq *rq, unsigned int old);
+void osborn_ravg_iowait(struct rq *rq, bool inc);
 #else
 static inline void osborn_ravg_nr_change(struct rq *rq, unsigned int old) { }
+static inline void osborn_ravg_iowait(struct rq *rq, bool inc)
+{
+	if (inc)
+		atomic_inc(&rq->nr_iowait);
+	else
+		atomic_dec(&rq->nr_iowait);
+}
 #endif
 
 static inline void add_nr_running(struct rq *rq, unsigned count)
@@ -2877,7 +2885,7 @@ static inline void __block_task(struct rq *rq, struct task_struct *p)
 		rq->nr_uninterruptible++;
 
 	if (p->in_iowait) {
-		atomic_inc(&rq->nr_iowait);
+		osborn_ravg_iowait(rq, true);
 		delayacct_blkio_start();
 	}
 
