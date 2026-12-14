@@ -32,7 +32,8 @@
  * @supplies: Array of voltage regulators
  * @startup_delay: Milliseconds to pause after powering up the regulators
  * @follower: Panel controlling the shared reset/power sequence, if present
- * @panel_powered: Regulator references held by the panel callbacks
+ * @panel_powered: Touch sensor resumed by the panel callbacks
+ * @panel_supplies: Number of enabled supply references held by the follower
  */
 struct rmi_i2c_xport {
 	struct rmi_transport_dev xport;
@@ -49,6 +50,7 @@ struct rmi_i2c_xport {
 	u32 startup_delay;
 	struct drm_panel_follower follower;
 	bool panel_powered;
+	unsigned int panel_supplies;
 	bool osborn_dsx;
 };
 
@@ -305,6 +307,29 @@ static void rmi_i2c_invalidate_page(struct rmi_i2c_xport *rmi_i2c)
 	rmi_i2c->page = -1;
 }
 
+/* Only the DRM follower and its post-detach devres action use these refs. */
+static int rmi_i2c_panel_supply_off(struct rmi_i2c_xport *rmi_i2c)
+{
+	while (rmi_i2c->panel_supplies) {
+		int ret = regulator_disable(
+			rmi_i2c->supplies[rmi_i2c->panel_supplies - 1].consumer);
+
+		if (ret)
+			return ret;
+		rmi_i2c->panel_supplies--;
+	}
+	return 0;
+}
+
+static void rmi_i2c_panel_supply_cleanup(void *data)
+{
+	struct rmi_i2c_xport *rmi_i2c = data;
+	int ret = rmi_i2c_panel_supply_off(rmi_i2c);
+
+	if (ret)
+		dev_warn(rmi_i2c->xport.dev, "Failed to release panel supplies: %d\n", ret);
+}
+
 static int rmi_i2c_panel_enabled(struct drm_panel_follower *follower)
 {
 	struct rmi_i2c_xport *rmi_i2c = container_of(follower, struct rmi_i2c_xport,
@@ -315,10 +340,17 @@ static int rmi_i2c_panel_enabled(struct drm_panel_follower *follower)
 	if (!follower->panel->prepared)
 		return -EIO;
 
-	error = regulator_bulk_enable(rmi_i2c->num_supplies,
-				      rmi_i2c->supplies);
-	if (error)
-		return error;
+	if (rmi_i2c->panel_powered)
+		return 0;
+	while (rmi_i2c->panel_supplies < rmi_i2c->num_supplies) {
+		error = regulator_enable(
+			rmi_i2c->supplies[rmi_i2c->panel_supplies].consumer);
+		if (error) {
+			rmi_i2c_panel_supply_cleanup(rmi_i2c);
+			return error;
+		}
+		rmi_i2c->panel_supplies++;
+	}
 
 	msleep(rmi_i2c->startup_delay);
 	if (!rmi_dev) {
@@ -347,7 +379,7 @@ static int rmi_i2c_panel_enabled(struct drm_panel_follower *follower)
 	}
 
 	if (error) {
-		rmi_i2c_regulator_bulk_disable(rmi_i2c);
+		rmi_i2c_panel_supply_cleanup(rmi_i2c);
 		return error;
 	}
 	rmi_i2c->panel_powered = true;
@@ -366,10 +398,10 @@ static int rmi_i2c_panel_disabling(struct drm_panel_follower *follower)
 	struct rmi_i2c_xport *rmi_i2c = container_of(follower, struct rmi_i2c_xport,
 						     follower);
 	struct rmi_device *rmi_dev = rmi_i2c->xport.rmi_dev;
-	int error = 0;
+	int error = 0, power_error;
 
 	if (!rmi_i2c->panel_powered)
-		return 0;
+		return rmi_i2c_panel_supply_off(rmi_i2c);
 
 	if (rmi_i2c->osborn_dsx)
 		osborn_td4310_glove_handler(follower->panel, rmi_dev, NULL);
@@ -386,10 +418,10 @@ static int rmi_i2c_panel_disabling(struct drm_panel_follower *follower)
 			}
 		}
 	}
-	rmi_i2c_regulator_bulk_disable(rmi_i2c);
 	rmi_i2c->panel_powered = false;
+	power_error = rmi_i2c_panel_supply_off(rmi_i2c);
 
-	return error;
+	return error ?: power_error;
 }
 
 static const struct drm_panel_follower_funcs rmi_i2c_panel_funcs = {
@@ -455,6 +487,11 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, rmi_i2c);
 
 	if (drm_is_panel_follower(&client->dev)) {
+		error = devm_add_action_or_reset(&client->dev, rmi_i2c_panel_supply_cleanup,
+						 rmi_i2c);
+		if (error)
+			return error;
+
 		/* Detach the follower before unregistering the RMI device. */
 		error = devm_add_action_or_reset(&client->dev, rmi_i2c_unregister_transport,
 						 rmi_i2c);

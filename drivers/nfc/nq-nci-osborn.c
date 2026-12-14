@@ -498,12 +498,19 @@ static int nq_probe(struct i2c_client *client)
 	nq->misc.name = "nq-nci";
 	nq->misc.fops = &nq_fops;
 	nq->misc.parent = dev;
+	ret = device_init_wakeup(dev, true);
+	if (ret)
+		goto err_disable_wakeup;
 	ret = misc_register(&nq->misc);
 	if (ret)
-		return ret;
+		goto err_disable_wakeup;
 	i2c_set_clientdata(client, nq);
-	device_init_wakeup(dev, true);
 	return 0;
+
+err_disable_wakeup:
+	/* Failed enable may still have set the wakeup-capable bit. */
+	device_init_wakeup(dev, false);
+	return ret;
 }
 
 static void nq_remove(struct i2c_client *client)

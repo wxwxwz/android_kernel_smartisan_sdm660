@@ -167,6 +167,45 @@ static int dvb_dmxdev_buffer_write(struct dvb_ringbuffer *buf,
 	return dvb_ringbuffer_write(buf, src, len);
 }
 
+static size_t dvb_dmxdev_record_copy(struct dvb_ringbuffer *buf, size_t pos,
+				     const u8 *src, size_t len)
+{
+	size_t tail = min_t(size_t, len, buf->size - pos);
+
+	if (tail)
+		memcpy(buf->data + pos, src, tail);
+	if (len > tail) {
+		memcpy(buf->data, src + tail, len - tail);
+		return len - tail;
+	}
+
+	pos += tail;
+	return pos == buf->size ? 0 : pos;
+}
+
+/* The producer holds dev->lock. Publish both spans as one recording write. */
+static int dvb_dmxdev_record_write(struct dvb_ringbuffer *buf,
+				   const u8 *src1, size_t len1,
+				   const u8 *src2, size_t len2)
+{
+	ssize_t space;
+	size_t pos;
+
+	if (!buf->data || (!len1 && !len2))
+		return 0;
+
+	space = dvb_ringbuffer_free(buf);
+	if (space < 0 || len1 > (size_t)space || len2 > (size_t)space - len1)
+		return -EOVERFLOW;
+
+	pos = dvb_dmxdev_record_copy(buf, buf->pwrite, src1, len1);
+	pos = dvb_dmxdev_record_copy(buf, pos, src2, len2);
+	/* Pairs with the acquire loads in dvb_ringbuffer_avail()/empty(). */
+	smp_store_release(&buf->pwrite, pos);
+
+	return 0;
+}
+
 /*
  * A per-filter recording event refers to data not yet read. Keep the
  * published cursor unchanged until both pieces of a wrapped read succeed.
@@ -794,10 +833,20 @@ static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
 			ret = buffer->error;
 			goto unlock;
 		}
-		ret = dvb_dmxdev_buffer_write(buffer, buffer1, buffer1_len);
-		if (ret == buffer1_len)
-			ret = dvb_dmxdev_buffer_write(buffer,
+		if (dmxdevfilter->dev->osborn_source &&
+		    dmxdevfilter->params.pes.output == DMX_OUT_TSDEMUX_TAP) {
+			if (dmxdevfilter->state != DMXDEV_STATE_GO) {
+				ret = 0;
+				goto unlock;
+			}
+
+			ret = dvb_dmxdev_record_write(buffer, buffer1, buffer1_len,
 						      buffer2, buffer2_len);
+		} else {
+			ret = dvb_dmxdev_buffer_write(buffer, buffer1, buffer1_len);
+			if (ret == buffer1_len)
+				ret = dvb_dmxdev_buffer_write(buffer, buffer2, buffer2_len);
+		}
 	}
 	if (ret < 0)
 		buffer->error = ret;
