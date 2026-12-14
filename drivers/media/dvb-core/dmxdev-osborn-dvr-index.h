@@ -132,8 +132,7 @@ static int osborn_dvr_index_configure(struct dmxdev_filter *f,
 		return 0;
 	}
 	if (p->types & ~(u64)OSBORN_INDEX_TYPES ||
-	    (p->types & OSBORN_INDEX_MPEG_TYPES &&
-	     f->video_codec != OSBORN_DMX_VIDEO_CODEC_MPEG2) ||
+	    !osborn_index_codec_matches(f->video_codec, p->types) ||
 	    f->osborn_out_format != OSBORN_DMX_TSP_FORMAT_188 ||
 	    f->params.pes.pes_type != DMX_PES_OTHER || f->sec_mode.is_secured ||
 	    dev->osborn_dvr.external || dvb_vb2_is_streaming(&dev->dvr_vb2_ctx))

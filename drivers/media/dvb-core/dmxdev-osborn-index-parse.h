@@ -12,12 +12,27 @@
 	OSBORN_DMX_IDX_MPEG_P_FRAME_END | OSBORN_DMX_IDX_MPEG_B_FRAME_END)
 #define OSBORN_INDEX_FIRST_FRAME (OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_START | \
 	OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_END)
+#define OSBORN_INDEX_FRAME_STARTS (OSBORN_DMX_IDX_MPEG_I_FRAME_START | \
+	OSBORN_DMX_IDX_MPEG_P_FRAME_START | OSBORN_DMX_IDX_MPEG_B_FRAME_START)
 #define OSBORN_INDEX_FRAME_TYPES (OSBORN_INDEX_FRAME_ENDS | OSBORN_INDEX_FIRST_FRAME | \
-	OSBORN_DMX_IDX_MPEG_I_FRAME_START | OSBORN_DMX_IDX_MPEG_P_FRAME_START | \
-	OSBORN_DMX_IDX_MPEG_B_FRAME_START)
+	OSBORN_INDEX_FRAME_STARTS)
 #define OSBORN_INDEX_MPEG_TYPES (OSBORN_DMX_IDX_MPEG_SEQ_HEADER | OSBORN_DMX_IDX_MPEG_GOP | \
 	OSBORN_INDEX_FRAME_TYPES)
-#define OSBORN_INDEX_TYPES (OSBORN_DMX_IDX_PUSI | OSBORN_DMX_IDX_RAI | OSBORN_INDEX_MPEG_TYPES)
+#define OSBORN_INDEX_H264_STARTS (OSBORN_DMX_IDX_H264_IDR_START | OSBORN_DMX_IDX_H264_NON_IDR_START)
+#define OSBORN_INDEX_H264_ENDS (OSBORN_DMX_IDX_H264_IDR_END | OSBORN_DMX_IDX_H264_NON_IDR_END)
+#define OSBORN_INDEX_H264_FIRST (OSBORN_DMX_IDX_H264_FIRST_SPS_FRAME_START | \
+	OSBORN_DMX_IDX_H264_FIRST_SPS_FRAME_END)
+#define OSBORN_INDEX_H264_TYPES (OSBORN_INDEX_H264_STARTS | OSBORN_INDEX_H264_ENDS | \
+	OSBORN_INDEX_H264_FIRST | OSBORN_DMX_IDX_H264_SPS | OSBORN_DMX_IDX_H264_PPS | \
+	OSBORN_DMX_IDX_H264_ACCESS_UNIT_DEL | OSBORN_DMX_IDX_H264_SEI)
+#define OSBORN_INDEX_ES_TYPES (OSBORN_INDEX_MPEG_TYPES | OSBORN_INDEX_H264_TYPES)
+#define OSBORN_INDEX_TYPES (OSBORN_DMX_IDX_PUSI | OSBORN_DMX_IDX_RAI | OSBORN_INDEX_ES_TYPES)
+
+static inline bool osborn_index_codec_matches(u32 codec, u64 types)
+{
+	return (!(types & OSBORN_INDEX_MPEG_TYPES) || codec == OSBORN_DMX_VIDEO_CODEC_MPEG2) &&
+	       (!(types & OSBORN_INDEX_H264_TYPES) || codec == OSBORN_DMX_VIDEO_CODEC_H264);
+}
 
 struct osborn_index_origin {
 	u64 packet;
@@ -42,6 +57,7 @@ struct osborn_index_parser {
 	u8 prefix;
 	u8 match_offset;
 	u8 picture_left;
+	u8 h264_nal;
 	u64 frame_end;
 	bool first_pending;
 	bool first_notified;
@@ -90,34 +106,38 @@ static inline int osborn_index_emit_pattern(
 
 static inline int osborn_index_pattern(
 	struct osborn_index_parser *p, struct osborn_dmx_index_event_info *event,
-	u64 type, u64 types, osborn_index_emit_t emit, void *ctx)
+	u64 type, u64 types, bool h264, osborn_index_emit_t emit, void *ctx)
 {
+	u64 seq = h264 ? OSBORN_DMX_IDX_H264_SPS : OSBORN_DMX_IDX_MPEG_SEQ_HEADER;
+	u64 starts = h264 ? OSBORN_INDEX_H264_STARTS : OSBORN_INDEX_FRAME_STARTS;
+	u64 first_start = h264 ? OSBORN_DMX_IDX_H264_FIRST_SPS_FRAME_START :
+				 OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_START;
+	u64 first_end = h264 ? OSBORN_DMX_IDX_H264_FIRST_SPS_FRAME_END :
+			       OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_END;
 	int ret;
 
 	if (p->frame_end) {
 		ret = osborn_index_emit_pattern(p, event, p->frame_end, types, emit, ctx);
 		if (ret)
 			return ret;
-		if (p->first_notified && (types & OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_END)) {
-			ret = osborn_index_emit_pattern(p, event,
-				OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_END, types, emit, ctx);
+		if (p->first_notified && (types & first_end)) {
+			ret = osborn_index_emit_pattern(p, event, first_end, types, emit, ctx);
 			if (ret)
 				return ret;
 			p->first_notified = false;
 		}
 	}
-	if (type == OSBORN_DMX_IDX_MPEG_SEQ_HEADER) {
+	if (type == seq) {
 		p->first_pending = true;
 		p->first_notified = false;
 		p->frame_end = 0;
-	} else if (type == OSBORN_DMX_IDX_MPEG_GOP) {
+	} else if (!(type & starts)) {
 		p->frame_end = 0;
 	} else {
 		if (p->first_pending) {
 			p->first_pending = false;
 			p->first_notified = true;
-			ret = osborn_index_emit_pattern(p, event,
-				OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_START, types, emit, ctx);
+			ret = osborn_index_emit_pattern(p, event, first_start, types, emit, ctx);
 			if (ret)
 				return ret;
 		}
@@ -127,16 +147,73 @@ static inline int osborn_index_pattern(
 	return osborn_index_emit_pattern(p, event, type, types, emit, ctx);
 }
 
+static inline u64 osborn_index_h264_slice(u8 nal)
+{
+	return nal == 5 ? OSBORN_DMX_IDX_H264_IDR_START :
+			  OSBORN_DMX_IDX_H264_NON_IDR_START;
+}
+
+static inline int osborn_index_h264_header(struct osborn_index_parser *p, u8 byte,
+					  struct osborn_dmx_index_event_info *event,
+					  u64 types, osborn_index_emit_t emit, void *ctx)
+{
+	u8 nal = byte & 0x1f;
+	u64 type, mask;
+
+	if (byte & 0x80)
+		return 0;
+	switch (nal) {
+	case 1:
+	case 5:
+		type = osborn_index_h264_slice(nal);
+		if (types & (type | OSBORN_INDEX_H264_ENDS | OSBORN_INDEX_H264_FIRST)) {
+			p->h264_nal = nal;
+			p->picture_left = 1;
+		}
+		return 0;
+	case 6:
+		type = OSBORN_DMX_IDX_H264_SEI;
+		break;
+	case 7:
+		type = OSBORN_DMX_IDX_H264_SPS;
+		break;
+	case 8:
+		type = OSBORN_DMX_IDX_H264_PPS;
+		break;
+	case 9:
+		type = OSBORN_DMX_IDX_H264_ACCESS_UNIT_DEL;
+		break;
+	default:
+		return 0;
+	}
+
+	mask = type;
+	if (type == OSBORN_DMX_IDX_H264_SPS)
+		mask |= OSBORN_INDEX_H264_FIRST;
+	if (!(types & mask))
+		return 0;
+	return osborn_index_pattern(p, event, type, types, true, emit, ctx);
+}
+
 static inline int osborn_index_es_byte(struct osborn_index_parser *p, u8 byte,
 				      const struct osborn_index_origin *origin,
 				      struct osborn_dmx_index_event_info *event,
 				      u64 types, osborn_index_emit_t emit, void *ctx)
 {
+	bool h264 = types & OSBORN_INDEX_H264_TYPES;
+
 	if (p->picture_left) {
 		u64 type;
 
 		if (--p->picture_left)
 			return 0;
+		if (h264) {
+			/* The OEM marker requires first_mb_in_slice == 0. */
+			if (!(byte & 0x80))
+				return 0;
+			type = osborn_index_h264_slice(p->h264_nal);
+			return osborn_index_pattern(p, event, type, types, true, emit, ctx);
+		}
 		switch ((byte >> 3) & 7) {
 		case 1:
 			type = OSBORN_DMX_IDX_MPEG_I_FRAME_START;
@@ -152,10 +229,12 @@ static inline int osborn_index_es_byte(struct osborn_index_parser *p, u8 byte,
 		}
 		if (!(types & (type | OSBORN_INDEX_FRAME_ENDS | OSBORN_INDEX_FIRST_FRAME)))
 			return 0;
-		return osborn_index_pattern(p, event, type, types, emit, ctx);
+		return osborn_index_pattern(p, event, type, types, false, emit, ctx);
 	}
 	if (p->prefix == 3) {
 		p->prefix = 0;
+		if (h264)
+			return osborn_index_h264_header(p, byte, event, types, emit, ctx);
 		if (!byte && (types & OSBORN_INDEX_FRAME_TYPES)) {
 			p->picture_left = 2;
 			return 0;
@@ -163,10 +242,10 @@ static inline int osborn_index_es_byte(struct osborn_index_parser *p, u8 byte,
 		if (byte == 0xb3 && (types & (OSBORN_DMX_IDX_MPEG_SEQ_HEADER |
 					      OSBORN_INDEX_FIRST_FRAME)))
 			return osborn_index_pattern(p, event, OSBORN_DMX_IDX_MPEG_SEQ_HEADER,
-						    types, emit, ctx);
+						    types, false, emit, ctx);
 		if (byte == 0xb8 && (types & OSBORN_DMX_IDX_MPEG_GOP))
 			return osborn_index_pattern(p, event, OSBORN_DMX_IDX_MPEG_GOP,
-						    types, emit, ctx);
+						    types, false, emit, ctx);
 		return 0;
 	}
 	if (!byte) {
@@ -196,7 +275,7 @@ static inline int osborn_index_pes_byte(struct osborn_index_parser *p, u8 byte,
 		if (p->header_count != sizeof(p->header))
 			return 0;
 		n = (p->header[4] << 8) | p->header[5];
-		/* MPEG-2, clear video PES only; never scan the optional header. */
+		/* Clear MPEG-2 syntax video PES; never scan the optional header. */
 		if (p->header[0] || p->header[1] || p->header[2] != 1 ||
 		    (p->header[3] & 0xf0) != 0xe0 ||
 		    (p->header[6] & 0xf0) != 0x80 ||
@@ -301,7 +380,7 @@ static inline int osborn_index_parse(
 		if (ret)
 			return ret;
 	}
-	if (!payload || !p->pes || !p->have_pusi || !(types & OSBORN_INDEX_MPEG_TYPES))
+	if (!payload || !p->pes || !p->have_pusi || !(types & OSBORN_INDEX_ES_TYPES))
 		return 0;
 	origin = (struct osborn_index_origin){
 		.packet = nr, .pusi = p->last_pusi, .ring_offset = ring_offset,

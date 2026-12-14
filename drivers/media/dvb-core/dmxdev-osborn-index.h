@@ -212,8 +212,7 @@ static int osborn_record_index_configure(struct dmxdev_filter *f,
 		return -EINVAL;
 	if (p->enable && (p->types & ~(u64)OSBORN_INDEX_TYPES))
 		return -EOPNOTSUPP;
-	if (p->enable && (p->types & OSBORN_INDEX_MPEG_TYPES) &&
-	    f->video_codec != OSBORN_DMX_VIDEO_CODEC_MPEG2)
+	if (p->enable && !osborn_index_codec_matches(f->video_codec, p->types))
 		return -EOPNOTSUPP;
 
 	list_for_each_entry(feed, &f->feed.ts, next) {
