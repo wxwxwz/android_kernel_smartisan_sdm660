@@ -52,6 +52,7 @@ struct osborn_ravg {
 	/* Raw, actually executed time, separate from demand and prediction. */
 	struct osborn_exec_shards exec[RAVG_EXEC_SLOTS];
 	struct osborn_exec_move exec_move;
+	struct osborn_ravg_wake remote_wake;
 	u64 exec_start;
 	u64 trace_exec_curr;
 	u64 trace_exec_prev;
@@ -1091,6 +1092,70 @@ void osborn_ravg_wake_prepare(struct rq *rq, struct task_struct *p, unsigned int
 	};
 }
 
+/*
+ * Fill a native wakelist token before its llist node is published. The
+ * receiver may run before the publisher exits, so the producer must not
+ * touch it after publication. A negative source explicitly invalidates the
+ * early on_cpu and vendor-queued paths without inspecting task history.
+ */
+void osborn_ravg_wakelist_publish(struct task_struct *p, unsigned int to, int from)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+	u32 epoch, generation;
+	u8 src_mask;
+	u64 tag;
+
+	lockdep_assert_held(&p->pi_lock);
+	if (!r)
+		return;
+	r->remote_wake.generation = 0;
+	if (from < 0 || !ravg_has_bursts() || r->retired || !r->sleeping ||
+	    r->queued || READ_ONCE(p->on_rq) || READ_ONCE(p->on_cpu) ||
+	    p->se.sched_delayed || READ_ONCE(p->__state) != TASK_WAKING ||
+	    task_cpu(p) != to || is_migration_disabled(p) ||
+	    (READ_ONCE(p->flags) & PF_EXITING))
+		return;
+
+	guard(rcu)();
+	/* Pair with PM_POST's publication after device resume. */
+	epoch = smp_load_acquire(&ravg_epoch);
+	if (!epoch || (epoch & 1) ||
+	    !ravg_exec_domain_pair(from, to, r, &generation, &src_mask))
+		return;
+
+	tag = div_u64(ktime_get_mono_fast_ns(), OSBORN_RAVG_WINDOW);
+	if (!ravg_exec_has_live(r, tag))
+		return;
+	r->remote_wake = (struct osborn_ravg_wake) {
+		.tag = tag, .generation = generation, .from = from,
+		.to = to, .epoch = epoch,
+	};
+}
+
+/* Owning the dequeued llist node transfers the token to this rq. */
+void osborn_ravg_wakelist_take(struct rq *rq, struct task_struct *p,
+			      struct osborn_ravg_wake *move)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+	unsigned int to = cpu_of(rq);
+	struct osborn_ravg_wake saved;
+
+	lockdep_assert_rq_held(rq);
+	if (!r || !r->remote_wake.generation)
+		return;
+
+	saved = r->remote_wake;
+	r->remote_wake.generation = 0;
+	if (saved.to != to || task_rq(p) != rq || !cpu_active(to) ||
+	    !cpumask_test_cpu(to, p->cpus_ptr) || !p->sched_remote_wakeup ||
+	    READ_ONCE(p->on_rq) || READ_ONCE(p->on_cpu) || r->queued ||
+	    r->retired || !r->sleeping || p->se.sched_delayed ||
+	    READ_ONCE(p->__state) != TASK_WAKING)
+		return;
+
+	*move = saved;
+}
+
 void osborn_ravg_wake_finish(struct rq *rq, struct task_struct *p,
 			    const struct osborn_ravg_wake *move)
 {
@@ -1102,7 +1167,8 @@ void osborn_ravg_wake_finish(struct rq *rq, struct task_struct *p,
 	if (!move->generation)
 		return;
 	lockdep_assert_rq_held(rq);
-	lockdep_assert_held(&p->pi_lock);
+	if (!move->epoch)
+		lockdep_assert_held(&p->pi_lock);
 	if (!r || r->retired || !task_on_rq_queued(p) || !ravg_exec_admitted(p, r) ||
 	    READ_ONCE(p->__state) != TASK_WAKING || task_rq(p) != rq ||
 	    is_migration_disabled(p) || (READ_ONCE(p->flags) & PF_EXITING) ||
@@ -1110,6 +1176,14 @@ void osborn_ravg_wake_finish(struct rq *rq, struct task_struct *p,
 		return;
 
 	guard(rcu)();
+	if (move->epoch) {
+		u32 epoch;
+
+		/* Pair with PM_POST before reusing an asynchronous history tag. */
+		epoch = smp_load_acquire(&ravg_epoch);
+		if (move->to != to || move->epoch != epoch)
+			return;
+	}
 	if (!ravg_exec_domain_pair(move->from, to, r, &generation, &src_mask) ||
 	    move->generation != generation)
 		return;

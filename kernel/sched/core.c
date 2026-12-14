@@ -4523,15 +4523,19 @@ void sched_ttwu_pending(void *arg)
 	update_rq_clock(rq);
 
 	llist_for_each_entry_safe(p, t, llist, wake_entry.llist) {
+		struct osborn_ravg_wake history = { };
 		int wake_flags;
+
 		if (WARN_ON_ONCE(p->on_cpu))
 			smp_cond_load_acquire(&p->on_cpu, !VAL);
 
+		/* Reject a history handoff before repairing native CPU placement. */
+		osborn_ravg_wakelist_take(rq, p, &history);
 		if (WARN_ON_ONCE(task_cpu(p) != cpu_of(rq)))
 			set_task_cpu(p, cpu_of(rq));
 
 		wake_flags = p->sched_remote_wakeup ? WF_MIGRATED : 0;
-		ttwu_do_activate(rq, p, wake_flags, &rf, NULL);
+		ttwu_do_activate(rq, p, wake_flags, &rf, &history);
 		rq_unlock(rq, &rf);
 		activate_blocked_waiters(rq, p, wake_flags);
 		rq_lock(rq, &rf);
@@ -4679,15 +4683,21 @@ static inline bool ttwu_queue_cond(struct task_struct *p, int cpu)
 	return false;
 }
 
-static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
+static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags,
+				int src_cpu, bool account_remote)
 {
-	bool cond = false;
+	bool cond = false, native;
 
 	trace_android_rvh_ttwu_cond(cpu, &cond);
 
-	if ((sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu)) ||
-			cond) {
+	native = sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu);
+	if (native || cond) {
 		sched_clock_cpu(cpu); /* Sync clocks across CPUs */
+		if (account_remote) {
+			if (cond || !(wake_flags & WF_MIGRATED))
+				src_cpu = -1;
+			osborn_ravg_wakelist_publish(p, cpu, src_cpu);
+		}
 		__ttwu_queue_wakelist(p, cpu, wake_flags);
 		return true;
 	}
@@ -4695,13 +4705,14 @@ static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 	return false;
 }
 
-static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags, int src_cpu)
+static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags, int src_cpu,
+			bool account_remote)
 {
 	struct osborn_ravg_wake history = { };
 	struct rq *rq = cpu_rq(cpu);
 	struct rq_flags rf;
 
-	if (ttwu_queue_wakelist(p, cpu, wake_flags))
+	if (ttwu_queue_wakelist(p, cpu, wake_flags, src_cpu, account_remote))
 		return;
 
 	rq_lock(rq, &rf);
@@ -5024,7 +5035,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 * scheduling.
 		 */
 		if (smp_load_acquire(&p->on_cpu) &&
-		    ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
+		    ttwu_queue_wakelist(p, task_cpu(p), wake_flags, -1,
+					!(state & TASK_WAKING)))
 			break;
 
 		/*
@@ -5063,7 +5075,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 			p->wake_cpu = cpu;
 		}
 
-		ttwu_queue(p, cpu, wake_flags, src_cpu);
+		/* A wildcard wake mask may include an already-published wake. */
+		ttwu_queue(p, cpu, wake_flags, src_cpu, !(state & TASK_WAKING));
 	}
 out:
 	activate_blocked_waiters(cpu_rq(task_cpu(p)), p, wake_flags);
