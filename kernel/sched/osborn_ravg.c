@@ -780,10 +780,24 @@ out:
 	raw_spin_unlock_irqrestore(&osborn_exec_debits_lock, flags);
 }
 
+/* Use actual class membership, not just the generic task queue flag. */
+static bool ravg_exec_admitted(struct task_struct *p, struct osborn_ravg *r)
+{
+	if (!r->queued)
+		return false;
+	if (p->sched_class == &fair_sched_class)
+		return p->se.on_rq && !p->se.sched_delayed;
+	if (p->sched_class == &rt_sched_class)
+		return p->rt.on_rq;
+	if (p->sched_class == &dl_sched_class)
+		return !RB_EMPTY_NODE(&p->dl.rb_node) && !p->dl.dl_throttled;
+	return false;
+}
+
 static bool ravg_exec_source(struct rq *rq, struct task_struct *p,
 			     struct osborn_ravg *r)
 {
-	return ravg_has_bursts() && r && !r->retired && r->queued &&
+	return ravg_has_bursts() && r && !r->retired && ravg_exec_admitted(p, r) &&
 	       task_rq(p) == rq && task_on_rq_queued(p) && !task_on_cpu(rq, p) &&
 	       rq->curr != p && rq->donor != p && !p->se.sched_delayed &&
 	       READ_ONCE(p->__state) == TASK_RUNNING && !is_migration_disabled(p) &&
@@ -825,7 +839,7 @@ void osborn_ravg_migrate_exec(struct rq *src, struct rq *dst, struct task_struct
 }
 
 /*
- * fair's load balancer serializes the task through TASK_ON_RQ_MIGRATING.
+ * fair balance and generic queued migration serialize TASK_ON_RQ_MIGRATING.
  * Stage only a token under the source lock, never debit before acceptance.
  */
 void osborn_ravg_stage_migrate(struct rq *src, unsigned int to, struct task_struct *p)
@@ -839,7 +853,7 @@ void osborn_ravg_stage_migrate(struct rq *src, unsigned int to, struct task_stru
 	lockdep_assert_rq_held(src);
 	if (r)
 		r->exec_move.generation = 0;
-	if (p->sched_class != &fair_sched_class || !ravg_exec_source(src, p, r))
+	if (!ravg_exec_source(src, p, r))
 		return;
 	guard(rcu)();
 	if (!ravg_exec_domain_pair(from, to, r, &generation, &src_mask))
@@ -868,8 +882,7 @@ void osborn_ravg_finish_migrate(struct rq *rq, struct task_struct *p, bool migra
 	move = r->exec_move;
 	r->exec_move.generation = 0;
 	if (!migrating || !task_on_rq_migrating(p) || task_rq(p) != rq ||
-	    move.to != to || p->sched_class != &fair_sched_class ||
-	    !r->queued || !p->se.on_rq || p->se.sched_delayed || r->retired ||
+	    move.to != to || r->retired || !ravg_exec_admitted(p, r) ||
 	    READ_ONCE(p->__state) != TASK_RUNNING || is_migration_disabled(p) ||
 	    (READ_ONCE(p->flags) & PF_EXITING))
 		return;

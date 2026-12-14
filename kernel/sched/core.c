@@ -2757,6 +2757,7 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
 	if (detached)
 		goto attach;
 
+	osborn_ravg_stage_migrate(rq, new_cpu, p);
 	deactivate_task(rq, p, DEQUEUE_NOCLOCK);
 	set_task_cpu(p, new_cpu);
 
