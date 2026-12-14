@@ -40,6 +40,12 @@ static const int jack_switch_types[SND_JACK_SWITCH_TYPES] = {
 
 static void snd_jack_remove_debugfs(struct snd_jack *jack);
 
+static bool snd_jack_is_aux_switch(unsigned int mask)
+{
+	return mask == SND_JACK_OC_HPHL || mask == SND_JACK_OC_HPHR ||
+	       mask == SND_JACK_UNSUPPORTED;
+}
+
 static int snd_jack_dev_disconnect(struct snd_device *device)
 {
 	struct snd_jack *jack = device->device_data;
@@ -350,7 +356,8 @@ static int snd_jack_debugfs_add_inject_node(struct snd_jack *jack,
 	int i;
 
 	/* Don't create injection interface for Phantom jacks */
-	if (strstr(jack_kctl->kctl->id.name, "Phantom"))
+	if (strstr(jack_kctl->kctl->id.name, "Phantom") ||
+	    snd_jack_is_aux_switch(jack_kctl->mask_bits))
 		return 0;
 
 	tname = kstrdup(jack_kctl->kctl->id.name, GFP_KERNEL);
@@ -640,12 +647,15 @@ void snd_jack_report(struct snd_jack *jack, int status)
 
 	jack->hw_status_cache = status;
 
-	list_for_each_entry(jack_kctl, &jack->kctl_list, list)
+	list_for_each_entry(jack_kctl, &jack->kctl_list, list) {
+		if (snd_jack_is_aux_switch(jack_kctl->mask_bits))
+			continue;
 		if (jack_kctl->sw_inject_enable)
 			mask_bits |= jack_kctl->mask_bits;
 		else
 			snd_kctl_jack_report(jack->card, jack_kctl->kctl,
 					     status & jack_kctl->mask_bits);
+	}
 
 #ifdef CONFIG_SND_JACK_INPUT_DEV
 	idev = input_get_device(jack->input_dev);
@@ -674,3 +684,26 @@ void snd_jack_report(struct snd_jack *jack, int status)
 #endif /* CONFIG_SND_JACK_INPUT_DEV */
 }
 EXPORT_SYMBOL(snd_jack_report);
+
+/**
+ * snd_jack_report_aux_switch - Report a hardware-only jack control
+ * @jack: Jack with independently registered auxiliary controls
+ * @type: Individual auxiliary switch (not a plug or button mask)
+ * @active: Current state of the switch
+ *
+ * Drivers must stop auxiliary reports before releasing the jack. This
+ * notification does not change plug state, emit evdev events or run DAPM.
+ */
+void snd_jack_report_aux_switch(struct snd_jack *jack, enum snd_jack_types type, bool active)
+{
+	struct snd_jack_kctl *jack_kctl;
+
+	if (!jack || !snd_jack_is_aux_switch(type) || READ_ONCE(jack->card->shutdown))
+		return;
+
+	list_for_each_entry(jack_kctl, &jack->kctl_list, list) {
+		if (jack_kctl->mask_bits == type)
+			snd_kctl_jack_report(jack->card, jack_kctl->kctl, active);
+	}
+}
+EXPORT_SYMBOL_GPL(snd_jack_report_aux_switch);
