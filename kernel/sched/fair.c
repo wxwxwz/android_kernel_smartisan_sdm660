@@ -11979,11 +11979,16 @@ bool osborn_spill_restricted(void)
 	return READ_ONCE(osborn_restrict_spill);
 }
 
-/* Project ACK IRQ utilization onto the factory default 10 ms window. */
-bool osborn_rt_high_irqload(unsigned long irq_util)
+bool osborn_rt_high_irqload(int cpu, unsigned long irq_util)
 {
-	return (u64)irq_util * (10 * NSEC_PER_MSEC) >=
-	       (u64)READ_ONCE(osborn_high_irqload) * SCHED_CAPACITY_SCALE;
+	u64 threshold = READ_ONCE(osborn_high_irqload);
+
+#ifdef CONFIG_IRQ_TIME_ACCOUNTING
+	if (irqtime_enabled())
+		return osborn_irqload(cpu) >= threshold;
+#endif
+	/* Preserve the previous PELT estimate if IRQ accounting is off. */
+	return (u64)irq_util * (10 * NSEC_PER_MSEC) >= threshold * SCHED_CAPACITY_SCALE;
 }
 
 /* U3Pro sorts clusters by power first, then by decreasing capacity. */

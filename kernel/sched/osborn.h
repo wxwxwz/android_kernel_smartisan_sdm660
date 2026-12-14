@@ -22,7 +22,10 @@ static inline bool osborn_sched_isolated(int cpu)
 #ifdef CONFIG_OSBORN_CPU_QOS
 bool osborn_spill_restricted(void);
 int osborn_rt_cluster_order(int candidate, int best);
-bool osborn_rt_high_irqload(unsigned long irq_util);
+bool osborn_rt_high_irqload(int cpu, unsigned long irq_util);
+#ifdef CONFIG_IRQ_TIME_ACCOUNTING
+u64 osborn_irqload(int cpu);
+#endif
 #endif
 
 #endif

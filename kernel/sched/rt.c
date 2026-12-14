@@ -1949,7 +1949,7 @@ static int osborn_lowest_rt_cpu(struct task_struct *p, const struct cpumask *mas
 		load = cpu_util_cfs(cpu) + cpu_util_rt(rq) + cpu_util_dl(rq);
 #ifdef CONFIG_OSBORN_CPU_QOS
 		irq = cpu_util_irq(rq);
-		if (osborn_rt_high_irqload(irq))
+		if (osborn_rt_high_irqload(cpu, irq))
 			continue;
 		load += irq;
 		if (restricted) {
