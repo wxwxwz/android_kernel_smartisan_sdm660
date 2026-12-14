@@ -892,9 +892,11 @@ static int td4310_disable(struct drm_panel *panel)
 {
 	struct td4310 *ctx = container_of(panel, struct td4310, panel);
 
+	/* Close the fb notifier and worker rearm path before draining. */
+	scoped_guard(mutex, &ctx->lock)
+		ctx->active = false;
 	cancel_delayed_work_sync(&ctx->status_work);
 	guard(mutex)(&ctx->lock);
-	ctx->active = false;
 	sysfs_notify(&ctx->dsi->dev.kobj, NULL, "show_blank_event");
 	ctx->initialized = false;
 	/* The host schedules HS commands during a running video frame. */
@@ -911,9 +913,11 @@ static int td4310_unprepare(struct drm_panel *panel)
 {
 	struct td4310 *ctx = container_of(panel, struct td4310, panel);
 
+	/* Close the fb notifier and worker rearm path before draining. */
+	scoped_guard(mutex, &ctx->lock)
+		ctx->active = false;
 	cancel_delayed_work_sync(&ctx->status_work);
 	guard(mutex)(&ctx->lock);
-	ctx->active = false;
 	ctx->initialized = false;
 	gpiod_set_value_cansleep(ctx->reset, 1);
 	td4310_power_off(ctx, ARRAY_SIZE(td4310_supplies));
