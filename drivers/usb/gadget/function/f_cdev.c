@@ -127,6 +127,7 @@ struct f_cdev {
 
 	unsigned		cbits_to_modem;
 	bool			cbits_updated;
+	unsigned long		cbits_generation;
 
 	u8 rx_data[BRIDGE_RX_BUF_SIZE];
 	bool			is_connected;
@@ -437,12 +438,13 @@ usb_cser_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
 			goto invalid;
 
 		value = 0;
-		port->port_usb.port_handshake_bits = w_value;
 		pr_debug("USB_CDC_REQ_SET_CONTROL_LINE_STATE: DTR:%d RST:%d\n",
 			w_value & ACM_CTRL_DTR ? 1 : 0,
 			w_value & ACM_CTRL_RTS ? 1 : 0);
 		if (port->port_usb.notify_modem)
 			port->port_usb.notify_modem(port, w_value);
+		else
+			WRITE_ONCE(port->port_usb.port_handshake_bits, w_value);
 
 		break;
 
@@ -1203,6 +1205,7 @@ static long f_cdev_ioctl(struct file *fp, unsigned cmd,
 						unsigned long arg)
 {
 	long ret = 0;
+	unsigned long flags, generation;
 	int i = 0;
 	uint32_t val;
 	struct f_cdev *port;
@@ -1218,7 +1221,7 @@ static long f_cdev_ioctl(struct file *fp, unsigned cmd,
 	case TIOCMBIS:
 	case TIOCMSET:
 		pr_debug("TIOCMSET on port(%s)%pK\n", port->name, port);
-		i = get_user(val, (uint32_t *)arg);
+		i = get_user(val, (uint32_t __user *)arg);
 		if (i) {
 			pr_err("Error getting TIOCMSET value\n");
 			return i;
@@ -1232,10 +1235,18 @@ static long f_cdev_ioctl(struct file *fp, unsigned cmd,
 		break;
 	case TIOCMGET:
 		pr_debug("TIOCMGET on port(%s)%pK\n", port->name, port);
+		spin_lock_irqsave(&port->port_lock, flags);
+		generation = port->cbits_generation;
 		ret = f_cdev_tiocmget(port);
+		spin_unlock_irqrestore(&port->port_lock, flags);
 		if (ret >= 0) {
-			ret = put_user(ret, (uint32_t *)arg);
-			port->cbits_updated = false;
+			ret = put_user(ret, (uint32_t __user *)arg);
+			if (!ret) {
+				spin_lock_irqsave(&port->port_lock, flags);
+				if (generation == port->cbits_generation)
+					port->cbits_updated = false;
+				spin_unlock_irqrestore(&port->port_lock, flags);
+			}
 		}
 		break;
 	default:
@@ -1250,6 +1261,7 @@ static long f_cdev_ioctl(struct file *fp, unsigned cmd,
 static void usb_cser_notify_modem(void *fport, int ctrl_bits)
 {
 	int temp;
+	unsigned long flags;
 	struct f_cdev *port = fport;
 
 	if (!port) {
@@ -1261,11 +1273,17 @@ static void usb_cser_notify_modem(void *fport, int ctrl_bits)
 
 	temp = convert_acm_sigs_to_uart(ctrl_bits);
 
-	if (temp == port->cbits_to_modem)
+	spin_lock_irqsave(&port->port_lock, flags);
+	port->port_usb.port_handshake_bits = ctrl_bits;
+	if (temp == port->cbits_to_modem) {
+		spin_unlock_irqrestore(&port->port_lock, flags);
 		return;
+	}
 
 	port->cbits_to_modem = temp;
+	port->cbits_generation++;
 	port->cbits_updated = true;
+	spin_unlock_irqrestore(&port->port_lock, flags);
 
 	wake_up(&port->read_wq);
 }
@@ -1354,7 +1372,7 @@ static const struct file_operations f_cdev_fops = {
 	.write = f_cdev_write,
 	.poll = f_cdev_poll,
 	.unlocked_ioctl = f_cdev_ioctl,
-	.compat_ioctl = f_cdev_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 };
 
 static void cser_dev_release(struct device *dev)

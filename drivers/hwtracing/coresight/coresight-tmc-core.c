@@ -696,32 +696,31 @@ static void tmc_get_reserved_region(struct device *parent)
 {
 	struct tmc_drvdata *drvdata = dev_get_drvdata(parent);
 	struct resource res;
+	void *vaddr;
 
 	if (of_tmc_get_reserved_resource_by_name(parent, "tracedata", &res))
 		return;
 
-	drvdata->resrv_buf.vaddr = memremap(res.start,
-						resource_size(&res),
-						MEMREMAP_WC);
-	if (IS_ERR_OR_NULL(drvdata->resrv_buf.vaddr)) {
+	vaddr = devm_memremap(parent, res.start, resource_size(&res), MEMREMAP_WC);
+	if (IS_ERR(vaddr)) {
 		dev_err(parent, "Reserved trace buffer mapping failed\n");
 		return;
 	}
 
+	drvdata->resrv_buf.vaddr = vaddr;
 	drvdata->resrv_buf.paddr = res.start;
 	drvdata->resrv_buf.size  = resource_size(&res);
 
 	if (of_tmc_get_reserved_resource_by_name(parent, "metadata", &res))
 		return;
 
-	drvdata->crash_mdata.vaddr = memremap(res.start,
-					       resource_size(&res),
-					       MEMREMAP_WC);
-	if (IS_ERR_OR_NULL(drvdata->crash_mdata.vaddr)) {
+	vaddr = devm_memremap(parent, res.start, resource_size(&res), MEMREMAP_WC);
+	if (IS_ERR(vaddr)) {
 		dev_err(parent, "Metadata memory mapping failed\n");
 		return;
 	}
 
+	drvdata->crash_mdata.vaddr = vaddr;
 	drvdata->crash_mdata.paddr = res.start;
 	drvdata->crash_mdata.size  = resource_size(&res);
 }
@@ -803,6 +802,9 @@ static void register_crash_dev_interface(struct tmc_drvdata *drvdata,
 {
 	drvdata->crashdev.name =
 		devm_kasprintf(&drvdata->csdev->dev, GFP_KERNEL, "%s_%s", "crash", name);
+	if (!drvdata->crashdev.name)
+		return;
+
 	drvdata->crashdev.minor = MISC_DYNAMIC_MINOR;
 	drvdata->crashdev.fops = &tmc_crashdata_fops;
 	if (misc_register(&drvdata->crashdev)) {
@@ -956,7 +958,7 @@ static int __tmc_probe(struct device *dev, struct resource *res)
 	}
 
 out:
-	if (is_tmc_crashdata_valid(drvdata) &&
+	if (!ret && is_tmc_crashdata_valid(drvdata) &&
 	    !tmc_prepare_crashdata(drvdata))
 		register_crash_dev_interface(drvdata, desc.name);
 	return ret;

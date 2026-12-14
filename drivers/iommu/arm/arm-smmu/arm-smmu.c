@@ -2729,12 +2729,16 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		return PTR_ERR(smmu);
 
 	num_irqs = platform_irq_count(pdev);
+	if (num_irqs < 0)
+		return dev_err_probe(dev, num_irqs, "failed to count interrupts\n");
+
+	/* Leave at least one context IRQ and avoid adding untrusted counts. */
+	if (global_irqs >= num_irqs || pmu_irqs >= num_irqs - global_irqs)
+		return dev_err_probe(dev, -ENODEV,
+				     "found %d interrupts, no context IRQ after %u global and %u PMU IRQs\n",
+				     num_irqs, global_irqs, pmu_irqs);
 
 	smmu->num_context_irqs = num_irqs - global_irqs - pmu_irqs;
-	if (smmu->num_context_irqs <= 0)
-		return dev_err_probe(dev, -ENODEV,
-				"found %d interrupts but expected at least %d\n",
-				num_irqs, global_irqs + pmu_irqs + 1);
 
 	smmu->irqs = devm_kcalloc(dev, smmu->num_context_irqs,
 				  sizeof(*smmu->irqs), GFP_KERNEL);

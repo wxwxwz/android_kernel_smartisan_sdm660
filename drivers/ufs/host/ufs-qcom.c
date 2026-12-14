@@ -574,6 +574,8 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	ret = phy_calibrate(phy);
 	if (ret) {
 		dev_err(hba->dev, "Failed to calibrate PHY: %d\n", ret);
+		if (host->osborn && phy_power_off(phy))
+			dev_warn(hba->dev, "failed to roll back PHY power\n");
 		goto out_disable_phy;
 	}
 
@@ -670,6 +672,11 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		 * is initialized.
 		 */
 		err = ufs_qcom_enable_lane_clks(host);
+		if (err && host->osborn) {
+			if (phy_power_off(host->generic_phy))
+				dev_warn(hba->dev, "failed to roll back PHY power\n");
+			phy_exit(host->generic_phy);
+		}
 		break;
 	case POST_CHANGE:
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
@@ -903,11 +910,14 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	bool dropped_lanes;
 	int ret;
 
 	if (status == PRE_CHANGE)
 		return 0;
 
+	dropped_lanes = host->osborn && host->is_lane_clks_enabled &&
+			!ufs_qcom_is_link_active(hba);
 	if (!ufs_qcom_is_link_active(hba))
 		ufs_qcom_disable_lane_clks(host);
 
@@ -916,7 +926,7 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	if (ufs_qcom_is_link_off(hba) && (host->device_reset || host->osborn_reset_pins)) {
 		ret = ufs_qcom_device_reset_ctrl(hba, true);
 		if (ret)
-			return ret;
+			goto restore_lanes;
 		/*
 		 * After sending the SSU command, asserting the rst_n
 		 * line causes the device firmware to wake up and
@@ -932,12 +942,20 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	}
 
 	ret = ufs_qcom_ice_suspend(host);
-	if (ret || !ufs_qcom_is_link_off(hba))
-		return ret;
+	if (ret)
+		goto restore_lanes;
+	if (!ufs_qcom_is_link_off(hba))
+		return 0;
 
 	ret = ufs_qcom_osborn_set_vddp(host, false);
-	if (ret)
-		ufs_qcom_ice_resume(host);
+	if (!ret)
+		return 0;
+
+	if (ufs_qcom_ice_resume(host))
+		dev_warn(hba->dev, "failed to restore ICE after suspend error\n");
+restore_lanes:
+	if (dropped_lanes && ufs_qcom_enable_lane_clks(host))
+		dev_warn(hba->dev, "failed to restore lane clocks after suspend error\n");
 	return ret;
 }
 
@@ -945,6 +963,7 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 	bool restore_vddp = host->osborn_vddp && !host->osborn_vddp_on;
+	bool lanes_were_enabled = host->is_lane_clks_enabled;
 	int err;
 	u32 reg_val;
 
@@ -975,7 +994,7 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	}
 
 	err = ufs_qcom_ice_resume(host);
-	if (err && restore_vddp)
+	if (err && host->osborn && !lanes_were_enabled)
 		ufs_qcom_disable_lane_clks(host);
 undo_vddp:
 	if (err && restore_vddp)

@@ -379,18 +379,20 @@ static int dvb_dvr_release(struct inode *inode, struct file *file)
 	if ((file->f_flags & O_ACCMODE) == O_WRONLY) {
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 		if (dmxdev->osborn_source) {
-			dmxdev->demux->write_cancel(dmxdev->demux);
+			if (dmxdev->demux->write_cancel)
+				dmxdev->demux->write_cancel(dmxdev->demux);
 			dmxdev->demux->dvr_input = (struct data_buffer){};
 			dmxdev->demux->dvr_input_protected = false;
 			osborn_dvr_replace_input(dmxdev, NULL, 0);
+			/* Open did not replace the MPQ memory frontend. */
+			dmxdev->osborn_writing = false;
+		} else
+#endif
+		{
+			dmxdev->demux->disconnect_frontend(dmxdev->demux);
+			dmxdev->demux->connect_frontend(dmxdev->demux,
+							dmxdev->dvr_orig_fe);
 		}
-#endif
-		dmxdev->demux->disconnect_frontend(dmxdev->demux);
-		dmxdev->demux->connect_frontend(dmxdev->demux,
-						dmxdev->dvr_orig_fe);
-#ifdef CONFIG_DVB_OSBORN_COMPAT
-		dmxdev->osborn_writing = false;
-#endif
 	}
 
 	if (((file->f_flags & O_ACCMODE) == O_RDONLY) ||
@@ -414,6 +416,10 @@ static int dvb_dvr_release(struct inode *inode, struct file *file)
 			spin_lock_irq(&dmxdev->lock);
 			dmxdev->dvr_buffer.data = NULL;
 			spin_unlock_irq(&dmxdev->lock);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+			if (dmxdev->osborn_source)
+				wake_up_all(&dmxdev->dvr_buffer.queue);
+#endif
 			vfree(mem);
 		}
 	}

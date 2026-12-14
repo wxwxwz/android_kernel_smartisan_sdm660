@@ -33,10 +33,10 @@ struct msm_io_qos {
 	spinlock_t lock;
 	bool stopping, irq_enabled, groups_enabled, attrs;
 	u32 low_rate;
-	u32 irq_us[2];
+	u32 irq_us[SDHCI_POWER_POLICY_NUM];
 	u32 masks[MSM_QOS_GROUPS];
-	u32 legacy[MSM_QOS_GROUPS * 2];
-	u32 cmdq[MSM_QOS_GROUPS * 2];
+	u32 legacy[MSM_QOS_GROUPS * SDHCI_POWER_POLICY_NUM];
+	u32 cmdq[MSM_QOS_GROUPS * SDHCI_POWER_POLICY_NUM];
 	struct msm_qos_vote irq, group[MSM_QOS_GROUPS];
 	/* A legacy request may be prepared before the previous post_req. */
 	struct msm_qos_slot slot[MSM_QOS_CQE_SLOTS + SDHCI_MAX_MRQS];
@@ -132,7 +132,9 @@ static void msm_qos_request(struct msm_io_qos *q, struct mmc_request *mrq,
 			    bool queued, bool start, unsigned int cpu, unsigned int clock)
 {
 	const u32 *table = queued ? q->cmdq : q->legacy;
-	unsigned int i, policy = clock && clock <= q->low_rate;
+	enum sdhci_power_policy policy = clock && clock <= q->low_rate ?
+		SDHCI_POWER_SAVE_MODE : SDHCI_PERFORMANCE_MODE;
+	unsigned int i;
 	struct msm_qos_slot *slot;
 	unsigned long flags;
 
@@ -167,7 +169,7 @@ static void msm_qos_request(struct msm_io_qos *q, struct mmc_request *mrq,
 			if (!(q->masks[i] & BIT(cpu)))
 				continue;
 			slot->group = &q->group[i];
-			msm_qos_hold(slot->group, table[2 * i + policy]);
+			msm_qos_hold(slot->group, table[SDHCI_POWER_POLICY_NUM * i + policy]);
 			break;
 		}
 	}
@@ -366,7 +368,7 @@ static void msm_qos_init(struct sdhci_host *host)
 	    strcmp(type, "affine_irq") ||
 	    !msm_qos_read(node, "qcom,devfreq,freq-table", rates, 2) ||
 	    !rates[0] || rates[0] >= rates[1] ||
-	    !msm_qos_read(node, "qcom,pm-qos-irq-latency", q->irq_us, 2) ||
+	    !msm_qos_read(node, "qcom,pm-qos-irq-latency", q->irq_us, SDHCI_POWER_POLICY_NUM) ||
 	    !msm_qos_read(node, "qcom,pm-qos-cpu-groups", q->masks, MSM_QOS_GROUPS) ||
 	    !msm_qos_read(node, "qcom,pm-qos-legacy-latency-us", q->legacy, ARRAY_SIZE(q->legacy)) ||
 	    (of_property_read_bool(node, "supports-cqe") &&
@@ -383,7 +385,7 @@ static void msm_qos_init(struct sdhci_host *host)
 	spin_lock_init(&q->lock);
 	q->low_rate = rates[0];
 	q->irq.owner = q;
-	q->irq.value = q->irq_us[0];
+	q->irq.value = q->irq_us[SDHCI_PERFORMANCE_MODE];
 	INIT_DELAYED_WORK(&q->irq.release, msm_qos_release);
 	osborn_qos_add_irq(&q->irq.req, host->irq, q->irq.value);
 
@@ -391,7 +393,7 @@ static void msm_qos_init(struct sdhci_host *host)
 		struct msm_qos_vote *vote = &q->group[i];
 
 		vote->owner = q;
-		vote->value = q->legacy[2 * i];
+		vote->value = q->legacy[SDHCI_POWER_POLICY_NUM * i + SDHCI_PERFORMANCE_MODE];
 		INIT_DELAYED_WORK(&vote->release, msm_qos_release);
 		cpumask_clear(&cpus);
 		for (cpu = 0; cpu < 32; cpu++)

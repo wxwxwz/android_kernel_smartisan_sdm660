@@ -1735,6 +1735,7 @@ static int dvbdmx_write_cancel(struct dmx_demux *dmx)
 	guard(spinlock_irqsave)(&demux->lock);
 	WRITE_ONCE(demux->sw_filter_abort, true);
 	demux->tsbufp = 0;
+	demux->ts192_pos = 0;
 	if (demux->decoder_fullness_abort)
 		list_for_each_entry(feed, &demux->feed_list, list_head)
 			if (feed->state == DMX_STATE_GO && feed->type == DMX_TYPE_TS &&
