@@ -19,6 +19,8 @@
 #include <linux/clocksource_ids.h>
 #include <linux/interrupt.h>
 #include <linux/kstrtox.h>
+#include <linux/math64.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/of_address.h>
 #include <linux/io.h>
@@ -137,6 +139,28 @@ static noinstr u64 arch_counter_get_cntvct(void)
  */
 u64 (*arch_timer_read_counter)(void) __ro_after_init = arch_counter_get_cntvct;
 EXPORT_SYMBOL_GPL(arch_timer_read_counter);
+
+#if IS_ENABLED(CONFIG_OSBORN_SSC)
+/* Keep the factory SSC time base independent of the system clocksource. */
+u32 arch_timer_read_osborn_ssc_32k(void)
+{
+	u64 cnt;
+	u32 rem, ticks;
+
+	if (IS_ENABLED(CONFIG_ARM64) && arch_timer_rate == 19200000 &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		cnt = arch_counter_get_cntvct_stable();
+	else
+		cnt = arch_timer_read_counter();
+
+	/* Convert without overflowing a full-width counter. */
+	ticks = (u32)(div_u64_rem(cnt, 9375, &rem) * 16);
+	return ticks + (rem * 16) / 9375;
+}
+#if IS_MODULE(CONFIG_OSBORN_SSC)
+EXPORT_SYMBOL_GPL(arch_timer_read_osborn_ssc_32k);
+#endif
+#endif
 
 static u64 arch_counter_read(struct clocksource *cs)
 {

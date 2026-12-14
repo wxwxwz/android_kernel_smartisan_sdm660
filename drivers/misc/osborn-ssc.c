@@ -5,7 +5,6 @@
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/kobject.h>
-#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -20,16 +19,12 @@
 
 static long ssc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	u32 ticks, rem;
-	u64 cnt = arch_timer_read_counter();
+	u32 ticks;
 
 	if (cmd != DSPS_SLOW64 && cmd != DSPS_SLOW32)
 		return -EINVAL;
-	/* Original 19.2MHz -> 32768Hz. Divide before multiplying so even
-	 * a full-width counter cannot overflow the intermediate value.
-	 */
-	ticks = (u32)(div_u64_rem(cnt, 9375, &rem) * 16);
-	ticks += (rem * 16) / 9375;
+
+	ticks = arch_timer_read_osborn_ssc_32k();
 	return put_user(ticks, (u32 __user *)arg);
 }
 
