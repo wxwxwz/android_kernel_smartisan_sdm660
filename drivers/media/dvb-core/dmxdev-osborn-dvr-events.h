@@ -114,13 +114,13 @@ static inline int osborn_dvr_event_get(struct osborn_dvr_events *q,
 	return 0;
 }
 
-/* Indexed epochs start at byte zero and commit whole 188-byte packets. */
+/* Indexed epochs start at byte zero and commit whole records of one width. */
 static inline bool osborn_dvr_index_cutoff(const struct osborn_dvr_events *q,
-					   u64 produced, u64 *cutoff)
+					   u64 produced, u32 width, u64 *cutoff)
 {
 	u32 rem;
 
-	div_u64_rem(produced, 188, &rem);
+	div_u64_rem(produced, width, &rem);
 	if (rem)
 		return false;
 	if (!q || !q->count) {
@@ -129,7 +129,7 @@ static inline bool osborn_dvr_index_cutoff(const struct osborn_dvr_events *q,
 	}
 	if (q->fifo[q->head].end > produced)
 		return false;
-	*cutoff = div_u64_rem(q->fifo[q->head].end, 188, &rem);
+	*cutoff = div_u64_rem(q->fifo[q->head].end, width, &rem);
 	return !rem;
 }
 
@@ -150,14 +150,15 @@ static inline bool osborn_dvr_index_waiting(const struct osborn_dvr_events *q,
 
 static inline bool osborn_dvr_indexed_ready(const struct osborn_dvr_events *q,
 					   u64 consumed, u64 produced, u32 chunk,
-					   u32 notified, struct osborn_index_queue *index)
+					   u32 notified, u32 width,
+					   struct osborn_index_queue *index)
 {
 	u64 cutoff;
 
 	if (!index)
 		return osborn_dvr_events_ready(q, consumed, produced, chunk, notified);
 	if (consumed > produced || notified > produced - consumed ||
-	    !osborn_dvr_index_cutoff(q, produced, &cutoff))
+	    !osborn_dvr_index_cutoff(q, produced, width, &cutoff))
 		return false;
 	if (osborn_dvr_index_before(index, cutoff))
 		return true;
@@ -170,16 +171,16 @@ static inline int osborn_dvr_indexed_get(struct osborn_dvr_events *q,
 					u64 consumed, u64 produced, u32 chunk,
 					u32 pread, u32 ring_size, u32 *notified,
 					struct osborn_dmx_filter_event *event,
-					struct osborn_index_queue *index)
+					u32 width, struct osborn_index_queue *index)
 {
 	u64 cutoff;
 
 	if (!index)
 		return osborn_dvr_event_get(q, consumed, produced, chunk, pread, ring_size,
 					    notified, event);
-	if (!osborn_dvr_index_cutoff(q, produced, &cutoff))
+	if (!osborn_dvr_index_cutoff(q, produced, width, &cutoff))
 		return -ERANGE;
-	if (!osborn_dvr_indexed_ready(q, consumed, produced, chunk, *notified, index))
+	if (!osborn_dvr_indexed_ready(q, consumed, produced, chunk, *notified, width, index))
 		return -ENODATA;
 	if (osborn_dvr_index_before(index, cutoff)) {
 		event->type = OSBORN_DMX_EVENT_NEW_INDEX_ENTRY;

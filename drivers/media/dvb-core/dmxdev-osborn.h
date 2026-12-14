@@ -296,6 +296,8 @@ static bool osborn_dvr_index_insertions_ok(struct dmxdev_filter *f)
 {
 	struct osborn_insertion *ins;
 
+	if (f->osborn_out_format != OSBORN_DMX_TSP_FORMAT_188)
+		return list_empty(&f->osborn_insertions);
 	list_for_each_entry(ins, &f->osborn_insertions, node)
 		if (!ins->fixed_188)
 			return false;
@@ -333,7 +335,9 @@ static void osborn_insert_packets(struct work_struct *work)
 	if (ring->data && !ring->error && ins->size < dvb_ringbuffer_free(ring)) {
 		if (ring == &dev->dvr_buffer) {
 			if (!dev->dvr_eos &&
-			    (!osborn_dvr_index_active(dev) || ins->fixed_188)) {
+			    (!osborn_dvr_index_active(dev) ||
+			     (osborn_dvr_index_format(dev) == OSBORN_DMX_TSP_FORMAT_188 &&
+			      ins->fixed_188))) {
 				int ret = osborn_dvr_record_commit(dev, ins->packets, ins->size,
 								   NULL, 0);
 
@@ -390,8 +394,8 @@ static int osborn_set_insertion(struct dmxdev_filter *f,
 		return -EFAULT;
 	}
 	ins->fixed_188 = osborn_insertion_fixed_188(ins->packets, arg->size);
-	if (f->params.pes.output == DMX_OUT_TS_TAP &&
-	    osborn_dvr_index_active(f->dev) && !ins->fixed_188) {
+	if (f->params.pes.output == DMX_OUT_TS_TAP && osborn_dvr_index_active(f->dev) &&
+	    (osborn_dvr_index_format(f->dev) != OSBORN_DMX_TSP_FORMAT_188 || !ins->fixed_188)) {
 		kvfree(ins);
 		return -EOPNOTSUPP;
 	}

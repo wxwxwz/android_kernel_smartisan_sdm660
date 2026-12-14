@@ -257,6 +257,7 @@ static int osborn_dvr_record_commit_stamped(struct dmxdev *dev, const u8 *a,
 {
 	struct dvb_ringbuffer *ring = &dev->dvr_buffer;
 	bool indexed = osborn_dvr_index_active(dev);
+	u32 width = osborn_dvr_index_packet_size(dev);
 	size_t pos;
 	int ret;
 
@@ -265,7 +266,7 @@ static int osborn_dvr_record_commit_stamped(struct dmxdev *dev, const u8 *a,
 		return 0;
 	if (na > U64_MAX - dev->dvr_produced ||
 	    nb > U64_MAX - dev->dvr_produced - na ||
-	    (indexed && (na % OSBORN_TS_PACKET_SIZE || nb % OSBORN_TS_PACKET_SIZE)))
+	    (indexed && (na % width || nb % width)))
 		goto overflow;
 
 	pos = ring->pwrite;
@@ -275,7 +276,7 @@ static int osborn_dvr_record_commit_stamped(struct dmxdev *dev, const u8 *a,
 	dev->dvr_produced += na + nb;
 
 	/* An input stamp describes exactly one committed TS packet. */
-	if (na != OSBORN_TS_PACKET_SIZE || nb)
+	if (na != width || nb)
 		stamp.valid = false;
 	if (indexed &&
 	    (osborn_dvr_index_span(dev, a, na, &pos, stamp) ||
@@ -1078,9 +1079,16 @@ static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 		} else if (dmxdevfilter->dev->osborn_source &&
 			   buffer == &dmxdevfilter->dev->dvr_buffer) {
-			ret = osborn_dvr_record_commit_stamped(dmxdevfilter->dev, buffer1,
-							       buffer1_len, buffer2, buffer2_len,
-							       stamp);
+			struct dmxdev *dev = dmxdevfilter->dev;
+
+			if (osborn_dvr_index_active(dev) &&
+			    dmxdevfilter->osborn_out_format != osborn_dvr_index_format(dev)) {
+				osborn_dvr_index_break(dev);
+				ret = -EOVERFLOW;
+			} else {
+				ret = osborn_dvr_record_commit_stamped(dev, buffer1, buffer1_len,
+								       buffer2, buffer2_len, stamp);
+			}
 #endif
 		} else {
 			ret = dvb_dmxdev_buffer_write(buffer, buffer1, buffer1_len);
@@ -1123,7 +1131,8 @@ bool dmxdev_osborn_output_stamped(struct dvb_demux_feed *feed, const u8 *packet,
 		return false;
 	if (len != OSBORN_TS_PACKET_SIZE &&
 	    (len != OSBORN_TS_PACKET_SIZE + DVB_OSBORN_TIMESTAMP_LEN ||
-	     filter->params.pes.output != DMX_OUT_TSDEMUX_TAP))
+	     (filter->params.pes.output != DMX_OUT_TSDEMUX_TAP &&
+	      filter->params.pes.output != DMX_OUT_TS_TAP)))
 		return false;
 
 	dvb_dmxdev_ts_record(packet, len, NULL, 0, &feed->feed.ts,
@@ -1332,7 +1341,7 @@ static int dvb_dmxdev_start_feed(struct dmxdev *dmxdev,
 	if (dmxdev->osborn_source && otype == DMX_OUT_TS_TAP) {
 		osborn_dvr_index_retire_empty(dmxdev);
 		if (osborn_dvr_index_active(dmxdev) &&
-		    (filter->osborn_out_format != OSBORN_DMX_TSP_FORMAT_188 ||
+		    (filter->osborn_out_format != osborn_dvr_index_format(dmxdev) ||
 		     para->pes_type != DMX_PES_OTHER || feed->pid >= 0x2000 ||
 		     filter->sec_mode.is_secured || dmxdev->osborn_dvr.external ||
 		     dvb_vb2_is_streaming(&dmxdev->dvr_vb2_ctx) ||
@@ -2321,8 +2330,9 @@ static int dvb_demux_do_ioctl(struct file *file,
 				ret = -EBUSY;
 			else if (format > OSBORN_DMX_TSP_FORMAT_192_HEAD)
 				ret = -EINVAL;
-			else if (dmxdevfilter->osborn_idx &&
-				 format != dmxdevfilter->osborn_out_format)
+			else if ((dmxdevfilter->osborn_idx &&
+				  format != dmxdevfilter->osborn_out_format) ||
+				 !osborn_dvr_index_format_allowed(dmxdevfilter, format))
 				ret = -EOPNOTSUPP;
 			else if (!dmxdev->demux->set_tsp_format)
 				ret = -EOPNOTSUPP;
@@ -2798,6 +2808,7 @@ static bool osborn_dvr_ready(struct dmxdev *dev)
 	return dev->dvr_buffer.data &&
 	       osborn_dvr_indexed_ready(dev->dvr_events, dev->dvr_consumed, dev->dvr_produced,
 					 dev->dvr_chunk_size, dev->dvr_notified,
+					 osborn_dvr_index_packet_size(dev),
 					 osborn_dvr_index_events(dev));
 }
 
@@ -2822,7 +2833,8 @@ static int dvb_dvr_get_event(struct dmxdev *dev, struct osborn_dmx_filter_event 
 			ret = osborn_dvr_indexed_get(dev->dvr_events, dev->dvr_consumed,
 						     dev->dvr_produced, dev->dvr_chunk_size,
 						     ring->pread, ring->size, &dev->dvr_notified,
-						     event, osborn_dvr_index_events(dev));
+						     event, osborn_dvr_index_packet_size(dev),
+						     osborn_dvr_index_events(dev));
 		}
 	}
 	mutex_unlock(&dev->osborn_read);
