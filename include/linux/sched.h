@@ -1698,7 +1698,11 @@ struct task_struct {
 #else
 	ANDROID_KABI_RESERVE(1);
 #endif
+#ifdef CONFIG_OSBORN_RAVG
+	ANDROID_KABI_USE(2, struct osborn_ravg *osborn_ravg);
+#else
 	ANDROID_KABI_RESERVE(2);
+#endif
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
 
@@ -1970,6 +1974,10 @@ extern int sched_setscheduler_nocheck(struct task_struct *, int, const struct sc
 
 #ifdef CONFIG_CGROUP_SCHEDTUNE
 #define MAX_NUM_CGROUP_COLOC_ID	20
+#ifdef CONFIG_OSBORN_RAVG
+struct osborn_ravg *osborn_ravg_alloc(void);
+bool osborn_ravg_read(struct task_struct *p, u32 *demand, u32 *predicted);
+#endif
 int sched_set_init_task_load(struct task_struct *p, int init_load_pct);
 u32 sched_get_init_task_load(struct task_struct *p);
 int sched_set_group_id(struct task_struct *p, unsigned int group_id);

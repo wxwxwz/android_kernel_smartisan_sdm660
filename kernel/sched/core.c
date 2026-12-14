@@ -2244,6 +2244,10 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	trace_android_rvh_enqueue_task(rq, p, flags);
 	rq->queue_mask |= p->sched_class->queue_mask;
 	p->sched_class->enqueue_task(rq, p, flags);
+#ifdef CONFIG_OSBORN_RAVG
+	if (p->osborn_ravg && !p->se.sched_delayed)
+		osborn_ravg_enqueue(rq, p);
+#endif
 	osborn_st_enqueue(p, cpu_of(rq));
 	osborn_trace_queue(rq, p, true);
 	trace_android_rvh_after_enqueue_task(rq, p, flags);
@@ -2278,6 +2282,10 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	 * Must be before ->dequeue_task() because ->dequeue_task() can 'fail'
 	 * and mark the task ->sched_delayed.
 	 */
+#ifdef CONFIG_OSBORN_RAVG
+	if (p->osborn_ravg)
+		osborn_ravg_dequeue(rq, p);
+#endif
 	osborn_st_dequeue(p, cpu_of(rq));
 	uclamp_rq_dec(rq, p);
 	rq->queue_mask |= p->sched_class->queue_mask;
@@ -6408,6 +6416,12 @@ void sched_tick(void)
 	struct rq_flags rf;
 	unsigned long hw_pressure;
 	u64 resched_latency;
+#ifdef CONFIG_OSBORN_RAVG
+	struct osborn_cycle_sample sample = { };
+
+	if (osborn_sched_active() && !is_idle_task(current))
+		osborn_ravg_sample(cpu, &sample);
+#endif
 
 	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE))
 		arch_scale_freq_tick();
@@ -6428,6 +6442,10 @@ void sched_tick(void)
 		resched_curr(rq);
 
 	donor->sched_class->task_tick(rq, donor, 0);
+#ifdef CONFIG_OSBORN_RAVG
+	if (osborn_sched_active())
+		osborn_ravg_tick(rq, &sample);
+#endif
 	if (sched_feat(LATENCY_WARN))
 		resched_latency = cpu_resched_latency(rq);
 	calc_global_load_tick(rq);
@@ -7945,6 +7963,13 @@ keep_resched:
 	rq->last_seen_need_resched_ns = 0;
 
 	trace_android_rvh_schedule(prev, next, rq);
+#ifdef CONFIG_OSBORN_RAVG
+	if (osborn_sched_active() || prev->osborn_ravg || next->osborn_ravg) {
+		u64 wallclock = ktime_get_mono_fast_ns();
+
+		osborn_ravg_switch(rq, prev, next, wallclock);
+	}
+#endif
 	is_switch = prev != next;
 	if (likely(is_switch)) {
 		rq->nr_switches++;
@@ -9699,6 +9724,9 @@ void __init sched_init(void)
 #endif
 
 	wait_bit_init();
+#ifdef CONFIG_OSBORN_RAVG
+	osborn_ravg_init();
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	ptr += 2 * nr_cpu_ids * sizeof(void **);

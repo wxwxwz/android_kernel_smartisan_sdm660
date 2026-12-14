@@ -9,7 +9,20 @@
 
 #include <linux/tracepoint.h>
 
-/* Report the ACK runqueue load. There is no vendor HMP prediction on ACK. */
+/* Keep the tracepoint prototype stable for existing consumers. */
+#ifdef CONFIG_OSBORN_RAVG
+#define OSBORN_RAVG_FIELD(name) __field(unsigned int, name)
+#define OSBORN_RAVG_STORE(p)					\
+	osborn_ravg_read(p, &__entry->demand, &__entry->pred_demand)
+#define OSBORN_RAVG_PRINT(fmt, ...)				\
+	TP_printk(fmt " demand=%u pred_demand=%u", __VA_ARGS__,	\
+		  __entry->demand, __entry->pred_demand)
+#else
+#define OSBORN_RAVG_FIELD(name)
+#define OSBORN_RAVG_STORE(p)
+#define OSBORN_RAVG_PRINT TP_printk
+#endif
+
 TRACE_EVENT(sched_enq_deq_task,
 	TP_PROTO(struct task_struct *p, bool enqueue, unsigned int running,
 		 unsigned long load, unsigned int rt_running),
@@ -24,6 +37,8 @@ TRACE_EVENT(sched_enq_deq_task,
 		__field(unsigned long, cpu_load)
 		__field(unsigned int, rt_nr_running)
 		__field(unsigned int, cpus_allowed)
+		OSBORN_RAVG_FIELD(demand)
+		OSBORN_RAVG_FIELD(pred_demand)
 	),
 	TP_fast_assign(
 		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);
@@ -35,12 +50,18 @@ TRACE_EVENT(sched_enq_deq_task,
 		__entry->cpu_load = load;
 		__entry->rt_nr_running = rt_running;
 		__entry->cpus_allowed = cpumask_bits(p->cpus_ptr)[0];
+		OSBORN_RAVG_STORE(p);
 	),
-	TP_printk("cpu=%d %s comm=%s pid=%d prio=%d nr_running=%u cpu_load=%lu rt_nr_running=%u affine=%x",
-		  __entry->cpu, __entry->enqueue ? "enqueue" : "dequeue",
-		  __entry->comm, __entry->pid, __entry->prio, __entry->nr_running,
-		  __entry->cpu_load, __entry->rt_nr_running, __entry->cpus_allowed)
+	OSBORN_RAVG_PRINT(
+		"cpu=%d %s comm=%s pid=%d prio=%d nr_running=%u cpu_load=%lu rt_nr_running=%u affine=%x",
+		__entry->cpu, __entry->enqueue ? "enqueue" : "dequeue",
+		__entry->comm, __entry->pid, __entry->prio, __entry->nr_running,
+		__entry->cpu_load, __entry->rt_nr_running, __entry->cpus_allowed)
 );
+
+#undef OSBORN_RAVG_FIELD
+#undef OSBORN_RAVG_STORE
+#undef OSBORN_RAVG_PRINT
 #endif
 
 #undef TRACE_INCLUDE_FILE

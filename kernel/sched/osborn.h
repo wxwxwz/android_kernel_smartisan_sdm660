@@ -3,6 +3,7 @@
 #define _KERNEL_SCHED_OSBORN_H
 
 #include <linux/osborn_idle.h>
+#include <linux/osborn_topology.h>
 #include <linux/sched/isolation.h>
 
 static inline bool osborn_sched_active(void)
@@ -18,6 +19,18 @@ static inline bool osborn_sched_isolated(int cpu)
 {
 	return osborn_sched_active() && cpu_is_isolated(cpu);
 }
+
+#ifdef CONFIG_OSBORN_RAVG
+struct rq;
+void __init osborn_ravg_init(void);
+void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p);
+void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p);
+void osborn_ravg_switch(struct rq *rq, struct task_struct *prev,
+			struct task_struct *next, u64 wallclock);
+void osborn_ravg_tick(struct rq *rq, const struct osborn_cycle_sample *sample);
+void osborn_ravg_sample(unsigned int cpu, struct osborn_cycle_sample *sample);
+#define OSBORN_RAVG_WINDOW	(10U * NSEC_PER_MSEC)
+#endif
 
 #ifdef CONFIG_OSBORN_CPU_QOS
 bool osborn_spill_restricted(void);

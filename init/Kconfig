@@ -1113,6 +1113,15 @@ config CGROUP_SCHEDTUNE
 	  The root group and its four direct children share five slots.
 	  Nested child groups are not supported.
 
+config OSBORN_RAVG
+	bool "Smartisan Osborn task demand windows"
+	depends on CGROUP_SCHEDTUNE && OSBORN_CPU_QOS
+	help
+	  Track runnable demand and predicted busy time in 10 ms windows on
+	  Osborn machines. Use the existing CPU frequency scale when OSM
+	  cannot supply a validated counter sample. Keep PELT available.
+	  Disable this option on systems without the Osborn task model.
+
 menuconfig CGROUP_SCHED
 	bool "CPU controller"
 	default n

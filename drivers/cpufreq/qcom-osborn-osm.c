@@ -24,6 +24,9 @@
 #include <linux/arch_topology.h>
 #include <linux/workqueue.h>
 #include <linux/platform_device.h>
+#include <linux/osborn_topology.h>
+#include <linux/rcupdate.h>
+#include <linux/timekeeping.h>
 
 #include "osborn-boost.h"
 #include "qcom-osborn-cprh.h"
@@ -66,6 +69,11 @@ struct osborn_osm {
 	bool query_registered;
 	bool registered;
 	bool cold_touched;
+#ifdef CONFIG_OSBORN_RAVG
+	u32 generation;
+	u32 max_khz;
+	u32 efficiency[OSM_DOMAINS];
+#endif
 };
 
 static struct osm_row osm_read_row(struct osm_domain *domain, unsigned int i)
@@ -661,6 +669,98 @@ static void osm_lmh_register(struct device *dev, struct osborn_osm *osm)
 	}
 }
 
+#ifdef CONFIG_OSBORN_RAVG
+#define OSM_SAMPLE_CTRL		0x1f00
+#define OSM_SAMPLE_COUNT	0x1f04
+#define OSM_SAMPLE_CTRL_FACTORY	0x113
+
+static struct osborn_osm __rcu *osm_sample_device;
+static atomic_t osm_sample_generation = ATOMIC_INIT(0);
+
+bool osborn_osm_sample_current(u32 generation)
+{
+	return generation == (u32)atomic_read(&osm_sample_generation);
+}
+
+static void osm_publish_samples(struct platform_device *pdev, struct osborn_osm *osm)
+{
+	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	unsigned long peak = 0;
+	unsigned int i, cpu;
+
+	if (!res || resource_size(res) < OSM_DOMAINS * OSM_DOMAIN_SIZE)
+		return;
+	for (i = 0; i < OSM_DOMAINS; i++) {
+		struct osm_domain *dom = &osm->domains[i];
+		unsigned long eff;
+		unsigned int row;
+
+		if (cpumask_empty(&dom->cpus) || !dom->khz[0] ||
+		    readl(dom->base + OSM_SAMPLE_CTRL) != OSM_SAMPLE_CTRL_FACTORY)
+			return;
+		for (row = 1; row <= dom->plan_len; row++)
+			if (dom->khz[row] < dom->khz[row - 1])
+				return;
+		osm->max_khz = max(osm->max_khz, dom->khz[dom->plan_len]);
+		eff = arch_get_cpu_efficiency(cpumask_first(&dom->cpus));
+		if (!eff)
+			return;
+		for_each_cpu(cpu, &dom->cpus)
+			if (arch_get_cpu_efficiency(cpu) != eff)
+				return;
+		osm->efficiency[i] = eff;
+		peak = max(peak, eff);
+	}
+	for (i = 0; i < OSM_DOMAINS; i++)
+		osm->efficiency[i] = DIV_ROUND_UP((u64)osm->efficiency[i] * 1024, peak);
+	osm->generation = atomic_inc_return(&osm_sample_generation);
+	rcu_assign_pointer(osm_sample_device, osm);
+}
+
+/* Called only by the local scheduler tick, before taking the rq lock. */
+void osborn_osm_sample(unsigned int cpu, struct osborn_cycle_sample *sample)
+{
+	struct osborn_osm *osm;
+	unsigned int i;
+
+	sample->time = 0;
+	if (unlikely(system_state != SYSTEM_RUNNING || !cpu_online(cpu)))
+		return;
+	rcu_read_lock();
+	osm = rcu_dereference(osm_sample_device);
+	if (!osm)
+		goto out;
+
+	for (i = 0; i < OSM_DOMAINS; i++) {
+		struct osm_domain *dom = &osm->domains[i];
+		u64 time;
+		u32 cycles;
+
+		if (!cpumask_test_cpu(cpu, &dom->cpus))
+			continue;
+		if (readl(dom->base + OSM_ENABLE) != 1 ||
+		    readl(dom->base + OSM_SAMPLE_CTRL) != OSM_SAMPLE_CTRL_FACTORY)
+			break;
+		cycles = readl(dom->base + OSM_SAMPLE_COUNT);
+		time = ktime_get_boot_fast_ns();
+		if (readl(dom->base + OSM_SAMPLE_CTRL) != OSM_SAMPLE_CTRL_FACTORY ||
+		    readl(dom->base + OSM_ENABLE) != 1)
+			break;
+
+		sample->cycles = cycles;
+		sample->generation = osm->generation;
+		sample->floor_khz = dom->khz[0];
+		sample->limit_khz = dom->khz[dom->plan_len];
+		sample->max_khz = osm->max_khz;
+		sample->efficiency = osm->efficiency[i];
+		sample->time = time;
+		break;
+	}
+out:
+	rcu_read_unlock();
+}
+#endif
+
 static int osm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -744,6 +844,9 @@ static int osm_probe(struct platform_device *pdev)
 		return osm->cold_touched ? 0 : ret;
 	}
 	osm->registered = true;
+#ifdef CONFIG_OSBORN_RAVG
+	osm_publish_samples(pdev, osm);
+#endif
 	osm_lmh_register(dev, osm);
 	ret = misc_register(&osm_query_misc);
 	if (ret) {
@@ -763,6 +866,13 @@ static void osm_remove(struct platform_device *pdev)
 	struct osborn_osm *osm = platform_get_drvdata(pdev);
 	int i;
 
+#ifdef CONFIG_OSBORN_RAVG
+	if (osm->registered) {
+		rcu_assign_pointer(osm_sample_device, NULL);
+		atomic_inc(&osm_sample_generation);
+		synchronize_rcu();
+	}
+#endif
 	for (i = 0; i < OSM_DOMAINS; i++) {
 		struct osm_domain *hw = &osm->domains[i];
 

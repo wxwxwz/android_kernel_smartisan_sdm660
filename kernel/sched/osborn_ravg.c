@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Osborn 10 ms task demand and busy-time prediction. */
+#include <linux/of.h>
+#include <linux/slab.h>
+#include <linux/suspend.h>
+#include <linux/timekeeping.h>
+#include "sched.h"
+#include "osborn.h"
+#include "osborn_tune.h"
+
+#define RAVG_HISTORY	5
+#define RAVG_BUCKETS	10
+#define RAVG_BIN	(OSBORN_RAVG_WINDOW / RAVG_BUCKETS)
+
+struct osborn_ravg {
+	u64 mark_start;
+	u32 sum;
+	u32 curr_window;
+	u32 demand;
+	u32 pred_demand;
+	u32 history[RAVG_HISTORY];
+	u16 active_windows;
+	u8 buckets[RAVG_BUCKETS];
+	bool queued;
+};
+
+struct osborn_ravg_clock {
+	struct osborn_cycle_sample last;
+	u64 updated;
+	u32 khz;
+};
+
+static DEFINE_PER_CPU(struct osborn_ravg_clock, osborn_ravg_clocks);
+static bool ravg_enabled __ro_after_init;
+
+void __init osborn_ravg_init(void)
+{
+	/* Include early kernel threads created before peripheral initcalls. */
+	ravg_enabled = of_machine_is_compatible("smartisan,osborn");
+}
+
+/*
+ * Odd epochs block MMIO. An early notifier is installed once, before the
+ * built-in OSM driver probes. If registration fails the gate stays closed.
+ * A new epoch also invalidates cached rates on CPUs that missed every tick
+ * between PREPARE and POST (including a failed suspend).
+ */
+static u32 ravg_epoch = 1;
+
+static int ravg_pm_notify(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	u32 epoch = READ_ONCE(ravg_epoch);
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		if (!(epoch & 1))
+			WRITE_ONCE(ravg_epoch, epoch + 1);
+		/* No counter reader may span a device power transition. */
+		synchronize_rcu();
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		if (epoch & 1) {
+			/* Publish the epoch after all device-resume operations. */
+			smp_store_release(&ravg_epoch, epoch + 1);
+		}
+		break;
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block ravg_pm = {
+	.notifier_call = ravg_pm_notify,
+};
+
+static int __init ravg_pm_init(void)
+{
+	if (ravg_enabled && IS_ENABLED(CONFIG_ARM_OSBORN_CPUFREQ) &&
+	    !register_pm_notifier(&ravg_pm))
+		WRITE_ONCE(ravg_epoch, 2);
+	return 0;
+}
+core_initcall(ravg_pm_init);
+
+void osborn_ravg_sample(unsigned int cpu, struct osborn_cycle_sample *sample)
+{
+	rcu_read_lock();
+	/* Pair with POST before accessing the resumed device. */
+	sample->epoch = smp_load_acquire(&ravg_epoch);
+	if (!(sample->epoch & 1))
+		osborn_osm_sample(cpu, sample);
+	rcu_read_unlock();
+}
+
+/* Only called while creating a task, never under a runqueue lock. */
+struct osborn_ravg *osborn_ravg_alloc(void)
+{
+	struct osborn_ravg *r;
+	int i;
+
+	if (!ravg_enabled)
+		return NULL;
+	r = kzalloc(sizeof(*r), GFP_KERNEL_ACCOUNT | __GFP_NORETRY | __GFP_NOWARN);
+	if (!r)
+		return NULL;
+
+	r->demand = osborn_child_load_pct() * OSBORN_RAVG_WINDOW / 100;
+	for (i = 0; i < RAVG_HISTORY; i++)
+		r->history[i] = r->demand;
+	return r;
+}
+
+/* Keep the device sample private to this CPU and bounded to two windows. */
+static void ravg_sample(struct osborn_ravg_clock *clock,
+			const struct osborn_cycle_sample *sample, u64 now)
+{
+	const struct osborn_cycle_sample *old = &clock->last;
+	u64 elapsed = sample->time - old->time;
+	u32 cycles = sample->cycles - old->cycles;
+	u64 khz;
+
+	clock->khz = 0;
+	/* Unsigned subtraction handles one wrap. Reject stalls and long gaps. */
+	if (sample->time && old->time && sample->generation == old->generation &&
+	    sample->epoch == old->epoch && sample->epoch == READ_ONCE(ravg_epoch) &&
+	    elapsed >= 100 * NSEC_PER_USEC && elapsed <= 2 * OSBORN_RAVG_WINDOW &&
+	    cycles && sample->max_khz && sample->limit_khz <= sample->max_khz) {
+		khz = div64_u64((u64)cycles * NSEC_PER_MSEC, elapsed);
+		if (khz >= sample->floor_khz && khz <= sample->limit_khz)
+			clock->khz = khz;
+	}
+	clock->last = *sample;
+	clock->updated = now;
+}
+
+/* The input is a single window or part of one, never an unbounded gap. */
+static u32 ravg_scale(int cpu, u32 ns, u64 now)
+{
+	struct osborn_ravg_clock *clock = &per_cpu(osborn_ravg_clocks, cpu);
+	const struct osborn_cycle_sample *s = &clock->last;
+	u64 scaled;
+
+	if (clock->khz && s->epoch == READ_ONCE(ravg_epoch) &&
+	    now - clock->updated <= 2 * OSBORN_RAVG_WINDOW &&
+	    osborn_osm_sample_current(s->generation)) {
+		/* Factory ordering: round frequency up, then truncate efficiency. */
+		scaled = DIV_ROUND_UP_ULL((u64)ns * clock->khz, s->max_khz);
+		return scaled * s->efficiency >> SCHED_CAPACITY_SHIFT;
+	}
+
+	/* ACK capacity includes maximum frequency: do not apply it twice. */
+	scaled = cap_scale((u64)ns, arch_scale_cpu_capacity(cpu));
+	return min_t(u64, ns, cap_scale(scaled, arch_scale_freq_capacity(cpu)));
+}
+
+static int ravg_bin(u32 runtime)
+{
+	/* The factory merges the two lowest buckets. */
+	return clamp_t(int, runtime / RAVG_BIN, 1, RAVG_BUCKETS - 1);
+}
+
+static u32 ravg_predict(struct osborn_ravg *r, u32 runtime)
+{
+	int i, bin;
+	u32 low, high;
+
+	if (r->active_windows < RAVG_HISTORY)
+		return runtime;
+	for (bin = ravg_bin(runtime); bin < RAVG_BUCKETS; bin++)
+		if (r->buckets[bin])
+			break;
+	if (bin == RAVG_BUCKETS)
+		return runtime;
+	low = bin == 1 ? 0 : bin * RAVG_BIN;
+	high = (bin + 1) * RAVG_BIN;
+	for (i = 0; i < RAVG_HISTORY; i++)
+		if (r->history[i] >= low && r->history[i] < high)
+			return max(runtime, r->history[i]);
+	return runtime < low ? (low + high) / 2 : runtime;
+}
+
+static void ravg_history(struct osborn_ravg *r, u32 runtime, unsigned int samples)
+{
+	u32 sum = 0;
+	int i, bin;
+
+	if (!runtime || !samples)
+		return;
+
+	for (i = RAVG_HISTORY - 1; i >= 0; i--) {
+		r->history[i] = i < samples ? runtime : r->history[i - samples];
+		sum += r->history[i];
+	}
+	r->sum = 0;
+	WRITE_ONCE(r->demand, max(runtime, sum / RAVG_HISTORY));
+	/* Predict from the new history but the previous bucket population. */
+	WRITE_ONCE(r->pred_demand, ravg_predict(r, runtime));
+	bin = ravg_bin(runtime);
+	for (i = 0; i < RAVG_BUCKETS; i++) {
+		int count = r->buckets[i];
+
+		if (i == bin)
+			r->buckets[i] = min(255, count + (count >= 16 ? 16 : 8));
+		else
+			r->buckets[i] = max(0, count - 2);
+	}
+}
+
+/*
+ * Demand includes runnable wait time; the mid-window busy prediction
+ * includes only execution. Entirely sleeping windows do not age history.
+ * The owning rq lock serializes updates and queue handoff at migration.
+ */
+static void ravg_update(struct rq *rq, struct task_struct *p, u64 now, bool running)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+	int cpu = cpu_of(rq);
+	u64 start, full;
+	u32 tail, first, scaled;
+
+	lockdep_assert_rq_held(rq);
+	if (!r || is_idle_task(p) || (READ_ONCE(p->flags) & PF_EXITING) ||
+	    now <= r->mark_start)
+		return;
+	if (!r->mark_start)
+		goto mark;
+
+	div_u64_rem(now, OSBORN_RAVG_WINDOW, &tail);
+	start = now - tail;
+	if (r->mark_start < start) {
+		if (r->queued) {
+			full = div_u64_rem(start - r->mark_start, OSBORN_RAVG_WINDOW, &first);
+			r->sum += ravg_scale(cpu, first, now);
+			ravg_history(r, min_t(u32, r->sum, OSBORN_RAVG_WINDOW), 1);
+			if (full)
+				ravg_history(r, ravg_scale(cpu, OSBORN_RAVG_WINDOW, now),
+					     min_t(u64, full, RAVG_HISTORY));
+		} else {
+			ravg_history(r, r->sum, 1);
+		}
+		r->curr_window = 0;
+		if (r->active_windows < U16_MAX)
+			r->active_windows++;
+	} else {
+		tail = now - r->mark_start;
+	}
+	if (r->queued) {
+		scaled = ravg_scale(cpu, tail, now);
+		r->sum = min_t(u32, OSBORN_RAVG_WINDOW, r->sum + scaled);
+		if (running) {
+			r->curr_window = min_t(u32, OSBORN_RAVG_WINDOW,
+					       r->curr_window + scaled);
+			if (r->curr_window > r->pred_demand)
+				WRITE_ONCE(r->pred_demand, ravg_predict(r, r->curr_window));
+		}
+	}
+mark:
+	r->mark_start = now;
+}
+
+void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p)
+{
+	if (p->osborn_ravg->queued)
+		return;
+	ravg_update(rq, p, ktime_get_mono_fast_ns(), false);
+	p->osborn_ravg->queued = true;
+}
+
+void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p)
+{
+	if (!p->osborn_ravg->queued)
+		return;
+	ravg_update(rq, p, ktime_get_mono_fast_ns(), rq->curr == p);
+	p->osborn_ravg->queued = false;
+}
+
+void osborn_ravg_switch(struct rq *rq, struct task_struct *prev,
+			struct task_struct *next, u64 wallclock)
+{
+	struct osborn_ravg_clock *clock = &per_cpu(osborn_ravg_clocks, cpu_of(rq));
+
+	if (prev->osborn_ravg && prev->osborn_ravg->queued)
+		ravg_update(rq, prev, wallclock, true);
+	if (prev != next && next->osborn_ravg && next->osborn_ravg->queued)
+		ravg_update(rq, next, wallclock, false);
+	if (is_idle_task(next)) {
+		clock->last.time = 0;
+		clock->khz = 0;
+	}
+}
+
+void osborn_ravg_tick(struct rq *rq, const struct osborn_cycle_sample *sample)
+{
+	struct osborn_ravg_clock *clock = &per_cpu(osborn_ravg_clocks, cpu_of(rq));
+	struct task_struct *p = rq->curr;
+	u64 now = ktime_get_mono_fast_ns();
+
+	lockdep_assert_rq_held(rq);
+	ravg_sample(clock, sample, now);
+	if (p->osborn_ravg && p->osborn_ravg->queued)
+		ravg_update(rq, p, now, true);
+}
+
+/* This allocation follows the lifetime of the referenced task. */
+bool osborn_ravg_read(struct task_struct *p, u32 *demand, u32 *predicted)
+{
+	const struct osborn_ravg *r = p->osborn_ravg;
+
+	*demand = r ? READ_ONCE(r->demand) : 0;
+	if (predicted)
+		*predicted = r ? READ_ONCE(r->pred_demand) : 0;
+	return !!r;
+}

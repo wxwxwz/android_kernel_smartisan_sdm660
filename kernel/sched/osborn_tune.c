@@ -88,15 +88,16 @@ int sched_set_init_task_load(struct task_struct *p, int init_load_pct)
 }
 
 /* The parent's percentage applies only to its immediate children. */
+unsigned int osborn_child_load_pct(void)
+{
+	return sched_get_init_task_load(current) ?: READ_ONCE(sysctl_sched_init_task_load_pct);
+}
+
 void init_new_task_load(struct task_struct *p, bool idle_task)
 {
-	unsigned int pct = sched_get_init_task_load(current);
-
 	if (idle_task || p->sched_class != &fair_sched_class)
 		return;
-	if (!pct)
-		pct = READ_ONCE(sysctl_sched_init_task_load_pct);
-	p->se.avg.util_avg = pct * SCHED_CAPACITY_SCALE / 100;
+	p->se.avg.util_avg = osborn_child_load_pct() * SCHED_CAPACITY_SCALE / 100;
 }
 
 unsigned int sched_get_group_id(struct task_struct *p)

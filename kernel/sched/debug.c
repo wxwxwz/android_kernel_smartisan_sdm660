@@ -1378,14 +1378,25 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 	P(se.avg.util_avg);
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	if (osborn_sched_active()) {
-		/* Use the normalized PELT signal in place of the 4.4 WALT window. */
 		unsigned int load_avg;
 		unsigned long load_avg_pct_pelt;
+#if defined(CONFIG_OSBORN_RAVG) && defined(CONFIG_SCHEDSTATS)
+		u32 demand;
+		bool tracked = osborn_ravg_read(p, &demand, NULL);
+#endif
 
-		load_avg = div_u64((u64)READ_ONCE(p->se.avg.util_avg) * 100,
-				   SCHED_CAPACITY_SCALE);
-		load_avg_pct_pelt = load_avg;
+		load_avg_pct_pelt = div_u64((u64)READ_ONCE(p->se.avg.util_avg) * 100,
+					    SCHED_CAPACITY_SCALE);
+		load_avg = load_avg_pct_pelt;
+#if defined(CONFIG_OSBORN_RAVG) && defined(CONFIG_SCHEDSTATS)
+		if (tracked)
+			load_avg = div_u64((u64)demand * 100, OSBORN_RAVG_WINDOW);
+#endif
 		__P(load_avg);
+#if defined(CONFIG_OSBORN_RAVG) && defined(CONFIG_SCHEDSTATS)
+		if (tracked)
+			__PS("ravg.demand", demand);
+#endif
 		__P(load_avg_pct_pelt);
 	}
 #endif
