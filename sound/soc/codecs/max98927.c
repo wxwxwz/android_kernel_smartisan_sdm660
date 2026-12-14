@@ -797,6 +797,20 @@ static void max98927_slot_config(struct i2c_client *i2c,
 		max98927->i_l_slot = 1;
 }
 
+static bool max98927_is_osborn_amp(struct i2c_client *i2c)
+{
+	return i2c->addr == 0x3a &&
+	       of_machine_is_compatible("smartisan,osborn") &&
+	       of_device_is_compatible(i2c->dev.of_node, "maxim,max98927");
+}
+
+static void max98927_assert_reset(void *data)
+{
+	struct max98927_priv *max98927 = data;
+
+	gpiod_set_value_cansleep(max98927->reset_gpio, 1);
+}
+
 static int max98927_i2c_probe(struct i2c_client *i2c)
 {
 
@@ -840,9 +854,7 @@ static int max98927_i2c_probe(struct i2c_client *i2c)
 
 	if (max98927->reset_gpio) {
 		/* Both Osborn boards hold RESET_N low before releasing it. */
-		if (i2c->addr == 0x3a &&
-		    of_machine_is_compatible("smartisan,osborn") &&
-		    of_device_is_compatible(i2c->dev.of_node, "maxim,max98927"))
+		if (max98927_is_osborn_amp(i2c))
 			usleep_range(10000, 11000);
 		gpiod_set_value_cansleep(max98927->reset_gpio, 0);
 		/* Wait for i2c port to be ready */
@@ -861,12 +873,25 @@ static int max98927_i2c_probe(struct i2c_client *i2c)
 	/* voltage/current slot configuration */
 	max98927_slot_config(i2c, max98927);
 
+	if (max98927->reset_gpio && max98927_is_osborn_amp(i2c)) {
+		/* The component must finish its DAC shutdown before reset. */
+		ret = devm_add_action(&i2c->dev, max98927_assert_reset, max98927);
+		if (ret)
+			return ret;
+		max98927->reset_after_component = true;
+	}
+
 	/* codec registeration */
 	ret = devm_snd_soc_register_component(&i2c->dev,
 		&soc_component_dev_max98927,
 		max98927_dai, ARRAY_SIZE(max98927_dai));
-	if (ret < 0)
+	if (ret < 0) {
+		if (max98927->reset_after_component) {
+			devm_remove_action(&i2c->dev, max98927_assert_reset, max98927);
+			max98927->reset_after_component = false;
+		}
 		dev_err(&i2c->dev, "Failed to register component: %d\n", ret);
+	}
 
 	return ret;
 }
@@ -875,8 +900,8 @@ static void max98927_i2c_remove(struct i2c_client *i2c)
 {
 	struct max98927_priv *max98927 = i2c_get_clientdata(i2c);
 
-	if (max98927->reset_gpio)
-		gpiod_set_value_cansleep(max98927->reset_gpio, 1);
+	if (max98927->reset_gpio && !max98927->reset_after_component)
+		max98927_assert_reset(max98927);
 }
 
 static const struct i2c_device_id max98927_i2c_id[] = {
