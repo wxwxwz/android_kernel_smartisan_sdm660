@@ -961,6 +961,7 @@ void update_rq_clock(struct rq *rq)
 		return;
 	rq->clock += delta;
 
+	osborn_ravg_exec_clock(rq);
 	update_rq_clock_task(rq, delta);
 }
 EXPORT_SYMBOL_GPL(update_rq_clock);
@@ -2223,9 +2224,11 @@ static __always_inline void osborn_trace_queue(struct rq *rq,
 					       struct task_struct *p, bool enqueue)
 {
 #ifdef CONFIG_OSBORN_CPU_QOS
-	if (trace_sched_enq_deq_task_enabled() && osborn_track_idle)
+	if (trace_sched_enq_deq_task_enabled() && osborn_track_idle) {
+		osborn_ravg_trace_exec(rq, p);
 		trace_sched_enq_deq_task(p, enqueue, rq->nr_running,
 					 rq->cfs.avg.load_avg, rq->rt.rt_nr_running);
+	}
 #endif
 }
 

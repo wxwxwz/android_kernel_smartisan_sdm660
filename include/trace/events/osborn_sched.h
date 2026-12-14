@@ -17,11 +17,14 @@
 	do {								\
 		osborn_ravg_read(p, &__entry->demand, &__entry->pred_demand); \
 		osborn_ravg_burst_read(p, &__entry->avg_burst, &__entry->avg_sleep); \
+		osborn_ravg_exec_trace_read(p, &__entry->rq_exec_curr, &__entry->rq_exec_prev); \
 	} while (0)
 #define OSBORN_RAVG_PRINT(fmt, ...)					\
-	TP_printk(fmt " demand=%u pred_demand=%u avg_burst=%llu avg_sleep=%llu", \
+	TP_printk(fmt " demand=%u pred_demand=%u avg_burst=%llu avg_sleep=%llu" \
+		  " rq_exec_curr=%llu rq_exec_prev=%llu",		\
 		  __VA_ARGS__, __entry->demand, __entry->pred_demand,	\
-		  __entry->avg_burst, __entry->avg_sleep)
+		  __entry->avg_burst, __entry->avg_sleep,		\
+		  __entry->rq_exec_curr, __entry->rq_exec_prev)
 #else
 #define OSBORN_RAVG_FIELD(name)
 #define OSBORN_BURST_FIELD(name)
@@ -47,6 +50,8 @@ TRACE_EVENT(sched_enq_deq_task,
 		OSBORN_RAVG_FIELD(pred_demand)
 		OSBORN_BURST_FIELD(avg_burst)
 		OSBORN_BURST_FIELD(avg_sleep)
+		OSBORN_BURST_FIELD(rq_exec_curr)
+		OSBORN_BURST_FIELD(rq_exec_prev)
 	),
 	TP_fast_assign(
 		memcpy(__entry->comm, p->comm, TASK_COMM_LEN);

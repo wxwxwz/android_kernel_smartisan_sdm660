@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Smartisan OS105 SDM660 Operating State Manager firmware handoff. */
 #include <linux/bitfield.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpu_cooling.h>
 #include <linux/thermal.h>
@@ -71,6 +72,8 @@ struct osborn_osm {
 	bool cold_touched;
 #ifdef CONFIG_OSBORN_RAVG
 	u32 generation;
+	u32 exec_generation;
+	u8 exec_masks[OSM_DOMAINS];
 	u32 max_khz;
 	u32 efficiency[OSM_DOMAINS];
 #endif
@@ -676,6 +679,94 @@ static void osm_lmh_register(struct device *dev, struct osborn_osm *osm)
 
 static struct osborn_osm __rcu *osm_sample_device;
 static atomic_t osm_sample_generation = ATOMIC_INIT(0);
+static struct osborn_osm __rcu *osm_exec_device;
+static atomic_t osm_exec_generation = ATOMIC_INIT(0);
+
+/* Probe-only: confirm that both validated domains have live policies. */
+static bool osm_exec_policies_match(struct osborn_osm *osm)
+{
+	unsigned int i;
+	bool match = true;
+
+	cpus_read_lock();
+	for (i = 0; i < OSM_DOMAINS; i++) {
+		struct osm_domain *dom = &osm->domains[i];
+		unsigned int cpu = cpumask_first_and(&dom->cpus, cpu_online_mask);
+		struct cpufreq_policy *policy;
+
+		if (cpu >= nr_cpu_ids) {
+			match = false;
+			break;
+		}
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy) {
+			match = false;
+			break;
+		}
+		match = policy->driver_data == dom &&
+			cpumask_equal(policy->related_cpus, &dom->cpus);
+		cpufreq_cpu_put(policy);
+		if (!match)
+			break;
+	}
+	cpus_read_unlock();
+	return match;
+}
+
+/* Publish policy identity independently of the optional cycle sampler. */
+static void osm_publish_exec_domains(struct osborn_osm *osm)
+{
+	u8 masks[OSM_DOMAINS] = {};
+	unsigned int cpu, i;
+
+	for (i = 0; i < OSM_DOMAINS; i++) {
+		const struct cpumask *cpus = &osm->domains[i].cpus;
+
+		if (cpumask_weight(cpus) != 4)
+			return;
+		for_each_cpu(cpu, cpus) {
+			if (cpu >= 8)
+				return;
+			masks[i] |= BIT(cpu);
+		}
+	}
+	if ((masks[0] & masks[1]) || (masks[0] | masks[1]) != 0xff ||
+	    !osm_exec_policies_match(osm))
+		return;
+
+	osm->exec_masks[0] = masks[0];
+	osm->exec_masks[1] = masks[1];
+	osm->exec_generation = atomic_inc_return(&osm_exec_generation);
+	if (!osm->exec_generation)
+		osm->exec_generation = atomic_inc_return(&osm_exec_generation);
+	rcu_assign_pointer(osm_exec_device, osm);
+}
+
+bool osborn_osm_exec_domain(unsigned int cpu, u32 *generation, u8 *mask)
+{
+	const struct osborn_osm *osm;
+	bool found = false;
+	unsigned int i;
+
+	if (cpu >= 8 || !generation || !mask)
+		return false;
+
+	rcu_read_lock();
+	osm = rcu_dereference(osm_exec_device);
+	if (osm) {
+		for (i = 0; i < OSM_DOMAINS; i++) {
+			if (!(osm->exec_masks[i] & BIT(cpu)))
+				continue;
+			*generation = osm->exec_generation;
+			*mask = osm->exec_masks[i];
+			found = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return found;
+}
+
 
 bool osborn_osm_sample_current(u32 generation)
 {
@@ -845,6 +936,7 @@ static int osm_probe(struct platform_device *pdev)
 	}
 	osm->registered = true;
 #ifdef CONFIG_OSBORN_RAVG
+	osm_publish_exec_domains(osm);
 	osm_publish_samples(pdev, osm);
 #endif
 	osm_lmh_register(dev, osm);
@@ -868,6 +960,7 @@ static void osm_remove(struct platform_device *pdev)
 
 #ifdef CONFIG_OSBORN_RAVG
 	if (osm->registered) {
+		rcu_assign_pointer(osm_exec_device, NULL);
 		rcu_assign_pointer(osm_sample_device, NULL);
 		atomic_inc(&osm_sample_generation);
 		synchronize_rcu();

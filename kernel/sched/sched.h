@@ -4004,12 +4004,18 @@ static inline void init_sched_mm_cid(struct task_struct *t) { }
 
 extern u64 avg_vruntime(struct cfs_rq *cfs_rq);
 extern int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se);
+#ifdef CONFIG_OSBORN_RAVG
+void osborn_ravg_migrate_exec(struct rq *src, struct rq *dst, struct task_struct *p);
+#endif
 static inline
 void __move_queued_task_locked(struct rq *src_rq, struct rq *dst_rq, struct task_struct *task)
 {
 	lockdep_assert_rq_held(src_rq);
 	lockdep_assert_rq_held(dst_rq);
 
+#ifdef CONFIG_OSBORN_RAVG
+	osborn_ravg_migrate_exec(src_rq, dst_rq, task);
+#endif
 	deactivate_task(src_rq, task, 0);
 	set_task_cpu(task, dst_rq->cpu);
 	activate_task(dst_rq, task, 0);
