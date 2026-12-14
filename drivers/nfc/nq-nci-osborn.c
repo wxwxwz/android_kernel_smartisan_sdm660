@@ -232,10 +232,13 @@ static ssize_t nq_read(struct file *file, char __user *buf, size_t count,
 		}
 		nq_arm(nq);
 		/* Check level a second time after arming to close the race. */
-		if (gpiod_get_value_cansleep(nq->irq) > 0) {
+		ret = gpiod_get_value_cansleep(nq->irq);
+		if (ret < 0) {
 			nq_disarm(nq);
-			break;
+			goto unlock;
 		}
+		if (ret > 0)
+			break;
 		mutex_unlock(&nq->io_lock);
 		ret = wait_event_interruptible(nq->readq,
 			READ_ONCE(nq->dead) || !atomic_read(&nq->armed));

@@ -130,6 +130,7 @@ struct acc_dev {
 
 	/* worker for registering and unregistering hid devices */
 	struct work_struct hid_work;
+	u64 hid_generation; /* protected by lock */
 
 	/* list of active HID devices */
 	struct list_head hid_list;
@@ -1150,6 +1151,7 @@ static void kill_all_hid_devices(struct acc_dev *dev)
 	unsigned long flags;
 
 	spin_lock_irqsave(&dev->lock, flags);
+	dev->hid_generation++;
 	list_for_each_safe(entry, temp, &dev->hid_list) {
 		hid = list_entry(entry, struct acc_hid_dev, list);
 		list_del(&hid->list);
@@ -1264,6 +1266,7 @@ static void acc_hid_work(struct work_struct *data)
 	struct acc_hid_dev *hid;
 	struct list_head new_list, dead_list;
 	unsigned long flags;
+	u64 generation;
 
 	if (!dev)
 		return;
@@ -1271,6 +1274,8 @@ static void acc_hid_work(struct work_struct *data)
 	INIT_LIST_HEAD(&new_list);
 
 	spin_lock_irqsave(&dev->lock, flags);
+
+	generation = dev->hid_generation;
 
 	/* copy hids that are ready for initialization to new_list */
 	list_for_each_safe(entry, temp, &dev->new_hid_list) {
@@ -1297,11 +1302,21 @@ static void acc_hid_work(struct work_struct *data)
 		hid = list_entry(entry, struct acc_hid_dev, list);
 		if (acc_hid_init(hid)) {
 			pr_err("can't add HID device %p\n", hid);
+			list_del(&hid->list);
 			acc_hid_delete(hid);
 		} else {
 			spin_lock_irqsave(&dev->lock, flags);
-			list_move(&hid->list, &dev->hid_list);
+			if (generation == dev->hid_generation) {
+				list_move(&hid->list, &dev->hid_list);
+				spin_unlock_irqrestore(&dev->lock, flags);
+				continue;
+			}
 			spin_unlock_irqrestore(&dev->lock, flags);
+
+			/* Disconnect reclaimed the lists while this HID was private. */
+			list_del(&hid->list);
+			hid_destroy_device(hid->hid);
+			acc_hid_delete(hid);
 		}
 	}
 
