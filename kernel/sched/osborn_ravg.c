@@ -65,6 +65,24 @@ struct osborn_ravg_clock {
 	u32 khz;
 };
 
+/*
+ * Integral of the native runnable task count, not load or CPU execution.
+ * A freshly observed lane does not have a complete previous window.
+ */
+struct osborn_ravg_nr {
+	u64 stamp;
+	u64 tag;
+	u64 area;
+	u64 prev_area;
+	u32 phase;
+	unsigned int nr;
+	unsigned int peak;
+	unsigned int prev_peak;
+	bool started;
+	bool complete;
+	bool prev_valid;
+};
+
 struct osborn_ravg_rq {
 	seqcount_t seq;
 	u64 demand;
@@ -93,6 +111,7 @@ struct osborn_exec_rq {
 
 static DEFINE_PER_CPU(struct osborn_ravg_clock, osborn_ravg_clocks);
 static DEFINE_PER_CPU(struct osborn_ravg_rq, osborn_ravg_rqs);
+static DEFINE_PER_CPU(struct osborn_ravg_nr, osborn_ravg_nrs);
 static DEFINE_PER_CPU(struct osborn_exec_rq, osborn_exec_rqs);
 /* Take after the owning rq locks; no path here takes a third rq lock. */
 static DEFINE_RAW_SPINLOCK(osborn_exec_debits_lock);
@@ -114,6 +133,68 @@ void __init osborn_ravg_init(void)
 	if (ravg_enabled)
 		for_each_possible_cpu(cpu)
 			seqcount_init(&per_cpu(osborn_ravg_rqs, cpu).seq);
+}
+
+/*
+ * The addition or subtraction has happened under the owning rq lock.
+ * Charge the old count up to this boundary, then enter the new count.
+ */
+void osborn_ravg_nr_change(struct rq *rq, unsigned int old)
+{
+	struct osborn_ravg_nr *s;
+	unsigned int nr;
+	u64 now, tag;
+	u32 phase;
+
+	if (!ravg_enabled)
+		return;
+	lockdep_assert_rq_held(rq);
+	s = &per_cpu(osborn_ravg_nrs, cpu_of(rq));
+	nr = rq->nr_running;
+	now = ktime_get_mono_fast_ns();
+	tag = div_u64_rem(now, OSBORN_RAVG_WINDOW, &phase);
+
+	if (!s->started || now < s->stamp || old != s->nr) {
+		*s = (struct osborn_ravg_nr) {
+			.stamp = now, .tag = tag, .phase = phase,
+			.nr = nr, .peak = nr, .started = true,
+		};
+		return;
+	}
+
+	if (tag == s->tag) {
+		s->area += (u64)old * (phase - s->phase);
+		s->peak = max(s->peak, nr);
+	} else {
+		if (tag - s->tag == 1) {
+			s->prev_area = s->area + (u64)old * (OSBORN_RAVG_WINDOW - s->phase);
+			s->prev_peak = s->peak;
+			s->prev_valid = s->complete;
+		} else {
+			/* With no intervening edges the entire prior window was constant. */
+			s->prev_area = (u64)old * OSBORN_RAVG_WINDOW;
+			s->prev_peak = old;
+			s->prev_valid = true;
+		}
+		s->area = (u64)old * phase;
+		s->peak = phase ? max(old, nr) : nr;
+		s->complete = true;
+	}
+	s->tag = tag;
+	s->stamp = now;
+	s->phase = phase;
+	s->nr = nr;
+}
+
+/* The existing sched_nr_running trace runs synchronously under this rq lock. */
+void osborn_ravg_nr_trace(int cpu, u64 *avg, unsigned int *peak, bool *valid)
+{
+	const struct osborn_ravg_nr *s = &per_cpu(osborn_ravg_nrs, cpu);
+
+	lockdep_assert_rq_held(cpu_rq(cpu));
+	*valid = s->prev_valid;
+	*peak = s->prev_valid ? s->prev_peak : 0;
+	*avg = s->prev_valid ? DIV_ROUND_UP_ULL(s->prev_area * 100, OSBORN_RAVG_WINDOW) : 0;
 }
 
 /* The holding rq lock excludes the same task changing class or CPU. */

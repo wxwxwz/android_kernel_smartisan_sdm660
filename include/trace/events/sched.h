@@ -1175,6 +1175,21 @@ TRACE_EVENT(sched_finish_task_selection,
  * Observable nr_running changes, with the same task-clock units as the runqueue.
  * The emitting CPU need not be the CPU of the runqueue being sampled.
  */
+#ifdef CONFIG_OSBORN_RAVG
+#define OSBORN_NR_PREV_FIELD(type, name) __field(type, name)
+#define OSBORN_NR_PREV_ASSIGN(cpu)						\
+	osborn_ravg_nr_trace(cpu, &__entry->nr_prev_avg_x100,			\
+			     &__entry->nr_prev_peak, &__entry->nr_prev_valid)
+#define OSBORN_NR_PREV_PRINT(fmt, ...)						\
+	TP_printk(fmt " valid=%u peak_prev=%u avg_prev_x100=%llu",		\
+		  __VA_ARGS__, __entry->nr_prev_valid, __entry->nr_prev_peak,	\
+		  __entry->nr_prev_avg_x100)
+#else
+#define OSBORN_NR_PREV_FIELD(type, name)
+#define OSBORN_NR_PREV_ASSIGN(cpu)
+#define OSBORN_NR_PREV_PRINT TP_printk
+#endif
+
 TRACE_EVENT(sched_nr_running,
 
 	TP_PROTO(int cpu, int delta, unsigned int nr_running, u64 rq_clock_task_ns),
@@ -1186,6 +1201,9 @@ TRACE_EVENT(sched_nr_running,
 		__field(int, delta)
 		__field(unsigned int, nr_running)
 		__field(u64, rq_clock_task_ns)
+		OSBORN_NR_PREV_FIELD(bool, nr_prev_valid)
+		OSBORN_NR_PREV_FIELD(unsigned int, nr_prev_peak)
+		OSBORN_NR_PREV_FIELD(u64, nr_prev_avg_x100)
 	),
 
 	TP_fast_assign(
@@ -1193,12 +1211,17 @@ TRACE_EVENT(sched_nr_running,
 		__entry->delta = delta;
 		__entry->nr_running = nr_running;
 		__entry->rq_clock_task_ns = rq_clock_task_ns;
+		OSBORN_NR_PREV_ASSIGN(cpu);
 	),
 
-	TP_printk("cpu=%d delta=%d nr_running=%u rq_clock_task_ns=%llu",
-		  __entry->cpu, __entry->delta, __entry->nr_running,
-		  __entry->rq_clock_task_ns)
+	OSBORN_NR_PREV_PRINT("cpu=%d delta=%d nr_running=%u rq_clock_task_ns=%llu",
+			     __entry->cpu, __entry->delta, __entry->nr_running,
+			     __entry->rq_clock_task_ns)
 );
+
+#undef OSBORN_NR_PREV_FIELD
+#undef OSBORN_NR_PREV_ASSIGN
+#undef OSBORN_NR_PREV_PRINT
 #endif
 
 /*

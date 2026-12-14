@@ -2835,11 +2835,19 @@ static inline bool sched_nr_running_trace_enabled(void)
 #endif
 }
 
+#ifdef CONFIG_OSBORN_RAVG
+void osborn_ravg_nr_change(struct rq *rq, unsigned int old);
+#else
+static inline void osborn_ravg_nr_change(struct rq *rq, unsigned int old) { }
+#endif
+
 static inline void add_nr_running(struct rq *rq, unsigned count)
 {
 	unsigned prev_nr = rq->nr_running;
 
 	rq->nr_running = prev_nr + count;
+	if (count)
+		osborn_ravg_nr_change(rq, prev_nr);
 	if (trace_sched_update_nr_running_tp_enabled() || sched_nr_running_trace_enabled())
 		call_trace_sched_update_nr_running(rq, count);
 
@@ -2851,7 +2859,11 @@ static inline void add_nr_running(struct rq *rq, unsigned count)
 
 static inline void sub_nr_running(struct rq *rq, unsigned count)
 {
-	rq->nr_running -= count;
+	unsigned int prev_nr = rq->nr_running;
+
+	rq->nr_running = prev_nr - count;
+	if (count)
+		osborn_ravg_nr_change(rq, prev_nr);
 	if (trace_sched_update_nr_running_tp_enabled() || sched_nr_running_trace_enabled())
 		call_trace_sched_update_nr_running(rq, -count);
 
