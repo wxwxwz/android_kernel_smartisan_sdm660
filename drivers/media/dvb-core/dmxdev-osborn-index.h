@@ -3,10 +3,12 @@
 
 #define OSBORN_INDEX_PIDS 8
 #define OSBORN_TS_PACKET_SIZE 188
-/* At most 184 payload bytes, each complete start code consumes four.
- * One code can finish a preceding payload's prefix, plus PUSI and RAI.
+/*
+ * A packet has at most 184 ES bytes and can finish one code from the
+ * preceding packet. Each code consumes at least four bytes and can produce
+ * up to four events, plus up to two packet-header events.
  */
-#define OSBORN_INDEX_PACKET_EVENTS (OSBORN_TS_PACKET_SIZE / 4 + 3)
+#define OSBORN_INDEX_PACKET_EVENTS (4 * (184 / 4 + 1) + 2)
 
 struct osborn_index_packet_events {
 	struct osborn_index_slot events[OSBORN_INDEX_PACKET_EVENTS];

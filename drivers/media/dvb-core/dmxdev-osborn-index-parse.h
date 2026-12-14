@@ -6,7 +6,15 @@
 #include <linux/limits.h>
 #include <linux/types.h>
 
-#define OSBORN_INDEX_MPEG_TYPES (OSBORN_DMX_IDX_MPEG_SEQ_HEADER | OSBORN_DMX_IDX_MPEG_GOP)
+#define OSBORN_INDEX_FRAME_ENDS (OSBORN_DMX_IDX_MPEG_I_FRAME_END | \
+	OSBORN_DMX_IDX_MPEG_P_FRAME_END | OSBORN_DMX_IDX_MPEG_B_FRAME_END)
+#define OSBORN_INDEX_FIRST_FRAME (OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_START | \
+	OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_END)
+#define OSBORN_INDEX_FRAME_TYPES (OSBORN_INDEX_FRAME_ENDS | OSBORN_INDEX_FIRST_FRAME | \
+	OSBORN_DMX_IDX_MPEG_I_FRAME_START | OSBORN_DMX_IDX_MPEG_P_FRAME_START | \
+	OSBORN_DMX_IDX_MPEG_B_FRAME_START)
+#define OSBORN_INDEX_MPEG_TYPES (OSBORN_DMX_IDX_MPEG_SEQ_HEADER | OSBORN_DMX_IDX_MPEG_GOP | \
+	OSBORN_INDEX_FRAME_TYPES)
 #define OSBORN_INDEX_TYPES (OSBORN_DMX_IDX_PUSI | OSBORN_DMX_IDX_RAI | OSBORN_INDEX_MPEG_TYPES)
 
 struct osborn_index_origin {
@@ -30,6 +38,10 @@ struct osborn_index_parser {
 	u8 optional_left;
 	u8 prefix;
 	u8 match_offset;
+	u8 picture_left;
+	u64 frame_end;
+	bool first_pending;
+	bool first_notified;
 	u16 pes_left;
 	struct osborn_index_origin zero[2];
 };
@@ -41,7 +53,7 @@ static inline void osborn_index_parser_reset(struct osborn_index_parser *p)
 
 static inline u64 osborn_index_unresolved(const struct osborn_index_parser *p)
 {
-	return p->prefix ? p->zero[0].packet : U64_MAX;
+	return (p->prefix || p->picture_left) ? p->zero[0].packet : U64_MAX;
 }
 
 static inline u8 osborn_index_match_offset(const struct osborn_index_parser *p)
@@ -53,6 +65,62 @@ static inline void osborn_index_es_reset(struct osborn_index_parser *p)
 {
 	p->pes = false;
 	p->prefix = 0;
+	p->picture_left = 0;
+	p->frame_end = 0;
+	p->first_pending = false;
+	p->first_notified = false;
+}
+
+static inline int osborn_index_emit_pattern(
+	struct osborn_index_parser *p, struct osborn_dmx_index_event_info *event,
+	u64 type, u64 types, osborn_index_emit_t emit, void *ctx)
+{
+	if (!(type & types))
+		return 0;
+	event->type = type;
+	event->match_tsp_num = p->zero[0].packet;
+	event->last_pusi_tsp_num = p->zero[0].pusi;
+	p->match_offset = p->zero[0].byte_offset;
+	return emit(ctx, event, p->zero[0].ring_offset);
+}
+
+static inline int osborn_index_pattern(
+	struct osborn_index_parser *p, struct osborn_dmx_index_event_info *event,
+	u64 type, u64 types, osborn_index_emit_t emit, void *ctx)
+{
+	int ret;
+
+	if (p->frame_end) {
+		ret = osborn_index_emit_pattern(p, event, p->frame_end, types, emit, ctx);
+		if (ret)
+			return ret;
+		if (p->first_notified && (types & OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_END)) {
+			ret = osborn_index_emit_pattern(p, event,
+				OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_END, types, emit, ctx);
+			if (ret)
+				return ret;
+			p->first_notified = false;
+		}
+	}
+	if (type == OSBORN_DMX_IDX_MPEG_SEQ_HEADER) {
+		p->first_pending = true;
+		p->first_notified = false;
+		p->frame_end = 0;
+	} else if (type == OSBORN_DMX_IDX_MPEG_GOP) {
+		p->frame_end = 0;
+	} else {
+		if (p->first_pending) {
+			p->first_pending = false;
+			p->first_notified = true;
+			ret = osborn_index_emit_pattern(p, event,
+				OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_START, types, emit, ctx);
+			if (ret)
+				return ret;
+		}
+		/* In OEM UAPI each picture END bit directly follows its START. */
+		p->frame_end = type << 1;
+	}
+	return osborn_index_emit_pattern(p, event, type, types, emit, ctx);
 }
 
 static inline int osborn_index_es_byte(struct osborn_index_parser *p, u8 byte,
@@ -60,18 +128,42 @@ static inline int osborn_index_es_byte(struct osborn_index_parser *p, u8 byte,
 				      struct osborn_dmx_index_event_info *event,
 				      u64 types, osborn_index_emit_t emit, void *ctx)
 {
-	if (p->prefix == 3) {
-		u64 type = byte == 0xb3 ? OSBORN_DMX_IDX_MPEG_SEQ_HEADER :
-			   byte == 0xb8 ? OSBORN_DMX_IDX_MPEG_GOP : 0;
+	if (p->picture_left) {
+		u64 type;
 
-		p->prefix = 0;
-		if (type & types) {
-			event->type = type;
-			event->match_tsp_num = p->zero[0].packet;
-			event->last_pusi_tsp_num = p->zero[0].pusi;
-			p->match_offset = p->zero[0].byte_offset;
-			return emit(ctx, event, p->zero[0].ring_offset);
+		if (--p->picture_left)
+			return 0;
+		switch ((byte >> 3) & 7) {
+		case 1:
+			type = OSBORN_DMX_IDX_MPEG_I_FRAME_START;
+			break;
+		case 2:
+			type = OSBORN_DMX_IDX_MPEG_P_FRAME_START;
+			break;
+		case 3:
+			type = OSBORN_DMX_IDX_MPEG_B_FRAME_START;
+			break;
+		default:
+			return 0;
 		}
+		if (!(types & (type | OSBORN_INDEX_FRAME_ENDS | OSBORN_INDEX_FIRST_FRAME)))
+			return 0;
+		return osborn_index_pattern(p, event, type, types, emit, ctx);
+	}
+	if (p->prefix == 3) {
+		p->prefix = 0;
+		if (!byte && (types & OSBORN_INDEX_FRAME_TYPES)) {
+			p->picture_left = 2;
+			return 0;
+		}
+		if (byte == 0xb3 && (types & (OSBORN_DMX_IDX_MPEG_SEQ_HEADER |
+					      OSBORN_INDEX_FIRST_FRAME)))
+			return osborn_index_pattern(p, event, OSBORN_DMX_IDX_MPEG_SEQ_HEADER,
+						    types, emit, ctx);
+		if (byte == 0xb8 && (types & OSBORN_DMX_IDX_MPEG_GOP))
+			return osborn_index_pattern(p, event, OSBORN_DMX_IDX_MPEG_GOP,
+						    types, emit, ctx);
+		return 0;
 	}
 	if (!byte) {
 		if (p->prefix == 2) {
@@ -112,8 +204,10 @@ static inline int osborn_index_pes_byte(struct osborn_index_parser *p, u8 byte,
 			return 0;
 		}
 		/* An aligned video PES starts at a new access/sync boundary. */
-		if (p->header[6] & 0x04)
+		if (p->header[6] & 0x04) {
 			p->prefix = 0;
+			p->picture_left = 0;
+		}
 		p->pes_bounded = n != 0;
 		p->pes_left = n ? n - 3 : 0;
 		p->optional_left = byte;
@@ -179,7 +273,7 @@ static inline int osborn_index_parse(
 	if (payload && (ts[1] & 0x40)) {
 		if (!p->pes || p->header_count < sizeof(p->header) ||
 		    p->optional_left || (p->pes_bounded && p->pes_left))
-			p->prefix = 0;
+			osborn_index_es_reset(p);
 		p->pes = true;
 		p->header_count = 0;
 		p->last_pusi = nr;

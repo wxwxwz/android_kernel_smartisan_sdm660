@@ -7,7 +7,7 @@ static_assert(OSBORN_DMX_GET_EVENT != DMX_REQBUFS);
  * Index metadata does not pin recording-ring data. Keep this queue separate
  * from section payload cursors and allocate it only for indexing.
  */
-#define OSBORN_INDEX_QUEUE_SIZE 128
+#define OSBORN_INDEX_QUEUE_SIZE OSBORN_DMX_EVENT_QUEUE_SIZE
 
 struct osborn_index_slot {
 	struct osborn_dmx_index_event_info event;
