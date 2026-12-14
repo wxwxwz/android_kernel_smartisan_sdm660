@@ -36,6 +36,7 @@ struct osborn_haptics {
 	bool playing;
 	bool fault;
 	bool suspended;
+	bool shutting_down;
 };
 
 struct haptic_setting {
@@ -141,7 +142,7 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
 		return count;
 	ms = osborn_haptics_duration(ms);
 	mutex_lock(&hap->lock);
-	if (ms && hap->suspended) {
+	if (ms && (hap->suspended || hap->shutting_down)) {
 		mutex_unlock(&hap->lock);
 		return -EBUSY;
 	}
@@ -351,7 +352,12 @@ static int osborn_haptics_probe(struct platform_device *pdev)
 
 static void osborn_haptics_shutdown(struct platform_device *pdev)
 {
-	osborn_haptics_quiesce(platform_get_drvdata(pdev));
+	struct osborn_haptics *hap = platform_get_drvdata(pdev);
+
+	mutex_lock(&hap->lock);
+	hap->shutting_down = true;
+	mutex_unlock(&hap->lock);
+	osborn_haptics_quiesce(hap);
 }
 
 static const struct of_device_id osborn_haptics_match[] = {
