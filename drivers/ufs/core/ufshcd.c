@@ -11357,8 +11357,11 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		 * ufshcd_reset_and_restore() should have already
 		 * set the link state as active
 		 */
-		if (ret || !ufshcd_is_link_active(hba))
+		if (ret || !ufshcd_is_link_active(hba)) {
+			if (!ret && to_hba_priv(hba)->osborn)
+				ret = -EIO;
 			goto vendor_suspend;
+		}
 	}
 
 	if (!ufshcd_is_ufs_dev_active(hba)) {

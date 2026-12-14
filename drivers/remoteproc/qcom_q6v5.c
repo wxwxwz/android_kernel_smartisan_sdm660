@@ -47,6 +47,21 @@ int qcom_q6v5_prepare(struct qcom_q6v5 *q6v5)
 {
 	int ret;
 
+	if (q6v5->osborn_adsp_stop) {
+		/*
+		 * Publish a deasserted stop state before starting ADSP again.
+		 * If the bit is already clear, SMP2P can still retry a failure
+		 * to submit the prior notification locally.
+		 */
+		ret = qcom_smem_state_update_bits(q6v5->state,
+						BIT(q6v5->stop_bit), 0);
+		if (ret) {
+			dev_err(q6v5->dev, "failed to clear ADSP stop request before start: %d\n",
+				ret);
+			return ret;
+		}
+	}
+
 	ret = icc_set_bw(q6v5->path, 0, UINT_MAX);
 	if (ret < 0) {
 		dev_err(q6v5->dev, "failed to set bandwidth request\n");

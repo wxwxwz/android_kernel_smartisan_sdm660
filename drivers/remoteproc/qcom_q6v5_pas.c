@@ -281,8 +281,10 @@ static int qcom_pas_start(struct rproc *rproc)
 	int ret;
 
 	ret = qcom_q6v5_prepare(&pas->q6v5);
-	if (ret)
+	if (ret) {
+		pas->firmware = NULL;
 		return ret;
+	}
 
 	ret = qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
 	if (ret < 0)
