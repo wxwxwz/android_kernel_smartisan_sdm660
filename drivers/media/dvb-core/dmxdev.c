@@ -167,9 +167,29 @@ static int dvb_dmxdev_buffer_write(struct dvb_ringbuffer *buf,
 	return dvb_ringbuffer_write(buf, src, len);
 }
 
-static ssize_t dvb_dmxdev_buffer_read(struct dvb_ringbuffer *src,
-				      int non_blocking, char __user *buf,
-				      size_t count, loff_t *ppos)
+/*
+ * A per-filter recording event refers to data not yet read. Keep the
+ * published cursor unchanged until both pieces of a wrapped read succeed.
+ */
+static ssize_t dvb_dmxdev_buffer_read_complete(struct dvb_ringbuffer *src,
+					       u8 __user *buf, size_t len)
+{
+	size_t pos = src->pread;
+	size_t first = min(len, src->size - pos);
+
+	if (copy_to_user(buf, src->data + pos, first))
+		return -EFAULT;
+	if (len > first && copy_to_user(buf + first, src->data, len - first))
+		return -EFAULT;
+
+	/* Pairs with READ_ONCE(pread) in dvb_ringbuffer_free(). */
+	smp_store_release(&src->pread, (pos + len) % src->size);
+	return len;
+}
+
+static ssize_t __dvb_dmxdev_buffer_read(struct dvb_ringbuffer *src,
+					int non_blocking, char __user *buf,
+					size_t count, bool complete)
 {
 	size_t todo;
 	ssize_t avail;
@@ -204,7 +224,10 @@ static ssize_t dvb_dmxdev_buffer_read(struct dvb_ringbuffer *src,
 		if (avail > todo)
 			avail = todo;
 
-		ret = dvb_ringbuffer_read_user(src, buf, avail);
+		if (complete)
+			ret = dvb_dmxdev_buffer_read_complete(src, buf, avail);
+		else
+			ret = dvb_ringbuffer_read_user(src, buf, avail);
 		if (ret < 0)
 			break;
 
@@ -214,6 +237,13 @@ static ssize_t dvb_dmxdev_buffer_read(struct dvb_ringbuffer *src,
 	if (count - todo)
 		wake_up_all(&src->queue);
 	return (count - todo) ? (count - todo) : ret;
+}
+
+static ssize_t dvb_dmxdev_buffer_read(struct dvb_ringbuffer *src,
+				      int non_blocking, char __user *buf,
+				      size_t count, loff_t *ppos)
+{
+	return __dvb_dmxdev_buffer_read(src, non_blocking, buf, count, false);
 }
 
 static struct dmx_frontend *get_fe(struct dmx_demux *demux, int type)
@@ -1688,7 +1718,12 @@ static ssize_t osborn_filter_read(struct dmxdev_filter *filter,
 			return dvb_dmxdev_read_sec(filter, file, buf, len, ppos);
 		}
 
-		ret = dvb_dmxdev_buffer_read(ring, true, buf + done, len, ppos);
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+		if (filter->osborn_events && filter->osborn_events->rec_chunk_size)
+			ret = __dvb_dmxdev_buffer_read(ring, true, buf + done, len, true);
+		else
+#endif
+			ret = dvb_dmxdev_buffer_read(ring, true, buf + done, len, ppos);
 		if (ret <= 0)
 			break;
 #ifdef CONFIG_DVB_OSBORN_COMPAT
