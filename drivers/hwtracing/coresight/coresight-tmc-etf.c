@@ -689,7 +689,7 @@ static int tmc_panic_sync_etf(struct coresight_device *csdev)
 
 	dev_dbg(&csdev->dev, "%s: success\n", __func__);
 out:
-	CS_UNLOCK(drvdata->base);
+	CS_LOCK(drvdata->base);
 	return 0;
 }
 

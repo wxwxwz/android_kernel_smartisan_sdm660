@@ -47,8 +47,11 @@ properties:
   qcom,disable-lpm:
     type: boolean
     description: |
-      Disable runtime autosuspend, automatic Hibern8, clock gating and
-      clock scaling on Osborn hosts with incompatible low power modes.
+      Opt in to disabling runtime autosuspend, automatic Hibern8, clock
+      gating, clock scaling and aggressive power collapse on Smartisan Osborn
+      hosts with the SDM660 UFS controller. This does not change gear, lane
+      count or power-mode negotiation, and does not bypass system suspend
+      and resume.
 
   rpm-level:
     $ref: /schemas/types.yaml#/definitions/uint32
