@@ -645,6 +645,8 @@ static void hfi_session_ftb_done(struct venus_core *core,
 			flags |= V4L2_QCOM_BUF_FLAG_EOS;
 		if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
 			flags |= V4L2_QCOM_BUF_DATA_CORRUPT;
+		if (hfi_flags & HFI_BUFFERFLAG_DECODEONLY)
+			flags |= V4L2_QCOM_BUF_FLAG_DECODEONLY;
 
 		/* An ordinary I picture is not necessarily an IDR picture. */
 		if (error == HFI_ERR_NONE && filled_len &&
