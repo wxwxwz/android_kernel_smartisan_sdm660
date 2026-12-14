@@ -1167,8 +1167,14 @@ static void kill_all_hid_devices(struct acc_dev *dev)
 
 static void acc_hid_unbind(struct acc_dev *dev)
 {
-	hid_unregister_driver(&acc_hid_driver);
+	/*
+	 * Drain registration first: the worker may have moved a device to
+	 * its local list and not yet published it to hid_list.
+	 */
+	flush_work(&dev->hid_work);
 	kill_all_hid_devices(dev);
+	flush_work(&dev->hid_work);
+	hid_unregister_driver(&acc_hid_driver);
 }
 
 static void acc_function_unbind(struct usb_configuration *c,
