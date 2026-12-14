@@ -103,6 +103,8 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 
 		if (filter && filter->state >= DMXDEV_STATE_GO)
 			return -EBUSY;
+		if (filter && filter->osborn_idx)
+			return -EOPNOTSUPP;
 		if (cmd == OSBORN_DMX_SET_BUFFER)
 			return osborn_import_output(dev, ring, owner, arg);
 		mode = *(u32 *)arg;
@@ -141,6 +143,7 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 				dev->dvr_notified = 0;
 			if (filter) {
 				osborn_events_reset(filter->osborn_events);
+				osborn_record_index_reset(filter, false);
 				filter->todo = 0;
 			}
 		}
@@ -166,6 +169,7 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 			dev->dvr_notified = 0;
 		if (filter) {
 			osborn_events_reset(filter->osborn_events);
+			osborn_record_index_reset(filter, false);
 			filter->todo = 0;
 		}
 		break;

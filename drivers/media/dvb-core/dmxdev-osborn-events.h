@@ -3,6 +3,94 @@
 #define OSBORN_DMX_EVENT_QUEUE_SIZE 500
 static_assert(OSBORN_DMX_GET_EVENT != DMX_REQBUFS);
 
+/*
+ * Index metadata does not pin recording-ring data. Keep this queue separate
+ * from section payload cursors and allocate it only for indexing.
+ */
+#define OSBORN_INDEX_QUEUE_SIZE 128
+
+struct osborn_index_slot {
+	struct osborn_dmx_index_event_info event;
+	size_t ring_offset;
+};
+
+struct osborn_index_queue {
+	u16 head, count, ready;
+	u64 watermark;
+	u64 event_cutoff[OSBORN_DMX_EVENT_QUEUE_SIZE];
+	struct osborn_index_slot entries[OSBORN_INDEX_QUEUE_SIZE];
+};
+
+static void osborn_index_reset(struct osborn_index_queue *q)
+{
+	if (q) {
+		q->head = 0;
+		q->count = 0;
+		q->ready = 0;
+		q->watermark = 0;
+	}
+}
+
+static struct osborn_index_slot *osborn_index_slot(struct osborn_index_queue *q,
+						  unsigned int pos)
+{
+	return &q->entries[(q->head + pos) % OSBORN_INDEX_QUEUE_SIZE];
+}
+
+static unsigned int osborn_index_rank(u64 type)
+{
+	if (type == OSBORN_DMX_IDX_PUSI)
+		return 0;
+	if (type == OSBORN_DMX_IDX_RAI)
+		return 1;
+	return 2;
+}
+
+static int osborn_index_enqueue(struct osborn_index_queue *q,
+				const struct osborn_dmx_index_event_info *event,
+				size_t ring_offset)
+{
+	unsigned int pos = q->count;
+	struct osborn_index_slot *slot;
+
+	/* Never insert ahead of already published or consumed entries. */
+	if (q->watermark == U64_MAX || event->match_tsp_num < q->watermark)
+		return -ERANGE;
+	if (q->count == OSBORN_INDEX_QUEUE_SIZE)
+		return -EOVERFLOW;
+
+	while (pos > q->ready) {
+		slot = osborn_index_slot(q, pos - 1);
+		if (slot->event.match_tsp_num < event->match_tsp_num ||
+		    (slot->event.match_tsp_num == event->match_tsp_num &&
+		     osborn_index_rank(slot->event.type) <= osborn_index_rank(event->type)))
+			break;
+		*osborn_index_slot(q, pos--) = *slot;
+	}
+	slot = osborn_index_slot(q, pos);
+	/* Start with zeroed ABI padding before returning the entry to userspace. */
+	memset(&slot->event, 0, sizeof(slot->event));
+	slot->event.type = event->type;
+	slot->event.pid = event->pid;
+	slot->event.match_tsp_num = event->match_tsp_num;
+	slot->event.last_pusi_tsp_num = event->last_pusi_tsp_num;
+	slot->event.stc = event->stc;
+	slot->ring_offset = ring_offset;
+	q->count++;
+	return 0;
+}
+
+static void osborn_index_advance(struct osborn_index_queue *q, u64 watermark)
+{
+	if (!q || watermark < q->watermark)
+		return;
+	q->watermark = watermark;
+	while (q->ready < q->count &&
+	       (watermark == U64_MAX ||
+		osborn_index_slot(q, q->ready)->event.match_tsp_num < watermark))
+		q->ready++;
+}
+
 struct osborn_event_queue {
 	struct osborn_dmx_events_mask mask;
 	/* GET_EVENT advances notified. Data slots stay until read/release. */
@@ -20,6 +108,38 @@ struct osborn_event_queue {
 		u16 type, length;
 	} entries[OSBORN_DMX_EVENT_QUEUE_SIZE];
 };
+
+static unsigned int osborn_index_ready(struct dmxdev_filter *f)
+{
+	lockdep_assert_held(&f->dev->lock);
+	if (!f->osborn_idx ||
+	    (f->osborn_events->mask.disable_mask & OSBORN_DMX_EVENT_NEW_INDEX_ENTRY))
+		return 0;
+	return f->osborn_idx->ready;
+}
+
+static void osborn_index_checkpoint(struct dmxdev_filter *f, unsigned int idx)
+{
+	if (f->osborn_idx)
+		f->osborn_idx->event_cutoff[idx] = osborn_record_index_next_packet(f);
+}
+
+static bool osborn_index_emit(struct dmxdev_filter *f,
+			      struct osborn_dmx_filter_event *event, u64 before)
+{
+	struct osborn_index_queue *q = f->osborn_idx;
+
+	if (!osborn_index_ready(f) ||
+	    osborn_index_slot(q, 0)->event.match_tsp_num >= before)
+		return false;
+	event->type = OSBORN_DMX_EVENT_NEW_INDEX_ENTRY;
+	memcpy(&event->params.index, &osborn_index_slot(q, 0)->event,
+	       sizeof(event->params.index));
+	q->head = (q->head + 1) % OSBORN_INDEX_QUEUE_SIZE;
+	q->count--;
+	q->ready--;
+	return true;
+}
 
 static void osborn_events_reset(struct osborn_event_queue *q)
 {
@@ -132,6 +252,8 @@ static bool osborn_events_ready(struct dmxdev_filter *f)
 
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_REC_CHUNK))
 		n = osborn_rec_chunks_ready(f);
+	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_INDEX_ENTRY))
+		n += osborn_index_ready(f);
 
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_SECTION))
 		n += q->count - q->notified - q->pending_crc - q->pending_status -
@@ -181,14 +303,16 @@ static int osborn_event_ioctl(struct dmxdev_filter *f, unsigned int cmd, void *a
 		}
 		dvb_ringbuffer_flush(ring);
 		osborn_events_reset(q);
+		osborn_record_index_reset(f, false);
 		f->todo = 0;
 	} else if (q->notified < q->count) {
 		struct osborn_dmx_section_event_info *sec = &event->params.section;
 
 		idx = (q->head + q->notified) % OSBORN_DMX_EVENT_QUEUE_SIZE;
-		/* Keep the last committed recording bytes ahead of EOS. */
-		if (q->entries[idx].type == OSBORN_DMX_EVENT_EOS &&
-		    osborn_rec_emit(f, event))
+		/* Do not return MARKER/STATUS ahead of older committed indexes. */
+		if (f->osborn_idx && osborn_index_emit(f, event, f->osborn_idx->event_cutoff[idx]))
+			return 0;
+		if (q->entries[idx].type == OSBORN_DMX_EVENT_EOS && osborn_rec_emit(f, event))
 			return 0;
 		q->notified++;
 		if (!q->entries[idx].length) {
@@ -214,7 +338,7 @@ static int osborn_event_ioctl(struct dmxdev_filter *f, unsigned int cmd, void *a
 		event->type = OSBORN_DMX_EVENT_NEW_SECTION;
 		sec->base_offset = sec->start_offset = q->entries[idx].offset;
 		sec->total_length = sec->actual_length = q->entries[idx].length;
-	} else if (osborn_rec_emit(f, event)) {
+	} else if (osborn_index_emit(f, event, U64_MAX) || osborn_rec_emit(f, event)) {
 		return 0;
 	} else if (q->timed_out) {
 		event->type = OSBORN_DMX_EVENT_SECTION_TIMEOUT;
@@ -276,6 +400,7 @@ static void osborn_status_event(struct dmxdev_filter *f, u16 type, u16 pid,
 		return;
 	}
 	idx = (q->head + q->count++) % OSBORN_DMX_EVENT_QUEUE_SIZE;
+	osborn_index_checkpoint(f, idx);
 	q->entries[idx].length = 0;
 	q->entries[idx].type = type;
 	if (type == OSBORN_DMX_EVENT_SECTION_CRC_ERROR) {

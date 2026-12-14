@@ -176,6 +176,7 @@ struct dmxdev_filter {
 	struct osborn_dmx_secure_mode sec_mode;
 	struct osborn_dmx_decoder_buffers decoder_buffers;
 	struct osborn_event_queue *osborn_events;
+	struct osborn_index_queue *osborn_idx;
 	struct list_head osborn_insertions;
 	struct osborn_dmx_output osborn;
 	u32 osborn_out_format;
