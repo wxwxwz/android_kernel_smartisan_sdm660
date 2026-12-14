@@ -1007,6 +1007,49 @@ undo_vddp:
 	return err;
 }
 
+static void ufs_qcom_init_dev_ref_clk_ctrl(struct ufs_qcom_host *host)
+{
+	struct ufs_hba *hba = host->hba;
+	struct device *dev = hba->dev;
+	struct resource *res;
+	const char *name;
+	void __iomem *base;
+
+	if (host->hw_ver.major >= 2) {
+		host->dev_ref_clk_ctrl_mmio = hba->mmio_base + REG_UFS_CFG1;
+		host->dev_ref_clk_en_mask = BIT(26);
+		return;
+	}
+
+	if (host->hw_ver.major != 1 ||
+	    !of_device_is_compatible(dev->of_node, "qcom,msm8994-ufshc"))
+		return;
+
+	/* The legacy second range is optional. Never treat named ICE as a clock. */
+	res = platform_get_resource(to_platform_device(dev), IORESOURCE_MEM, 1);
+	if (!res)
+		return;
+	if (of_property_present(dev->of_node, "reg-names")) {
+		if (of_property_read_string_index(dev->of_node, "reg-names", 1, &name) ||
+		    strcmp(name, "dev_ref_clk_ctrl_mem"))
+			return;
+	}
+	if (resource_size(res) < sizeof(u32) || !IS_ALIGNED(res->start, sizeof(u32))) {
+		dev_warn(dev, "invalid device reference clock resource\n");
+		return;
+	}
+
+	base = devm_ioremap_resource(dev, res);
+	if (IS_ERR(base)) {
+		dev_warn(dev, "could not map device reference clock resource: %ld\n",
+			 PTR_ERR(base));
+		return;
+	}
+
+	host->dev_ref_clk_ctrl_mmio = base;
+	host->dev_ref_clk_en_mask = BIT(5);
+}
+
 static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 {
 	if (host->dev_ref_clk_ctrl_mmio &&
@@ -1884,9 +1927,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 			dev_dbg(dev, "reset pinctrl unavailable: %d\n", err);
 	}
 
-
-	host->dev_ref_clk_ctrl_mmio = hba->mmio_base + REG_UFS_CFG1;
-	host->dev_ref_clk_en_mask = BIT(26);
+	ufs_qcom_init_dev_ref_clk_ctrl(host);
 
 	list_for_each_entry(clki, &hba->clk_list_head, list) {
 		if (!strcmp(clki->name, "core_clk_unipro"))

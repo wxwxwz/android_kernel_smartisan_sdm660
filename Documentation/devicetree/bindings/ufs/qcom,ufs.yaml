@@ -72,12 +72,17 @@ properties:
 
   reg:
     minItems: 1
-    maxItems: 2
+    items:
+      - description: UFS host controller register space.
+      - description: |
+          Optional device reference clock control register on revision 1
+          MSM8994 hardware, or the ICE register space on platforms that
+          provide it as a host resource.
 
   reg-names:
     items:
       - const: std
-      - const: ice
+      - enum: [ice, dev_ref_clk_ctrl_mem]
 
 required:
   - compatible
@@ -85,6 +90,18 @@ required:
 
 allOf:
   - $ref: qcom,ufs-common.yaml
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,msm8994-ufshc
+    else:
+      properties:
+        reg-names:
+          items:
+            - const: std
+            - const: ice
 
   - if:
       properties:
