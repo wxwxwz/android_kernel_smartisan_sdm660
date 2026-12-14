@@ -227,6 +227,7 @@ static int dvb_dmxdev_record_write_indexed(struct dmxdev_filter *f,
 					   const u8 *ts, size_t len, size_t other_len)
 {
 	struct dvb_ringbuffer *ring = &f->buffer;
+	struct osborn_index_stream *idx = osborn_record_index(f);
 	size_t pos;
 	int ret;
 
@@ -245,7 +246,8 @@ static int dvb_dmxdev_record_write_indexed(struct dmxdev_filter *f,
 
 overflow:
 	/* Keep older ready events if userspace disables auto-flush. */
-	osborn_record_index_break(osborn_record_index(f));
+	osborn_record_index_break(idx);
+	osborn_index_advance(&idx->queue, idx->packets);
 	return -EOVERFLOW;
 }
 #endif

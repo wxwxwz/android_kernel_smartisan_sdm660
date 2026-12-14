@@ -3,6 +3,15 @@
 
 #define OSBORN_INDEX_PIDS 8
 #define OSBORN_TS_PACKET_SIZE 188
+/* At most 184 payload bytes, each complete start code consumes four.
+ * One code can finish a preceding payload's prefix, plus PUSI and RAI.
+ */
+#define OSBORN_INDEX_PACKET_EVENTS (OSBORN_TS_PACKET_SIZE / 4 + 3)
+
+struct osborn_index_packet_events {
+	struct osborn_index_slot events[OSBORN_INDEX_PACKET_EVENTS];
+	unsigned int count;
+};
 
 struct osborn_index_pid {
 	struct osborn_index_parser parser;
@@ -13,6 +22,7 @@ struct osborn_index_pid {
 struct osborn_index_stream {
 	struct osborn_index_queue queue;
 	struct osborn_index_pid pids[OSBORN_INDEX_PIDS];
+	struct osborn_index_packet_events packet_events;
 	u64 packets;
 	unsigned int used;
 };
@@ -67,19 +77,18 @@ static void osborn_record_index_release(struct dmxdev_filter *f)
 	kvfree(stream);
 }
 
-struct osborn_index_packet_events {
-	struct osborn_dmx_index_event_info event[2]; /* PUSI and RAI */
-	unsigned int count;
-};
-
 static int osborn_record_index_collect(void *data,
-				       const struct osborn_dmx_index_event_info *event)
+				       const struct osborn_dmx_index_event_info *event,
+				       size_t match_offset)
 {
 	struct osborn_index_packet_events *out = data;
+	struct osborn_index_slot *slot;
 
-	if (out->count == ARRAY_SIZE(out->event))
+	if (out->count == ARRAY_SIZE(out->events))
 		return -EOVERFLOW;
-	out->event[out->count++] = *event;
+	slot = &out->events[out->count++];
+	slot->event = *event;
+	slot->ring_offset = match_offset;
 	return 0;
 }
 
@@ -90,7 +99,7 @@ static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
 				      size_t offset)
 {
 	struct osborn_index_stream *stream = osborn_record_index(f);
-	struct osborn_index_packet_events out = {};
+	struct osborn_index_packet_events *out;
 	struct osborn_index_queue *q;
 	u16 pid = ((ts[1] & 0x1f) << 8) | ts[2];
 	u64 packet, watermark;
@@ -102,6 +111,8 @@ static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
 		return -EOVERFLOW;
 
 	q = &stream->queue;
+	out = &stream->packet_events;
+	out->count = 0;
 	if (stream->packets == U64_MAX)
 		return -EOVERFLOW;
 	packet = stream->packets++;
@@ -114,18 +125,28 @@ static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
 			if (p->pid != pid)
 				continue;
 
-			ret = osborn_index_parse(&p->parser, ts, packet, p->types,
-						 osborn_record_index_collect, &out);
+			ret = osborn_index_parse(&p->parser, ts, packet, offset, p->types,
+						 osborn_record_index_collect, out);
 			if (ret)
 				return ret;
 			break;
 		}
 
 		/* A full queue cannot expose only one event of a two-event packet. */
-		if (out.count > OSBORN_INDEX_QUEUE_SIZE - q->count)
+		if (out->count > OSBORN_INDEX_QUEUE_SIZE - q->count)
 			return -EOVERFLOW;
-		for (i = 0; i < out.count; i++) {
-			ret = osborn_index_enqueue(q, &out.event[i], offset);
+		for (i = 0; i < out->count; i++) {
+			const struct osborn_index_slot *slot = &out->events[i];
+
+			if (slot->event.match_tsp_num < q->watermark ||
+			    slot->event.match_tsp_num > packet ||
+			    slot->ring_offset >= f->buffer.size)
+				return -ERANGE;
+		}
+		for (i = 0; i < out->count; i++) {
+			const struct osborn_index_slot *slot = &out->events[i];
+
+			ret = osborn_index_enqueue(q, &slot->event, slot->ring_offset);
 			if (ret)
 				return ret;
 		}
@@ -165,6 +186,9 @@ static int osborn_record_index_configure(struct dmxdev_filter *f,
 	    (p->enable && !p->types))
 		return -EINVAL;
 	if (p->enable && (p->types & ~(u64)OSBORN_INDEX_TYPES))
+		return -EOPNOTSUPP;
+	if (p->enable && (p->types & OSBORN_INDEX_MPEG_TYPES) &&
+	    f->video_codec != OSBORN_DMX_VIDEO_CODEC_MPEG2)
 		return -EOPNOTSUPP;
 
 	list_for_each_entry(feed, &f->feed.ts, next) {

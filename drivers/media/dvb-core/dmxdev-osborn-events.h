@@ -109,13 +109,26 @@ struct osborn_event_queue {
 	} entries[OSBORN_DMX_EVENT_QUEUE_SIZE];
 };
 
-static unsigned int osborn_index_ready(struct dmxdev_filter *f)
+static bool osborn_index_events_enabled(struct dmxdev_filter *f)
 {
 	lockdep_assert_held(&f->dev->lock);
-	if (!f->osborn_idx ||
-	    (f->osborn_events->mask.disable_mask & OSBORN_DMX_EVENT_NEW_INDEX_ENTRY))
-		return 0;
-	return f->osborn_idx->ready;
+	return f->osborn_idx &&
+	       !(f->osborn_events->mask.disable_mask & OSBORN_DMX_EVENT_NEW_INDEX_ENTRY);
+}
+
+static unsigned int osborn_index_ready(struct dmxdev_filter *f)
+{
+	return osborn_index_events_enabled(f) ? f->osborn_idx->ready : 0;
+}
+
+/* Only non-data events carry a recording checkpoint. EOS finalizes all PIDs. */
+static bool osborn_index_blocks(struct dmxdev_filter *f, unsigned int idx)
+{
+	struct osborn_event_queue *q = f->osborn_events;
+
+	return osborn_index_events_enabled(f) && !q->entries[idx].length &&
+	       q->entries[idx].type != OSBORN_DMX_EVENT_EOS &&
+	       f->osborn_idx->watermark < f->osborn_idx->event_cutoff[idx];
 }
 
 static void osborn_index_checkpoint(struct dmxdev_filter *f, unsigned int idx)
@@ -130,7 +143,8 @@ static bool osborn_index_emit(struct dmxdev_filter *f,
 	struct osborn_index_queue *q = f->osborn_idx;
 
 	if (!osborn_index_ready(f) ||
-	    osborn_index_slot(q, 0)->event.match_tsp_num >= before)
+	    (before != U64_MAX &&
+	     osborn_index_slot(q, 0)->event.match_tsp_num >= before))
 		return false;
 	event->type = OSBORN_DMX_EVENT_NEW_INDEX_ENTRY;
 	memcpy(&event->params.index, &osborn_index_slot(q, 0)->event,
@@ -250,6 +264,29 @@ static bool osborn_events_ready(struct dmxdev_filter *f)
 	struct osborn_event_queue *q = f->osborn_events;
 	unsigned int n = 0;
 
+	/*
+	 * Count only reachable events when a checkpoint awaits a backreference.
+	 * Ready indexes beyond that checkpoint must not make poll busy.
+	 */
+	if (osborn_index_events_enabled(f)) {
+		struct osborn_index_queue *index = f->osborn_idx;
+		unsigned int i;
+
+		for (i = q->notified; i < q->count; i++) {
+			unsigned int pos = (q->head + i) % OSBORN_DMX_EVENT_QUEUE_SIZE;
+
+			if (osborn_index_blocks(f, pos)) {
+				/* Ready entries are before the watermark and thus this cut. */
+				if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_INDEX_ENTRY))
+					n += index->ready;
+				return n && n >= q->mask.wakeup_threshold;
+			}
+			if (!(q->mask.no_wakeup_mask & q->entries[pos].type))
+				n++;
+		}
+		n = 0;
+	}
+
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_REC_CHUNK))
 		n = osborn_rec_chunks_ready(f);
 	if (!(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_NEW_INDEX_ENTRY))
@@ -268,7 +305,8 @@ static bool osborn_events_ready(struct dmxdev_filter *f)
 		n += q->pending_crc;
 	if (q->timed_out && !(q->mask.no_wakeup_mask & OSBORN_DMX_EVENT_SECTION_TIMEOUT))
 		n++;
-	return n >= q->mask.wakeup_threshold;
+	return (n || !osborn_index_events_enabled(f)) &&
+	       n >= q->mask.wakeup_threshold;
 }
 
 static int osborn_event_ioctl(struct dmxdev_filter *f, unsigned int cmd, void *arg)
@@ -309,11 +347,16 @@ static int osborn_event_ioctl(struct dmxdev_filter *f, unsigned int cmd, void *a
 		struct osborn_dmx_section_event_info *sec = &event->params.section;
 
 		idx = (q->head + q->notified) % OSBORN_DMX_EVENT_QUEUE_SIZE;
-		/* Do not return MARKER/STATUS ahead of older committed indexes. */
-		if (f->osborn_idx && osborn_index_emit(f, event, f->osborn_idx->event_cutoff[idx]))
-			return 0;
-		if (q->entries[idx].type == OSBORN_DMX_EVENT_EOS && osborn_rec_emit(f, event))
-			return 0;
+		/* Keep controls behind earlier indexes, including unresolved ones. */
+		if (q->entries[idx].type == OSBORN_DMX_EVENT_EOS) {
+			if (osborn_index_emit(f, event, U64_MAX) || osborn_rec_emit(f, event))
+				return 0;
+		} else if (osborn_index_events_enabled(f) && !q->entries[idx].length) {
+			if (osborn_index_emit(f, event, f->osborn_idx->event_cutoff[idx]))
+				return 0;
+			if (osborn_index_blocks(f, idx))
+				return -ENODATA;
+		}
 		q->notified++;
 		if (!q->entries[idx].length) {
 			event->type = q->entries[idx].type;

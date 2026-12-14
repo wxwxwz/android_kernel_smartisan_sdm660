@@ -6,13 +6,32 @@
 #include <linux/limits.h>
 #include <linux/types.h>
 
-#define OSBORN_INDEX_TYPES (OSBORN_DMX_IDX_PUSI | OSBORN_DMX_IDX_RAI)
+#define OSBORN_INDEX_MPEG_TYPES (OSBORN_DMX_IDX_MPEG_SEQ_HEADER | OSBORN_DMX_IDX_MPEG_GOP)
+#define OSBORN_INDEX_TYPES (OSBORN_DMX_IDX_PUSI | OSBORN_DMX_IDX_RAI | OSBORN_INDEX_MPEG_TYPES)
+
+struct osborn_index_origin {
+	u64 packet;
+	u64 pusi;
+	size_t ring_offset;
+	u8 byte_offset;
+};
+
+typedef int (*osborn_index_emit_t)(void *, const struct osborn_dmx_index_event_info *, size_t);
 
 struct osborn_index_parser {
 	u64 last_pusi;
 	u8 last_cc;
 	bool have_pusi;
 	bool have_cc;
+	bool pes;
+	bool pes_bounded;
+	u8 header[9];
+	u8 header_count;
+	u8 optional_left;
+	u8 prefix;
+	u8 match_offset;
+	u16 pes_left;
+	struct osborn_index_origin zero[2];
 };
 
 static inline void osborn_index_parser_reset(struct osborn_index_parser *p)
@@ -22,20 +41,108 @@ static inline void osborn_index_parser_reset(struct osborn_index_parser *p)
 
 static inline u64 osborn_index_unresolved(const struct osborn_index_parser *p)
 {
-	/* Packet header events never require looking at a subsequent packet. */
-	return U64_MAX;
+	return p->prefix ? p->zero[0].packet : U64_MAX;
+}
+
+static inline u8 osborn_index_match_offset(const struct osborn_index_parser *p)
+{
+	return p->match_offset;
+}
+
+static inline void osborn_index_es_reset(struct osborn_index_parser *p)
+{
+	p->pes = false;
+	p->prefix = 0;
+}
+
+static inline int osborn_index_es_byte(struct osborn_index_parser *p, u8 byte,
+				      const struct osborn_index_origin *origin,
+				      struct osborn_dmx_index_event_info *event,
+				      u64 types, osborn_index_emit_t emit, void *ctx)
+{
+	if (p->prefix == 3) {
+		u64 type = byte == 0xb3 ? OSBORN_DMX_IDX_MPEG_SEQ_HEADER :
+			   byte == 0xb8 ? OSBORN_DMX_IDX_MPEG_GOP : 0;
+
+		p->prefix = 0;
+		if (type & types) {
+			event->type = type;
+			event->match_tsp_num = p->zero[0].packet;
+			event->last_pusi_tsp_num = p->zero[0].pusi;
+			p->match_offset = p->zero[0].byte_offset;
+			return emit(ctx, event, p->zero[0].ring_offset);
+		}
+	}
+	if (!byte) {
+		if (p->prefix == 2) {
+			p->zero[0] = p->zero[1];
+			p->zero[1] = *origin;
+		} else {
+			p->zero[p->prefix++] = *origin;
+		}
+	} else if (byte == 1 && p->prefix == 2) {
+		p->prefix = 3;
+	} else {
+		p->prefix = 0;
+	}
+	return 0;
+}
+
+static inline int osborn_index_pes_byte(struct osborn_index_parser *p, u8 byte,
+				       const struct osborn_index_origin *origin,
+				       struct osborn_dmx_index_event_info *event,
+				       u64 types, osborn_index_emit_t emit, void *ctx)
+{
+	if (p->header_count < sizeof(p->header)) {
+		unsigned int n;
+
+		p->header[p->header_count++] = byte;
+		if (p->header_count != sizeof(p->header))
+			return 0;
+		n = (p->header[4] << 8) | p->header[5];
+		/* MPEG-2, clear video PES only; never scan the optional header. */
+		if (p->header[0] || p->header[1] || p->header[2] != 1 ||
+		    (p->header[3] & 0xf0) != 0xe0 ||
+		    (p->header[6] & 0xf0) != 0x80 ||
+		    (p->header[7] & 0xc0) == 0x40 ||
+		    ((p->header[7] & 0xc0) == 0x80 && byte < 5) ||
+		    ((p->header[7] & 0xc0) == 0xc0 && byte < 10) ||
+		    (n && n < 3U + byte)) {
+			osborn_index_es_reset(p);
+			return 0;
+		}
+		/* An aligned video PES starts at a new access/sync boundary. */
+		if (p->header[6] & 0x04)
+			p->prefix = 0;
+		p->pes_bounded = n != 0;
+		p->pes_left = n ? n - 3 : 0;
+		p->optional_left = byte;
+		return 0;
+	}
+	if (p->pes_bounded) {
+		if (!p->pes_left)
+			return 0;
+		p->pes_left--;
+	}
+	if (p->optional_left) {
+		p->optional_left--;
+		return 0;
+	}
+	return osborn_index_es_byte(p, byte, origin, event, types, emit, ctx);
 }
 
 /* Called only for a complete committed packet of the selected recording PID. */
 static inline int osborn_index_parse(
-	struct osborn_index_parser *p, const u8 ts[188], u64 nr, u64 types,
-	int (*emit)(void *, const struct osborn_dmx_index_event_info *), void *ctx)
+	struct osborn_index_parser *p, const u8 ts[188], u64 nr,
+	size_t ring_offset, u64 types, osborn_index_emit_t emit, void *ctx)
 {
 	struct osborn_dmx_index_event_info event = { .match_tsp_num = nr };
 	unsigned int afc = (ts[3] >> 4) & 3;
 	unsigned int cc = ts[3] & 15;
 	bool payload = afc & 1;
 	u8 adaptation = 0;
+	unsigned int i;
+	struct osborn_index_origin origin;
 	int ret;
 
 	if (ts[0] != 0x47 || (ts[1] & 0x80) || (ts[3] & 0xc0) ||
@@ -53,25 +160,34 @@ static inline int osborn_index_parse(
 		/* A repeated continuity counter cannot establish a new anchor. */
 		if (cc == p->last_cc) {
 			p->have_pusi = false;
+			osborn_index_es_reset(p);
 			return 0;
 		}
-		if (cc != ((p->last_cc + 1) & 15))
+		if (cc != ((p->last_cc + 1) & 15)) {
 			p->have_pusi = false;
+			osborn_index_es_reset(p);
+		}
 	}
 	if (payload) {
 		p->last_cc = cc;
 		p->have_cc = true;
 	}
 
+	p->match_offset = 0;
 	event.pid = ((ts[1] & 0x1f) << 8) | ts[2];
 	/* OEM software demux leaves STC zero without a timestamp converter. */
 	if (payload && (ts[1] & 0x40)) {
+		if (!p->pes || p->header_count < sizeof(p->header) ||
+		    p->optional_left || (p->pes_bounded && p->pes_left))
+			p->prefix = 0;
+		p->pes = true;
+		p->header_count = 0;
 		p->last_pusi = nr;
 		p->have_pusi = true;
 		if (types & OSBORN_DMX_IDX_PUSI) {
 			event.type = OSBORN_DMX_IDX_PUSI;
 			event.last_pusi_tsp_num = nr;
-			ret = emit(ctx, &event);
+			ret = emit(ctx, &event, ring_offset);
 			if (ret)
 				return ret;
 		}
@@ -80,7 +196,21 @@ static inline int osborn_index_parse(
 	    (types & OSBORN_DMX_IDX_RAI)) {
 		event.type = OSBORN_DMX_IDX_RAI;
 		event.last_pusi_tsp_num = p->last_pusi;
-		return emit(ctx, &event);
+		ret = emit(ctx, &event, ring_offset);
+		if (ret)
+			return ret;
+	}
+	if (!payload || !p->pes || !p->have_pusi || !(types & OSBORN_INDEX_MPEG_TYPES))
+		return 0;
+	origin = (struct osborn_index_origin){
+		.packet = nr, .pusi = p->last_pusi, .ring_offset = ring_offset,
+	};
+	i = (afc & 2) ? 5 + ts[4] : 4;
+	for (; i < 188 && p->pes; i++) {
+		origin.byte_offset = i;
+		ret = osborn_index_pes_byte(p, ts[i], &origin, &event, types, emit, ctx);
+		if (ret)
+			return ret;
 	}
 	return 0;
 }
