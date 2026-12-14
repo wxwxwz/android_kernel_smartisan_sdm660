@@ -141,6 +141,7 @@ int mmc_osborn_fallback_sdr104(struct mmc_card *card);
 #ifdef CONFIG_DEBUG_FS
 #ifdef CONFIG_MMC_RING_BUFFER
 bool mmc_skip_clk_scale_freq_update(struct mmc_host *host);
+void mmc_clk_scaling_clear_vote(struct mmc_host *host);
 void mmc_osborn_clock_change(struct mmc_host *host);
 unsigned int mmc_osborn_last_clock(struct mmc_host *host);
 void mmc_osborn_record(struct mmc_host *host, struct mmc_request *mrq, bool done);

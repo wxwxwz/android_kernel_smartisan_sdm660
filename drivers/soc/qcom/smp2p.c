@@ -94,6 +94,7 @@ struct smp2p_smem_item {
  * @irq_falling:bitmap to mark irq bits for falling detection
  * @state:	smem state handle
  * @lock:	spinlock to protect read-modify-write of the value
+ * @notify_pending: outstanding doorbell for a published outbound value
  */
 struct smp2p_entry {
 	struct list_head node;
@@ -111,6 +112,7 @@ struct smp2p_entry {
 	struct qcom_smem_state *state;
 
 	spinlock_t lock;
+	unsigned long notify_pending;
 };
 
 #define SMP2P_INBOUND	0
@@ -133,6 +135,7 @@ struct smp2p_entry {
  * @valid_entries: already scanned inbound entries
  * @ssr_ack_enabled: SMP2P_FEATURE_SSR_ACK feature is supported and was enabled
  * @ssr_ack: current cached state of the local ack bit
+ * @ssr_ack_pending: published ACK whose doorbell still needs notification
  * @negotiation_done: whether negotiating finished
  * @local_pid:	processor id of the inbound edge
  * @remote_pid:	processor id of the outbound edge
@@ -165,6 +168,7 @@ struct qcom_smp2p {
 
 	bool ssr_ack_enabled;
 	bool ssr_ack;
+	bool ssr_ack_pending;
 	bool negotiation_done;
 
 	unsigned local_pid;
@@ -342,49 +346,69 @@ static void osborn_smp2p_add(struct qcom_smp2p *edge)
 	mutex_unlock(&osborn_smp2p_lock);
 }
 
-static void qcom_smp2p_kick(struct qcom_smp2p *smp2p)
+/* Success means the local transport accepted the doorbell, not a peer ACK. */
+static int qcom_smp2p_kick(struct qcom_smp2p *smp2p)
 {
-	if (IS_ENABLED(CONFIG_DEBUG_FS) && smp2p->osborn)
-		atomic_inc(&smp2p->sent);
+	int ret;
 
-	/* Make sure any updated data is written before the kick */
+	/* Make sure any updated data is written before the kick. */
 	wmb();
 
 	if (smp2p->mbox_chan) {
-		mbox_send_message(smp2p->mbox_chan, NULL);
+		ret = mbox_send_message(smp2p->mbox_chan, NULL);
+		if (ret < 0)
+			return ret;
 		mbox_client_txdone(smp2p->mbox_chan, 0);
 	} else {
-		regmap_write(smp2p->ipc_regmap, smp2p->ipc_offset, BIT(smp2p->ipc_bit));
+		ret = regmap_write(smp2p->ipc_regmap, smp2p->ipc_offset,
+				   BIT(smp2p->ipc_bit));
+		if (ret)
+			return ret;
 	}
+
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && smp2p->osborn)
+		atomic_inc(&smp2p->sent);
+	return 0;
+}
+
+static bool qcom_smp2p_peer_restart_done(struct qcom_smp2p *smp2p)
+{
+	return !!(READ_ONCE(smp2p->in->flags) & BIT(SMP2P_FLAGS_RESTART_DONE_BIT));
 }
 
 static bool qcom_smp2p_check_ssr(struct qcom_smp2p *smp2p)
 {
-	struct smp2p_smem_item *in = smp2p->in;
-	bool restart;
-
-	if (!smp2p->ssr_ack_enabled)
-		return false;
-
-	restart = in->flags & BIT(SMP2P_FLAGS_RESTART_DONE_BIT);
-
-	return restart != smp2p->ssr_ack;
+	return smp2p->ssr_ack_enabled &&
+	       (smp2p->ssr_ack_pending ||
+		qcom_smp2p_peer_restart_done(smp2p) != smp2p->ssr_ack);
 }
 
 static void qcom_smp2p_do_ssr_ack(struct qcom_smp2p *smp2p)
 {
 	struct smp2p_smem_item *out = smp2p->out;
+	bool peer_done = qcom_smp2p_peer_restart_done(smp2p);
 	u32 val;
+	int ret;
 
+	/* The peer may change RESTART_DONE while nested IRQ handlers run. */
+	if (peer_done != smp2p->ssr_ack) {
+		val = READ_ONCE(out->flags) & ~BIT(SMP2P_FLAGS_RESTART_ACK_BIT);
+		if (peer_done)
+			val |= BIT(SMP2P_FLAGS_RESTART_ACK_BIT);
+		WRITE_ONCE(out->flags, val);
+		smp2p->ssr_ack = peer_done;
+		smp2p->ssr_ack_pending = true;
+	}
+	if (!smp2p->ssr_ack_pending)
+		return;
+
+	ret = qcom_smp2p_kick(smp2p);
+	if (ret) {
+		dev_warn_ratelimited(smp2p->dev, "failed to notify SSR ACK: %d\n", ret);
+		return;
+	}
+	smp2p->ssr_ack_pending = false;
 	trace_smp2p_ssr_ack(smp2p->dev);
-	smp2p->ssr_ack = !smp2p->ssr_ack;
-
-	val = out->flags & ~BIT(SMP2P_FLAGS_RESTART_ACK_BIT);
-	if (smp2p->ssr_ack)
-		val |= BIT(SMP2P_FLAGS_RESTART_ACK_BIT);
-	out->flags = val;
-
-	qcom_smp2p_kick(smp2p);
 }
 
 static void qcom_smp2p_negotiate(struct qcom_smp2p *smp2p)
@@ -622,20 +646,27 @@ static int smp2p_update_bits(void *data, u32 mask, u32 value)
 	unsigned long flags;
 	u32 orig;
 	u32 val;
+	int ret;
 
 	spin_lock_irqsave(&entry->lock, flags);
 	val = orig = readl(entry->value);
 	val = (val & ~mask) | (value & mask);
-	if (val != orig)
+	if (val != orig) {
 		writel(val, entry->value);
+		set_bit(0, &entry->notify_pending);
+	}
 	spin_unlock_irqrestore(&entry->lock, flags);
 
-	trace_smp2p_update_bits(entry, orig, val);
-
 	if (val != orig)
-		qcom_smp2p_kick(entry->smp2p);
+		trace_smp2p_update_bits(entry, orig, val);
 
-	return 0;
+	/* Retry a failed doorbell even if the state word did not change. */
+	if (!test_and_clear_bit(0, &entry->notify_pending))
+		return 0;
+	ret = qcom_smp2p_kick(entry->smp2p);
+	if (ret)
+		set_bit(0, &entry->notify_pending);
+	return ret;
 }
 
 /* Stock SDM630 and SDM660 use bit 12 of ADSP's separate sleepstate item. */
@@ -645,10 +676,16 @@ static int osborn_sleep_event(struct notifier_block *nb, unsigned long event, vo
 {
 	struct qcom_smp2p *edge = container_of(nb, struct qcom_smp2p, sleep_pm);
 
+	int ret;
+
 	if (event == PM_SUSPEND_PREPARE)
-		smp2p_update_bits(&edge->sleepstate, OSBORN_PROC_AWAKE, 0);
+		ret = smp2p_update_bits(&edge->sleepstate, OSBORN_PROC_AWAKE, 0);
 	else if (event == PM_POST_SUSPEND)
-		smp2p_update_bits(&edge->sleepstate, OSBORN_PROC_AWAKE, OSBORN_PROC_AWAKE);
+		ret = smp2p_update_bits(&edge->sleepstate, OSBORN_PROC_AWAKE, OSBORN_PROC_AWAKE);
+	else
+		return NOTIFY_DONE;
+	if (ret)
+		dev_warn_ratelimited(edge->dev, "failed to notify ADSP sleepstate: %d\n", ret);
 	return NOTIFY_DONE;
 }
 
@@ -908,7 +945,9 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	}
 
 	/* Install the RX handler before asking the peer to respond. */
-	qcom_smp2p_kick(smp2p);
+	ret = qcom_smp2p_kick(smp2p);
+	if (ret)
+		dev_warn(smp2p->dev, "failed to notify initial SMP2P state: %d\n", ret);
 	return 0;
 
 set_wake_irq_fail:

@@ -6,13 +6,13 @@
 
 config IPC_LOGGING
 	bool "Debug Logging for IPC Drivers"
-	depends on OSBORN_CORE_COMPAT && TRACING
-	default y
+	depends on OSBORN_CORE_COMPAT
+	default y if TRACING
 	help
 	  Build the legacy IPC log recorder on Osborn. This does not enable
-	  any producer. The debugfs reader is available only with DEBUG_FS.
-	  With the reader disabled, kernel clients can still extract the
-	  buffered data directly through the IPC logging API.
+	  any producer. The recorder does not require ftrace. If DEBUG_FS is
+	  disabled, kernel clients can still extract buffered data directly
+	  through the IPC logging API without a debugfs reader.
 
 config QCOM_RTB
 	bool "Qualcomm register trace buffer for Osborn"

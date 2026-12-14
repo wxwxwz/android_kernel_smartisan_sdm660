@@ -1409,6 +1409,10 @@ static void delayed_process_buf_func(struct work_struct *work)
 
 	if (!(inst->streamon_out & inst->streamon_cap))
 		goto unlock;
+	/* Pair with flush completion before releasing delayed buffers. */
+	if (inst->core->is_osborn && (smp_load_acquire(&inst->osborn_decoder_flush_type) ||
+				      READ_ONCE(inst->session_error)))
+		goto unlock;
 
 	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list) {
 		if (buf->flags & HFI_BUFFERFLAG_READONLY)

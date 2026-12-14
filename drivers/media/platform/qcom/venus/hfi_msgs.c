@@ -544,6 +544,30 @@ static void hfi_session_flush_done(struct venus_core *core,
 		return;
 	}
 
+	if (core->is_osborn && inst->session_type == VIDC_SESSION_TYPE_DEC) {
+		bool notify;
+
+		spin_lock(&inst->osborn_decoder_flush_lock);
+		if (!inst->osborn_decoder_flush_type ||
+		    inst->osborn_decoder_flush_type != pkt->flush_type) {
+			spin_unlock(&inst->osborn_decoder_flush_lock);
+			return;
+		}
+		notify = inst->osborn_decoder_flush_notify;
+		inst->osborn_decoder_flush_notify = false;
+		WRITE_ONCE(inst->osborn_decoder_flush_error, pkt->error_type);
+		if (notify && pkt->error_type != HFI_ERR_NONE)
+			WRITE_ONCE(inst->session_error, true);
+		/* Publish the completion result before unblocking buffer submissions. */
+		smp_store_release(&inst->osborn_decoder_flush_type, 0);
+		if (inst->ops->osborn_decoder_flush_done)
+			inst->ops->osborn_decoder_flush_done(inst, pkt->flush_type,
+							     pkt->error_type, notify);
+		complete_all(&inst->osborn_decoder_flush_done);
+		spin_unlock(&inst->osborn_decoder_flush_lock);
+		return;
+	}
+
 	inst->error = pkt->error_type;
 	complete(&inst->done);
 	if (inst->ops->flush_done)

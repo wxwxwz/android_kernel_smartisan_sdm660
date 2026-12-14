@@ -45,14 +45,20 @@ struct decode_context {
 };
 
 struct dentry;
+struct ipc_log_context;
 
 #if defined(CONFIG_IPC_LOGGING) && defined(CONFIG_DEBUG_FS)
 struct dentry *ipc_log_debugfs_root(void);
+void check_and_create_debugfs(void);
+void create_ctx_debugfs(struct ipc_log_context *ctx, const char *name);
 #else
 static inline struct dentry *ipc_log_debugfs_root(void)
 {
 	return ERR_PTR(-ENODEV);
 }
+
+static inline void check_and_create_debugfs(void) { }
+static inline void create_ctx_debugfs(struct ipc_log_context *ctx, const char *name) { }
 #endif
 
 #ifdef CONFIG_IPC_LOGGING
@@ -233,8 +239,9 @@ int add_deserialization_func(void *ctxt, int type,
 /*
  * ipc_log_context_destroy: Destroy debug log context
  *
- * Stop producers and direct extractors first. Return before unloading
- * modules that own registered decoder callbacks.
+ * The owner must stop writers, direct readers and other context API users
+ * before teardown. Existing debugfs reads are drained here; do not unload
+ * a decoder's module before this operation returns.
  *
  * @ctxt: debug log context created by calling ipc_log_context_create API.
  */

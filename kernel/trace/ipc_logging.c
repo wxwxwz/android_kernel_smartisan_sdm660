@@ -2,7 +2,6 @@
 /* Copyright (c) 2012-2017, The Linux Foundation. All rights reserved.
  * Smartisan Osborn IPC logging. Keep v3 dump prefixes and TSV messages.
  */
-#include <linux/debugfs.h>
 #include <linux/export.h>
 #include <linux/of.h>
 #include <linux/sched/clock.h>
@@ -371,6 +370,7 @@ void *ipc_log_context_create(int pages, const char *name, u16 version)
 		goto fail;
 	spin_lock_init(&ctx->lock);
 	init_waitqueue_head(&ctx->wait);
+	ipc_log_ctx_debugfs_init(ctx);
 	ctx->log_id = (u64)(uintptr_t)ctx;
 	ctx->version = IPC_LOG_VERSION;
 	ctx->user_version = version;
@@ -415,7 +415,7 @@ int ipc_log_context_destroy(void *context)
 	WRITE_ONCE(ctx->stopping, true);
 	spin_unlock_irqrestore(&ctx->lock, flags);
 	wake_up_interruptible_all(&ctx->wait);
-	debugfs_remove(ctx->dent);
+	ipc_log_ctx_debugfs_remove(ctx);
 	ipc_free_pages(ctx);
 	return 0;
 }

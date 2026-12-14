@@ -452,6 +452,11 @@
 	};
 
 	pmic@0 {
+		rtc@6000 {
+			qcom,qpnp-rtc-write = <0>;
+			qcom,qpnp-rtc-alarm-pwrup = <0>;
+		};
+
 		pm660_misc: misc@900 {
 			compatible = "qcom,qpnp-misc";
 			reg = <0x900>;

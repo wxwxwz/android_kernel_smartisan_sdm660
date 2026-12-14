@@ -8,6 +8,7 @@
 #include <linux/export.h>
 #include <linux/debugfs.h>
 #include <linux/fs.h>
+#include <linux/kstrtox.h>
 #include <linux/of.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -386,6 +387,7 @@ struct mmc_log_entry {
 };
 
 struct mmc_osborn_log {
+	struct mmc_host *host;
 	unsigned long clk_ts;
 	unsigned int old_rate, last_clock;
 	unsigned int max_frequency;
@@ -402,8 +404,10 @@ void mmc_trace_init(struct mmc_host *host)
 {
 	struct mmc_osborn_log *log = kvzalloc(sizeof(*log), GFP_KERNEL);
 
-	if (log)
+	if (log) {
 		spin_lock_init(&log->lock);
+		log->host = host;
+	}
 	host->osborn_log = log;
 }
 
@@ -682,6 +686,33 @@ bool mmc_skip_clk_scale_freq_update(struct mmc_host *host)
 	return host->osborn_log && READ_ONCE(host->osborn_log->skip_clk_scale_freq_update);
 }
 
+static ssize_t mmc_skip_clk_scale_write(struct file *file, const char __user *buf,
+					size_t count, loff_t *ppos)
+{
+	struct mmc_osborn_log *log = container_of(file->private_data,
+						  struct mmc_osborn_log,
+						  skip_clk_scale_freq_update);
+	bool skip;
+
+	/* Match debugfs_create_bool(): malformed writes leave the value alone. */
+	if (kstrtobool_from_user(buf, count, &skip))
+		return count;
+
+	mmc_claim_host(log->host);
+	WRITE_ONCE(log->skip_clk_scale_freq_update, skip);
+	mmc_clk_scaling_clear_vote(log->host);
+	mmc_release_host(log->host);
+	return count;
+}
+
+static const struct file_operations mmc_skip_clk_scale_fops = {
+	.owner		= THIS_MODULE,
+	.open		= simple_open,
+	.read		= debugfs_read_file_bool,
+	.write		= mmc_skip_clk_scale_write,
+	.llseek		= default_llseek,
+};
+
 static int mmc_scale_set(struct mmc_host *host, u64 val, bool limit)
 {
 	unsigned long freq = val;
@@ -817,8 +848,9 @@ void mmc_add_host_debugfs(struct mmc_host *host)
 		log->max_frequency = host->f_max;
 		debugfs_create_file_unsafe("max_clock", 0600, root, host, &mmc_max_clock_fops);
 		debugfs_create_file_unsafe("scale", 0600, root, host, &mmc_scale_fops);
-		debugfs_create_bool("skip_clk_scale_freq_update", 0600, root,
-				    &log->skip_clk_scale_freq_update);
+		debugfs_create_file("skip_clk_scale_freq_update", 0600, root,
+				    &log->skip_clk_scale_freq_update,
+				    &mmc_skip_clk_scale_fops);
 		debugfs_create_bool("cmdq_task_history", 0600, root, &log->cmdq_thist_enabled);
 	} else {
 		debugfs_create_u32("max_clock", 0400, root, &host->f_max);

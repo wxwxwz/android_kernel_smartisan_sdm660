@@ -94,19 +94,42 @@ static const struct debugfs_short_fops osborn_ipc_cont_fops = {
 
 void create_ctx_debugfs(struct ipc_log_context *ctx, const char *name)
 {
-	struct dentry *root = ipc_log_debugfs_root();
-	struct dentry *dir;
+	struct dentry *root, *dir, *file;
 
-	if (IS_ERR_OR_NULL(root) || !ctx || !name || ctx->dent)
+	if (!ctx || !name)
+		return;
+	guard(mutex)(&ctx->debugfs_lock);
+	if (ctx->dent || READ_ONCE(ctx->stopping))
+		return;
+
+	root = ipc_log_debugfs_root();
+	if (IS_ERR_OR_NULL(root))
 		return;
 	dir = debugfs_create_dir(name, root);
 	if (IS_ERR_OR_NULL(dir))
 		return;
+
+	file = debugfs_create_file("log", 0444, dir, ctx, &osborn_ipc_log_fops);
+	if (IS_ERR_OR_NULL(file))
+		goto rollback;
+	file = debugfs_create_file("log_cont", 0444, dir, ctx, &osborn_ipc_cont_fops);
+	if (IS_ERR_OR_NULL(file))
+		goto rollback;
 	ctx->dent = dir;
-	debugfs_create_file("log", 0444, dir, ctx, &osborn_ipc_log_fops);
-	debugfs_create_file("log_cont", 0444, dir, ctx, &osborn_ipc_cont_fops);
+	return;
+
+rollback:
+	debugfs_remove(dir);
 }
 EXPORT_SYMBOL(create_ctx_debugfs);
+
+void ipc_log_ctx_debugfs_remove(struct ipc_log_context *ctx)
+{
+	/* The core has already woken sleepers. debugfs drains active reads. */
+	guard(mutex)(&ctx->debugfs_lock);
+	debugfs_remove(ctx->dent);
+	ctx->dent = NULL;
+}
 
 static int __init osborn_ipc_init(void)
 {
