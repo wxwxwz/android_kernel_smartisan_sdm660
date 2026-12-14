@@ -25,6 +25,9 @@ struct task_struct;
 
 #ifdef CONFIG_OSBORN_RAVG
 void __init osborn_ravg_init(void);
+void osborn_ravg_start(struct rq *rq, struct task_struct *p);
+void osborn_ravg_cancel_start(struct rq *rq, struct task_struct *p);
+void osborn_ravg_retire(struct rq *rq, struct task_struct *p);
 void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p);
 void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p);
 void osborn_ravg_switch(struct rq *rq, struct task_struct *prev,

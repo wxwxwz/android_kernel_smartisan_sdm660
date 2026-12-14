@@ -2245,7 +2245,7 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	rq->queue_mask |= p->sched_class->queue_mask;
 	p->sched_class->enqueue_task(rq, p, flags);
 	/* RT, DL and stop own their class queue edges. */
-	if (p->sched_class == &fair_sched_class && !p->se.sched_delayed)
+	if (p->sched_class == &fair_sched_class && p->se.on_rq && !p->se.sched_delayed)
 		osborn_ravg_enqueue(rq, p);
 	osborn_st_enqueue(p, cpu_of(rq));
 	osborn_trace_queue(rq, p, true);
@@ -5621,7 +5621,13 @@ void wake_up_new_task(struct task_struct *p)
 	post_init_entity_util_avg(p);
 	trace_android_rvh_new_task_stats(p);
 
+#ifdef CONFIG_OSBORN_RAVG
+	osborn_ravg_start(rq, p);
+#endif
 	activate_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_INITIAL);
+#ifdef CONFIG_OSBORN_RAVG
+	osborn_ravg_cancel_start(rq, p);
+#endif
 	trace_sched_wakeup_new(p);
 	wakeup_preempt(rq, p, wake_flags);
 	if (p->sched_class->task_woken) {

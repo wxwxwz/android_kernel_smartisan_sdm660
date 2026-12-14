@@ -7305,7 +7305,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		util_est_enqueue(&rq->cfs, p);
 #ifdef CONFIG_CGROUP_SCHEDTUNE
 		if (p->osborn_group_id)
-			osborn_group_account(p, p->se.avg.util_avg);
+			osborn_group_account(p, true);
 #endif
 	}
 
@@ -7541,7 +7541,7 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 #ifdef CONFIG_CGROUP_SCHEDTUNE
 	if (p->osborn_group_id)
-		osborn_group_account(p, 0);
+		osborn_group_account(p, false);
 #endif
 	if (!p->se.sched_delayed)
 		util_est_dequeue(&rq->cfs, p);

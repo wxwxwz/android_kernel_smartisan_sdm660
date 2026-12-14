@@ -10,7 +10,7 @@ static inline unsigned long osborn_st_util(int cpu, unsigned long util) { return
 unsigned int osborn_child_load_pct(void);
 void init_new_task_load(struct task_struct *p, bool idle_task);
 void add_new_task_to_grp(struct task_struct *p);
-void osborn_group_account(struct task_struct *p, unsigned long util);
+void osborn_group_account(struct task_struct *p, bool runnable);
 void osborn_group_tick(struct task_struct *p);
 bool osborn_st_boost_on_big(void);
 bool osborn_st_capacity_boost(struct task_struct *p);

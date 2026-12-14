@@ -71,6 +71,11 @@ extern int sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *ka
 extern void sched_cancel_fork(struct task_struct *p);
 extern void sched_post_fork(struct task_struct *p);
 extern void sched_dead(struct task_struct *p);
+#ifdef CONFIG_OSBORN_RAVG
+void sched_exit(struct task_struct *p);
+#else
+static inline void sched_exit(struct task_struct *p) { }
+#endif
 
 void __noreturn do_task_dead(void);
 void __noreturn make_task_dead(int signr);

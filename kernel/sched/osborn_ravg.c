@@ -23,6 +23,8 @@ struct osborn_ravg {
 	u16 active_windows;
 	u8 buckets[RAVG_BUCKETS];
 	bool queued;
+	bool starting;
+	bool retired;
 };
 
 struct osborn_ravg_clock {
@@ -280,7 +282,7 @@ static void ravg_update(struct rq *rq, struct task_struct *p, u64 now, bool runn
 	u32 tail, first, scaled, old_demand, old_predicted;
 
 	lockdep_assert_rq_held(rq);
-	if (!r || is_idle_task(p) || (READ_ONCE(p->flags) & PF_EXITING) ||
+	if (!r || r->retired || is_idle_task(p) || (READ_ONCE(p->flags) & PF_EXITING) ||
 	    now <= r->mark_start)
 		return;
 	old_demand = r->demand;
@@ -318,10 +320,61 @@ static void ravg_update(struct rq *rq, struct task_struct *p, u64 now, bool runn
 		}
 	}
 mark:
-	if (r->queued)
+	if (r->queued) {
 		ravg_rq_change(rq, (s64)r->demand - old_demand,
 			       (s64)r->pred_demand - old_predicted, 0);
+		if (r->demand != old_demand && p->sched_class == &fair_sched_class)
+			osborn_group_account(p, true);
+	}
 	r->mark_start = now;
+}
+
+void osborn_ravg_start(struct rq *rq, struct task_struct *p)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+
+	lockdep_assert_rq_held(rq);
+	if (!r || r->mark_start || r->queued || r->retired)
+		return;
+	r->mark_start = ktime_get_mono_fast_ns();
+	r->starting = true;
+}
+
+/* Some classes can accept task activation without inserting the entity. */
+void osborn_ravg_cancel_start(struct rq *rq, struct task_struct *p)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+
+	lockdep_assert_rq_held(rq);
+	if (r && r->starting) {
+		r->mark_start = 0;
+		r->starting = false;
+	}
+}
+
+void osborn_ravg_retire(struct rq *rq, struct task_struct *p)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+
+	lockdep_assert_rq_held(rq);
+	if (!r || r->retired)
+		return;
+
+	/*
+	 * The task remains on its native queue until the normal detach.
+	 * Its contribution is zero from here; keep the occupancy until then.
+	 */
+	if (r->queued)
+		ravg_rq_change(rq, -(s64)r->demand, -(s64)r->pred_demand, 0);
+	r->retired = true;
+	r->starting = false;
+	r->sum = 0;
+	r->curr_window = 0;
+	r->active_windows = 0;
+	memset(r->history, 0, sizeof(r->history));
+	memset(r->buckets, 0, sizeof(r->buckets));
+	WRITE_ONCE(r->demand, 0);
+	WRITE_ONCE(r->pred_demand, 0);
 }
 
 void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p)
@@ -330,9 +383,14 @@ void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p)
 
 	if (!r || r->queued)
 		return;
-	ravg_update(rq, p, ktime_get_mono_fast_ns(), false);
+	if (r->starting)
+		r->starting = false;
+	else
+		ravg_update(rq, p, ktime_get_mono_fast_ns(), false);
 	ravg_rq_change(rq, r->demand, r->pred_demand, 1);
 	r->queued = true;
+	if (p->sched_class == &fair_sched_class)
+		osborn_group_account(p, true);
 }
 
 void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p)
