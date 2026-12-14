@@ -289,9 +289,19 @@ static int clk_smd_rpm_prepare(struct clk_hw *hw)
 		sleep_rate = !!sleep_rate;
 
 	ret = clk_smd_rpm_set_rate_sleep(r, sleep_rate);
-	if (ret)
-		/* Undo the active set vote and restore it */
+	if (ret) {
+		/* RF_CLK1_PIN supplies Bluetooth on both Osborn boards. */
+		if (of_machine_is_compatible("smartisan,osborn") &&
+		    r->branch && r->rpm_res_type == QCOM_SMD_RPM_CLK_BUF_A &&
+		    r->rpm_clk_id == 4 &&
+		    r->rpm_key == QCOM_RPM_KEY_PIN_CTRL_CLK_BUFFER_ENABLE_KEY) {
+			/* Best-effort restore with the same branch vote encoding. */
+			clk_smd_rpm_set_rate_active(r, !!peer_rate);
+			goto out;
+		}
+		/* Undo the active set vote and restore it. */
 		ret = clk_smd_rpm_set_rate_active(r, peer_rate);
+	}
 
 out:
 	if (!ret)
