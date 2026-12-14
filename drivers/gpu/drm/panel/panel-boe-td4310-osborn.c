@@ -40,6 +40,7 @@ struct td4310 {
 	bool panel_dead;
 	bool fb_blanked;
 	bool initialized;
+	unsigned int supplies_enabled;
 	bool active;
 	bool eye_care;
 	bool unknown_id;
@@ -698,16 +699,21 @@ static int td4310_register_lcd_led(struct td4310 *ctx)
 }
 #endif
 
-static void td4310_power_off(struct td4310 *ctx, int num_enabled)
+static int td4310_power_off(struct td4310 *ctx)
 {
-	while (num_enabled > 0) {
-		struct regulator_bulk_data *rail = &ctx->supplies[--num_enabled];
+	while (ctx->supplies_enabled) {
+		struct regulator_bulk_data *rail = &ctx->supplies[ctx->supplies_enabled - 1];
 		int ret = regulator_disable(rail->consumer);
 
-		if (ret)
+		if (ret) {
 			dev_err(&ctx->dsi->dev, "Failed to disable %s: %d\n",
 				rail->supply, ret);
+			/* Keep this reference and its lower-order dependencies. */
+			return ret;
+		}
+		ctx->supplies_enabled--;
 	}
+	return 0;
 }
 
 static int td4310_prepare(struct drm_panel *panel)
@@ -717,13 +723,14 @@ static int td4310_prepare(struct drm_panel *panel)
 
 	guard(mutex)(&ctx->lock);
 	/* The panel requires I/O, positive bias, then negative bias. */
-	for (i = 0; i < ARRAY_SIZE(td4310_supplies); i++) {
+	for (i = ctx->supplies_enabled; i < ARRAY_SIZE(td4310_supplies); i++) {
 		ret = regulator_enable(ctx->supplies[i].consumer);
 		if (ret) {
 			dev_err(panel->dev, "Failed to enable %s: %d\n",
 				ctx->supplies[i].supply, ret);
 			goto power_off;
 		}
+		ctx->supplies_enabled++;
 	}
 	usleep_range(10000, 11000);
 
@@ -748,7 +755,7 @@ static int td4310_prepare(struct drm_panel *panel)
 	return 0;
 
 power_off:
-	td4310_power_off(ctx, i);
+	td4310_power_off(ctx);
 	return ret;
 }
 
@@ -854,7 +861,7 @@ static int td4310_enable(struct drm_panel *panel)
 	int ret;
 
 	guard(mutex)(&ctx->lock);
-	if (!panel->prepared)
+	if (!panel->prepared || ctx->supplies_enabled != ARRAY_SIZE(td4310_supplies))
 		return -EIO;
 
 	/* A disable may have sent sleep-in without cutting the supplies. */
@@ -920,8 +927,7 @@ static int td4310_unprepare(struct drm_panel *panel)
 	guard(mutex)(&ctx->lock);
 	ctx->initialized = false;
 	gpiod_set_value_cansleep(ctx->reset, 1);
-	td4310_power_off(ctx, ARRAY_SIZE(td4310_supplies));
-	return 0;
+	return td4310_power_off(ctx);
 }
 
 static int td4310_get_modes(struct drm_panel *panel, struct drm_connector *connector)
@@ -1078,6 +1084,14 @@ static void td4310_remove(struct mipi_dsi_device *dsi)
 
 	td4310_shutdown(dsi);
 	sysfs_remove_group(&dsi->dev.kobj, &td4310_group);
+	/* A failed prepare is not paired with DRM unprepare. */
+	scoped_guard(mutex, &ctx->panel.follower_lock) {
+		guard(mutex)(&ctx->lock);
+		if (!ctx->panel.prepared && ctx->supplies_enabled) {
+			gpiod_set_value_cansleep(ctx->reset, 1);
+			td4310_power_off(ctx);
+		}
+	}
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
 }

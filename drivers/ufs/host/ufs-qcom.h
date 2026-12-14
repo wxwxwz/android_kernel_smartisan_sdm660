@@ -330,6 +330,8 @@ struct ufs_qcom_host {
 
 	struct icc_path *icc_ddr;
 	struct icc_path *icc_cpu;
+	struct mutex icc_lock;
+	u32 icc_mem_bw;
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 	struct qcom_ice *ice;
@@ -337,6 +339,7 @@ struct ufs_qcom_host {
 	u32 caps;
 	void __iomem *dev_ref_clk_ctrl_mmio;
 	bool is_dev_ref_clk_enabled;
+	bool dev_ref_clk_state_valid;
 	struct mutex dev_ref_clk_lock;
 	struct ufs_hw_version hw_ver;
 

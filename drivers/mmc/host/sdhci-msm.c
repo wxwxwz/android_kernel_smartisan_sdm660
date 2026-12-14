@@ -2874,12 +2874,23 @@ static void sdhci_msm_remove(struct platform_device *pdev)
 	struct sdhci_host *host = platform_get_drvdata(pdev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
-	int dead = (readl_relaxed(host->ioaddr + SDHCI_INT_STATUS) ==
-		    0xffffffff);
+	bool osborn = host->flags & SDHCI_OSBORN_SDCC;
+	int dead, ret = 0;
 
+	if (osborn) {
+		/* get_sync takes a usage reference even if resume fails. */
+		ret = pm_runtime_get_sync(&pdev->dev);
+		if (ret < 0)
+			dev_warn(&pdev->dev, "failed to resume for host removal: %d\n",
+				 ret);
+	}
+
+	dead = ret < 0 ||
+	       readl_relaxed(host->ioaddr + SDHCI_INT_STATUS) == 0xffffffff;
 	sdhci_remove_host(host, dead);
 
-	pm_runtime_get_sync(&pdev->dev);
+	if (!osborn)
+		pm_runtime_get_sync(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_put_noidle(&pdev->dev);
 

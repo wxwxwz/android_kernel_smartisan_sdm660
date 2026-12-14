@@ -498,11 +498,16 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 	reenable_intr = hba->is_irq_enabled;
 	ufshcd_disable_irq(hba);
 
+	if (host->osborn)
+		mutex_lock(&host->dev_ref_clk_lock);
+
 	ret = reset_control_assert(host->core_reset);
+	if (host->osborn)
+		host->dev_ref_clk_state_valid = false;
 	if (ret) {
 		dev_err(hba->dev, "%s: core_reset assert failed, err = %d\n",
 				 __func__, ret);
-		return ret;
+		goto out_unlock;
 	}
 
 	/*
@@ -516,7 +521,7 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 	if (ret) {
 		dev_err(hba->dev, "%s: core_reset deassert failed, err = %d\n",
 				 __func__, ret);
-		return ret;
+		goto out_unlock;
 	}
 
 	usleep_range(1000, 1100);
@@ -524,7 +529,10 @@ static int ufs_qcom_host_reset(struct ufs_hba *hba)
 	if (reenable_intr)
 		ufshcd_enable_irq(hba);
 
-	return 0;
+out_unlock:
+	if (host->osborn)
+		mutex_unlock(&host->dev_ref_clk_lock);
+	return ret;
 }
 
 static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
@@ -1064,11 +1072,24 @@ static void ufs_qcom_init_dev_ref_clk_ctrl(struct ufs_qcom_host *host)
 	host->dev_ref_clk_en_mask = BIT(5);
 }
 
+static bool ufs_qcom_ref_clk_is_enabled(struct ufs_qcom_host *host)
+{
+	if (host->osborn && !host->dev_ref_clk_state_valid) {
+		scoped_guard(spinlock_irqsave, &host->debug_cfg1_lock)
+			host->is_dev_ref_clk_enabled =
+				!!(readl_relaxed(host->dev_ref_clk_ctrl_mmio) &
+				   host->dev_ref_clk_en_mask);
+		host->dev_ref_clk_state_valid = true;
+	}
+
+	return host->is_dev_ref_clk_enabled;
+}
+
 static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 {
 	guard(mutex)(&host->dev_ref_clk_lock);
 	if (host->dev_ref_clk_ctrl_mmio &&
-	    (enable ^ host->is_dev_ref_clk_enabled)) {
+	    (enable ^ ufs_qcom_ref_clk_is_enabled(host))) {
 		unsigned long flags = 0;
 		u32 temp;
 
@@ -1130,17 +1151,36 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
 {
 	struct device *dev = host->hba->dev;
+	u32 old_mem_bw;
 	int ret;
 
+	guard(mutex)(&host->icc_lock);
+	old_mem_bw = host->icc_mem_bw;
 	ret = icc_set_bw(host->icc_ddr, 0, mem_bw);
 	if (ret < 0) {
 		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
 		return ret;
 	}
+	host->icc_mem_bw = mem_bw;
 
 	ret = icc_set_bw(host->icc_cpu, 0, cfg_bw);
 	if (ret < 0) {
 		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
+		if (host->osborn && old_mem_bw != mem_bw) {
+			int restore;
+
+			/*
+			 * The interconnect core only restores the path that
+			 * failed. Restore our DDR request as well. If this
+			 * fails, ICC retains the request for mem_bw.
+			 */
+			restore = icc_set_bw(host->icc_ddr, 0, old_mem_bw);
+			if (restore)
+				dev_warn(dev, "failed to restore UFS DDR bandwidth: %d\n",
+					 restore);
+			else
+				host->icc_mem_bw = old_mem_bw;
+		}
 		return ret;
 	}
 
@@ -1872,6 +1912,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	host->dbg_print_en = UFS_QCOM_DBG_PRINT_REGS_EN;
 	mutex_init(&host->testbus_lock);
 	mutex_init(&host->dev_ref_clk_lock);
+	mutex_init(&host->icc_lock);
 	spin_lock_init(&host->debug_cfg1_lock);
 	host->osborn = of_machine_is_compatible("smartisan,osborn") &&
 		       of_device_is_compatible(dev->of_node, "qcom,sdm660-ufshc");
