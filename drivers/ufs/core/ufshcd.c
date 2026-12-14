@@ -8929,9 +8929,10 @@ static int ufshcd_reset_and_restore(struct ufs_hba *hba)
 		spin_lock_irqsave(hba->host->host_lock, flags);
 		if (err)
 			continue;
-		/* Osborn requires an operational host before completing recovery. */
+		/* Osborn recovery requires both the host and the link. */
 		if (to_hba_priv(hba)->osborn &&
-		    hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL) {
+		    (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+		     !ufshcd_is_link_active(hba))) {
 			err = -EIO;
 			continue;
 		}

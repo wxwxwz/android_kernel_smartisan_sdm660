@@ -517,8 +517,12 @@ static void nq_remove(struct i2c_client *client)
 	mutex_unlock(&nq->io_lock);
 	synchronize_irq(client->irq);
 	if (nq->irq_wake) {
-		disable_irq_wake(client->irq);
-		nq->irq_wake = false;
+		int ret = disable_irq_wake(client->irq);
+
+		if (ret)
+			dev_warn(&client->dev, "failed to release IRQ wake: %d\n", ret);
+		else
+			nq->irq_wake = false;
 	}
 	device_init_wakeup(&client->dev, false);
 }
@@ -532,8 +536,8 @@ static int nq_suspend(struct device *dev)
 	ret = pinctrl_select_state(nq->pins, nq->sleep);
 	if (ret)
 		return ret;
-	if (device_may_wakeup(dev) && atomic_read(&nq->armed) &&
-	    !enable_irq_wake(nq->client->irq))
+	if (!nq->irq_wake && device_may_wakeup(dev) &&
+	    atomic_read(&nq->armed) && !enable_irq_wake(nq->client->irq))
 		nq->irq_wake = true;
 	return 0;
 }
@@ -546,8 +550,14 @@ static int nq_resume(struct device *dev)
 	guard(mutex)(&nq->io_lock);
 	ret = pinctrl_select_state(nq->pins, nq->active);
 	if (nq->irq_wake) {
-		disable_irq_wake(nq->client->irq);
-		nq->irq_wake = false;
+		int wake_ret = disable_irq_wake(nq->client->irq);
+
+		/* A failed disable leaves the genirq wake reference held. */
+		if (!wake_ret)
+			nq->irq_wake = false;
+		else
+			dev_warn_ratelimited(dev, "failed to release IRQ wake: %d\n",
+					     wake_ret);
 	}
 	return ret;
 }

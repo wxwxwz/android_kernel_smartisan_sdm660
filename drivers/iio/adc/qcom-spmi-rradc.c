@@ -1141,7 +1141,8 @@ static int rradc_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct iio_dev *indio_dev;
 	struct rradc_chip *chip;
-	int ret, i, batt_id_delay;
+	u32 batt_id_delay;
+	int ret, i;
 
 	indio_dev = devm_iio_device_alloc(dev, sizeof(*chip));
 	if (!indio_dev)
@@ -1164,7 +1165,6 @@ static int rradc_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	batt_id_delay = -1;
 	ret = device_property_read_u32(dev, "qcom,batt-id-delay-ms",
 				       &batt_id_delay);
 	if (!ret) {
@@ -1172,19 +1172,16 @@ static int rradc_probe(struct platform_device *pdev)
 			if (batt_id_delay == batt_id_delays[i])
 				break;
 		}
-		if (i == RRADC_BATT_ID_DELAY_MAX)
-			batt_id_delay = -1;
-	}
 
-	if (batt_id_delay >= 0) {
-		batt_id_delay = FIELD_PREP(BATT_ID_SETTLE_MASK, batt_id_delay);
-		ret = regmap_set_bits(chip->regmap,
-				      chip->base + RR_ADC_BATT_ID_CFG,
-				      batt_id_delay);
-		if (ret < 0) {
-			dev_err(chip->dev,
-				"BATT_ID settling time config failed:%d\n",
-				ret);
+		if (i < RRADC_BATT_ID_DELAY_MAX) {
+			/* The field takes the table index, not milliseconds. */
+			ret = regmap_update_bits(chip->regmap,
+						 chip->base + RR_ADC_BATT_ID_CFG,
+						 BATT_ID_SETTLE_MASK,
+						 FIELD_PREP(BATT_ID_SETTLE_MASK, i));
+			if (ret)
+				return dev_err_probe(dev, ret,
+						     "BATT_ID settling time config failed\n");
 		}
 	}
 
