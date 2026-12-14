@@ -657,11 +657,10 @@ static int qup_i2c_bam_map(struct qup_i2c_dev *qup, struct qup_i2c_bam *bam,
 	return ret;
 }
 
-static void qup_i2c_bam_unmap_pre_submit(struct qup_i2c_dev *qup,
-					unsigned int tx_cnt,
-					unsigned int rx_cnt)
+static void qup_i2c_bam_unmap_batch(struct qup_i2c_dev *qup,
+				    unsigned int tx_cnt, unsigned int rx_cnt)
 {
-	/* The pending batch has no descriptors, and was mapped one SG at a time. */
+	/* Match each one-entry dma_map_sg() once DMA no longer owns it. */
 	while (tx_cnt)
 		dma_unmap_sg(qup->dev, &qup->btx.sg[--tx_cnt], 1, DMA_TO_DEVICE);
 	while (rx_cnt)
@@ -781,7 +780,7 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 {
 	struct dma_async_tx_descriptor *txd, *rxd = NULL;
 	int ret = 0;
-	dma_cookie_t cookie_rx, cookie_tx;
+	dma_cookie_t cookie_rx = 0, cookie_tx;
 	u32 len = 0;
 	unsigned int tx_cnt = qup->btx.sg_cnt, rx_cnt = qup->brx.sg_cnt;
 
@@ -874,6 +873,13 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 			ret = -ETIMEDOUT;
 		else
 			ret = (qup->bus_err & QUP_I2C_NACK_FLAG) ? -ENXIO : -EIO;
+	} else if (qup->osborn_bus_hz &&
+		   dmaengine_tx_status(qup->btx.dma, cookie_tx, NULL) == DMA_COMPLETE &&
+		   (!rx_cnt ||
+		    dmaengine_tx_status(qup->brx.dma, cookie_rx, NULL) == DMA_COMPLETE)) {
+		/* A QUP interrupt can wake this wait independently of DMA. */
+		qup_i2c_bam_unmap_batch(qup, tx_cnt, rx_cnt);
+		return 0;
 	}
 
 desc_err:
@@ -887,7 +893,7 @@ desc_err:
 
 map_err:
 	if (qup->osborn_bus_hz)
-		qup_i2c_bam_unmap_pre_submit(qup, tx_cnt, rx_cnt);
+		qup_i2c_bam_unmap_batch(qup, tx_cnt, rx_cnt);
 	return ret;
 }
 
@@ -939,7 +945,7 @@ static int qup_i2c_bam_xfer(struct i2c_adapter *adap, struct i2c_msg *msg,
 		ret = qup_i2c_bam_make_desc(qup, qup->msg);
 		if (ret) {
 			if (qup->osborn_bus_hz)
-				qup_i2c_bam_unmap_pre_submit(qup, qup->btx.sg_cnt,
+				qup_i2c_bam_unmap_batch(qup, qup->btx.sg_cnt,
 							    qup->brx.sg_cnt);
 			break;
 		}
