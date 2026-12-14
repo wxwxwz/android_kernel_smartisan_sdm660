@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Osborn 10 ms task demand and busy-time prediction. */
 #include <linux/of.h>
+#include <linux/seqlock.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <linux/timekeeping.h>
@@ -30,13 +31,70 @@ struct osborn_ravg_clock {
 	u32 khz;
 };
 
+struct osborn_ravg_rq {
+	seqcount_t seq;
+	u64 demand;
+	u64 predicted;
+	unsigned int nr;
+};
+
 static DEFINE_PER_CPU(struct osborn_ravg_clock, osborn_ravg_clocks);
+static DEFINE_PER_CPU(struct osborn_ravg_rq, osborn_ravg_rqs);
 static bool ravg_enabled __ro_after_init;
 
 void __init osborn_ravg_init(void)
 {
+	int cpu;
+
 	/* Include early kernel threads created before peripheral initcalls. */
 	ravg_enabled = of_machine_is_compatible("smartisan,osborn");
+	if (ravg_enabled)
+		for_each_possible_cpu(cpu)
+			seqcount_init(&per_cpu(osborn_ravg_rqs, cpu).seq);
+}
+
+/* The holding rq lock excludes the same task changing class or CPU. */
+static void ravg_rq_change(struct rq *rq, s64 demand, s64 predicted, int nr)
+{
+	struct osborn_ravg_rq *s = &per_cpu(osborn_ravg_rqs, cpu_of(rq));
+
+	lockdep_assert_rq_held(rq);
+	if (!(demand || predicted || nr))
+		return;
+	write_seqcount_begin(&s->seq);
+	s->demand += demand;
+	s->predicted += predicted;
+	s->nr += nr;
+	write_seqcount_end(&s->seq);
+}
+
+/*
+ * Remote readers must never take a second rq lock or wait for a writer.
+ * Snapshots during a handoff, or with any untracked task, are optional.
+ */
+bool osborn_ravg_rq_read(struct rq *rq, u64 *demand)
+{
+	const struct osborn_ravg_rq *s = &per_cpu(osborn_ravg_rqs, cpu_of(rq));
+	unsigned int seq, nr, running;
+	u64 window, predicted, limit;
+
+	/* Other queue models need their own runnable-task definitions. */
+	if (!ravg_enabled || IS_ENABLED(CONFIG_CFS_BANDWIDTH) ||
+	    IS_ENABLED(CONFIG_RT_GROUP_SCHED) || scx_enabled() || sched_proxy_exec())
+		return false;
+	if (!raw_seqcount_try_begin(&s->seq, seq))
+		return false;
+	running = READ_ONCE(rq->nr_running);
+	nr = READ_ONCE(s->nr);
+	window = READ_ONCE(s->demand);
+	predicted = READ_ONCE(s->predicted);
+	if (read_seqcount_retry(&s->seq, seq) || nr != running)
+		return false;
+	limit = (u64)nr * OSBORN_RAVG_WINDOW;
+	if (window > limit || predicted > limit)
+		return false;
+	*demand = window;
+	return true;
 }
 
 /*
@@ -219,12 +277,14 @@ static void ravg_update(struct rq *rq, struct task_struct *p, u64 now, bool runn
 	struct osborn_ravg *r = p->osborn_ravg;
 	int cpu = cpu_of(rq);
 	u64 start, full;
-	u32 tail, first, scaled;
+	u32 tail, first, scaled, old_demand, old_predicted;
 
 	lockdep_assert_rq_held(rq);
 	if (!r || is_idle_task(p) || (READ_ONCE(p->flags) & PF_EXITING) ||
 	    now <= r->mark_start)
 		return;
+	old_demand = r->demand;
+	old_predicted = r->pred_demand;
 	if (!r->mark_start)
 		goto mark;
 
@@ -258,23 +318,32 @@ static void ravg_update(struct rq *rq, struct task_struct *p, u64 now, bool runn
 		}
 	}
 mark:
+	if (r->queued)
+		ravg_rq_change(rq, (s64)r->demand - old_demand,
+			       (s64)r->pred_demand - old_predicted, 0);
 	r->mark_start = now;
 }
 
 void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p)
 {
-	if (p->osborn_ravg->queued)
+	struct osborn_ravg *r = p->osborn_ravg;
+
+	if (!r || r->queued)
 		return;
 	ravg_update(rq, p, ktime_get_mono_fast_ns(), false);
-	p->osborn_ravg->queued = true;
+	ravg_rq_change(rq, r->demand, r->pred_demand, 1);
+	r->queued = true;
 }
 
 void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p)
 {
-	if (!p->osborn_ravg->queued)
+	struct osborn_ravg *r = p->osborn_ravg;
+
+	if (!r || !r->queued)
 		return;
 	ravg_update(rq, p, ktime_get_mono_fast_ns(), rq->curr == p);
-	p->osborn_ravg->queued = false;
+	ravg_rq_change(rq, -(s64)r->demand, -(s64)r->pred_demand, -1);
+	r->queued = false;
 }
 
 void osborn_ravg_switch(struct rq *rq, struct task_struct *prev,

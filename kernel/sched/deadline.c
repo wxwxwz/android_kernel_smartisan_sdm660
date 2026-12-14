@@ -20,6 +20,7 @@
 #include <linux/sched/clock.h>
 #include <uapi/linux/sched/types.h>
 #include "sched.h"
+#include "osborn.h"
 #include "pelt.h"
 
 /*
@@ -2076,8 +2077,12 @@ void inc_dl_tasks(struct sched_dl_entity *dl_se, struct dl_rq *dl_rq)
 
 	dl_rq->dl_nr_running++;
 
-	if (!dl_server(dl_se))
-		add_nr_running(rq_of_dl_rq(dl_rq), 1);
+	if (!dl_server(dl_se)) {
+		struct rq *rq = rq_of_dl_rq(dl_rq);
+
+		add_nr_running(rq, 1);
+		osborn_ravg_enqueue(rq, dl_task_of(dl_se));
+	}
 
 	inc_dl_deadline(dl_rq, deadline);
 }
@@ -2088,8 +2093,12 @@ void dec_dl_tasks(struct sched_dl_entity *dl_se, struct dl_rq *dl_rq)
 	WARN_ON(!dl_rq->dl_nr_running);
 	dl_rq->dl_nr_running--;
 
-	if (!dl_server(dl_se))
-		sub_nr_running(rq_of_dl_rq(dl_rq), 1);
+	if (!dl_server(dl_se)) {
+		struct rq *rq = rq_of_dl_rq(dl_rq);
+
+		sub_nr_running(rq, 1);
+		osborn_ravg_dequeue(rq, dl_task_of(dl_se));
+	}
 
 	dec_dl_deadline(dl_rq, dl_se->deadline);
 }

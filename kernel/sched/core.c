@@ -2244,10 +2244,9 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	trace_android_rvh_enqueue_task(rq, p, flags);
 	rq->queue_mask |= p->sched_class->queue_mask;
 	p->sched_class->enqueue_task(rq, p, flags);
-#ifdef CONFIG_OSBORN_RAVG
-	if (p->osborn_ravg && !p->se.sched_delayed)
+	/* RT, DL and stop own their class queue edges. */
+	if (p->sched_class == &fair_sched_class && !p->se.sched_delayed)
 		osborn_ravg_enqueue(rq, p);
-#endif
 	osborn_st_enqueue(p, cpu_of(rq));
 	osborn_trace_queue(rq, p, true);
 	trace_android_rvh_after_enqueue_task(rq, p, flags);
@@ -2282,10 +2281,8 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	 * Must be before ->dequeue_task() because ->dequeue_task() can 'fail'
 	 * and mark the task ->sched_delayed.
 	 */
-#ifdef CONFIG_OSBORN_RAVG
-	if (p->osborn_ravg)
+	if (p->sched_class == &fair_sched_class)
 		osborn_ravg_dequeue(rq, p);
-#endif
 	osborn_st_dequeue(p, cpu_of(rq));
 	uclamp_rq_dec(rq, p);
 	rq->queue_mask |= p->sched_class->queue_mask;

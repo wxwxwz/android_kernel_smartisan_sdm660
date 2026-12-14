@@ -7,8 +7,10 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/cdev.h>
@@ -837,6 +839,11 @@ static int max98927_i2c_probe(struct i2c_client *i2c)
 	}
 
 	if (max98927->reset_gpio) {
+		/* Both Osborn boards hold RESET_N low before releasing it. */
+		if (i2c->addr == 0x3a &&
+		    of_machine_is_compatible("smartisan,osborn") &&
+		    of_device_is_compatible(i2c->dev.of_node, "maxim,max98927"))
+			usleep_range(10000, 11000);
 		gpiod_set_value_cansleep(max98927->reset_gpio, 0);
 		/* Wait for i2c port to be ready */
 		usleep_range(5000, 6000);

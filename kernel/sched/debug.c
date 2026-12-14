@@ -1073,8 +1073,14 @@ do {									\
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", #x, SPLIT_NS(rq->x))
 
 	P(nr_running);
-	if (osborn_sched_active())
+	if (osborn_sched_active()) {
+		u64 demand;
+
 		P(cpu_capacity);
+		if (osborn_ravg_rq_read(rq, &demand))
+			SEQ_printf(m, "  .%-30s: %llu\n",
+				   "hmp_stats.cumulative_runnable_avg", demand);
+	}
 	P(nr_switches);
 	P(nr_uninterruptible);
 	PN(next_balance);
