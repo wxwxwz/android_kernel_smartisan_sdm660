@@ -294,6 +294,10 @@ static ssize_t cti_reg32_store(struct device *dev, const char *buf,
 		return -EINVAL;
 
 	raw_spin_lock(&drvdata->spinlock);
+	if (reg_offset == CTIGATE && !(val & BIT(0)) && cti_osborn_route_busy(config)) {
+		raw_spin_unlock(&drvdata->spinlock);
+		return -EBUSY;
+	}
 	/* local store */
 	if (pcached_val)
 		*pcached_val = (u32)val;
@@ -385,6 +389,10 @@ static ssize_t inen_store(struct device *dev,
 
 	raw_spin_lock(&drvdata->spinlock);
 	index = config->ctiinout_sel;
+	if (!(val & BIT(0)) && config->osborn_in_users[index]) {
+		raw_spin_unlock(&drvdata->spinlock);
+		return -EBUSY;
+	}
 	config->ctiinen[index] = val;
 
 	/* write through if enabled */
@@ -424,6 +432,10 @@ static ssize_t outen_store(struct device *dev,
 
 	raw_spin_lock(&drvdata->spinlock);
 	index = config->ctiinout_sel;
+	if (!(val & BIT(0)) && config->osborn_out_users[index]) {
+		raw_spin_unlock(&drvdata->spinlock);
+		return -EBUSY;
+	}
 	config->ctiouten[index] = val;
 
 	/* write through if enabled */
@@ -729,6 +741,11 @@ static ssize_t chan_xtrigs_reset_store(struct device *dev,
 	struct cti_config *config = &drvdata->config;
 
 	raw_spin_lock(&drvdata->spinlock);
+
+	if (cti_osborn_route_busy(config)) {
+		raw_spin_unlock(&drvdata->spinlock);
+		return -EBUSY;
+	}
 
 	/* clear the CTI trigger / channel programming registers */
 	for (i = 0; i < config->nr_trig_max; i++) {

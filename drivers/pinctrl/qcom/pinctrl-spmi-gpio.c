@@ -155,7 +155,8 @@ enum pmic_gpio_func_index {
  * @strength: No, Low, Medium, High
  * @function: See pmic_gpio_functions[]
  * @atest: the ATEST selection for GPIO analog-pass-through mode
- * @dtest_buffer: the DTEST buffer selection for digital input mode.
+ * @dtest_buffer: DTEST selection; on Osborn, raw four-bit mask or LV/MV
+ *		  index, with UINT_MAX indicating a disabled LV/MV selector.
  */
 struct pmic_gpio_pad {
 	u16		base;
@@ -226,7 +227,7 @@ static const char *const pmic_gpio_functions[] = {
 	/* LV/MV source selectors 0xa through 0xf are reserved. */
 	"reserved-a", "reserved-b", "reserved-c",
 	"reserved-d", "reserved-e", "reserved-f",
-	[PMIC_GPIO_FUNC_INDEX_ANALOG]	= "analog",
+	[PMIC_GPIO_FUNC_INDEX_ANALOG]	= PMIC_GPIO_FUNC_ANALOG,
 };
 
 static int pmic_gpio_read(struct pmic_gpio_state *state,
@@ -408,6 +409,7 @@ static const struct pinmux_ops pmic_gpio_pinmux_ops = {
 static int pmic_gpio_config_get(struct pinctrl_dev *pctldev,
 				unsigned int pin, unsigned long *config)
 {
+	struct pmic_gpio_state *state = pinctrl_dev_get_drvdata(pctldev);
 	unsigned param = pinconf_to_config_param(*config);
 	struct pmic_gpio_pad *pad;
 	unsigned arg;
@@ -481,12 +483,14 @@ static int pmic_gpio_config_get(struct pinctrl_dev *pctldev,
 		}
 		break;
 	case PMIC_GPIO_CONF_ATEST:
-		arg = pad->atest - (pad->function == PMIC_GPIO_FUNC_INDEX_ANALOG);
+		arg = pad->atest - (state->osborn && pad->lv_mv_type);
 		break;
 	case PMIC_GPIO_CONF_ANALOG_PASS:
 		arg = pad->analog_pass;
 		break;
 	case PMIC_GPIO_CONF_DTEST_BUFFER:
+		if (state->osborn && pad->dtest_buffer == UINT_MAX)
+			return -EINVAL;
 		arg = pad->dtest_buffer;
 		break;
 	default:
@@ -578,9 +582,9 @@ static int pmic_gpio_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 			}
 			break;
 		case PMIC_GPIO_CONF_ATEST:
-			/* Legacy function "analog" uses zero-based ATEST selectors. */
-			if (pad->function == PMIC_GPIO_FUNC_INDEX_ANALOG) {
-				if (arg > 3)
+			/* Old DT uses zero-based ATEST, even before the mux is set. */
+			if (state->osborn) {
+				if (arg > PMIC_GPIO_AOUT_ATEST4)
 					return -EINVAL;
 				arg++;
 			}
@@ -594,8 +598,13 @@ static int pmic_gpio_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 			pad->analog_pass = true;
 			break;
 		case PMIC_GPIO_CONF_DTEST_BUFFER:
-			if (arg > 4)
+			if (state->osborn) {
+				if (arg > (pad->lv_mv_type ? PMIC_GPIO_DIN_DTEST4 :
+					   PMIC_GPIO_DIG_IN_DTEST_SEL_MASK))
+					return -EINVAL;
+			} else if (arg > 4) {
 				return -EINVAL;
+			}
 			pad->dtest_buffer = arg;
 			break;
 		default:
@@ -622,19 +631,26 @@ static int pmic_gpio_config_set(struct pinctrl_dev *pctldev, unsigned int pin,
 	if (ret < 0)
 		return ret;
 
-	if (pad->dtest_buffer == 0) {
-		val = 0;
-	} else {
-		if (pad->lv_mv_type) {
+	/* On Osborn selector 0 means DTEST1, not "disable". Do not
+	 * enable an unselected input buffer on unrelated pin changes.
+	 */
+	if (pad->dtest_buffer != UINT_MAX) {
+		if (state->osborn) {
+			val = pad->dtest_buffer;
+			if (pad->lv_mv_type)
+				val |= PMIC_GPIO_LV_MV_DIG_IN_DTEST_EN;
+		} else if (!pad->dtest_buffer) {
+			val = 0;
+		} else if (pad->lv_mv_type) {
 			val = pad->dtest_buffer - 1;
 			val |= PMIC_GPIO_LV_MV_DIG_IN_DTEST_EN;
 		} else {
 			val = BIT(pad->dtest_buffer - 1);
 		}
+		ret = pmic_gpio_write(state, pad, PMIC_GPIO_REG_DIG_IN_CTL, val);
+		if (ret < 0)
+			return ret;
 	}
-	ret = pmic_gpio_write(state, pad, PMIC_GPIO_REG_DIG_IN_CTL, val);
-	if (ret < 0)
-		return ret;
 
 	if (pad->analog_pass)
 		val = PMIC_GPIO_MODE_ANALOG_PASS_THRU;
@@ -722,8 +738,9 @@ static void pmic_gpio_config_dbg_show(struct pinctrl_dev *pctldev,
 		seq_printf(s, " %-27s", biases[pad->pullup]);
 		seq_printf(s, " %-10s", buffer_types[pad->buffer_type]);
 		seq_printf(s, " %-7s", strengths[pad->strength]);
-		seq_printf(s, " atest-%d", pad->atest);
-		seq_printf(s, " dtest-%d", pad->dtest_buffer);
+		seq_printf(s, " atest-%u", pad->atest - (state->osborn && pad->lv_mv_type));
+		if (pad->dtest_buffer != UINT_MAX)
+			seq_printf(s, " dtest-%u", pad->dtest_buffer);
 	}
 }
 
@@ -951,11 +968,12 @@ static int pmic_gpio_populate(struct pmic_gpio_state *state,
 
 	if (pad->lv_mv_type && (val & PMIC_GPIO_LV_MV_DIG_IN_DTEST_EN))
 		pad->dtest_buffer =
-			(val & PMIC_GPIO_LV_MV_DIG_IN_DTEST_SEL_MASK) + 1;
+			(val & PMIC_GPIO_LV_MV_DIG_IN_DTEST_SEL_MASK) + !state->osborn;
 	else if (!pad->lv_mv_type)
-		pad->dtest_buffer = ffs(val);
+		pad->dtest_buffer = state->osborn ? val & PMIC_GPIO_DIG_IN_DTEST_SEL_MASK :
+						    ffs(val);
 	else
-		pad->dtest_buffer = 0;
+		pad->dtest_buffer = state->osborn ? UINT_MAX : 0;
 
 	val = pmic_gpio_read(state, pad, PMIC_GPIO_REG_DIG_OUT_CTL);
 	if (val < 0)

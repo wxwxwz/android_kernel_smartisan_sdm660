@@ -29,7 +29,7 @@ coresight_add_out_conn(struct device *dev,
 		       const struct coresight_connection *new_conn)
 {
 	int i;
-	struct coresight_connection *conn;
+	struct coresight_connection *conn, **conns;
 
 	/*
 	 * Warn on any existing duplicate output port.
@@ -45,17 +45,16 @@ coresight_add_out_conn(struct device *dev,
 		}
 	}
 
-	pdata->nr_outconns++;
-	pdata->out_conns =
-		devm_krealloc_array(dev, pdata->out_conns, pdata->nr_outconns,
-				    sizeof(*pdata->out_conns), GFP_KERNEL);
-	if (!pdata->out_conns)
-		return ERR_PTR(-ENOMEM);
-
-	conn = devm_kmalloc(dev, sizeof(struct coresight_connection),
-			    GFP_KERNEL);
+	conn = devm_kmalloc(dev, sizeof(*conn), GFP_KERNEL);
 	if (!conn)
 		return ERR_PTR(-ENOMEM);
+
+	conns = devm_krealloc_array(dev, pdata->out_conns, pdata->nr_outconns + 1,
+				    sizeof(*conns), GFP_KERNEL);
+	if (!conns) {
+		devm_kfree(dev, conn);
+		return ERR_PTR(-ENOMEM);
+	}
 
 	/*
 	 * Copy the new connection into the allocation, save the pointer to the
@@ -63,7 +62,8 @@ coresight_add_out_conn(struct device *dev,
 	 * used right away.
 	 */
 	*conn = *new_conn;
-	pdata->out_conns[pdata->nr_outconns - 1] = conn;
+	pdata->out_conns = conns;
+	pdata->out_conns[pdata->nr_outconns++] = conn;
 	return conn;
 }
 EXPORT_SYMBOL_GPL(coresight_add_out_conn);
@@ -324,6 +324,74 @@ static int of_coresight_parse_endpoint(struct device *dev,
 	return ret;
 }
 
+/*
+ * Factory Osborn sinks describe CTI helper connections with an ordered
+ * phandle pair, rather than endpoints in the trace graph.
+ */
+static int of_coresight_add_legacy_ctis(struct device *dev,
+				       struct coresight_platform_data *pdata)
+{
+	struct device_node *node = dev->of_node;
+	struct device_node *ctis[2];
+	int i, ret = 0;
+
+	if (!IS_ENABLED(CONFIG_CORESIGHT_CTI) ||
+	    !of_machine_is_compatible("smartisan,osborn") ||
+	    !of_property_present(node, "coresight-ctis"))
+		return 0;
+
+	if (of_property_count_u32_elems(node, "coresight-ctis") != ARRAY_SIZE(ctis))
+		return -EINVAL;
+
+	ctis[0] = of_parse_phandle(node, "coresight-ctis", 0);
+	ctis[1] = of_parse_phandle(node, "coresight-ctis", 1);
+	if (!ctis[0] || !ctis[1] || ctis[0] == ctis[1]) {
+		ret = -EINVAL;
+		goto put_nodes;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(ctis); i++) {
+		struct coresight_connection conn = {
+			.src_port = -1,
+			.dest_port = -1,
+		};
+		struct coresight_connection *out;
+		struct device *target;
+
+		if (!of_device_is_available(ctis[i])) {
+			ret = -ENODEV;
+			break;
+		}
+
+		conn.dest_fwnode = of_fwnode_handle(ctis[i]);
+		target = bus_find_device_by_fwnode(&coresight_bustype, conn.dest_fwnode);
+		if (!target) {
+			ret = -EPROBE_DEFER;
+			break;
+		}
+		if (to_coresight_device(target)->type != CORESIGHT_DEV_TYPE_HELPER ||
+		    to_coresight_device(target)->subtype.helper_subtype !=
+						CORESIGHT_DEV_SUBTYPE_HELPER_ECT_CTI)
+			ret = -EINVAL;
+		put_device(target);
+		if (ret)
+			break;
+
+		fwnode_handle_get(conn.dest_fwnode);
+		out = coresight_add_out_conn(dev, pdata, &conn);
+		if (IS_ERR(out)) {
+			fwnode_handle_put(conn.dest_fwnode);
+			ret = PTR_ERR(out);
+			break;
+		}
+	}
+
+put_nodes:
+	of_node_put(ctis[1]);
+	of_node_put(ctis[0]);
+	return ret;
+}
+
 static int of_get_coresight_platform_data(struct device *dev,
 					  struct coresight_platform_data *pdata)
 {
@@ -345,7 +413,7 @@ static int of_get_coresight_platform_data(struct device *dev,
 		 * if the device doesn't have any graph connections
 		 */
 		if (!of_graph_is_present(node))
-			return 0;
+			return of_coresight_add_legacy_ctis(dev, pdata);
 		legacy_binding = true;
 		parent = node;
 		dev_warn_once(dev, "Uses obsolete Coresight DT bindings\n");
@@ -369,7 +437,7 @@ static int of_get_coresight_platform_data(struct device *dev,
 		}
 	}
 
-	return 0;
+	return of_coresight_add_legacy_ctis(dev, pdata);
 }
 #else
 static int

@@ -28,6 +28,7 @@
 
 #include <linux/mmc/mmc.h>
 #include <linux/mmc/host.h>
+#include <linux/mmc/ring_buffer.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/sdio.h>
 #include <linux/mmc/slot-gpio.h>
@@ -273,6 +274,10 @@ void sdhci_reset(struct sdhci_host *host, u8 mask)
 		if (!(sdhci_readb(host, SDHCI_SOFTWARE_RESET) & mask))
 			break;
 		if (timedout) {
+			if (host->flags & SDHCI_OSBORN_SDCC)
+				MMC_TRACE(host->mmc,
+					  "%s: mask=%#x still set, clock=%u Hz power=%#x",
+					  __func__, mask, host->clock, host->pwr);
 			sdhci_record(host, false, "reset timeout: mask", mask);
 			pr_err("%s: Reset 0x%x never completed.\n",
 				mmc_hostname(host->mmc), (int)mask);
@@ -2559,6 +2564,8 @@ void sdhci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	if ((host->flags & SDHCI_OSBORN_SDCC) && ios->clock) {
 		spin_lock_irqsave(&host->lock, flags);
 		if (host->osborn_diag->sdio_irq_async_status) {
+			MMC_TRACE(mmc, "%s: mask CARD_INT during async SDIO resume, clk=%u",
+				  __func__, ios->clock);
 			sdhci_enable_sdio_irq_nolock(host, false);
 			restore_irq = true;
 		}

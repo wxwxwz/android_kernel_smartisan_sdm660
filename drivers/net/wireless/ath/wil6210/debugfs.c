@@ -2316,6 +2316,58 @@ static void wil6210_debugfs_init_blobs(struct wil6210_priv *wil,
 	}
 }
 
+/* Observe cfg80211 state; never change the active network from debugfs. */
+static int ssid_show(struct seq_file *s, void *data)
+{
+	struct wil6210_priv *wil = s->private;
+	struct wiphy *wiphy = wil_to_wiphy(wil);
+	struct wireless_dev *wdev;
+
+	wiphy_lock(wiphy);
+	wdev = wil->main_ndev->ieee80211_ptr;
+	switch (wdev->iftype) {
+	case NL80211_IFTYPE_AP:
+	case NL80211_IFTYPE_P2P_GO:
+		seq_write(s, wdev->u.ap.ssid, wdev->u.ap.ssid_len);
+		break;
+	case NL80211_IFTYPE_STATION:
+	case NL80211_IFTYPE_P2P_CLIENT:
+		seq_write(s, wdev->u.client.ssid, wdev->u.client.ssid_len);
+		break;
+	default:
+		break;
+	}
+	wiphy_unlock(wiphy);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ssid);
+
+static int freq_show(struct seq_file *s, void *data)
+{
+	struct wil6210_priv *wil = s->private;
+	struct wiphy *wiphy = wil_to_wiphy(wil);
+	struct wireless_dev *wdev;
+	const struct cfg80211_chan_def *chandef = NULL;
+	int freq = 0;
+
+	wiphy_lock(wiphy);
+	wdev = wil->main_ndev->ieee80211_ptr;
+	if (netif_running(wil->main_ndev)) {
+		if (wdev->iftype == NL80211_IFTYPE_MONITOR)
+			chandef = &wil->monitor_chandef;
+		else if (!wdev->valid_links || (wdev->valid_links & BIT(0)))
+			chandef = wdev_chandef(wdev, 0);
+		if (chandef && chandef->chan)
+			freq = chandef->chan->center_freq;
+	}
+	wiphy_unlock(wiphy);
+
+	seq_printf(s, "Freq = %d\n", freq);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(freq);
+
 /* misc files */
 static const struct {
 	const char *name;
@@ -2337,6 +2389,8 @@ static const struct {
 	{"pmcdata",	0444,		&fops_pmcdata},
 	{"pmcring",	0444,		&fops_pmcring},
 	{"temp",	0444,		&temp_fops},
+	{"ssid",	0444,		&ssid_fops},
+	{"freq",	0444,		&freq_fops},
 	{"link",	0444,		&link_fops},
 	{"info",	0444,		&info_fops},
 	{"recovery", 0644,		&fops_recovery},

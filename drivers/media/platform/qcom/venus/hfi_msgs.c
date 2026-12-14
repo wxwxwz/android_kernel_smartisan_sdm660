@@ -167,13 +167,19 @@ static void event_release_buffer_ref(struct venus_core *core,
 	struct hfi_event_data event = {0};
 	struct hfi_msg_event_release_buffer_ref_pkt *data;
 
+	/* The packet contains three words; Osborn resolves the address field. */
+	if (!inst || inst->session_type != VIDC_SESSION_TYPE_DEC ||
+	    pkt->shdr.hdr.size < sizeof(*pkt) + sizeof(*data))
+		return;
+
 	data = (struct hfi_msg_event_release_buffer_ref_pkt *)
 		pkt->ext_event_data;
 
 	event.event_type = HFI_EVENT_RELEASE_BUFFER_REFERENCE;
 	event.packet_buffer = data->packet_buffer;
 	event.extradata_buffer = data->extradata_buffer;
-	event.tag = data->output_tag;
+	if (!core->is_osborn)
+		event.tag = data->output_tag;
 
 	inst->error = HFI_ERR_NONE;
 	inst->ops->event_notify(inst, EVT_SYS_EVENT_CHANGE, &event);
@@ -229,7 +235,7 @@ static void hfi_event_notify(struct venus_core *core, struct venus_inst *inst,
 {
 	struct hfi_msg_event_notify_pkt *pkt = packet;
 
-	if (!packet)
+	if (!packet || pkt->shdr.hdr.size < sizeof(*pkt))
 		return;
 
 	switch (pkt->event_id) {
@@ -528,10 +534,20 @@ static void hfi_session_flush_done(struct venus_core *core,
 {
 	struct hfi_msg_session_flush_done_pkt *pkt = packet;
 
+	if (pkt->shdr.hdr.size < sizeof(*pkt))
+		return;
+	if (core->is_osborn && inst->session_type == VIDC_SESSION_TYPE_ENC) {
+		/* The private encoder command must not complete START/STOP waiters. */
+		if (atomic_xchg(&inst->osborn_encoder_flush_pending, 0) &&
+		    inst->ops->flush_done)
+			inst->ops->flush_done(inst, pkt->flush_type, pkt->error_type);
+		return;
+	}
+
 	inst->error = pkt->error_type;
 	complete(&inst->done);
 	if (inst->ops->flush_done)
-		inst->ops->flush_done(inst);
+		inst->ops->flush_done(inst, pkt->flush_type, pkt->error_type);
 }
 
 static void hfi_session_etb_done(struct venus_core *core,
@@ -813,6 +829,10 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 	struct venus_inst *inst;
 	bool found = false;
 	unsigned int i;
+
+	/* The OEM batch acknowledgment has no completion consumer. */
+	if (core->is_osborn && hdr->pkt_type == HFI_MSG_SESSION_SYNC_DONE)
+		return hdr->pkt_type;
 
 	for (i = 0; i < ARRAY_SIZE(handlers); i++) {
 		handler = &handlers[i];

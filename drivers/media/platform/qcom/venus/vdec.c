@@ -1379,7 +1379,7 @@ static void vdec_session_release(struct venus_inst *inst)
 
 	venus_helper_free_dpb_bufs(inst);
 	venus_pm_load_scale(inst);
-	INIT_LIST_HEAD(&inst->registeredbufs);
+	venus_helper_reset_reg_bufs(inst);
 	mutex_unlock(&inst->lock);
 
 	venus_pm_release_core(inst);
@@ -1398,13 +1398,9 @@ static int vdec_buf_init(struct vb2_buffer *vb)
 static void vdec_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
-	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	mutex_lock(&inst->lock);
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-		if (!list_empty(&inst->registeredbufs))
-			list_del_init(&buf->reg_list);
+	venus_helper_remove_reg_buf(inst, vb);
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
@@ -1687,7 +1683,7 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
 			vdec_event_change(inst, data, false);
 			break;
 		case HFI_EVENT_RELEASE_BUFFER_REFERENCE:
-			venus_helper_release_buf_ref(inst, data->tag);
+			venus_helper_release_buf_ref(inst, data->tag, data->packet_buffer);
 			break;
 		default:
 			break;
@@ -1698,7 +1694,7 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
 	}
 }
 
-static void vdec_flush_done(struct venus_inst *inst)
+static void vdec_flush_done(struct venus_inst *inst, u32 type, u32 error)
 {
 	dev_dbg(inst->core->dev_dec, VDBGH "flush done\n");
 }
@@ -1785,6 +1781,7 @@ static int vdec_open(struct file *file)
 
 	INIT_LIST_HEAD(&inst->dpbbufs);
 	INIT_LIST_HEAD(&inst->registeredbufs);
+	spin_lock_init(&inst->registeredbufs_lock);
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);
@@ -1860,6 +1857,9 @@ static int vdec_close(struct file *file)
 	struct venus_inst *inst = to_inst(file);
 
 	vdec_pm_get(inst);
+	spin_lock(&inst->registeredbufs_lock);
+	inst->registeredbufs_closing = true;
+	spin_unlock(&inst->registeredbufs_lock);
 	cancel_work_sync(&inst->delayed_process_work);
 	venus_close_common(inst, file);
 	ida_destroy(&inst->dpb_ids);

@@ -693,14 +693,15 @@ static int periph_interrupt(struct spmi_pmic_arb_bus *bus, u16 apid, bool report
 		status &= ~BIT(id);
 		irq = irq_find_mapping(bus->domain,
 				       spec_to_hwirq(sid, per, id, apid));
-		if (report) {
-			/* Snapshot only. Leave status intact for normal IRQ dispatch. */
-			if (irq)
-				osborn_log_spmi_irq(irq, sid, per, id);
+		if (!irq) {
+			/* A resume scan must not clear another EE's interrupt. */
+			if (!report || bus->apid_data[apid].irq_ee == pmic_arb->ee)
+				cleanup_irq(bus, apid, id);
 			continue;
 		}
-		if (irq == 0) {
-			cleanup_irq(bus, apid, id);
+		if (report) {
+			/* Mapped interrupts remain pending for normal dispatch. */
+			osborn_log_spmi_irq(irq, sid, per, id);
 			continue;
 		}
 		generic_handle_irq(irq);
@@ -790,7 +791,7 @@ static void pmic_arb_chained_irq(struct irq_desc *desc)
 	struct irq_chip *chip = irq_desc_get_chip(desc);
 
 	chained_irq_enter(chip, desc);
-	if (!pmic_arb_scan_irqs(bus, false))
+	if (!pmic_arb_scan_irqs(bus, false) && !bus->pmic_arb->osborn)
 		handle_bad_irq(desc);
 
 	chained_irq_exit(chip, desc);
@@ -1286,7 +1287,17 @@ static int pmic_arb_read_apid_map_v5(struct spmi_pmic_arb_bus *bus)
 		apid = bus->ppid_to_apid[ppid] & ~PMIC_ARB_APID_VALID;
 		prev_apidd = &bus->apid_data[apid];
 
-		if (!valid || apidd->write_ee == pmic_arb->ee) {
+		if (pmic_arb->osborn) {
+			/*
+			 * V5 can describe separate write and IRQ owners for
+			 * one peripheral. Preserve an earlier local writer
+			 * when its IRQ owner appears in a later channel.
+			 */
+			if (valid && is_irq_ee && prev_apidd->write_ee == pmic_arb->ee)
+				prev_apidd->irq_ee = apidd->irq_ee;
+			else if (!valid || is_irq_ee)
+				bus->ppid_to_apid[ppid] = i | PMIC_ARB_APID_VALID;
+		} else if (!valid || apidd->write_ee == pmic_arb->ee) {
 			/* First PPID mapping or one for this EE */
 			bus->ppid_to_apid[ppid] = i | PMIC_ARB_APID_VALID;
 		} else if (valid && is_irq_ee &&

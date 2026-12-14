@@ -567,6 +567,32 @@ static bool is_dynamic_bufmode(struct venus_inst *inst)
 	return caps->cap_bufs_mode_dynamic;
 }
 
+static void venus_remove_reg_buf(struct venus_inst *inst, struct venus_buffer *buf)
+{
+	spin_lock(&inst->registeredbufs_lock);
+	if (buf->reg_list.next)
+		list_del_init(&buf->reg_list);
+	spin_unlock(&inst->registeredbufs_lock);
+}
+
+void venus_helper_remove_reg_buf(struct venus_inst *inst, struct vb2_buffer *vb)
+{
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		venus_remove_reg_buf(inst, to_venus_buffer(to_vb2_v4l2_buffer(vb)));
+}
+EXPORT_SYMBOL_GPL(venus_helper_remove_reg_buf);
+
+void venus_helper_reset_reg_bufs(struct venus_inst *inst)
+{
+	struct venus_buffer *buf, *n;
+
+	spin_lock(&inst->registeredbufs_lock);
+	list_for_each_entry_safe(buf, n, &inst->registeredbufs, reg_list)
+		list_del_init(&buf->reg_list);
+	spin_unlock(&inst->registeredbufs_lock);
+}
+EXPORT_SYMBOL_GPL(venus_helper_reset_reg_bufs);
+
 int venus_helper_unregister_bufs(struct venus_inst *inst)
 {
 	struct venus_buffer *buf, *n;
@@ -579,7 +605,7 @@ int venus_helper_unregister_bufs(struct venus_inst *inst)
 	list_for_each_entry_safe(buf, n, &inst->registeredbufs, reg_list) {
 		fill_buffer_desc(buf, &bd, true);
 		ret = hfi_session_unset_buffers(inst, &bd);
-		list_del_init(&buf->reg_list);
+		venus_remove_reg_buf(inst, buf);
 	}
 
 	return ret;
@@ -1398,17 +1424,36 @@ unlock:
 	mutex_unlock(&inst->lock);
 }
 
-void venus_helper_release_buf_ref(struct venus_inst *inst, unsigned int idx)
+void venus_helper_release_buf_ref(struct venus_inst *inst, unsigned int idx,
+				  u32 packet_buffer)
 {
-	struct venus_buffer *buf;
+	struct venus_buffer *buf, *ref = NULL;
+
+	spin_lock(&inst->registeredbufs_lock);
+	if (inst->registeredbufs_closing || READ_ONCE(inst->session_error) ||
+	    test_bit(0, &inst->core->sys_error))
+		goto unlock;
 
 	list_for_each_entry(buf, &inst->registeredbufs, reg_list) {
-		if (buf->vb.vb2_buf.index == idx) {
-			buf->flags &= ~HFI_BUFFERFLAG_READONLY;
-			schedule_work(&inst->delayed_process_work);
+		bool match = inst->core->is_osborn ?
+			packet_buffer && buf->dma_addr == packet_buffer :
+			buf->vb.vb2_buf.index == idx;
+
+		if (!match || !(buf->flags & HFI_BUFFERFLAG_READONLY))
+			continue;
+		/* A legacy address match cannot distinguish duplicate imports. */
+		if (ref)
+			goto unlock;
+		ref = buf;
+		if (!inst->core->is_osborn)
 			break;
-		}
 	}
+	if (ref) {
+		ref->flags &= ~HFI_BUFFERFLAG_READONLY;
+		schedule_work(&inst->delayed_process_work);
+	}
+unlock:
+	spin_unlock(&inst->registeredbufs_lock);
 }
 EXPORT_SYMBOL_GPL(venus_helper_release_buf_ref);
 
@@ -1472,8 +1517,11 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
 
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		spin_lock(&inst->registeredbufs_lock);
 		list_add_tail(&buf->reg_list, &inst->registeredbufs);
+		spin_unlock(&inst->registeredbufs_lock);
+	}
 
 	return 0;
 }
@@ -1587,7 +1635,7 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 		venus_helper_free_dpb_bufs(inst);
 
 		venus_pm_load_scale(inst);
-		INIT_LIST_HEAD(&inst->registeredbufs);
+		venus_helper_reset_reg_bufs(inst);
 	}
 
 	venus_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,

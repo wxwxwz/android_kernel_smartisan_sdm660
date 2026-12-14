@@ -169,6 +169,7 @@ int hfi_session_create(struct venus_inst *inst, const struct hfi_inst_ops *ops)
 
 	inst->state = INST_UNINIT;
 	init_completion(&inst->done);
+	atomic_set(&inst->osborn_encoder_flush_pending, 0);
 	inst->ops = ops;
 
 	mutex_lock(&core->lock);
@@ -446,6 +447,27 @@ int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(hfi_session_flush);
+
+int hfi_session_osborn_encoder_flush(struct venus_inst *inst)
+{
+	const struct hfi_ops *ops = inst->core->ops;
+	int ret;
+
+	lockdep_assert_held(&inst->lock);
+	if (!inst->core->is_osborn || inst->session_type != VIDC_SESSION_TYPE_ENC)
+		return -EOPNOTSUPP;
+	if (READ_ONCE(inst->session_error) || test_bit(0, &inst->core->sys_error))
+		return -EIO;
+	if (atomic_cmpxchg(&inst->osborn_encoder_flush_pending, 0, 1))
+		return -EBUSY;
+
+	/* Firmware reports completion as a V4L2 event, not an ioctl waiter. */
+	ret = ops->session_flush(inst, HFI_FLUSH_ALL);
+	if (ret)
+		atomic_set(&inst->osborn_encoder_flush_pending, 0);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(hfi_session_osborn_encoder_flush);
 
 int hfi_session_set_buffers(struct venus_inst *inst, struct hfi_buffer_desc *bd)
 {
