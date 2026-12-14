@@ -1128,11 +1128,23 @@ int ath10k_qmi_deinit(struct ath10k *ar)
 {
 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
 	struct ath10k_qmi *qmi = ar_snoc->qmi;
+	struct ath10k_qmi_driver_event *event, *tmp;
 
 	qmi->state = ATH10K_QMI_STATE_DEINIT;
 	qmi_handle_release(&qmi->qmi_hdl);
 	cancel_work_sync(&qmi->event_work);
 	destroy_workqueue(qmi->event_wq);
+
+	/*
+	 * Cancellation may leave events that the worker never dequeued.
+	 * The QMI handle and event worker can no longer touch the list.
+	 */
+	if (of_device_is_compatible(ar->dev->of_node, "smartisan,osborn-wcn3990-wifi"))
+		list_for_each_entry_safe(event, tmp, &qmi->event_list, list) {
+			list_del(&event->list);
+			kfree(event);
+		}
+
 	kfree(qmi);
 	ar_snoc->qmi = NULL;
 
