@@ -379,9 +379,33 @@ void osborn_st_dequeue(struct task_struct *p, int cpu)
 		st_move(p, cpu, 0);
 }
 
+static bool osborn_st_exiting(struct task_struct *p)
+{
+	return osborn_sched_active() && (READ_ONCE(p->flags) & PF_EXITING);
+}
+
+void schedtune_exit_task(struct task_struct *p)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+
+	if (!osborn_st_exiting(p))
+		return;
+
+	/*
+	 * Match the stock exit boundary, before the task sleeps in teardown.
+	 * Clearing the slot here leaves a later scheduler dequeue harmless.
+	 */
+	rq = task_rq_lock(p, &rf);
+	__sched_set_group_id(p, 0);
+	osborn_st_dequeue(p, cpu_of(rq));
+	task_rq_unlock(rq, p, &rf);
+}
+
 void osborn_st_enqueue(struct task_struct *p, int cpu)
 {
-	if (p->sched_class != &fair_sched_class || p->se.sched_delayed)
+	if (p->sched_class != &fair_sched_class || p->se.sched_delayed ||
+	    osborn_st_exiting(p))
 		return;
 	rcu_read_lock();
 	st_move(p, cpu, to_st(task_css(p, schedtune_cgrp_id))->slot);
@@ -399,7 +423,7 @@ static void st_attach(struct cgroup_taskset *tset)
 		struct rq *rq = task_rq_lock(p, &rf);
 
 		if (task_on_rq_queued(p) && p->sched_class == &fair_sched_class &&
-		    !p->se.sched_delayed)
+		    !p->se.sched_delayed && !osborn_st_exiting(p))
 			st_move(p, cpu_of(rq), to_st(css)->slot);
 		if (osborn_sched_active())
 			__sched_set_group_id(p, READ_ONCE(to_st(css)->colocate) > 0 ?

@@ -320,6 +320,7 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 			    struct netlink_ext_ack *extack)
 {
 	struct rmnet_priv *priv = netdev_priv(dev);
+	struct rmnet_endpoint *ep = NULL;
 	struct net_device *real_dev;
 	struct rmnet_port *port;
 	u16 mux_id;
@@ -332,13 +333,12 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 		return -ENODEV;
 
 	port = rmnet_get_port_rtnl(real_dev);
+	mux_id = priv->mux_id;
 
 	if (data[IFLA_RMNET_MUX_ID]) {
 		mux_id = nla_get_u16(data[IFLA_RMNET_MUX_ID]);
 
 		if (mux_id != priv->mux_id) {
-			struct rmnet_endpoint *ep;
-
 			ep = rmnet_get_endpoint(port, priv->mux_id);
 			if (!ep)
 				return -ENODEV;
@@ -348,13 +348,6 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 						   "MUX ID already exists");
 				return -EINVAL;
 			}
-
-			hlist_del_init_rcu(&ep->hlnode);
-			hlist_add_head_rcu(&ep->hlnode,
-					   &port->muxed_ep[mux_id]);
-
-			ep->mux_id = mux_id;
-			priv->mux_id = mux_id;
 		}
 	}
 
@@ -372,6 +365,14 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 			NL_SET_ERR_MSG_MOD(extack, "Invalid MTU on real dev");
 			return -EINVAL;
 		}
+	}
+
+	/* Keep the existing MUX mapping if any earlier validation failed. */
+	if (ep) {
+		hlist_del_init_rcu(&ep->hlnode);
+		hlist_add_head_rcu(&ep->hlnode, &port->muxed_ep[mux_id]);
+		ep->mux_id = mux_id;
+		priv->mux_id = mux_id;
 	}
 
 	return 0;

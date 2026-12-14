@@ -15,12 +15,14 @@ bool osborn_st_boost_on_big(void);
 bool osborn_st_capacity_boost(struct task_struct *p);
 void osborn_st_enqueue(struct task_struct *p, int cpu);
 void osborn_st_dequeue(struct task_struct *p, int cpu);
+void schedtune_exit_task(struct task_struct *p);
 int osborn_st_idle(struct task_struct *p, int prev);
 #else
 static inline bool osborn_st_boost_on_big(void) { return false; }
 static inline bool osborn_st_capacity_boost(struct task_struct *p) { return false; }
 static inline void osborn_st_enqueue(struct task_struct *p, int cpu) {}
 static inline void osborn_st_dequeue(struct task_struct *p, int cpu) {}
+static inline void schedtune_exit_task(struct task_struct *p) {}
 static inline int osborn_st_idle(struct task_struct *p, int prev) { return -1; }
 #endif
 #endif

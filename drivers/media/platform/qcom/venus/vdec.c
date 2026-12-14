@@ -641,6 +641,10 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 	struct hfi_frame_data fdata = {0};
 	int ret;
 
+	/* The factory decoder reserves this command without implementing it. */
+	if (inst->core->is_osborn && cmd->cmd == V4L2_DEC_QCOM_CMD_RECONFIG_HINT)
+		return -ENOTSUPP;
+
 	ret = vdec_try_decoder_cmd(file, fh, cmd);
 	if (ret)
 		return ret;

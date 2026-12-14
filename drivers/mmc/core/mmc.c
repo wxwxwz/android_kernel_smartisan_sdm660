@@ -2601,6 +2601,9 @@ static int _mmc_resume(struct mmc_host *host)
 		err = mmc_resume_clk_scaling(host->card);
 	} else if (!mmc_is_osborn) {
 		mmc_card_clr_suspended(host->card);
+	} else if (!mmc_card_is_removable(host)) {
+		/* Re-initialization failed; keep eMMC in its suspended state. */
+		mmc_power_off(host);
 	}
 
 out:

@@ -299,6 +299,9 @@ static int td4310_send(struct td4310 *ctx, const struct td4310_cmd *cmds,
 		ssize_t ret;
 
 		ret = dsi->host->ops->transfer(dsi->host, &msg);
+		/* MSM returns a positive DMA packet size for a sent command. */
+		if (!ret)
+			ret = -EIO;
 		if (ret < 0) {
 			dev_err(&dsi->dev, "DSI command %zu (0x%02x) failed: %zd\n",
 				i, cmds[i].data[0], ret);

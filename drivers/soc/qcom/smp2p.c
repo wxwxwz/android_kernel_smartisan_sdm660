@@ -704,14 +704,20 @@ static void osborn_sleep_register(struct qcom_smp2p *edge)
 	strscpy(out->entries[i].name, entry->name, SMP2P_MAX_ENTRY_NAME);
 	out->entries[i].value = OSBORN_PROC_AWAKE;
 	entry->value = &out->entries[i].value;
-	/* Publish the complete record before the peer observes valid_entries. */
-	wmb();
-	WRITE_ONCE(out->valid_entries, i + 1);
 	edge->sleep_pm.notifier_call = osborn_sleep_event;
 	if (register_pm_notifier(&edge->sleep_pm)) {
 		edge->sleep_pm.notifier_call = NULL;
 		dev_warn(edge->dev, "unable to register sleepstate notifier\n");
+		return;
 	}
+
+	/*
+	 * Do not advertise an awake bit we cannot maintain. A notifier may
+	 * already have updated the initialized slot; the probe kicks the
+	 * peer again after publishing the entry count.
+	 */
+	wmb();
+	WRITE_ONCE(out->valid_entries, i + 1);
 }
 
 static const struct qcom_smem_state_ops smp2p_state_ops = {
