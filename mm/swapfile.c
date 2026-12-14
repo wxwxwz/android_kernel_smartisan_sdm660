@@ -1360,36 +1360,70 @@ static bool swap_alloc_fast(swp_entry_t *entry,
 static bool swap_alloc_slow(swp_entry_t *entry,
 			    int order)
 {
-	int node;
-	unsigned int *quota;
+	unsigned int ratio;
+	int node, vetoed_type = -1;
 	unsigned long offset;
 	struct swap_info_struct *si, *next;
+	struct plist_head *head;
 
 	node = numa_node_id();
+	head = &swap_avail_heads[node];
 	spin_lock(&swap_avail_lock);
-	quota = osborn_pick_swap(node);
+	ratio = osborn_ratio_value();
 start_over:
-	plist_for_each_entry_safe(si, next, &swap_avail_heads[node], avail_lists[node]) {
+	plist_for_each_entry_safe(si, next, head, avail_lists[node]) {
+		struct osborn_swap_pick pick = { .target = si };
 		bool bypass = false;
 
-		trace_android_vh_pick_swap_device_bypass(entry, si, &bypass);
+		if (si->type == vetoed_type)
+			continue;
+
+		if (ratio && !osborn_pick_swap(si, next, node, ratio, order != 0, &pick)) {
+			/* This request falls back to normal priority rotation. */
+			ratio = 0;
+			goto start_over;
+		}
+
+		trace_android_vh_pick_swap_device_bypass(entry, pick.target, &bypass);
 		if (bypass) {
-			quota = NULL;
+			ratio = 0;
+			if (pick.target != si) {
+				/* Do not spend quota or skip the untested anchor. */
+				vetoed_type = pick.target->type;
+				goto start_over;
+			}
 			continue;
 		}
-		/* Charge once, only for the selected device, under swap_avail_lock. */
-		if (quota) {
-			*quota -= min(*quota, 1U << order);
-			quota = NULL;
+
+		if (ratio) {
+			if (!get_swap_device_info(pick.target)) {
+				ratio = 0;
+				goto start_over;
+			}
+
+			/* Debit the admitted attempt, not the eventual allocation. */
+			if (pick.refill_fast) {
+				*pick.refill_fast = OSBORN_FAST_WRITES;
+				*pick.refill_slow = pick.slow_budget;
+			}
+			*pick.remaining -= min(*pick.remaining, 1U << order);
+
+			/* A single-page attempt only rotates when changing lanes. */
+			if (pick.target != si)
+				plist_requeue(&si->avail_lists[node], head);
+			/* Large folios keep ACK's leading-pair rotation. */
+			if (order)
+				plist_requeue(&pick.target->avail_lists[node], head);
+		} else {
+			plist_requeue(&si->avail_lists[node], head);
 		}
-		/* Rotate the device and switch to a new cluster */
-		plist_requeue(&si->avail_lists[node], &swap_avail_heads[node]);
+
 		spin_unlock(&swap_avail_lock);
-		if (get_swap_device_info(si)) {
-			offset = cluster_alloc_swap_entry(si, order, SWAP_HAS_CACHE);
-			put_swap_device(si);
+		if (ratio || get_swap_device_info(pick.target)) {
+			offset = cluster_alloc_swap_entry(pick.target, order, SWAP_HAS_CACHE);
+			put_swap_device(pick.target);
 			if (offset) {
-				*entry = swp_entry(si->type, offset);
+				*entry = swp_entry(pick.target->type, offset);
 				return true;
 			}
 			if (order)
@@ -1484,7 +1518,7 @@ int folio_alloc_swap(struct folio *folio, gfp_t gfp)
 again:
 	local_lock(&percpu_swap_cluster.lock);
 	trace_android_vh_swap_alloc_fast_bypass(folio, &entry, &bypass_fast);
-	if (bypass_fast || osborn_ratio_active() || !swap_alloc_fast(&entry, order))
+	if (bypass_fast || osborn_ratio_value() || !swap_alloc_fast(&entry, order))
 		swap_alloc_slow(&entry, order);
 	local_unlock(&percpu_swap_cluster.lock);
 
