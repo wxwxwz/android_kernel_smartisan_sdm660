@@ -2619,14 +2619,19 @@ static const struct dvb_device dvbdev_demux = {
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 static int dvb_dvr_push_oob_cmd(struct dmxdev *dev, struct osborn_dmx_oob_command *cmd)
 {
-	bool eos = cmd->type == OSBORN_DMX_OOB_CMD_EOS;
-	bool shared = dev->dvr_feeds_count;
-	u32 type = eos ? OSBORN_DMX_EVENT_EOS : OSBORN_DMX_EVENT_MARKER;
 	int i, ret = 0;
+	bool eos, shared;
+	u32 type;
 
+	lockdep_assert_held(&dev->mutex);
+	if (dev->exit)
+		return -ENODEV;
 	if (cmd->type != OSBORN_DMX_OOB_CMD_EOS && cmd->type != OSBORN_DMX_OOB_CMD_MARKER)
 		return -EINVAL;
-	lockdep_assert_held(&dev->mutex);
+
+	eos = cmd->type == OSBORN_DMX_OOB_CMD_EOS;
+	shared = dev->dvr_feeds_count;
+	type = eos ? OSBORN_DMX_EVENT_EOS : OSBORN_DMX_EVENT_MARKER;
 
 	/* Preflight the destination before mutating any individual feed. */
 	if (shared) {
@@ -2931,13 +2936,15 @@ static __poll_t dvb_dvr_poll(struct file *file, poll_table *wait)
 
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	if (dmxdev->osborn_source) {
-		struct dvb_ringbuffer *ring;
+		bool writer = (file->f_flags & O_ACCMODE) == O_WRONLY;
+		struct dvb_ringbuffer *ring = writer ? &dmxdev->dvr_input_buffer :
+						      &dmxdev->dvr_buffer;
 
-		if (dmxdev->exit)
+		poll_wait(file, &ring->queue, wait);
+		if (READ_ONCE(dmxdev->dvr_reader_shutdown))
 			return EPOLLERR;
-		if ((file->f_flags & O_ACCMODE) == O_WRONLY) {
-			ring = &dmxdev->dvr_input_buffer;
-			poll_wait(file, &ring->queue, wait);
+
+		if (writer) {
 			spin_lock_irq(&dmxdev->dvr_in_lock);
 			if (ring->error)
 				mask |= EPOLLOUT | EPOLLRDNORM | EPOLLPRI | EPOLLERR;
@@ -2946,8 +2953,6 @@ static __poll_t dvb_dvr_poll(struct file *file, poll_table *wait)
 			spin_unlock_irq(&dmxdev->dvr_in_lock);
 			return mask;
 		}
-		ring = &dmxdev->dvr_buffer;
-		poll_wait(file, &ring->queue, wait);
 		spin_lock_irq(&dmxdev->lock);
 		if (ring->error)
 			mask |= EPOLLIN | EPOLLRDNORM | EPOLLERR;
@@ -3256,8 +3261,10 @@ void dvb_dmxdev_release(struct dmxdev *dmxdev)
 #endif
 	mutex_unlock(&dmxdev->mutex);
 #ifdef CONFIG_DVB_OSBORN_COMPAT
-	if (dmxdev->osborn_source)
+	if (dmxdev->osborn_source) {
 		wake_up_all(&dmxdev->dvr_buffer.queue);
+		wake_up_all(&dmxdev->dvr_input_buffer.queue);
+	}
 #endif
 
 	if (dmxdev->dvbdev->users > 1) {
