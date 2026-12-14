@@ -794,14 +794,14 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 		ret = qup_i2c_bam_map(qup, &qup->brx, &rx_cnt,
 				      &qup->brx.tag.start[0], 1, DMA_FROM_DEVICE);
 		if (ret)
-			goto map_err;
+			goto unsubmitted_err;
 	}
 
 	qup->btx.tag.start[len - 1] = QUP_BAM_FLUSH_STOP;
 	ret = qup_i2c_bam_map(qup, &qup->btx, &tx_cnt, &qup->btx.tag.start[0],
 			      len, DMA_TO_DEVICE);
 	if (ret)
-		goto map_err;
+		goto unsubmitted_err;
 
 	txd = dmaengine_prep_slave_sg(qup->btx.dma, qup->btx.sg, tx_cnt,
 				      DMA_MEM_TO_DEV,
@@ -809,6 +809,8 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 	if (!txd) {
 		dev_err(qup->dev, "failed to get tx desc\n");
 		ret = -EINVAL;
+		if (qup->osborn_bus_hz)
+			goto unsubmitted_err;
 		goto desc_err;
 	}
 
@@ -891,7 +893,7 @@ desc_err:
 
 	return ret;
 
-map_err:
+unsubmitted_err:
 	if (qup->osborn_bus_hz)
 		qup_i2c_bam_unmap_batch(qup, tx_cnt, rx_cnt);
 	return ret;
