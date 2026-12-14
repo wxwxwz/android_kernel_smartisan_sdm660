@@ -202,14 +202,15 @@ static void osborn_dvr_index_retire_empty(struct dmxdev *dev)
 }
 
 /* Source spans are already committed. Offsets refer to each real TS packet. */
-static int osborn_dvr_index_span(struct dmxdev *dev, const u8 *src, size_t len, size_t *pos)
+static int osborn_dvr_index_span(struct dmxdev *dev, const u8 *src, size_t len,
+				 size_t *pos, struct osborn_index_stamp stamp)
 {
 	struct osborn_index_stream *stream = &dev->dvr_index->stream;
 	size_t size = dev->dvr_buffer.size;
 	int ret;
 
 	while (len) {
-		ret = osborn_record_index_stream_packet(stream, src, *pos, size, 0);
+		ret = osborn_record_index_stream_packet(stream, src, *pos, size, 0, stamp);
 		if (ret)
 			return ret;
 		if (size - *pos > OSBORN_TS_PACKET_SIZE)

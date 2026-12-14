@@ -6,6 +6,8 @@
 #include <linux/limits.h>
 #include <linux/types.h>
 
+#include "dmxdev-osborn-stamp.h"
+
 #define OSBORN_INDEX_FRAME_ENDS (OSBORN_DMX_IDX_MPEG_I_FRAME_END | \
 	OSBORN_DMX_IDX_MPEG_P_FRAME_END | OSBORN_DMX_IDX_MPEG_B_FRAME_END)
 #define OSBORN_INDEX_FIRST_FRAME (OSBORN_DMX_IDX_MPEG_FIRST_SEQ_FRAME_START | \
@@ -21,6 +23,7 @@ struct osborn_index_origin {
 	u64 packet;
 	u64 pusi;
 	size_t ring_offset;
+	struct osborn_index_stamp stamp;
 	u8 byte_offset;
 };
 
@@ -80,6 +83,7 @@ static inline int osborn_index_emit_pattern(
 	event->type = type;
 	event->match_tsp_num = p->zero[0].packet;
 	event->last_pusi_tsp_num = p->zero[0].pusi;
+	event->stc = p->zero[0].stamp.valid ? p->zero[0].stamp.stc : 0;
 	p->match_offset = p->zero[0].byte_offset;
 	return emit(ctx, event, p->zero[0].ring_offset);
 }
@@ -228,9 +232,13 @@ static inline int osborn_index_pes_byte(struct osborn_index_parser *p, u8 byte,
 /* Called only for a complete committed packet of the selected recording PID. */
 static inline int osborn_index_parse(
 	struct osborn_index_parser *p, const u8 ts[188], u64 nr,
-	size_t ring_offset, u64 types, osborn_index_emit_t emit, void *ctx)
+	size_t ring_offset, u64 types, struct osborn_index_stamp stamp,
+	osborn_index_emit_t emit, void *ctx)
 {
-	struct osborn_dmx_index_event_info event = { .match_tsp_num = nr };
+	struct osborn_dmx_index_event_info event = {
+		.match_tsp_num = nr,
+		.stc = stamp.valid ? stamp.stc : 0,
+	};
 	unsigned int afc = (ts[3] >> 4) & 3;
 	unsigned int cc = ts[3] & 15;
 	bool payload = afc & 1;
@@ -269,7 +277,6 @@ static inline int osborn_index_parse(
 
 	p->match_offset = 0;
 	event.pid = ((ts[1] & 0x1f) << 8) | ts[2];
-	/* OEM software demux leaves STC zero without a timestamp converter. */
 	if (payload && (ts[1] & 0x40)) {
 		if (!p->pes || p->header_count < sizeof(p->header) ||
 		    p->optional_left || (p->pes_bounded && p->pes_left))
@@ -298,6 +305,7 @@ static inline int osborn_index_parse(
 		return 0;
 	origin = (struct osborn_index_origin){
 		.packet = nr, .pusi = p->last_pusi, .ring_offset = ring_offset,
+		.stamp = stamp,
 	};
 	i = (afc & 2) ? 5 + ts[4] : 4;
 	for (; i < 188 && p->pes; i++) {

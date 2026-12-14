@@ -19,9 +19,12 @@
 #include <linux/string.h>
 #include <linux/crc32.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <asm/div64.h>
 
 #include <media/dvb_demux.h>
+
+#include "dmxdev-osborn-stamp.h"
 
 static int dvb_demux_tscheck;
 module_param(dvb_demux_tscheck, int, 0644);
@@ -485,6 +488,12 @@ static void dvb_dmx_swfilter_output_packet(struct dvb_demux_feed *feed,
 			    &feed->buffer_flags);
 		return;
 	}
+
+	/* The software DVR uses the factory TCR format: LE24 at 27MHz/256. */
+	if (stamp && feed->demux->osborn && !feed->osborn_secured &&
+	    dmxdev_osborn_output_stamped(feed, buf,
+					get_unaligned_le24(stamp) << 8))
+		return;
 #endif
 	feed->cb.ts(buf, 188, NULL, 0, &feed->feed.ts, &feed->buffer_flags);
 }

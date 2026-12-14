@@ -21,6 +21,8 @@
 #include <media/dmxdev.h>
 #include <media/dvb_vb2.h>
 
+#include "dmxdev-osborn-stamp.h"
+
 static int debug;
 
 module_param(debug, int, 0644);
@@ -249,8 +251,9 @@ static int dvb_dmxdev_record_write(struct dvb_ringbuffer *buf,
 }
 
 #ifdef CONFIG_DVB_OSBORN_COMPAT
-static int osborn_dvr_record_commit(struct dmxdev *dev, const u8 *a,
-				    size_t na, const u8 *b, size_t nb)
+static int osborn_dvr_record_commit_stamped(struct dmxdev *dev, const u8 *a,
+					   size_t na, const u8 *b, size_t nb,
+					   struct osborn_index_stamp stamp)
 {
 	struct dvb_ringbuffer *ring = &dev->dvr_buffer;
 	bool indexed = osborn_dvr_index_active(dev);
@@ -271,8 +274,12 @@ static int osborn_dvr_record_commit(struct dmxdev *dev, const u8 *a,
 		goto overflow;
 	dev->dvr_produced += na + nb;
 
+	/* An input stamp describes exactly one committed TS packet. */
+	if (na != OSBORN_TS_PACKET_SIZE || nb)
+		stamp.valid = false;
 	if (indexed &&
-	    (osborn_dvr_index_span(dev, a, na, &pos) || osborn_dvr_index_span(dev, b, nb, &pos)))
+	    (osborn_dvr_index_span(dev, a, na, &pos, stamp) ||
+	     osborn_dvr_index_span(dev, b, nb, &pos, (struct osborn_index_stamp){})))
 		goto overflow;
 	return 0;
 overflow:
@@ -280,8 +287,16 @@ overflow:
 	return -EOVERFLOW;
 }
 
+static int osborn_dvr_record_commit(struct dmxdev *dev, const u8 *a,
+				    size_t na, const u8 *b, size_t nb)
+{
+	return osborn_dvr_record_commit_stamped(dev, a, na, b, nb,
+					      (struct osborn_index_stamp){});
+}
+
 static int dvb_dmxdev_record_write_indexed(struct dmxdev_filter *f,
-					   const u8 *ts, size_t len, size_t other_len)
+					   const u8 *ts, size_t len, size_t other_len,
+					   struct osborn_index_stamp stamp)
 {
 	struct dvb_ringbuffer *ring = &f->buffer;
 	struct osborn_index_stream *idx = osborn_record_index(f);
@@ -297,7 +312,7 @@ static int dvb_dmxdev_record_write_indexed(struct dmxdev_filter *f,
 	pos = ring->pwrite;
 	ret = dvb_dmxdev_record_write(ring, ts, len, NULL, 0);
 	if (!ret)
-		ret = osborn_record_index_packet(f, ts, pos);
+		ret = osborn_record_index_packet(f, ts, pos, stamp);
 	if (!ret)
 		return 0;
 
@@ -976,10 +991,16 @@ static int dvb_dmxdev_section_callback(const u8 *buffer1, size_t buffer1_len,
 	return 0;
 }
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+static int dvb_dmxdev_ts_record(const u8 *buffer1, size_t buffer1_len,
+			       const u8 *buffer2, size_t buffer2_len,
+			       struct dmx_ts_feed *feed, u32 *buffer_flags,
+			       struct osborn_index_stamp stamp)
+#else
 static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
 				  const u8 *buffer2, size_t buffer2_len,
-				  struct dmx_ts_feed *feed,
-				  u32 *buffer_flags)
+				  struct dmx_ts_feed *feed, u32 *buffer_flags)
+#endif
 {
 	struct dmxdev_filter *dmxdevfilter = feed->priv;
 	struct dvb_ringbuffer *buffer;
@@ -1036,7 +1057,8 @@ static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 			if (dmxdevfilter->osborn_idx)
 				ret = dvb_dmxdev_record_write_indexed(dmxdevfilter, buffer1,
-								      buffer1_len, buffer2_len);
+								      buffer1_len, buffer2_len,
+								      stamp);
 			else
 #endif
 				ret = dvb_dmxdev_record_write(buffer, buffer1, buffer1_len,
@@ -1044,8 +1066,9 @@ static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 		} else if (dmxdevfilter->dev->osborn_source &&
 			   buffer == &dmxdevfilter->dev->dvr_buffer) {
-			ret = osborn_dvr_record_commit(dmxdevfilter->dev, buffer1, buffer1_len,
-						       buffer2, buffer2_len);
+			ret = osborn_dvr_record_commit_stamped(dmxdevfilter->dev, buffer1,
+							       buffer1_len, buffer2, buffer2_len,
+							       stamp);
 #endif
 		} else {
 			ret = dvb_dmxdev_buffer_write(buffer, buffer1, buffer1_len);
@@ -1064,6 +1087,35 @@ unlock:
 #endif
 	return 0;
 }
+
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+static int dvb_dmxdev_ts_callback(const u8 *buffer1, size_t buffer1_len,
+				  const u8 *buffer2, size_t buffer2_len,
+				  struct dmx_ts_feed *feed, u32 *buffer_flags)
+{
+	return dvb_dmxdev_ts_record(buffer1, buffer1_len, buffer2, buffer2_len,
+				   feed, buffer_flags, (struct osborn_index_stamp){});
+}
+
+/* Keep this one-packet sideband inside the synchronous software callback. */
+bool dmxdev_osborn_output_stamped(struct dvb_demux_feed *feed, const u8 *ts,
+				u32 stc)
+{
+	struct dmxdev_filter *filter;
+
+	lockdep_assert_held(&feed->demux->lock);
+	if (feed->cb.ts != dvb_dmxdev_ts_callback)
+		return false;
+	filter = feed->feed.ts.priv;
+	if (!filter->dev->osborn_source)
+		return false;
+
+	dvb_dmxdev_ts_record(ts, OSBORN_TS_PACKET_SIZE, NULL, 0, &feed->feed.ts,
+			     &feed->buffer_flags,
+			     (struct osborn_index_stamp){ .stc = stc, .valid = true });
+	return true;
+}
+#endif
 
 /* Feed registration and teardown are serialized by the device mutex. */
 static void dvb_dmxdev_stop_ts_feed(struct dmxdev_feed *feed)

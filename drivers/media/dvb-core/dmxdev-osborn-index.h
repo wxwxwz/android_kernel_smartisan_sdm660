@@ -115,7 +115,8 @@ static void osborn_record_index_stream_advance(struct osborn_index_stream *strea
  */
 static int osborn_record_index_stream_packet(struct osborn_index_stream *stream,
 					    const u8 *ts, size_t offset,
-					    size_t ring_size, u32 disabled_mask)
+					    size_t ring_size, u32 disabled_mask,
+					    struct osborn_index_stamp stamp)
 {
 	struct osborn_index_packet_events *out;
 	struct osborn_index_queue *q;
@@ -142,7 +143,7 @@ static int osborn_record_index_stream_packet(struct osborn_index_stream *stream,
 				continue;
 
 			ret = osborn_index_parse(&p->parser, ts, packet, offset, p->types,
-						 osborn_record_index_collect, out);
+						 stamp, osborn_record_index_collect, out);
 			if (ret)
 				return ret;
 			break;
@@ -174,12 +175,12 @@ static int osborn_record_index_stream_packet(struct osborn_index_stream *stream,
 }
 
 static int osborn_record_index_packet(struct dmxdev_filter *f, const u8 *ts,
-				      size_t offset)
+				      size_t offset, struct osborn_index_stamp stamp)
 {
 	lockdep_assert_held(&f->dev->lock);
 	return osborn_record_index_stream_packet(osborn_record_index(f), ts,
 						 offset, f->buffer.size,
-						 f->osborn_events->mask.disable_mask);
+						 f->osborn_events->mask.disable_mask, stamp);
 }
 
 static bool osborn_record_index_supported(struct dmxdev_filter *f)
