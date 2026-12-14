@@ -2095,15 +2095,24 @@ static void qup_i2c_remove(struct platform_device *pdev)
 {
 	struct qup_i2c_dev *qup = platform_get_drvdata(pdev);
 
+	if (qup->osborn_bus_hz) {
+		/* Keep transfers usable while clients and adapter users leave. */
+		i2c_del_adapter(&qup->adap);
+		pm_runtime_disable(qup->dev);
+	}
+
 	if (qup->is_dma) {
 		dma_release_channel(qup->btx.dma);
 		dma_release_channel(qup->brx.dma);
 	}
 
 	disable_irq(qup->irq);
-	qup_i2c_disable_clocks(qup);
-	i2c_del_adapter(&qup->adap);
-	pm_runtime_disable(qup->dev);
+	if (!qup->osborn_bus_hz || !pm_runtime_status_suspended(qup->dev))
+		qup_i2c_disable_clocks(qup);
+	if (!qup->osborn_bus_hz) {
+		i2c_del_adapter(&qup->adap);
+		pm_runtime_disable(qup->dev);
+	}
 	pm_runtime_set_suspended(qup->dev);
 }
 
