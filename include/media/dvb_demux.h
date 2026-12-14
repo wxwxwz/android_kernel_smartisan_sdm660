@@ -409,4 +409,7 @@ void dvb_dmx_swfilter_204(struct dvb_demux *demux, const u8 *buf,
 void dvb_dmx_swfilter_raw(struct dvb_demux *demux, const u8 *buf,
 			  size_t count);
 
+#ifdef CONFIG_DVB_OSBORN_COMPAT
+void dvb_dmx_osborn_reset_input(struct dmx_demux *dmx);
+#endif
 #endif /* _DVB_DEMUX_H_ */

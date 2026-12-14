@@ -1744,6 +1744,19 @@ static int dvbdmx_write_cancel(struct dmx_demux *dmx)
 	return 0;
 }
 
+/* The MPQ software frontend is persistent across reader/writer sessions. */
+void dvb_dmx_osborn_reset_input(struct dmx_demux *dmx)
+{
+	struct dvb_demux *demux = container_of(dmx, struct dvb_demux, dmx);
+
+	if (!demux->osborn)
+		return;
+	guard(spinlock_irqsave)(&demux->lock);
+	demux->tsbufp = 0;
+	demux->ts192_pos = 0;
+	WRITE_ONCE(demux->sw_filter_abort, false);
+}
+
 static int dvbdmx_set_playback_mode(struct dmx_demux *dmx, u32 mode,
 				    dmx_ts_fullness ts, dmx_section_fullness sec)
 {

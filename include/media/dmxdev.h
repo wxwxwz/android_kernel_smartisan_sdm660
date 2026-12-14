@@ -231,6 +231,11 @@ struct dmxdev {
 	/* Bytes already reported by GET_EVENT but not yet read or released. */
 	u32 dvr_notified;
 	u32 dvr_chunk_size;
+	struct osborn_dvr_events *dvr_events;
+	u64 dvr_produced;
+	u64 dvr_consumed;
+	bool dvr_eos;
+	bool dvr_reader_shutdown;
 	struct mutex osborn_read;
 	/* Nonzero only for the corresponding MPQ memory input (DVR0..3). */
 	u32 osborn_source;
