@@ -23,6 +23,13 @@ static inline bool osborn_sched_isolated(int cpu)
 struct rq;
 struct task_struct;
 
+/* A synchronous wake may carry this only on the caller's stack. */
+struct osborn_ravg_wake {
+	u64 tag;
+	u32 generation;
+	unsigned int from;
+};
+
 #ifdef CONFIG_OSBORN_RAVG
 void __init osborn_ravg_init(void);
 void osborn_ravg_start(struct rq *rq, struct task_struct *p);
@@ -30,6 +37,10 @@ void osborn_ravg_cancel_start(struct rq *rq, struct task_struct *p);
 void osborn_ravg_retire(struct rq *rq, struct task_struct *p);
 void osborn_ravg_block(struct rq *rq, struct task_struct *p);
 void osborn_ravg_waking(struct rq *rq, struct task_struct *p);
+void osborn_ravg_wake_prepare(struct rq *rq, struct task_struct *p, unsigned int from,
+			     struct osborn_ravg_wake *move);
+void osborn_ravg_wake_finish(struct rq *rq, struct task_struct *p,
+			    const struct osborn_ravg_wake *move);
 void osborn_ravg_exec_clock(struct rq *rq);
 void osborn_ravg_exec(struct rq *rq, struct task_struct *p, u64 delta_exec);
 void osborn_ravg_trace_exec(struct rq *rq, struct task_struct *p);
@@ -49,6 +60,14 @@ static inline void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p) { }
 static inline bool osborn_ravg_rq_read(struct rq *rq, u64 *demand) { return false; }
 static inline void osborn_ravg_block(struct rq *rq, struct task_struct *p) { }
 static inline void osborn_ravg_waking(struct rq *rq, struct task_struct *p) { }
+static inline void osborn_ravg_wake_prepare(struct rq *rq, struct task_struct *p,
+					     unsigned int from, struct osborn_ravg_wake *move)
+{
+}
+static inline void osborn_ravg_wake_finish(struct rq *rq, struct task_struct *p,
+					    const struct osborn_ravg_wake *move)
+{
+}
 static inline void osborn_ravg_exec_clock(struct rq *rq) { }
 static inline void osborn_ravg_exec(struct rq *rq, struct task_struct *p, u64 delta_exec) { }
 static inline void osborn_ravg_trace_exec(struct rq *rq, struct task_struct *p) { }

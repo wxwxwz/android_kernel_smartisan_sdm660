@@ -4396,7 +4396,7 @@ static inline void _trace_sched_pe_return_migration(struct task_struct *p)
 
 static void
 ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
-		 struct rq_flags *rf)
+		 struct rq_flags *rf, const struct osborn_ravg_wake *history)
 {
 	int en_flags = ENQUEUE_WAKEUP | ENQUEUE_NOCLOCK;
 
@@ -4420,6 +4420,8 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 
 	osborn_ravg_waking(rq, p);
 	activate_task(rq, p, en_flags);
+	if (history)
+		osborn_ravg_wake_finish(rq, p, history);
 	wakeup_preempt(rq, p, wake_flags);
 
 	ttwu_do_wakeup(p);
@@ -4529,7 +4531,7 @@ void sched_ttwu_pending(void *arg)
 			set_task_cpu(p, cpu_of(rq));
 
 		wake_flags = p->sched_remote_wakeup ? WF_MIGRATED : 0;
-		ttwu_do_activate(rq, p, wake_flags, &rf);
+		ttwu_do_activate(rq, p, wake_flags, &rf, NULL);
 		rq_unlock(rq, &rf);
 		activate_blocked_waiters(rq, p, wake_flags);
 		rq_lock(rq, &rf);
@@ -4693,8 +4695,9 @@ static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 	return false;
 }
 
-static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags)
+static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags, int src_cpu)
 {
+	struct osborn_ravg_wake history = { };
 	struct rq *rq = cpu_rq(cpu);
 	struct rq_flags rf;
 
@@ -4703,7 +4706,9 @@ static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags)
 
 	rq_lock(rq, &rf);
 	update_rq_clock(rq);
-	ttwu_do_activate(rq, p, wake_flags, &rf);
+	if (wake_flags & WF_MIGRATED)
+		osborn_ravg_wake_prepare(rq, p, src_cpu, &history);
+	ttwu_do_activate(rq, p, wake_flags, &rf, &history);
 	rq_unlock(rq, &rf);
 }
 
@@ -4920,6 +4925,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 * in set_current_state() that the waiting thread does.
 	 */
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
+		int src_cpu;
+
 		smp_mb__after_spinlock();
 
 		if (!ttwu_state_match(p, state, &success))
@@ -5034,7 +5041,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		trace_android_rvh_try_to_wake_up(p);
 
 		cpu = select_task_rq(p, p->wake_cpu, &wake_flags);
-		if (task_cpu(p) != cpu) {
+		src_cpu = task_cpu(p);
+		if (src_cpu != cpu) {
 			if (p->in_iowait) {
 				delayacct_blkio_end(p);
 				atomic_dec(&task_rq(p)->nr_iowait);
@@ -5055,7 +5063,7 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 			p->wake_cpu = cpu;
 		}
 
-		ttwu_queue(p, cpu, wake_flags);
+		ttwu_queue(p, cpu, wake_flags, src_cpu);
 	}
 out:
 	activate_blocked_waiters(cpu_rq(task_cpu(p)), p, wake_flags);

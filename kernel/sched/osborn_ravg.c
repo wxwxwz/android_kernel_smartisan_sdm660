@@ -838,6 +838,16 @@ void osborn_ravg_migrate_exec(struct rq *src, struct rq *dst, struct task_struct
 	ravg_exec_transfer(r, from, to, generation, src_mask, 0, true);
 }
 
+static bool ravg_exec_has_live(struct osborn_ravg *r, u64 tag)
+{
+	int i;
+
+	for (i = 0; i < RAVG_EXEC_SLOTS; i++)
+		if (r->exec[i].total && ravg_exec_live(r->exec[i].tag, tag))
+			return true;
+	return false;
+}
+
 /*
  * fair balance and generic queued migration serialize TASK_ON_RQ_MIGRATING.
  * Stage only a token under the source lock, never debit before acceptance.
@@ -860,8 +870,7 @@ void osborn_ravg_stage_migrate(struct rq *src, unsigned int to, struct task_stru
 		return;
 
 	tag = div_u64(ktime_get_mono_fast_ns(), OSBORN_RAVG_WINDOW);
-	if ((!r->exec[0].total || !ravg_exec_live(r->exec[0].tag, tag)) &&
-	    (!r->exec[1].total || !ravg_exec_live(r->exec[1].tag, tag)))
+	if (!ravg_exec_has_live(r, tag))
 		return;
 	r->exec_move = (struct osborn_exec_move) {
 		.tag = tag, .generation = generation, .from = from, .to = to,
@@ -894,6 +903,65 @@ void osborn_ravg_finish_migrate(struct rq *rq, struct task_struct *p, bool migra
 
 	/* Source and sibling debits are drained only by their owning rq. */
 	ravg_exec_transfer(r, move.from, to, generation, src_mask, move.tag, false);
+}
+
+/*
+ * Only the synchronous wake reaches here, after the old CPU released
+ * on_cpu and with pi_lock held throughout. An off-queue task cannot update
+ * its execution history. No source rq lock or asynchronous token is needed.
+ */
+void osborn_ravg_wake_prepare(struct rq *rq, struct task_struct *p, unsigned int from,
+			     struct osborn_ravg_wake *move)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+	unsigned int to = cpu_of(rq);
+	u32 generation;
+	u8 src_mask;
+	u64 tag;
+
+	lockdep_assert_rq_held(rq);
+	lockdep_assert_held(&p->pi_lock);
+	if (!ravg_has_bursts() || !r || r->retired || !r->sleeping || r->queued ||
+	    READ_ONCE(p->on_rq) || READ_ONCE(p->on_cpu) || p->se.sched_delayed ||
+	    READ_ONCE(p->__state) != TASK_WAKING || task_rq(p) != rq ||
+	    is_migration_disabled(p) || (READ_ONCE(p->flags) & PF_EXITING) ||
+	    !cpumask_test_cpu(to, p->cpus_ptr))
+		return;
+	guard(rcu)();
+	if (!ravg_exec_domain_pair(from, to, r, &generation, &src_mask))
+		return;
+
+	tag = div_u64(ktime_get_mono_fast_ns(), OSBORN_RAVG_WINDOW);
+	if (!ravg_exec_has_live(r, tag))
+		return;
+	*move = (struct osborn_ravg_wake) {
+		.tag = tag, .generation = generation, .from = from,
+	};
+}
+
+void osborn_ravg_wake_finish(struct rq *rq, struct task_struct *p,
+			    const struct osborn_ravg_wake *move)
+{
+	struct osborn_ravg *r = p->osborn_ravg;
+	unsigned int to = cpu_of(rq);
+	u32 generation;
+	u8 src_mask;
+
+	if (!move->generation)
+		return;
+	lockdep_assert_rq_held(rq);
+	lockdep_assert_held(&p->pi_lock);
+	if (!r || r->retired || !task_on_rq_queued(p) || !ravg_exec_admitted(p, r) ||
+	    READ_ONCE(p->__state) != TASK_WAKING || task_rq(p) != rq ||
+	    is_migration_disabled(p) || (READ_ONCE(p->flags) & PF_EXITING) ||
+	    !cpumask_test_cpu(to, p->cpus_ptr))
+		return;
+
+	guard(rcu)();
+	if (!ravg_exec_domain_pair(move->from, to, r, &generation, &src_mask) ||
+	    move->generation != generation)
+		return;
+	ravg_exec_transfer(r, move->from, to, generation, src_mask, move->tag, false);
 }
 
 /* Called only for the already-enabled Osborn queue trace. */
