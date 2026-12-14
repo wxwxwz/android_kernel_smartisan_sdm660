@@ -41,6 +41,7 @@ struct nxu8010 {
 	unsigned int users;
 	u8 reg_address;
 	bool valid, powered, manual, dead;
+	bool vdd_vote;
 };
 
 /* Single original board sensor exposes platform driver attributes. */
@@ -95,6 +96,19 @@ static int nxu_read(struct nxu8010 *sensor, u8 address, u8 *buf, size_t len)
 	return ret == len ? 0 : (ret < 0 ? ret : -EIO);
 }
 
+/* Called with sensor->lock held, independently of the VDD enable state. */
+static int nxu_release_vdd_vote(struct nxu8010 *sensor)
+{
+	int ret;
+
+	if (!sensor->vdd_vote)
+		return 0;
+	ret = regulator_set_voltage(sensor->vdd, 0, INT_MAX);
+	if (!ret)
+		sensor->vdd_vote = false;
+	return ret;
+}
+
 static int nxu_power_on(struct nxu8010 *sensor)
 {
 	int ret;
@@ -105,9 +119,10 @@ static int nxu_power_on(struct nxu8010 *sensor)
 	ret = regulator_set_voltage(sensor->vdd, NXU_VDD_UV, NXU_VDD_UV);
 	if (ret)
 		return ret;
+	sensor->vdd_vote = true;
 	ret = regulator_enable(sensor->vdd);
 	if (ret) {
-		regulator_set_voltage(sensor->vdd, 0, INT_MAX);
+		nxu_release_vdd_vote(sensor);
 		return ret;
 	}
 	sensor->powered = true;
@@ -120,14 +135,13 @@ static int nxu_power_off(struct nxu8010 *sensor)
 	int ret;
 
 	sensor->valid = false;
-	if (!sensor->powered)
-		return 0;
-	ret = regulator_disable(sensor->vdd);
-	if (ret)
-		return ret;
-	sensor->powered = false;
-	sensor->valid = false;
-	return regulator_set_voltage(sensor->vdd, 0, INT_MAX);
+	if (sensor->powered) {
+		ret = regulator_disable(sensor->vdd);
+		if (ret)
+			return ret;
+		sensor->powered = false;
+	}
+	return nxu_release_vdd_vote(sensor);
 }
 
 static void nxu_power_cleanup(void *data)
