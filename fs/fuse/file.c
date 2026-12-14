@@ -1030,6 +1030,9 @@ static int fuse_readpages_replace_cma(struct folio **foliop)
 	__folio_set_locked(new);
 	if (folio_test_readahead(old))
 		folio_set_readahead(new);
+	/* Buffered RWF_DONTCACHE readahead can reach this replacement. */
+	if (folio_test_dropbehind(old))
+		__folio_set_dropbehind(new);
 	replace_page_cache_folio(old, new);
 	folio_add_lru(new);
 	*foliop = new;
