@@ -33,6 +33,8 @@ void osborn_ravg_waking(struct rq *rq, struct task_struct *p);
 void osborn_ravg_exec_clock(struct rq *rq);
 void osborn_ravg_exec(struct rq *rq, struct task_struct *p, u64 delta_exec);
 void osborn_ravg_trace_exec(struct rq *rq, struct task_struct *p);
+void osborn_ravg_stage_migrate(struct rq *src, unsigned int to, struct task_struct *p);
+void osborn_ravg_finish_migrate(struct rq *rq, struct task_struct *p, bool migrating);
 void osborn_ravg_enqueue(struct rq *rq, struct task_struct *p);
 void osborn_ravg_dequeue(struct rq *rq, struct task_struct *p);
 void osborn_ravg_switch(struct rq *rq, struct task_struct *prev,
@@ -50,6 +52,10 @@ static inline void osborn_ravg_waking(struct rq *rq, struct task_struct *p) { }
 static inline void osborn_ravg_exec_clock(struct rq *rq) { }
 static inline void osborn_ravg_exec(struct rq *rq, struct task_struct *p, u64 delta_exec) { }
 static inline void osborn_ravg_trace_exec(struct rq *rq, struct task_struct *p) { }
+static inline void osborn_ravg_stage_migrate(struct rq *src, unsigned int to,
+					     struct task_struct *p) { }
+static inline void osborn_ravg_finish_migrate(struct rq *rq, struct task_struct *p,
+					      bool migrating) { }
 #endif
 
 #ifdef CONFIG_OSBORN_CPU_QOS

@@ -2250,6 +2250,7 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	/* RT, DL and stop own their class queue edges. */
 	if (p->sched_class == &fair_sched_class && p->se.on_rq && !p->se.sched_delayed)
 		osborn_ravg_enqueue(rq, p);
+	osborn_ravg_finish_migrate(rq, p, flags & ENQUEUE_MIGRATED);
 	osborn_st_enqueue(p, cpu_of(rq));
 	osborn_trace_queue(rq, p, true);
 	trace_android_rvh_after_enqueue_task(rq, p, flags);

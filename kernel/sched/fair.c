@@ -10087,6 +10087,7 @@ static void detach_task(struct task_struct *p, struct lb_env *env)
 	WARN_ON(task_current(env->src_rq, p));
 	WARN_ON(task_current_donor(env->src_rq, p));
 
+	osborn_ravg_stage_migrate(env->src_rq, env->dst_cpu, p);
 	deactivate_task(env->src_rq, p, DEQUEUE_NOCLOCK);
 	set_task_cpu(p, env->dst_cpu);
 }
