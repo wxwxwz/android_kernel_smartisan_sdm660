@@ -12,6 +12,7 @@
 #include <linux/dma/qcom_adm.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
+#include <linux/err.h>
 #include <linux/module.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
@@ -187,6 +188,7 @@ struct msm_port {
 	bool			break_at_irq;
 	bool			pm_clocks;
 	bool			osborn;
+	bool			osborn_bt_baud_check;
 	bool			shutting_down;
 	unsigned int		tx_timeout_us;
 	u32			tx_stall[7];
@@ -1157,11 +1159,12 @@ struct msm_baud_map {
 
 static const struct msm_baud_map *
 msm_find_best_baud(struct uart_port *port, unsigned int baud,
-		   unsigned long *rate)
+		   unsigned long *rate, bool checked)
 {
 	struct msm_port *msm_port = to_msm_port(port);
 	unsigned int divisor, result;
 	unsigned long target, old, best_rate = 0, diff, best_diff = ULONG_MAX;
+	long rounded;
 	const struct msm_baud_map *entry, *end, *best;
 	static const struct msm_baud_map table[] = {
 		{    1, 0xff, 31 },
@@ -1183,7 +1186,10 @@ msm_find_best_baud(struct uart_port *port, unsigned int baud,
 	};
 
 	best = table; /* Default to smallest divider */
-	target = clk_round_rate(msm_port->clk, 16 * baud);
+	rounded = clk_round_rate(msm_port->clk, 16 * baud);
+	if (checked && rounded <= 0)
+		return ERR_PTR(rounded ?: -ERANGE);
+	target = rounded;
 	divisor = DIV_ROUND_CLOSEST(target, 16 * baud);
 
 	end = table + ARRAY_SIZE(table);
@@ -1194,7 +1200,7 @@ msm_find_best_baud(struct uart_port *port, unsigned int baud,
 			diff = abs(result - baud);
 
 			/* Keep track of best entry */
-			if (diff < best_diff) {
+			if ((!checked || result) && diff < best_diff) {
 				best_diff = diff;
 				best = entry;
 				best_rate = target;
@@ -1204,7 +1210,12 @@ msm_find_best_baud(struct uart_port *port, unsigned int baud,
 				break;
 		} else {
 			old = target;
-			target = clk_round_rate(msm_port->clk, old + 1);
+			if (checked && old == LONG_MAX)
+				break;
+			rounded = clk_round_rate(msm_port->clk, old + 1);
+			if (checked && (rounded <= 0 || (unsigned long)rounded <= old))
+				break;
+			target = rounded;
 			/*
 			 * The rate didn't get any faster so we can't do
 			 * better at dividing it down
@@ -1220,23 +1231,26 @@ msm_find_best_baud(struct uart_port *port, unsigned int baud,
 		entry++;
 	}
 
+	if (checked && !best_rate)
+		return ERR_PTR(-ERANGE);
 	*rate = best_rate;
 	return best;
 }
 
 static int msm_set_baud_rate(struct uart_port *port, unsigned int baud,
-			     unsigned long *saved_flags)
+			     const struct msm_baud_map *entry,
+			     unsigned long rate, unsigned long *saved_flags)
 	__must_hold(&port->lock)
 {
 	unsigned int rxstale, watermark, mask;
 	struct msm_port *msm_port = to_msm_port(port);
-	const struct msm_baud_map *entry;
-	unsigned long flags, rate;
+	unsigned long flags;
 
 	flags = *saved_flags;
 	uart_port_unlock_irqrestore(port, flags);
 
-	entry = msm_find_best_baud(port, baud, &rate);
+	if (!entry)
+		entry = msm_find_best_baud(port, baud, &rate, false);
 	dev_pm_opp_set_rate(port->dev, rate);
 	baud = rate / 16 / entry->divisor;
 
@@ -1415,17 +1429,42 @@ static void msm_set_termios(struct uart_port *port, struct ktermios *termios,
 {
 	struct msm_port *msm_port = to_msm_port(port);
 	struct msm_dma *dma = &msm_port->rx_dma;
-	unsigned long flags;
-	unsigned int baud, mr;
+	const struct msm_baud_map *entry = NULL;
+	unsigned long flags, rate = 0;
+	unsigned int baud = 0, mr;
 
 	uart_port_lock_irqsave(port, &flags);
+
+	/*
+	 * Check the runtime Osborn Bluetooth UART clock before stopping RX.
+	 * A failed search must not pass a zero rate to the OPP disable path.
+	 */
+	if (old && msm_port->osborn_bt_baud_check) {
+		bool hangup = !tty_termios_baud_rate(termios);
+
+		baud = uart_get_baud_rate(port, termios, old, 300, 4000000);
+		uart_port_unlock_irqrestore(port, flags);
+		entry = msm_find_best_baud(port, baud, &rate, true);
+		uart_port_lock_irqsave(port, &flags);
+		if (IS_ERR(entry)) {
+			tcflag_t input = INPCK | IGNBRK | BRKINT | PARMRK;
+
+			tty_termios_copy_hw(termios, old);
+			termios->c_iflag = (termios->c_iflag & ~input) |
+					   (old->c_iflag & input);
+			if (hangup)
+				tty_termios_encode_baud_rate(termios, 0, 0);
+			goto unlock;
+		}
+	}
 
 	if (dma->chan) /* Terminate if any */
 		msm_stop_dma(port, dma, false);
 
 	/* calculate and set baud rate */
-	baud = uart_get_baud_rate(port, termios, old, 300, 4000000);
-	baud = msm_set_baud_rate(port, baud, &flags);
+	if (!entry)
+		baud = uart_get_baud_rate(port, termios, old, 300, 4000000);
+	baud = msm_set_baud_rate(port, baud, entry, rate, &flags);
 	if (tty_termios_baud_rate(termios))
 		tty_termios_encode_baud_rate(termios, baud, baud);
 
@@ -1490,6 +1529,7 @@ static void msm_set_termios(struct uart_port *port, struct ktermios *termios,
 	/* Try to use DMA */
 	msm_start_rx_dma(msm_port);
 
+unlock:
 	uart_port_unlock_irqrestore(port, flags);
 }
 
@@ -1982,6 +2022,16 @@ static int msm_serial_probe(struct platform_device *pdev)
 		msm_port->is_uartdm = (unsigned long)id->data;
 	else
 		msm_port->is_uartdm = 0;
+
+	msm_port->osborn_bt_baud_check = false;
+	if (msm_port->osborn && msm_port->is_uartdm == UARTDM_1P4) {
+		struct device_node *child;
+
+		child = of_get_compatible_child(pdev->dev.of_node,
+						"smartisan,osborn-wcn3990-bt");
+		msm_port->osborn_bt_baud_check = of_device_is_available(child);
+		of_node_put(child);
+	}
 
 	msm_port->clk = devm_clk_get(&pdev->dev, "core");
 	if (IS_ERR(msm_port->clk))
