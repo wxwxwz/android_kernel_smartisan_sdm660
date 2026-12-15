@@ -210,6 +210,14 @@ static void rmi_f12_process_objects(struct f12_data *f12, u8 *data1, int size)
 
 		rmi_2d_sensor_abs_process(sensor, obj, i);
 
+		/* Osborn DSX clips finger X in logical panel coordinates. */
+		if (f12->report_glove && obj->type == RMI_2D_OBJECT_FINGER &&
+		    !sensor->axis_align.swap_axes && sensor->min_x <= 20 &&
+		    sensor->max_x >= 1060) {
+			obj->x = clamp_val(obj->x, 20, 1060);
+			sensor->tracking_pos[i].x = obj->x;
+		}
+
 		data1 += F12_DATA1_BYTES_PER_OBJ;
 	}
 
