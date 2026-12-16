@@ -118,6 +118,67 @@ DEFINE_EVENT(clk_rate, clk_set_rate_complete,
 	TP_ARGS(core, rate)
 );
 
+/* The existing *_complete events describe phases, not provider success. */
+DECLARE_EVENT_CLASS(clk_rate_result,
+
+	TP_PROTO(struct clk_core *core, unsigned long requested_rate,
+		 unsigned long ccf_rate, int error),
+
+	TP_ARGS(core, requested_rate, ccf_rate, error),
+
+	TP_STRUCT__entry(
+		__string(name, core->name)
+		__field(unsigned long, requested_rate)
+		__field(unsigned long, ccf_rate)
+		__field(int, error)
+	),
+
+	TP_fast_assign(
+		__assign_str(name);
+		__entry->requested_rate = requested_rate;
+		__entry->ccf_rate = ccf_rate;
+		__entry->error = error;
+	),
+
+	TP_printk("%s request=%lu ccf_rate=%lu error=%d", __get_str(name),
+		  __entry->requested_rate, __entry->ccf_rate, __entry->error)
+);
+
+DEFINE_EVENT(clk_rate_result, clk_set_rate_result,
+
+	TP_PROTO(struct clk_core *core, unsigned long requested_rate,
+		 unsigned long ccf_rate, int error),
+
+	TP_ARGS(core, requested_rate, ccf_rate, error)
+);
+
+DEFINE_EVENT(clk_rate_result, clk_set_rate_request_result,
+
+	TP_PROTO(struct clk_core *core, unsigned long requested_rate,
+		 unsigned long ccf_rate, int error),
+
+	TP_ARGS(core, requested_rate, ccf_rate, error)
+);
+
+TRACE_EVENT(clk_enable_result,
+
+	TP_PROTO(struct clk_core *core, int error),
+
+	TP_ARGS(core, error),
+
+	TP_STRUCT__entry(
+		__string(name, core->name)
+		__field(int, error)
+	),
+
+	TP_fast_assign(
+		__assign_str(name);
+		__entry->error = error;
+	),
+
+	TP_printk("%s error=%d", __get_str(name), __entry->error)
+);
+
 DEFINE_EVENT(clk_rate, clk_set_min_rate,
 
 	TP_PROTO(struct clk_core *core, unsigned long rate),

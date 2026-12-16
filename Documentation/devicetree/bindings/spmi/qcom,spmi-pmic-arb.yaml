@@ -85,6 +85,13 @@ properties:
     description: >
       which of the PMIC Arb provided channels to use for accesses
 
+  qcom,reserved-chan:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 511
+    description: >
+      Firmware-reserved peripheral channel excluded from device mappings
+      and interrupt dispatch on the SDM630 and SDM660 Osborn boards.
+
   qcom,bus-id:
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 0

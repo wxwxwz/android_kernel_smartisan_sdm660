@@ -4,6 +4,8 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/of.h>
+
 #include "msm_ringbuffer.h"
 #include "msm_gpu.h"
 
@@ -18,9 +20,12 @@ static struct dma_fence *msm_job_run(struct drm_sched_job *job)
 	struct msm_gpu *gpu = submit->gpu;
 	struct msm_drm_private *priv = gpu->dev->dev_private;
 	unsigned nr_cmds = submit->nr_cmds;
-	int i;
+	bool check_power = gpu->osborn_boot_rate &&
+			   of_machine_is_compatible("smartisan,osborn");
+	int i, ret;
 
-	msm_fence_init(submit->hw_fence, fctx);
+	if (!check_power)
+		msm_fence_init(submit->hw_fence, fctx);
 
 	mutex_lock(&priv->lru.lock);
 
@@ -40,11 +45,14 @@ static struct dma_fence *msm_job_run(struct drm_sched_job *job)
 	if (submit->queue->ctx->closed)
 		submit->nr_cmds = 0;
 
-	msm_gpu_submit(gpu, submit);
+	ret = msm_gpu_submit(gpu, submit, check_power);
 
 	submit->nr_cmds = nr_cmds;
 
 	mutex_unlock(&gpu->lock);
+
+	if (ret)
+		return ERR_PTR(IS_ERR_VALUE((unsigned long)ret) ? ret : -EIO);
 
 	return dma_fence_get(submit->hw_fence);
 }

@@ -7,9 +7,11 @@
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/err.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -17,6 +19,8 @@
 #include <linux/thermal.h>
 
 #include "../thermal_hwmon.h"
+
+#define STATUS_REGISTER_DELAY_MS	40
 
 #define QPNP_TM_REG_DIG_MINOR		0x00
 #define QPNP_TM_REG_DIG_MAJOR		0x01
@@ -144,6 +148,8 @@ struct qpnp_tm_chip {
 	struct mutex			lock;
 	bool				initialized;
 	bool				require_stage2_shutdown;
+	bool				osborn_status_recheck;
+	struct delayed_work		irq_work;
 	long				temp_thresh_map[STAGE_COUNT];
 
 	struct iio_channel		*adc;
@@ -515,11 +521,27 @@ static const struct thermal_zone_device_ops qpnp_tm_lite_sensor_ops = {
 	.set_trip_temp = qpnp_tm_lite_set_trip_temp,
 };
 
+static void qpnp_tm_work(struct work_struct *work)
+{
+	struct qpnp_tm_chip *chip = container_of(to_delayed_work(work),
+					       struct qpnp_tm_chip, irq_work);
+
+	thermal_zone_device_update(chip->tz_dev, THERMAL_EVENT_UNSPECIFIED);
+}
+
 static irqreturn_t qpnp_tm_isr(int irq, void *data)
 {
 	struct qpnp_tm_chip *chip = data;
 
 	thermal_zone_device_update(chip->tz_dev, THERMAL_EVENT_UNSPECIFIED);
+
+	/*
+	 * PM660 can assert the interrupt before the stage register settles.
+	 * Keep the immediate safety update and sample again after settling.
+	 */
+	if (chip->osborn_status_recheck)
+		schedule_delayed_work(&chip->irq_work,
+				      msecs_to_jiffies(STATUS_REGISTER_DELAY_MS) + 1);
 
 	return IRQ_HANDLED;
 }
@@ -749,10 +771,12 @@ static int qpnp_tm_init(struct qpnp_tm_chip *chip)
 	/* Enable the thermal alarm PMIC module in always-on mode. */
 	reg = ALARM_CTRL_FORCE_ENABLE;
 	ret = qpnp_tm_write(chip, QPNP_TM_REG_ALARM_CTRL, reg);
+	if (ret)
+		return ret;
 
 	chip->initialized = true;
 
-	return ret;
+	return 0;
 }
 
 static int qpnp_tm_probe(struct platform_device *pdev)
@@ -875,6 +899,19 @@ static int qpnp_tm_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "init failed\n");
 
 	devm_thermal_add_hwmon_sysfs(&pdev->dev, chip->tz_dev);
+
+	chip->osborn_status_recheck =
+		subtype != QPNP_TM_SUBTYPE_LITE &&
+		of_machine_is_compatible("smartisan,osborn") &&
+		(of_device_is_compatible(pdev->dev.parent->of_node, "qcom,pm660") ||
+		 of_device_is_compatible(pdev->dev.parent->of_node, "qcom,pm660l"));
+	if (chip->osborn_status_recheck) {
+		/* Devres frees the IRQ, cancels work, then removes the zone. */
+		ret = devm_delayed_work_autocancel(&pdev->dev, &chip->irq_work,
+						  qpnp_tm_work);
+		if (ret)
+			return ret;
+	}
 
 	ret = devm_request_threaded_irq(&pdev->dev, irq, NULL, qpnp_tm_isr,
 					IRQF_ONESHOT, node->name, chip);

@@ -11,8 +11,6 @@
 #include <linux/kernel.h>
 #include <sound/soc.h>
 #include <sound/jack.h>
-#include <linux/input.h>
-#include <uapi/linux/osborn_input.h>
 #include "../soc-osborn.h"
 #include "wcd-mbhc-v2.h"
 
@@ -103,19 +101,12 @@ static inline bool osborn_ocp_transition(u8 *count, bool asserted)
 
 static void osborn_ocp_locked(struct wcd_mbhc *mbhc, bool right, bool asserted)
 {
-#ifdef CONFIG_SND_JACK_INPUT_DEV
 	struct snd_jack *jack = mbhc->osborn_jack;
-	unsigned int code = right ? OSBORN44_SW_HPHR_OVERCURRENT :
-				    OSBORN44_SW_HPHL_OVERCURRENT;
+	enum snd_jack_types type = right ? SND_JACK_OC_HPHR : SND_JACK_OC_HPHL;
 
 	if (!jack || !osborn_ocp_transition(&mbhc->osborn_ocp_count[right], asserted))
 		return;
-	guard(mutex)(&jack->input_dev_lock);
-	if (jack->input_dev) {
-		input_report_switch(jack->input_dev, code, asserted);
-		input_sync(jack->input_dev);
-	}
-#endif
+	snd_jack_report_aux_switch(jack, type, asserted);
 }
 
 static void osborn_ocp_report(struct wcd_mbhc *mbhc, bool right, bool asserted)
@@ -126,18 +117,7 @@ static void osborn_ocp_report(struct wcd_mbhc *mbhc, bool right, bool asserted)
 
 static void osborn_unsupported_locked(struct wcd_mbhc *mbhc, bool present)
 {
-#ifdef CONFIG_SND_JACK_INPUT_DEV
-	struct snd_jack *jack = mbhc->osborn_jack;
-
-	if (!jack)
-		return;
-	guard(mutex)(&jack->input_dev_lock);
-	if (jack->input_dev &&
-	    test_bit(OSBORN44_SW_UNSUPPORT_INSERT, jack->input_dev->swbit)) {
-		input_report_switch(jack->input_dev, OSBORN44_SW_UNSUPPORT_INSERT, present);
-		input_sync(jack->input_dev);
-	}
-#endif
+	snd_jack_report_aux_switch(mbhc->osborn_jack, SND_JACK_UNSUPPORTED, present);
 }
 
 static void osborn_unsupported_report(struct wcd_mbhc *mbhc, bool present)

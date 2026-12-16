@@ -88,11 +88,34 @@ properties:
       builds.
     type: boolean
 
+  snps,nominal-elastic-buffer:
+    type: boolean
+    description: Use the nominal elastic buffer setting instead of half full.
+
+  snps,usb3-u1u2-disable:
+    type: boolean
+    description: Disable SuperSpeed U1 and U2 link power states.
+
+  snps,bus-suspend-enable:
+    type: boolean
+    description: Allow the controller to enter low power mode during bus suspend.
+
   snps,disable-clk-gating:
     type: boolean
     description:
       Disable internal clock gating on controllers whose RAM clock can
       stall when entering a low-power state.
+
+  xhci-imod-value:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 65535
+    deprecated: true
+    description:
+      Legacy xHCI interrupt moderation interval, in 250 ns units. Read from
+      the DWC3 parent node when running an xHCI host on Smartisan Osborn.
+      Use imod-interval-ns for new descriptions; an explicit value of that
+      property takes precedence.
 
   snps,has-lpm-erratum:
     description: True when DWC3 was configured with LPM Erratum enabled

@@ -3234,11 +3234,19 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	 * the run stop sequence, so avoid duplicate operations here.
 	 */
 	ret = pm_runtime_get_sync(dwc->dev);
-	if (!ret || ret < 0) {
-		pm_runtime_put(dwc->dev);
-		if (ret < 0)
+	if (ret < 0) {
+		if (dwc->is_osborn) {
+			/* Keep the requested state for a later resume. */
+			pm_runtime_put_noidle(dwc->dev);
+		} else {
+			pm_runtime_put(dwc->dev);
 			pm_runtime_set_suspended(dwc->dev);
+		}
 		return ret;
+	}
+	if (!ret) {
+		pm_runtime_put(dwc->dev);
+		return 0;
 	}
 
 	if (dwc->pullups_connected == is_on) {
@@ -3253,7 +3261,11 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	else
 		ret = dwc3_gadget_soft_connect(dwc);
 
-	pm_runtime_put(dwc->dev);
+	/* Match the factory autosuspend timing after a pullup transition. */
+	if (dwc->is_osborn)
+		pm_runtime_put_autosuspend(dwc->dev);
+	else
+		pm_runtime_put(dwc->dev);
 
 	return ret;
 }
@@ -3557,6 +3569,13 @@ static void dwc3_gadget_set_ssp_rate(struct usb_gadget *g,
 static int dwc3_gadget_vbus_draw(struct usb_gadget *g, unsigned int mA)
 {
 	struct dwc3		*dwc = gadget_to_dwc(g);
+
+	if (dwc->is_osborn) {
+		WRITE_ONCE(dwc->current_limit, mA);
+		if (!dwc3_notify_event(dwc, DWC3_CONTROLLER_SET_CURRENT_DRAW_EVENT, 0) &&
+		    !dwc->usb2_phy)
+			return 0;
+	}
 
 	if (dwc->usb2_phy)
 		return usb_phy_set_power(dwc->usb2_phy, mA);
@@ -4699,6 +4718,15 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	if (DWC3_VER_IS_PRIOR(DWC3, 188A)) {
 		if (dwc->setup_packet_pending)
 			dwc3_gadget_disconnect_interrupt(dwc);
+	}
+
+	if (dwc->is_osborn) {
+		dwc3_notify_event(dwc, DWC3_CONTROLLER_NOTIFY_OTG_EVENT, 0);
+		dwc3_usb3_phy_suspend(dwc, false);
+		/* The legacy PHY power callback may sleep under the IRQ lock. */
+		if (!dwc->usb2_phy)
+			usb_gadget_vbus_draw(dwc->gadget, 100);
+		dwc3_osborn_event(dwc, 0xff, "BUS RST", 0, 0);
 	}
 
 	dwc3_reset_gadget(dwc);

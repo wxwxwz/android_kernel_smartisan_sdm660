@@ -1258,6 +1258,8 @@ static __always_inline void blk_plug_invalidate_ts(void)
 }
 
 int blkdev_issue_flush(struct block_device *bdev);
+int blkdev_issue_barrier(struct block_device *bdev, gfp_t gfp_mask,
+			 sector_t *error_sector);
 long nr_blockdev_pages(void);
 #else /* CONFIG_BLOCK */
 struct blk_plug {
@@ -1287,6 +1289,12 @@ static inline void blk_plug_invalidate_ts(void)
 static inline int blkdev_issue_flush(struct block_device *bdev)
 {
 	return 0;
+}
+
+static inline int blkdev_issue_barrier(struct block_device *bdev, gfp_t gfp_mask,
+				     sector_t *error_sector)
+{
+	return -EOPNOTSUPP;
 }
 
 static inline long nr_blockdev_pages(void)

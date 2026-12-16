@@ -35,16 +35,21 @@
 #include <linux/cdev.h>
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
+#include <linux/bitops.h>
 #include <linux/string.h>
 #include <linux/string_helpers.h>
 #include <linux/delay.h>
 #include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/pm_runtime.h>
+#include <linux/ioprio.h>
 #include <linux/idr.h>
 #include <linux/debugfs.h>
 #include <linux/rpmb.h>
 
+#include <trace/events/mmc.h>
+
+#include <linux/mmc/core.h>
 #include <linux/mmc/ioctl.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
@@ -1026,6 +1031,23 @@ static const struct block_device_operations mmc_bdops = {
 	.alternative_gpt_sector	= mmc_blk_alternative_gpt_sector,
 };
 
+/* The block queue is drained before RPMB or raw ioctl operations. */
+static int mmc_blk_cmdq_switch(struct mmc_card *card, bool enable)
+{
+	int err;
+
+	if (card->ext_csd.cmdq_en == enable)
+		return 0;
+
+	err = enable ? mmc_cmdq_enable(card) : mmc_cmdq_disable(card);
+	if (err && of_machine_is_compatible("smartisan,osborn"))
+		pr_err_ratelimited("%s: cmdq mode %s failed (%d)\n",
+				   mmc_hostname(card->host),
+				   enable ? "enable" : "disable", err);
+
+	return err;
+}
+
 static int mmc_blk_part_switch_pre(struct mmc_card *card,
 				   unsigned int part_type)
 {
@@ -1035,7 +1057,7 @@ static int mmc_blk_part_switch_pre(struct mmc_card *card,
 
 	if ((part_type & mask) == rpmb) {
 		if (card->ext_csd.cmdq_en) {
-			ret = mmc_cmdq_disable(card);
+			ret = mmc_blk_cmdq_switch(card, false);
 			if (ret)
 				return ret;
 		}
@@ -1055,7 +1077,7 @@ static int mmc_blk_part_switch_post(struct mmc_card *card,
 	if ((part_type & mask) == rpmb) {
 		mmc_retune_unpause(card->host);
 		if (card->reenable_cmdq && !card->ext_csd.cmdq_en)
-			ret = mmc_cmdq_enable(card);
+			ret = mmc_blk_cmdq_switch(card, true);
 	}
 
 	return ret;
@@ -1067,7 +1089,9 @@ static inline int mmc_blk_part_switch(struct mmc_card *card,
 	int ret = 0;
 	struct mmc_blk_data *main_md = mmc_get_drvdata(card);
 
-	if (main_md->part_curr == part_type)
+	if (main_md->part_curr == part_type &&
+	    (!main_md->queue.osborn || !mmc_card_mmc(card) ||
+	     (card->ext_csd.part_config & EXT_CSD_PART_CONFIG_ACC_MASK) == part_type))
 		return 0;
 
 	if (mmc_card_mmc(card)) {
@@ -1084,6 +1108,10 @@ static inline int mmc_blk_part_switch(struct mmc_card *card,
 				 EXT_CSD_PART_CONFIG, part_config,
 				 card->ext_csd.part_time);
 		if (ret) {
+			if (main_md->queue.osborn)
+				pr_err_ratelimited("%s: partition switch %u -> %u failed (%d)\n",
+						   mmc_hostname(card->host), main_md->part_curr,
+						   part_type, ret);
 			mmc_blk_part_switch_post(card, part_type);
 			return ret;
 		}
@@ -1282,7 +1310,7 @@ static void mmc_blk_issue_drv_op(struct mmc_queue *mq, struct request *req)
 	switch (mq_rq->drv_op) {
 	case MMC_DRV_OP_IOCTL:
 		if (card->ext_csd.cmdq_en) {
-			ret = mmc_cmdq_disable(card);
+			ret = mmc_blk_cmdq_switch(card, false);
 			if (ret)
 				break;
 		}
@@ -1301,7 +1329,7 @@ static void mmc_blk_issue_drv_op(struct mmc_queue *mq, struct request *req)
 		if (rpmb_ioctl)
 			mmc_blk_part_switch(card, 0);
 		else if (card->reenable_cmdq && !card->ext_csd.cmdq_en)
-			mmc_cmdq_enable(card);
+			mmc_blk_cmdq_switch(card, true);
 		break;
 	case MMC_DRV_OP_BOOT_WP:
 		ret = mmc_switch(card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_BOOT_WP,
@@ -1601,12 +1629,10 @@ static void mmc_blk_data_prep(struct mmc_queue *mq, struct mmc_queue_req *mqrq,
 	brq->data.blocks = blk_rq_sectors(req);
 	brq->data.blk_addr = blk_rq_pos(req);
 
-	/*
-	 * The command queue supports 2 priorities: "high" (1) and "simple" (0).
-	 * The eMMC will give "high" priority tasks priority over "simple"
-	 * priority tasks. Here we always set "simple" priority by not setting
-	 * MMC_DATA_PRIO.
-	 */
+	/* Only RT-class requests get the eMMC task priority bit. */
+	if (mq->osborn && card->host->cqe_enabled && card->ext_csd.cmdq_en &&
+	    IOPRIO_PRIO_CLASS(req_get_ioprio(req)) == IOPRIO_CLASS_RT)
+		brq->data.flags |= MMC_DATA_PRIO;
 
 	/*
 	 * The block layer doesn't support all sector count
@@ -2262,6 +2288,7 @@ static int mmc_blk_busy_cb(void *cb_data, bool *busy)
 
 static int mmc_blk_card_busy(struct mmc_card *card, struct request *req)
 {
+	struct mmc_queue *mq = req->q->queuedata;
 	struct mmc_queue_req *mqrq = req_to_mmc_queue_req(req);
 	struct mmc_blk_busy_data cb_data;
 	int err;
@@ -2291,9 +2318,13 @@ static int mmc_blk_card_busy(struct mmc_card *card, struct request *req)
 		err = err ? err : -EIO;
 	}
 
-	/* Copy the exception bit so it will be seen later on */
-	if (mmc_card_mmc(card) && cb_data.status & R1_EXCEPTION_EVENT)
-		mqrq->brq.cmd.resp[0] |= R1_EXCEPTION_EVENT;
+	/* Preserve a CMD13 exception without treating it as a data response. */
+	if (mmc_card_mmc(card) && (cb_data.status & R1_EXCEPTION_EVENT)) {
+		if (mq->osborn)
+			mqrq->brq.bkops_exception = true;
+		else
+			mqrq->brq.cmd.resp[0] |= R1_EXCEPTION_EVENT;
+	}
 
 	return err;
 }
@@ -2329,12 +2360,29 @@ static void mmc_blk_mq_complete_rq(struct mmc_queue *mq, struct request *req)
 	}
 }
 
-static bool mmc_blk_urgent_bkops_needed(struct mmc_queue *mq,
-					struct mmc_queue_req *mqrq)
+/* The generic request payload is re-used after retry. Only trust valid R1. */
+static bool mmc_blk_bkops_r1_exception(const struct mmc_command *cmd)
 {
-	return mmc_card_mmc(mq->card) && !mmc_host_is_spi(mq->card->host) &&
-	       (mqrq->brq.cmd.resp[0] & R1_EXCEPTION_EVENT ||
-		mqrq->brq.stop.resp[0] & R1_EXCEPTION_EVENT);
+	unsigned int type = mmc_resp_type(cmd);
+
+	return !cmd->error && (type == MMC_RSP_R1 || type == MMC_RSP_R1B) &&
+	       (cmd->resp[0] & R1_EXCEPTION_EVENT);
+}
+
+static bool mmc_blk_urgent_bkops_needed(struct mmc_queue *mq,
+				       struct mmc_queue_req *mqrq)
+{
+	struct mmc_blk_request *brq = &mqrq->brq;
+
+	if (!mmc_card_mmc(mq->card) || mmc_host_is_spi(mq->card->host))
+		return false;
+	if (mq->osborn)
+		return brq->bkops_exception ||
+		       mmc_blk_bkops_r1_exception(&brq->cmd) ||
+		       mmc_blk_bkops_r1_exception(&brq->stop);
+
+	return brq->cmd.resp[0] & R1_EXCEPTION_EVENT ||
+	       brq->stop.resp[0] & R1_EXCEPTION_EVENT;
 }
 
 static void mmc_blk_urgent_bkops(struct mmc_queue *mq,
@@ -2740,8 +2788,13 @@ enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req)
 	ret = mmc_blk_part_switch(card, md->part_type);
 	if (ret) {
 		/* The failed request cannot be replayed across partitions. */
-		if (mq->osborn && !mmc_blk_reset(md, host, MMC_BLK_PARTSWITCH))
-			mmc_blk_reset_success(md, MMC_BLK_PARTSWITCH);
+		if (mq->osborn) {
+			ret = mmc_blk_reset(md, host, MMC_BLK_PARTSWITCH);
+			if (!ret)
+				mmc_blk_reset_success(md, MMC_BLK_PARTSWITCH);
+			pr_err_ratelimited("%s: partition switch reset result %d\n",
+					   mmc_hostname(host), ret);
+		}
 		return MMC_REQ_FAILED_TO_START;
 	}
 	if (mq->osborn && (md->reset_done & MMC_BLK_PARTSWITCH))

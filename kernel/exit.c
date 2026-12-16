@@ -80,6 +80,7 @@
 #include <trace/hooks/dtask.h>
 
 #include "exit.h"
+#include "sched/osborn_tune.h"
 
 /*
  * The default value should be high enough to not crash a system that randomly
@@ -930,6 +931,10 @@ void __noreturn do_exit(long code)
 
 	io_uring_files_cancel();
 	exit_signals(tsk);  /* sets PF_EXITING */
+	if (IS_ENABLED(CONFIG_OSBORN_RAVG))
+		sched_exit(tsk);
+	else
+		schedtune_exit_task(tsk);
 
 	trace_android_vh_exit_check(current);
 	seccomp_filter_release(tsk);

@@ -88,15 +88,16 @@ int sched_set_init_task_load(struct task_struct *p, int init_load_pct)
 }
 
 /* The parent's percentage applies only to its immediate children. */
+unsigned int osborn_child_load_pct(void)
+{
+	return sched_get_init_task_load(current) ?: READ_ONCE(sysctl_sched_init_task_load_pct);
+}
+
 void init_new_task_load(struct task_struct *p, bool idle_task)
 {
-	unsigned int pct = sched_get_init_task_load(current);
-
 	if (idle_task || p->sched_class != &fair_sched_class)
 		return;
-	if (!pct)
-		pct = READ_ONCE(sysctl_sched_init_task_load_pct);
-	p->se.avg.util_avg = pct * SCHED_CAPACITY_SCALE / 100;
+	p->se.avg.util_avg = osborn_child_load_pct() * SCHED_CAPACITY_SCALE / 100;
 }
 
 unsigned int sched_get_group_id(struct task_struct *p)
@@ -104,15 +105,32 @@ unsigned int sched_get_group_id(struct task_struct *p)
 	return READ_ONCE(p->osborn_group_id);
 }
 
-void osborn_group_account(struct task_struct *p, unsigned long util)
+static unsigned long osborn_group_task_util(struct task_struct *p)
+{
+	if (READ_ONCE(p->flags) & PF_EXITING)
+		return 0;
+#ifdef CONFIG_OSBORN_RAVG
+	if (!IS_ENABLED(CONFIG_CFS_BANDWIDTH) && !IS_ENABLED(CONFIG_SCHED_CLASS_EXT) &&
+	    !IS_ENABLED(CONFIG_SCHED_PROXY_EXEC)) {
+		u32 demand;
+
+		if (osborn_ravg_read(p, &demand, NULL))
+			return div_u64((u64)demand * SCHED_CAPACITY_SCALE, OSBORN_RAVG_WINDOW);
+	}
+#endif
+	return min_t(unsigned long, READ_ONCE(p->se.avg.util_avg), SCHED_CAPACITY_SCALE);
+}
+
+void osborn_group_account(struct task_struct *p, bool runnable)
 {
 	unsigned int id = p->osborn_group_id;
+	unsigned long util;
 	long delta;
 
 	lockdep_assert_rq_held(task_rq(p));
 	if (!id)
 		return;
-	util = min_t(unsigned long, util, SCHED_CAPACITY_SCALE);
+	util = runnable ? osborn_group_task_util(p) : 0;
 	delta = (long)util - p->osborn_group_util;
 	if (delta) {
 		atomic_long_add(delta, &related_thread_groups[id].demand);
@@ -123,16 +141,19 @@ void osborn_group_account(struct task_struct *p, unsigned long util)
 void osborn_group_tick(struct task_struct *p)
 {
 	if (p->se.on_rq && !p->se.sched_delayed && task_on_rq_queued(p))
-		osborn_group_account(p, p->se.avg.util_avg);
+		osborn_group_account(p, true);
 }
 
 /* Called with both p->pi_lock and rq->lock. A move must pass through 0. */
 static void __sched_set_group_id(struct task_struct *p, unsigned int id)
 {
-	if ((current != p && (READ_ONCE(p->flags) & PF_EXITING)) || !!id == !!p->osborn_group_id)
+	/* An exiting task may clear its own group, but cannot rejoin one. */
+	if ((READ_ONCE(p->flags) & PF_EXITING) && (id || current != p))
+		return;
+	if (!!id == !!p->osborn_group_id)
 		return;
 
-	osborn_group_account(p, 0);
+	osborn_group_account(p, false);
 	WRITE_ONCE(p->osborn_group_id, id);
 	if (id && p->sched_class == &fair_sched_class)
 		osborn_group_tick(p);
@@ -379,9 +400,48 @@ void osborn_st_dequeue(struct task_struct *p, int cpu)
 		st_move(p, cpu, 0);
 }
 
+static bool osborn_st_exiting(struct task_struct *p)
+{
+	return osborn_sched_active() && (READ_ONCE(p->flags) & PF_EXITING);
+}
+
+void schedtune_exit_task(struct task_struct *p)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+	bool tuning = osborn_st_exiting(p);
+	bool tracked = false;
+
+#ifdef CONFIG_OSBORN_RAVG
+	tracked = p->osborn_ravg && (READ_ONCE(p->flags) & PF_EXITING);
+#endif
+	if (!tuning && !tracked)
+		return;
+
+	/* Release window and SchedTune contributions under the same rq lock. */
+	rq = task_rq_lock(p, &rf);
+#ifdef CONFIG_OSBORN_RAVG
+	if (tracked)
+		osborn_ravg_retire(rq, p);
+#endif
+	if (tuning) {
+		__sched_set_group_id(p, 0);
+		osborn_st_dequeue(p, cpu_of(rq));
+	}
+	task_rq_unlock(rq, p, &rf);
+}
+
+#ifdef CONFIG_OSBORN_RAVG
+void sched_exit(struct task_struct *p)
+{
+	schedtune_exit_task(p);
+}
+#endif
+
 void osborn_st_enqueue(struct task_struct *p, int cpu)
 {
-	if (p->sched_class != &fair_sched_class || p->se.sched_delayed)
+	if (p->sched_class != &fair_sched_class || p->se.sched_delayed ||
+	    osborn_st_exiting(p))
 		return;
 	rcu_read_lock();
 	st_move(p, cpu, to_st(task_css(p, schedtune_cgrp_id))->slot);
@@ -399,7 +459,7 @@ static void st_attach(struct cgroup_taskset *tset)
 		struct rq *rq = task_rq_lock(p, &rf);
 
 		if (task_on_rq_queued(p) && p->sched_class == &fair_sched_class &&
-		    !p->se.sched_delayed)
+		    !p->se.sched_delayed && !osborn_st_exiting(p))
 			st_move(p, cpu_of(rq), to_st(css)->slot);
 		if (osborn_sched_active())
 			__sched_set_group_id(p, READ_ONCE(to_st(css)->colocate) > 0 ?
@@ -422,7 +482,7 @@ unsigned long osborn_st_util(int cpu, unsigned long util)
 
 /*
  * The factory two-cluster policy uses a 100% up / 95% down threshold.
- * Compare runnable PELT demand in the same units as the smaller CPUs.
+ * Compare runnable demand in the same units as the smaller CPUs.
  * This is an idle placement hint; leave busy placement to the fair class.
  */
 static unsigned long osborn_group_capacity(struct task_struct *p, int prev)
@@ -448,7 +508,7 @@ static unsigned long osborn_group_capacity(struct task_struct *p, int prev)
 	grp = &related_thread_groups[id];
 	demand = atomic_long_read(&grp->demand);
 	if (!READ_ONCE(p->osborn_group_util))
-		demand += min_t(unsigned long, READ_ONCE(p->se.avg.util_avg), SCHED_CAPACITY_SCALE);
+		demand += osborn_group_task_util(p);
 	big = demand * 100 >= low * (READ_ONCE(grp->prefer_big) ? 95 : 100);
 	WRITE_ONCE(grp->prefer_big, big);
 	return big ? high : low;

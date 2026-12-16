@@ -15,6 +15,11 @@
 	qcom,pmic-id = <0x0001001b 0x0001011a 0x0 0x0>;
 };
 
+&mpm {
+	qcom,mpm-pin-map = <2 184>, <49 180>, <52 243>,
+			   <79 347>, <87 326>, <91 487>;
+};
+
 /* PWM by default. Only the legacy blink switch selects this LUT. */
 #define OSBORN_BLUE_STEP(pct) <(((pct) >= 100) ? 511 : ((pct) * 512 / 100)) 255>
 &pm660l_lpg {

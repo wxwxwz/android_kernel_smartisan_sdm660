@@ -5,7 +5,9 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/interrupt.h>
 #include <linux/leds.h>
+#include <linux/leds-qpnp-flash-v2.h>
 #include <linux/led-class-flash.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -851,6 +853,90 @@ static void qcom_flash_unregister_subdevs(struct qcom_flash_data *flash_data)
 	}
 }
 
+static ATOMIC_NOTIFIER_HEAD(irq_notifier_list);
+
+int qpnp_flash_led_register_irq_notifier(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_register(&irq_notifier_list, nb);
+}
+EXPORT_SYMBOL_GPL(qpnp_flash_led_register_irq_notifier);
+
+int qpnp_flash_led_unregister_irq_notifier(struct notifier_block *nb)
+{
+	return atomic_notifier_chain_unregister(&irq_notifier_list, nb);
+}
+EXPORT_SYMBOL_GPL(qpnp_flash_led_unregister_irq_notifier);
+
+struct qpnp_flash_irq {
+	struct device *dev;
+	struct regmap *map;
+	u32 base;
+	enum flash_led_irq_type type;
+};
+
+static irqreturn_t qpnp_flash_led_irq_handler(int irq, void *data)
+{
+	struct qpnp_flash_irq *ctx = data;
+	unsigned int status, sts1, sts2;
+
+	if (regmap_read(ctx->map, ctx->base + 0x10, &status))
+		return IRQ_HANDLED;
+
+	/* Only the all-channels ramp-up notification is part of this ABI. */
+	if (ctx->type == ALL_RAMP_UP_DONE_IRQ)
+		atomic_notifier_call_chain(&irq_notifier_list, ctx->type, NULL);
+	else if (ctx->type == LED_FAULT_IRQ) {
+		if (regmap_read(ctx->map, ctx->base + 0x08, &sts1) ||
+		    regmap_read(ctx->map, ctx->base + 0x09, &sts2))
+			return IRQ_HANDLED;
+		if (sts1)
+			dev_err_ratelimited(ctx->dev, "LED short/open fault: %#x\n", sts1);
+		if (sts2 & FLASH_STS_3CH_VPH_DROOP)
+			dev_err_ratelimited(ctx->dev, "LED supply droop fault\n");
+	}
+	dev_dbg(ctx->dev, "flash IRQ %#x status %#x\n", ctx->type, status);
+	return IRQ_HANDLED;
+}
+
+static int qpnp_flash_request_irqs(struct platform_device *pdev, struct regmap *map, u32 base)
+{
+	static const struct {
+		const char *name;
+		enum flash_led_irq_type type;
+	} irqs[] = {
+		{ "led-fault-irq", LED_FAULT_IRQ },
+		{ "all-ramp-down-done-irq", ALL_RAMP_DOWN_DONE_IRQ },
+		{ "all-ramp-up-done-irq", ALL_RAMP_UP_DONE_IRQ },
+	};
+	struct device *dev = &pdev->dev;
+	struct qpnp_flash_irq *ctx;
+	int irq, ret, i;
+
+	if (!of_machine_is_compatible("smartisan,osborn") ||
+	    !of_device_is_compatible(dev_of_node(dev), "qcom,pm660l-flash-led"))
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(irqs); i++) {
+		if (of_property_match_string(dev_of_node(dev), "interrupt-names", irqs[i].name) < 0)
+			continue;
+		irq = platform_get_irq_byname(pdev, irqs[i].name);
+		if (irq < 0)
+			return irq;
+		ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
+		if (!ctx)
+			return -ENOMEM;
+		ctx->dev = dev;
+		ctx->map = map;
+		ctx->base = base;
+		ctx->type = irqs[i].type;
+		ret = devm_request_threaded_irq(dev, irq, NULL, qpnp_flash_led_irq_handler,
+						IRQF_ONESHOT, irqs[i].name, ctx);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int qcom_flash_led_probe(struct platform_device *pdev)
 {
 	struct qcom_flash_data *flash_data;
@@ -970,6 +1056,8 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 	}
 
 	rc = regmap_field_write(flash_data->r_fields[REG_TORCH_CLAMP], flash_data->torch_clamp);
+	if (!rc && flash_data->hw_type == QCOM_MVFLASH_3CH)
+		rc = qpnp_flash_request_irqs(pdev, regmap, reg_base);
 	if (!rc)
 		return 0;
 release:

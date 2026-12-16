@@ -31,6 +31,7 @@
 #include <linux/module.h>
 #include <linux/cc_platform.h>
 #include <linux/cdx/cdx_bus.h>
+#include <linux/atomic.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <trace/events/iommu.h>
@@ -176,8 +177,83 @@ static int osborn_iommu_attachments_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(osborn_iommu_attachments);
+
+enum osborn_fault_counter {
+	OSBORN_FAULT_REPORTS,
+	OSBORN_FAULT_READ,
+	OSBORN_FAULT_WRITE,
+	OSBORN_FAULT_TRANSLATION,
+	OSBORN_FAULT_PERMISSION,
+	OSBORN_FAULT_EXTERNAL,
+	OSBORN_FAULT_STALLED,
+	OSBORN_FAULT_HANDLED,
+	OSBORN_FAULT_UNHANDLED,
+	OSBORN_FAULT_RETRY,
+	OSBORN_FAULT_OTHER,
+	OSBORN_FAULT_COUNT,
+};
+
+static atomic64_t osborn_fault_counts[OSBORN_FAULT_COUNT];
+
+static void osborn_iommu_count_context_fault(int flags, int ret)
+{
+	enum osborn_fault_counter result;
+
+	if (!osborn_iommu)
+		return;
+
+	atomic64_inc(&osborn_fault_counts[OSBORN_FAULT_REPORTS]);
+	atomic64_inc(&osborn_fault_counts[(flags & OSBORN_IOMMU_FAULT_WRITE) ?
+					 OSBORN_FAULT_WRITE : OSBORN_FAULT_READ]);
+
+	if (flags & IOMMU_FAULT_TRANSLATION)
+		atomic64_inc(&osborn_fault_counts[OSBORN_FAULT_TRANSLATION]);
+	if (flags & IOMMU_FAULT_PERMISSION)
+		atomic64_inc(&osborn_fault_counts[OSBORN_FAULT_PERMISSION]);
+	if (flags & IOMMU_FAULT_EXTERNAL)
+		atomic64_inc(&osborn_fault_counts[OSBORN_FAULT_EXTERNAL]);
+	if (flags & IOMMU_FAULT_TRANSACTION_STALLED)
+		atomic64_inc(&osborn_fault_counts[OSBORN_FAULT_STALLED]);
+
+	if (!ret)
+		result = OSBORN_FAULT_HANDLED;
+	else if (ret == -ENOSYS)
+		result = OSBORN_FAULT_UNHANDLED;
+	else if (ret == -EAGAIN)
+		result = OSBORN_FAULT_RETRY;
+	else
+		result = OSBORN_FAULT_OTHER;
+	atomic64_inc(&osborn_fault_counts[result]);
+}
+
+static int osborn_iommu_fault_stats_show(struct seq_file *s, void *unused)
+{
+	static const char *const names[OSBORN_FAULT_COUNT] = {
+		[OSBORN_FAULT_REPORTS] = "reports",
+		[OSBORN_FAULT_READ] = "read",
+		[OSBORN_FAULT_WRITE] = "write",
+		[OSBORN_FAULT_TRANSLATION] = "translation",
+		[OSBORN_FAULT_PERMISSION] = "permission",
+		[OSBORN_FAULT_EXTERNAL] = "external",
+		[OSBORN_FAULT_STALLED] = "stalled",
+		[OSBORN_FAULT_HANDLED] = "handler_ok",
+		[OSBORN_FAULT_UNHANDLED] = "handler_unhandled",
+		[OSBORN_FAULT_RETRY] = "handler_retry",
+		[OSBORN_FAULT_OTHER] = "handler_other",
+	};
+	int i;
+
+	seq_puts(s, "scope osborn_smmuv2_context\n");
+	/* Classification flags can overlap; reads are a best-effort snapshot. */
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		seq_printf(s, "%s %lld\n", names[i], atomic64_read(&osborn_fault_counts[i]));
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_iommu_fault_stats);
 #else
 static inline void osborn_iommu_device_remove(struct device *dev) {}
+static inline void osborn_iommu_count_context_fault(int flags, int ret) {}
 #endif
 
 #ifdef CONFIG_DEBUG_FS
@@ -200,6 +276,8 @@ static int __init osborn_iommu_debug_init(void)
 #ifdef CONFIG_IOMMU_DEBUG_TRACKING
 	debugfs_create_file("attachments", 0400, dir, NULL,
 			    &osborn_iommu_attachments_fops);
+	debugfs_create_file("fault_stats", 0400, dir, NULL,
+			    &osborn_iommu_fault_stats_fops);
 #endif
 	return 0;
 }
@@ -3004,7 +3082,10 @@ int osborn_report_iommu_fault(struct iommu_domain *domain, struct device *dev,
 {
 	int access = flags & OSBORN_IOMMU_FAULT_WRITE ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ;
 
-	return __report_iommu_fault(domain, dev, iova, access, flags);
+	int ret = __report_iommu_fault(domain, dev, iova, access, flags);
+
+	osborn_iommu_count_context_fault(flags, ret);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(osborn_report_iommu_fault);
 

@@ -64,6 +64,12 @@
 };
 #undef OSBORN_BLUE_STEP
 
+&mpm {
+	/* Pins 81 and 82 share the SPIs of 79 and 80 respectively. */
+	qcom,mpm-pin-map = <2 184>, <52 243>, <79 347>,
+			   <80 348>, <87 326>, <91 487>;
+};
+
 &tlmm {
 	osborn_ufs_reset_assert: ufs-reset-assert-state {
 		pins = "ufs_reset";

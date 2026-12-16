@@ -193,6 +193,7 @@ int __mmc_switch_cmdq_mode(struct mmc_command *cmd, u8 set, u8 index, u8 value,
 			   bool ignore_timeout);
 int mmc_hw_reset(struct mmc_card *card);
 int mmc_cmdq_hw_reset(struct mmc_host *host);
+int mmc_cache_barrier(struct mmc_card *card);
 int mmc_sw_reset(struct mmc_card *card);
 void mmc_set_data_timeout(struct mmc_data *data, const struct mmc_card *card);
 

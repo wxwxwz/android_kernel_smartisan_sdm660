@@ -394,6 +394,8 @@ static int pdr_locate_service(struct pdr_handle *pdr, struct pdr_service *pds)
 	struct servreg_get_domain_list_req req;
 	struct servreg_location_entry *entry;
 	int domains_read = 0;
+	int db_rev_count = -1;
+	bool restarted = false;
 	int ret, i;
 
 	struct servreg_get_domain_list_resp *resp __free(kfree) = kzalloc(sizeof(*resp),
@@ -408,10 +410,31 @@ static int pdr_locate_service(struct pdr_handle *pdr, struct pdr_service *pds)
 
 	do {
 		req.domain_offset = domains_read;
+		memset(resp, 0, sizeof(*resp));
 		ret = pdr_get_domain_list(&req, resp, pdr);
 		if (ret < 0)
 			return ret;
 
+		if (!resp->total_domains || !resp->domain_list_len)
+			return -ENXIO;
+
+		/* Do not combine pages from different service database revisions. */
+		if (resp->db_rev_count_valid) {
+			if (db_rev_count >= 0 && db_rev_count != resp->db_rev_count) {
+				if (restarted)
+					return -EAGAIN;
+				restarted = true;
+				domains_read = 0;
+				db_rev_count = -1;
+				continue;
+			}
+			db_rev_count = resp->db_rev_count;
+		}
+
+		if (domains_read >= resp->total_domains)
+			return -ENXIO;
+		resp->domain_list_len = min_t(u32, resp->domain_list_len,
+					      resp->total_domains - domains_read);
 		for (i = 0; i < resp->domain_list_len; i++) {
 			entry = &resp->domain_list[i];
 
@@ -428,10 +451,6 @@ static int pdr_locate_service(struct pdr_handle *pdr, struct pdr_service *pds)
 
 		/* Update ret to indicate that the service is not yet found */
 		ret = -ENXIO;
-
-		/* Always read total_domains from the response msg */
-		if (resp->domain_list_len > resp->total_domains)
-			resp->domain_list_len = resp->total_domains;
 
 		domains_read += resp->domain_list_len;
 	} while (domains_read < resp->total_domains);

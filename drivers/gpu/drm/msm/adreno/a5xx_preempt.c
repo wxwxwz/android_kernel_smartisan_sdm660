@@ -4,6 +4,7 @@
 
 #include "msm_gem.h"
 #include "a5xx_gpu.h"
+#include "msm_gpu_trace.h"
 
 /*
  * Try to transition the preemption state from old to new. Return
@@ -165,6 +166,7 @@ void a5xx_preempt_trigger(struct msm_gpu *gpu)
 	wmb();
 
 	/* And actually start the preemption */
+	trace_msm_gpu_preemption_trigger(a5xx_gpu->cur_ring->id, ring->id);
 	gpu_write(gpu, REG_A5XX_CP_CONTEXT_SWITCH_CNTL, 1);
 	return;
 
@@ -202,6 +204,7 @@ void a5xx_preempt_irq(struct msm_gpu *gpu)
 
 	a5xx_gpu->cur_ring = a5xx_gpu->next_ring;
 	a5xx_gpu->next_ring = NULL;
+	trace_msm_gpu_preemption_irq(a5xx_gpu->cur_ring->id);
 
 	update_wptr(gpu, a5xx_gpu->cur_ring);
 

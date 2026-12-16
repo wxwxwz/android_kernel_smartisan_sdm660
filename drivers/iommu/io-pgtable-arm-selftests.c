@@ -106,6 +106,11 @@ static int arm_lpae_run_tests(struct kunit *test, struct io_pgtable_cfg *cfg)
 			iova += SZ_1G;
 		}
 
+		/* The first mapping must not alias above the input address size. */
+		if (cfg->ias < BITS_PER_LONG &&
+		    ops->iova_to_phys(ops, BIT(cfg->ias) + 42))
+			return __FAIL(test, i);
+
 		/* Full unmap */
 		iova = 0;
 		for_each_set_bit(j, &cfg->pgsize_bitmap, BITS_PER_LONG) {
@@ -139,6 +144,8 @@ static int arm_lpae_run_tests(struct kunit *test, struct io_pgtable_cfg *cfg)
 				   IOMMU_READ | IOMMU_WRITE |
 				   IOMMU_NOEXEC | IOMMU_CACHE,
 				   GFP_KERNEL, &mapped))
+			return __FAIL(test, i);
+		if (ops->iova_to_phys(ops, iova + size - 1) != iova + size - 1)
 			return __FAIL(test, i);
 		if (mapped != size)
 			return __FAIL(test, i);

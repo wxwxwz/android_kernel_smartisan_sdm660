@@ -14,6 +14,7 @@
 #define _IPC_LOGGING_PRIVATE_H
 
 #include <linux/ipc_logging.h>
+#include <linux/mutex.h>
 #include <linux/mm_types.h>
 #include <linux/wait.h>
 
@@ -107,7 +108,10 @@ struct ipc_log_context {
 	u32 capacity;
 	u32 write_avail;
 	u32 unread;
+#ifdef CONFIG_DEBUG_FS
+	struct mutex debugfs_lock;
 	struct dentry *dent;
+#endif
 	spinlock_t lock;
 	wait_queue_head_t wait;
 	bool stopping;
@@ -131,6 +135,15 @@ enum {
 #define IPC_LOGGING_MAGIC_NUM 0x52784425
 #define MAX_MSG_DECODED_SIZE (MAX_MSG_SIZE * 4)
 
-void check_and_create_debugfs(void);
-void create_ctx_debugfs(struct ipc_log_context *ctxt, const char *mod_name);
+#ifdef CONFIG_DEBUG_FS
+static inline void ipc_log_ctx_debugfs_init(struct ipc_log_context *ctx)
+{
+	mutex_init(&ctx->debugfs_lock);
+}
+
+void ipc_log_ctx_debugfs_remove(struct ipc_log_context *ctx);
+#else
+static inline void ipc_log_ctx_debugfs_init(struct ipc_log_context *ctx) { }
+static inline void ipc_log_ctx_debugfs_remove(struct ipc_log_context *ctx) { }
+#endif
 #endif

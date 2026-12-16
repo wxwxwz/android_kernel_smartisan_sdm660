@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/debugfs.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <linux/rational.h>
@@ -24,7 +25,6 @@
 
 #include <asm/div64.h>
 
-#include "../clk.h"
 #include "clk-rcg.h"
 #include "common.h"
 
@@ -1140,6 +1140,79 @@ static int clk_byte2_determine_rate(struct clk_hw *hw,
 	return 0;
 }
 
+/* SDM660 escape clocks round the HID divisor down, unlike byte clocks. */
+static u32 clk_esc_div(struct clk_rcg2 *rcg, unsigned long parent_rate,
+		       unsigned long rate)
+{
+	u64 div = div64_u64(2ULL * parent_rate, rate);
+
+	return clamp_t(u64, div, 1, BIT(rcg->hid_width)) - 1;
+}
+
+static int clk_esc_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	unsigned long parent_rate = req->best_parent_rate;
+	u32 div;
+
+	if (!req->rate || !req->best_parent_hw || !parent_rate)
+		return -EINVAL;
+
+	/* ESC does not propagate its request to the shared DSI byte source. */
+	div = clk_esc_div(rcg, parent_rate, req->rate);
+	req->rate = calc_rate(parent_rate, 0, 0, 0, div);
+	return req->rate > 19200000 ? -ERANGE : 0;
+}
+
+static int clk_esc_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
+				       unsigned long parent_rate, u8 index)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	struct freq_tbl f = {};
+
+	if (!rate || !parent_rate || index >= clk_hw_get_num_parents(hw))
+		return -EINVAL;
+
+	f.src = rcg->parent_map[index].src;
+	f.pre_div = clk_esc_div(rcg, parent_rate, rate);
+	if (calc_rate(parent_rate, 0, 0, 0, f.pre_div) > 19200000)
+		return -ERANGE;
+
+	return clk_rcg2_configure(rcg, &f);
+}
+
+static int clk_esc_set_rate(struct clk_hw *hw, unsigned long rate,
+			    unsigned long parent_rate)
+{
+	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
+	u32 cfg;
+	int ret, i;
+
+	ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &cfg);
+	if (ret)
+		return ret;
+	cfg = (cfg & CFG_SRC_SEL_MASK) >> CFG_SRC_SEL_SHIFT;
+	for (i = 0; i < clk_hw_get_num_parents(hw); i++)
+		if (cfg == rcg->parent_map[i].cfg)
+			return clk_esc_set_rate_and_parent(hw, rate, parent_rate, i);
+
+	return -EINVAL;
+}
+
+const struct clk_ops clk_esc_ops = {
+#ifdef CONFIG_DEBUG_FS
+	.debug_init = osborn_rcg_debug_init,
+#endif
+	.is_enabled = clk_rcg2_is_enabled,
+	.get_parent = clk_rcg2_get_parent,
+	.set_parent = clk_rcg2_set_parent,
+	.recalc_rate = clk_rcg2_recalc_rate,
+	.determine_rate = clk_esc_determine_rate,
+	.set_rate = clk_esc_set_rate,
+	.set_rate_and_parent = clk_esc_set_rate_and_parent,
+};
+EXPORT_SYMBOL_GPL(clk_esc_ops);
+
 static int clk_byte2_set_rate(struct clk_hw *hw, unsigned long rate,
 			 unsigned long parent_rate)
 {
@@ -1287,10 +1360,10 @@ EXPORT_SYMBOL_GPL(clk_pixel_ops);
 static int clk_gfx3d_determine_rate(struct clk_hw *hw,
 				    struct clk_rate_request *req)
 {
-	struct clk_rate_request parent_req = { .min_rate = 0, .max_rate = ULONG_MAX };
+	struct clk_rate_request parent_req;
 	struct clk_rcg2_gfx3d *cgfx = to_clk_rcg2_gfx3d(hw);
 	struct clk_hw *xo, *p0, *p1, *p2;
-	unsigned long p0_rate;
+	unsigned long p0_rate, parent_rate, parent_min, parent_max;
 	u8 mux_div = cgfx->div;
 	int ret;
 
@@ -1306,28 +1379,37 @@ static int clk_gfx3d_determine_rate(struct clk_hw *hw,
 		return -EINVAL;
 
 	xo = clk_hw_get_parent_by_index(hw, 0);
-	if (req->rate == clk_hw_get_rate(xo)) {
+	if (xo && req->rate == clk_hw_get_rate(xo)) {
 		req->best_parent_hw = xo;
+		req->best_parent_rate = req->rate;
 		return 0;
 	}
 
 	if (mux_div == 0)
 		mux_div = 1;
 
-	parent_req.rate = req->rate * mux_div;
+	if (check_mul_overflow(req->rate, (unsigned long)mux_div, &parent_rate) ||
+	    check_mul_overflow(req->min_rate, (unsigned long)mux_div, &parent_min))
+		return -ERANGE;
 
-	/* This has to be a fixed rate PLL */
+	/* A parent rate at most div - 1 Hz above this still divides to max. */
+	if (check_mul_overflow(req->max_rate, (unsigned long)mux_div, &parent_max) ||
+	    check_add_overflow(parent_max, (unsigned long)mux_div - 1, &parent_max))
+		parent_max = ULONG_MAX;
+
+	/* This has to be a fixed rate PLL, not the bypass oscillator. */
 	p0_rate = clk_hw_get_rate(p0);
 
-	if (parent_req.rate == p0_rate) {
-		req->rate = req->best_parent_rate = p0_rate;
+	if (p0 != xo && parent_rate == p0_rate) {
+		req->best_parent_rate = p0_rate;
+		req->rate = p0_rate / mux_div;
 		req->best_parent_hw = p0;
 		return 0;
 	}
 
 	if (req->best_parent_hw == p0) {
 		/* Are we going back to a previously used rate? */
-		if (clk_hw_get_rate(p2) == parent_req.rate)
+		if (clk_hw_get_rate(p2) == parent_rate)
 			req->best_parent_hw = p2;
 		else
 			req->best_parent_hw = p1;
@@ -1337,19 +1419,18 @@ static int clk_gfx3d_determine_rate(struct clk_hw *hw,
 		req->best_parent_hw = p2;
 	}
 
-	clk_hw_get_rate_range(req->best_parent_hw,
-			      &parent_req.min_rate, &parent_req.max_rate);
+	/* Initialise the selected PLL's request, including its own XO rate. */
+	clk_hw_init_rate_request(req->best_parent_hw, &parent_req, parent_rate);
+	parent_req.min_rate = max(parent_req.min_rate, parent_min);
+	parent_req.max_rate = min(parent_req.max_rate, parent_max);
+	if (parent_req.min_rate > parent_req.max_rate)
+		return -ERANGE;
 
-	if (req->min_rate > parent_req.min_rate)
-		parent_req.min_rate = req->min_rate;
-
-	if (req->max_rate < parent_req.max_rate)
-		parent_req.max_rate = req->max_rate;
-
-	parent_req.best_parent_hw = req->best_parent_hw;
 	ret = __clk_determine_rate(req->best_parent_hw, &parent_req);
 	if (ret)
 		return ret;
+	if (parent_req.rate < parent_req.min_rate || parent_req.rate > parent_req.max_rate)
+		return -ERANGE;
 
 	req->rate = req->best_parent_rate = parent_req.rate;
 	req->rate /= mux_div;
@@ -1365,20 +1446,27 @@ static int clk_gfx3d_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
 	u32 cfg;
 	int ret;
 	u32 old_cfg;
-	bool saved;
+	bool osborn = of_machine_is_compatible("smartisan,osborn");
+
+	if (index >= clk_hw_get_num_parents(hw))
+		return -EINVAL;
 
 	cfg = rcg->parent_map[index].cfg << CFG_SRC_SEL_SHIFT;
-	/* On some targets, the GFX3D RCG may need to divide PLL frequency */
-	if (cgfx->div > 1)
+	/* On Osborn, index 0 is the undivided CXO bypass. */
+	if (cgfx->div > 1 && (!osborn || index != 0))
 		cfg |= ((2 * cgfx->div) - 1) << CFG_SRC_DIV_SHIFT;
 
-	saved = of_machine_is_compatible("smartisan,osborn") &&
-		!regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &old_cfg);
-	ret = regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, cfg);
+	if (osborn) {
+		ret = regmap_read(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), &old_cfg);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_write(rcg->clkr.regmap, RCG_CFG_OFFSET(rcg), cfg);
 	if (ret)
 		return ret;
 
-	return rcg2_commit(rcg, saved ? &old_cfg : NULL);
+	return rcg2_commit(rcg, osborn ? &old_cfg : NULL);
 }
 
 static int clk_gfx3d_set_rate(struct clk_hw *hw, unsigned long rate,

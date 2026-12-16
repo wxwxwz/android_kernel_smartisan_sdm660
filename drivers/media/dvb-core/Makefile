@@ -10,7 +10,7 @@ dvb-core-objs := dvbdev.o dmxdev.o dvb_demux.o			\
 		 dvb_ca_en50221.o dvb_frontend.o		\
 		 $(dvb-net-y) dvb_ringbuffer.o $(dvb-vb2-y)
 
-ifeq ($(CONFIG_DVB_OSBORN_COMPAT),y)
+ifeq ($(CONFIG_DVB_MPQ),y)
 dvb-core-objs += mpq_adapter.o mpq_stream_buffer.o
 endif
 

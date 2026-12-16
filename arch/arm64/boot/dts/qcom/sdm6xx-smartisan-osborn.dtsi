@@ -319,7 +319,32 @@
 	phy-names = "usb2-phy";
 };
 
+&rpm_msg_ram {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	ranges = <0 0x00778000 0x7000>;
+
+	apss_mpm: sram@1b8 {
+		reg = <0x1b8 0x1000>;
+	};
+};
+
+&rpm {
+	mpm: interrupt-controller {
+		compatible = "qcom,mpm";
+		qcom,rpm-msg-ram = <&apss_mpm>;
+		interrupt-parent = <&intc>;
+		interrupts = <GIC_SPI 171 IRQ_TYPE_EDGE_RISING>;
+		mboxes = <&apcs_glb 1>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#power-domain-cells = <0>;
+		qcom,mpm-pin-count = <96>;
+	};
+};
+
 &tlmm {
+	wakeup-parent = <&mpm>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&osborn_nc>;
 
@@ -409,6 +434,8 @@
 			reg = <0xc000>;
 			interrupts = <1 0xc0 0 IRQ_TYPE_EDGE_BOTH>;
 			interrupt-names = "short";
+			qcom,pmic-misc = <&pm660_misc>;
+			qcom,misc-clk-trim-error-reg = <0xf3>;
 		};
 	};
 
@@ -425,6 +452,16 @@
 	};
 
 	pmic@0 {
+		rtc@6000 {
+			qcom,qpnp-rtc-write = <0>;
+			qcom,qpnp-rtc-alarm-pwrup = <0>;
+		};
+
+		pm660_misc: misc@900 {
+			compatible = "qcom,qpnp-misc";
+			reg = <0x900>;
+		};
+
 		pm660_revid: revid@100 {
 			compatible = "qcom,qpnp-revid";
 			reg = <0x100>;
@@ -749,6 +786,12 @@
 
 &pm660l_flash {
 	status = "okay";
+	interrupts = <3 0xd3 0 IRQ_TYPE_EDGE_RISING>,
+		     <3 0xd3 3 IRQ_TYPE_EDGE_RISING>,
+		     <3 0xd3 4 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "led-fault-irq", "all-ramp-down-done-irq",
+			  "all-ramp-up-done-irq";
+
 	osborn_flash0: led-0 {
 		led-sources = <1>;
 		led-max-microamp = <150000>;

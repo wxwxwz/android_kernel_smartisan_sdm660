@@ -11,6 +11,7 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
@@ -46,6 +47,21 @@ int qcom_q6v5_prepare(struct qcom_q6v5 *q6v5)
 {
 	int ret;
 
+	if (q6v5->osborn_adsp_stop) {
+		/*
+		 * Publish a deasserted stop state before starting ADSP again.
+		 * If the bit is already clear, SMP2P can still retry a failure
+		 * to submit the prior notification locally.
+		 */
+		ret = qcom_smem_state_update_bits(q6v5->state,
+						BIT(q6v5->stop_bit), 0);
+		if (ret) {
+			dev_err(q6v5->dev, "failed to clear ADSP stop request before start: %d\n",
+				ret);
+			return ret;
+		}
+	}
+
 	ret = icc_set_bw(q6v5->path, 0, UINT_MAX);
 	if (ret < 0) {
 		dev_err(q6v5->dev, "failed to set bandwidth request\n");
@@ -61,7 +77,7 @@ int qcom_q6v5_prepare(struct qcom_q6v5 *q6v5)
 	reinit_completion(&q6v5->start_done);
 	reinit_completion(&q6v5->stop_done);
 
-	q6v5->running = true;
+	WRITE_ONCE(q6v5->running, true);
 	q6v5->handover_issued = false;
 
 	enable_irq(q6v5->handover_irq);
@@ -88,14 +104,36 @@ int qcom_q6v5_unprepare(struct qcom_q6v5 *q6v5)
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_unprepare);
 
+static void q6v5_signal_stop_locked(struct qcom_q6v5 *q6v5,
+				    enum qcom_q6v5_stop_event event)
+{
+	lockdep_assert_held(&q6v5->stop_lock);
+	if (q6v5->stop_event != Q6V5_STOP_PENDING)
+		return;
+
+	q6v5->stop_event = event;
+	complete(&q6v5->stop_done);
+}
+
 static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 {
 	struct qcom_q6v5 *q6v5 = data;
 	size_t len;
 	char *msg;
 
-	/* Sometimes the stop triggers a watchdog rather than a stop-ack */
-	if (!q6v5->running) {
+	/* Sometimes the stop triggers a watchdog rather than a stop-ack. */
+	if (q6v5->osborn_adsp_stop) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&q6v5->stop_lock, flags);
+		if (!READ_ONCE(q6v5->running)) {
+			q6v5_signal_stop_locked(q6v5, Q6V5_STOP_WATCHDOG);
+			spin_unlock_irqrestore(&q6v5->stop_lock, flags);
+			return IRQ_HANDLED;
+		}
+		WRITE_ONCE(q6v5->running, false);
+		spin_unlock_irqrestore(&q6v5->stop_lock, flags);
+	} else if (!READ_ONCE(q6v5->running)) {
 		complete(&q6v5->stop_done);
 		return IRQ_HANDLED;
 	}
@@ -106,7 +144,7 @@ static irqreturn_t q6v5_wdog_interrupt(int irq, void *data)
 	else
 		dev_err(q6v5->dev, "watchdog without message\n");
 
-	q6v5->running = false;
+	WRITE_ONCE(q6v5->running, false);
 	rproc_report_crash(q6v5->rproc, RPROC_WATCHDOG);
 
 	return IRQ_HANDLED;
@@ -118,7 +156,7 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 	size_t len;
 	char *msg;
 
-	if (!q6v5->running)
+	if (!READ_ONCE(q6v5->running))
 		return IRQ_HANDLED;
 
 	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
@@ -127,7 +165,7 @@ static irqreturn_t q6v5_fatal_interrupt(int irq, void *data)
 	else
 		dev_err(q6v5->dev, "fatal error without message\n");
 
-	q6v5->running = false;
+	WRITE_ONCE(q6v5->running, false);
 	rproc_report_crash(q6v5->rproc, RPROC_FATAL_ERROR);
 
 	return IRQ_HANDLED;
@@ -182,10 +220,73 @@ static irqreturn_t q6v5_handover_interrupt(int irq, void *data)
 static irqreturn_t q6v5_stop_interrupt(int irq, void *data)
 {
 	struct qcom_q6v5 *q6v5 = data;
+	unsigned long flags;
 
-	complete(&q6v5->stop_done);
+	if (q6v5->osborn_adsp_stop) {
+		spin_lock_irqsave(&q6v5->stop_lock, flags);
+		q6v5_signal_stop_locked(q6v5, Q6V5_STOP_ACK);
+		spin_unlock_irqrestore(&q6v5->stop_lock, flags);
+	} else {
+		complete(&q6v5->stop_done);
+	}
 
 	return IRQ_HANDLED;
+}
+
+static int q6v5_request_stop_osborn_adsp(struct qcom_q6v5 *q6v5,
+					struct qcom_sysmon *sysmon)
+{
+	bool sysmon_acked = qcom_sysmon_shutdown_acked(sysmon);
+	enum qcom_q6v5_stop_event event;
+	u32 mask = BIT(q6v5->stop_bit);
+	unsigned long flags, waited = 0;
+	int clear_ret, ret;
+
+	spin_lock_irqsave(&q6v5->stop_lock, flags);
+	if (q6v5->rproc->state != RPROC_RUNNING || !READ_ONCE(q6v5->running) ||
+	    sysmon_acked) {
+		WRITE_ONCE(q6v5->running, false);
+		spin_unlock_irqrestore(&q6v5->stop_lock, flags);
+		if (sysmon_acked)
+			dev_dbg(q6v5->dev, "SMP2P stop skipped: sysmon already acknowledged\n");
+		else
+			dev_dbg(q6v5->dev, "SMP2P stop skipped: remote no longer running\n");
+		return 0;
+	}
+	reinit_completion(&q6v5->stop_done);
+	q6v5->stop_event = Q6V5_STOP_PENDING;
+	WRITE_ONCE(q6v5->running, false);
+	spin_unlock_irqrestore(&q6v5->stop_lock, flags);
+
+	ret = qcom_smem_state_update_bits(q6v5->state, mask, mask);
+	if (ret) {
+		dev_warn(q6v5->dev, "SMP2P stop request notification failed: %d\n", ret);
+	} else {
+		dev_dbg(q6v5->dev, "SMP2P stop request submitted locally\n");
+		waited = wait_for_completion_timeout(&q6v5->stop_done, 5 * HZ);
+	}
+
+	spin_lock_irqsave(&q6v5->stop_lock, flags);
+	event = q6v5->stop_event;
+	q6v5->stop_event = Q6V5_STOP_IDLE;
+	spin_unlock_irqrestore(&q6v5->stop_lock, flags);
+
+	/* A notification error can occur after publication of the state bit. */
+	clear_ret = qcom_smem_state_update_bits(q6v5->state, mask, 0);
+	if (clear_ret)
+		dev_warn(q6v5->dev, "SMP2P stop request withdrawal failed: %d\n", clear_ret);
+	if (ret)
+		return ret;
+	if (!waited) {
+		dev_warn(q6v5->dev, "timed out waiting for ADSP stop response\n");
+		return -ETIMEDOUT;
+	}
+	if (event == Q6V5_STOP_ACK)
+		dev_dbg(q6v5->dev, "ADSP stop-ack IRQ received\n");
+	else if (event == Q6V5_STOP_WATCHDOG)
+		dev_dbg(q6v5->dev, "ADSP watchdog ended the stop wait without stop-ack IRQ\n");
+
+	return clear_ret;
 }
 
 /**
@@ -199,7 +300,10 @@ int qcom_q6v5_request_stop(struct qcom_q6v5 *q6v5, struct qcom_sysmon *sysmon)
 {
 	int ret;
 
-	q6v5->running = false;
+	if (q6v5->osborn_adsp_stop)
+		return q6v5_request_stop_osborn_adsp(q6v5, sysmon);
+
+	WRITE_ONCE(q6v5->running, false);
 
 	/* Don't perform SMP2P dance if remote isn't running */
 	if (q6v5->rproc->state != RPROC_RUNNING || qcom_sysmon_shutdown_acked(sysmon))
@@ -255,6 +359,10 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 	q6v5->dev = &pdev->dev;
 	q6v5->crash_reason = crash_reason;
 	q6v5->handover = handover;
+	q6v5->osborn_adsp_stop = of_machine_is_compatible("smartisan,osborn") &&
+		of_device_is_compatible(pdev->dev.of_node, "qcom,sdm660-adsp-pas");
+	spin_lock_init(&q6v5->stop_lock);
+	q6v5->stop_event = Q6V5_STOP_IDLE;
 
 	init_completion(&q6v5->start_done);
 	init_completion(&q6v5->stop_done);

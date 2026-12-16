@@ -11,6 +11,16 @@ The following attributes are read/write.
 	force_ro		Enforce read-only access even if write protect 					switch is off.
 	========		===============================================
 
+On Osborn, ``/sys/block/<disk>/num_wr_reqs_to_start_packing`` controls
+the consecutive write threshold for packed command accounting. The driver
+caps the value at the card's maximum packed write count. The initial value
+is the smaller of that count and 17. A qualifying run increments the
+eligible count after passing the threshold. This counter does not confirm
+that the controller issued a packed command.
+
+Set ``no_pack_for_random`` to a nonzero value to restart the count when
+the next write does not begin at the end of the preceding write.
+
 SD and MMC Device Attributes
 ============================
 

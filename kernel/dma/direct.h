@@ -68,13 +68,14 @@ static inline void dma_direct_sync_single_for_device(struct device *dev,
 
 static inline void dma_direct_sync_single_for_cpu(struct device *dev,
 		dma_addr_t addr, size_t size, enum dma_data_direction dir,
-		bool flush)
+		bool flush, unsigned long attrs)
 {
 	phys_addr_t paddr = dma_to_phys(dev, addr);
 
-	if (!dev_is_dma_coherent(dev)) {
+	if (!dma_direct_is_coherent(dev, attrs)) {
 		arch_sync_dma_for_cpu(paddr, size, dir);
-		if (flush)
+		/* A coherent device may still have a non-coherent bounce mapping. */
+		if (flush || (dev_is_dma_coherent(dev) && is_swiotlb_active(dev)))
 			arch_sync_dma_flush();
 		arch_sync_dma_for_cpu_all();
 	}
@@ -113,7 +114,7 @@ static inline dma_addr_t dma_direct_map_phys(struct device *dev,
 		}
 	}
 
-	if (!dev_is_dma_coherent(dev) &&
+	if (!dma_direct_is_coherent(dev, attrs) &&
 	    !(attrs & (DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_MMIO))) {
 		arch_sync_dma_for_device(phys, size, dir);
 		if (flush)
@@ -141,7 +142,7 @@ static inline void dma_direct_unmap_phys(struct device *dev, dma_addr_t addr,
 
 	phys = dma_to_phys(dev, addr);
 	if (!(attrs & DMA_ATTR_SKIP_CPU_SYNC))
-		dma_direct_sync_single_for_cpu(dev, addr, size, dir, flush);
+		dma_direct_sync_single_for_cpu(dev, addr, size, dir, flush, attrs);
 
 	swiotlb_tbl_unmap_single(dev, phys, size, dir,
 					 attrs | DMA_ATTR_SKIP_CPU_SYNC);

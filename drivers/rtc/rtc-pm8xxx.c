@@ -28,6 +28,10 @@
 #define PM8xxx_RTC_ALARM_CLEAR		BIT(0)
 #define PM8xxx_RTC_ALARM_ENABLE		BIT(7)
 
+#define REG_OFFSET_PERP_SUBTYPE		0x05
+#define RTC_PERPH_SUBTYPE		0x01
+#define ALARM_PERPH_SUBTYPE		0x03
+
 #define NUM_8_BIT_RTC_REGS		0x4
 
 /* Original factory driver exposed this explicit shutdown-retention switch. */
@@ -66,9 +70,11 @@ struct qcom_uefi_rtc_info {
  * @rtc:		RTC device
  * @regmap:		regmap used to access registers
  * @osborn:		Use the PM660 factory alarm and time-write policy
+ * @rtc_alarm_powerup:	keep ordinary alarms enabled across shutdown
  * @allow_set_time:	whether the time can be set
  * @use_uefi:		use UEFI variable as fallback for offset
  * @alarm_irq:		alarm irq number
+ * @alarm_ctrl_lock:	serialize Osborn control writes with the alarm IRQ
  * @alarm_ws:		Osborn post-alarm wakeup hold
  * @regs:		register description
  * @dev:		device structure
@@ -81,9 +87,11 @@ struct pm8xxx_rtc {
 	struct rtc_device *rtc;
 	struct regmap *regmap;
 	bool osborn;
+	bool rtc_alarm_powerup;
 	bool allow_set_time;
 	bool use_uefi;
 	int alarm_irq;
+	spinlock_t alarm_ctrl_lock;
 	struct wakeup_source *alarm_ws;
 	const struct pm8xxx_rtc_regs *regs;
 	struct device *dev;
@@ -485,11 +493,55 @@ static int pm8xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
 	return 0;
 }
 
+/*
+ * The RTC class serializes callers with ops_lock, but not the hard IRQ.
+ * Only the Osborn SPMI parent (fast_io) uses this extra control lock.
+ */
+static int qpnp_rtc_set_time(struct device *dev, struct rtc_time *tm)
+{
+	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
+
+	guard(spinlock_irqsave)(&rtc_dd->alarm_ctrl_lock);
+	return __pm8xxx_rtc_set_time(rtc_dd, rtc_tm_to_time64(tm));
+}
+
+static int qpnp_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+{
+	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
+
+	guard(spinlock_irqsave)(&rtc_dd->alarm_ctrl_lock);
+	return pm8xxx_rtc_set_alarm(dev, alarm);
+}
+
+static int qpnp_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alarm)
+{
+	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
+
+	guard(spinlock_irqsave)(&rtc_dd->alarm_ctrl_lock);
+	return pm8xxx_rtc_read_alarm(dev, alarm);
+}
+
+static int qpnp_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
+{
+	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev);
+
+	guard(spinlock_irqsave)(&rtc_dd->alarm_ctrl_lock);
+	return pm8xxx_rtc_alarm_irq_enable(dev, enable);
+}
+
 static const struct rtc_class_ops qpnp_rtc_ro_ops = {
 	.read_time	= pm8xxx_rtc_read_time,
-	.set_alarm	= pm8xxx_rtc_set_alarm,
-	.read_alarm	= pm8xxx_rtc_read_alarm,
-	.alarm_irq_enable = pm8xxx_rtc_alarm_irq_enable,
+	.set_alarm	= qpnp_rtc_set_alarm,
+	.read_alarm	= qpnp_rtc_read_alarm,
+	.alarm_irq_enable = qpnp_rtc_alarm_irq_enable,
+};
+
+static const struct rtc_class_ops qpnp_rtc_rw_ops = {
+	.read_time	= pm8xxx_rtc_read_time,
+	.set_time	= qpnp_rtc_set_time,
+	.set_alarm	= qpnp_rtc_set_alarm,
+	.read_alarm	= qpnp_rtc_read_alarm,
+	.alarm_irq_enable = qpnp_rtc_alarm_irq_enable,
 };
 
 static const struct rtc_class_ops pm8xxx_rtc_ops = {
@@ -533,6 +585,14 @@ static irqreturn_t pm8xxx_alarm_trigger(int irq, void *dev_id)
 		return IRQ_NONE;
 
 	return IRQ_HANDLED;
+}
+
+static irqreturn_t qpnp_alarm_trigger(int irq, void *dev_id)
+{
+	struct pm8xxx_rtc *rtc_dd = dev_id;
+
+	guard(spinlock_irqsave)(&rtc_dd->alarm_ctrl_lock);
+	return pm8xxx_alarm_trigger(irq, dev_id);
 }
 
 static int pm8xxx_rtc_enable(struct pm8xxx_rtc *rtc_dd)
@@ -639,6 +699,47 @@ static int pm8xxx_rtc_probe_offset(struct pm8xxx_rtc *rtc_dd)
 	return pm8xxx_rtc_read_uefi_offset(rtc_dd);
 }
 
+static int qpnp_rtc_policy(struct pm8xxx_rtc *rtc_dd)
+{
+	struct device_node *node = rtc_dd->dev->of_node;
+	unsigned int subtype;
+	u32 value, base;
+	int ret;
+
+	/* The PM660 uses two adjacent peripherals, RTC and ALARM. */
+	ret = of_property_read_u32_index(node, "reg", 0, &base);
+	if (ret || base != (rtc_dd->regs->read & ~0xff))
+		return -EINVAL;
+	ret = regmap_read(rtc_dd->regmap, base + REG_OFFSET_PERP_SUBTYPE, &subtype);
+	if (ret || subtype != RTC_PERPH_SUBTYPE)
+		return ret ?: -ENODEV;
+	if (rtc_dd->alarm_irq) {
+		ret = of_property_read_u32_index(node, "reg", 1, &base);
+		if (ret || base != (rtc_dd->regs->alarm_rw & ~0xff))
+			return -EINVAL;
+		ret = regmap_read(rtc_dd->regmap, base + REG_OFFSET_PERP_SUBTYPE, &subtype);
+		if (ret || subtype != ALARM_PERPH_SUBTYPE)
+			return ret ?: -ENODEV;
+	}
+
+	/* Absence means read-only, even if the generic write flag is set. */
+	rtc_dd->allow_set_time = false;
+	if (of_property_present(node, "qcom,qpnp-rtc-write")) {
+		ret = of_property_read_u32(node, "qcom,qpnp-rtc-write", &value);
+		if (ret || value > 1)
+			return -EINVAL;
+		rtc_dd->allow_set_time = value;
+	}
+	if (of_property_present(node, "qcom,qpnp-rtc-alarm-pwrup")) {
+		ret = of_property_read_u32(node, "qcom,qpnp-rtc-alarm-pwrup", &value);
+		if (ret || value > 1)
+			return -EINVAL;
+		rtc_dd->rtc_alarm_powerup = value;
+	}
+
+	return 0;
+}
+
 static int pm8xxx_rtc_probe(struct platform_device *pdev)
 {
 	const struct of_device_id *match;
@@ -663,7 +764,7 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	if (!of_property_read_bool(pdev->dev.of_node, "qcom,no-alarm")) {
 		rtc_dd->alarm_irq = platform_get_irq(pdev, 0);
 		if (rtc_dd->alarm_irq < 0)
-			return -ENXIO;
+			return rtc_dd->alarm_irq;
 	}
 
 	rtc_dd->osborn = rtc_dd->regs == &pm8941_regs &&
@@ -671,12 +772,10 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	rtc_dd->allow_set_time = of_property_read_bool(pdev->dev.of_node,
 						      "allow-set-time");
 	if (rtc_dd->osborn) {
-		u32 rtc_write_enable = 0;
-
-		/* Both production boards use a read-only RTC without an offset. */
-		of_property_read_u32(pdev->dev.of_node, "qcom,qpnp-rtc-write",
-				     &rtc_write_enable);
-		rtc_dd->allow_set_time = rtc_write_enable == 1;
+		spin_lock_init(&rtc_dd->alarm_ctrl_lock);
+		rc = qpnp_rtc_policy(rtc_dd);
+		if (rc)
+			return dev_err_probe(&pdev->dev, rc, "Invalid PM660 RTC configuration\n");
 	} else if (!rtc_dd->allow_set_time) {
 		rc = pm8xxx_rtc_probe_offset(rtc_dd);
 		if (rc)
@@ -693,8 +792,8 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	if (IS_ERR(rtc_dd->rtc))
 		return PTR_ERR(rtc_dd->rtc);
 
-	if (rtc_dd->osborn && !rtc_dd->allow_set_time)
-		rtc_dd->rtc->ops = &qpnp_rtc_ro_ops;
+	if (rtc_dd->osborn)
+		rtc_dd->rtc->ops = rtc_dd->allow_set_time ? &qpnp_rtc_rw_ops : &qpnp_rtc_ro_ops;
 	else
 		rtc_dd->rtc->ops = &pm8xxx_rtc_ops;
 	rtc_dd->rtc->range_max = U32_MAX;
@@ -714,8 +813,9 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		}
 
 		rc = devm_request_any_context_irq(&pdev->dev, rtc_dd->alarm_irq,
-						  pm8xxx_alarm_trigger,
-						  IRQF_TRIGGER_RISING,
+						  rtc_dd->osborn ? qpnp_alarm_trigger :
+						  pm8xxx_alarm_trigger, IRQF_TRIGGER_RISING,
+						  rtc_dd->osborn ? "qpnp_rtc_alarm" :
 						  "pm8xxx_rtc_alarm", rtc_dd);
 		if (rc < 0)
 			return rc;
@@ -724,7 +824,9 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		if (rc)
 			return rc;
 
-		devm_device_init_wakeup(&pdev->dev);
+		rc = devm_device_init_wakeup(&pdev->dev);
+		if (rc && rtc_dd->osborn)
+			return rc;
 	} else {
 		clear_bit(RTC_FEATURE_ALARM, rtc_dd->rtc->features);
 	}
@@ -732,22 +834,29 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	rc = devm_rtc_register_device(rtc_dd->rtc);
 	if (!rc)
 		alarmtimer_poweroff_init(rtc_dd->rtc);
+	else if (rtc_dd->osborn)
+		alarmtimer_poweroff_exit(rtc_dd->rtc);
 	return rc;
+}
+
+static void pm8xxx_rtc_remove(struct platform_device *pdev)
+{
+	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
+
+	if (rtc_dd->osborn)
+		alarmtimer_poweroff_exit(rtc_dd->rtc);
 }
 
 static void pm8xxx_shutdown(struct platform_device *pdev)
 {
 	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
-	u32 alarm_pwrup = 0;
 	int ret;
 
 	if (rtc_dd->osborn && rtc_dd->alarm_irq) {
-		of_property_read_u32(pdev->dev.of_node,
-				     "qcom,qpnp-rtc-alarm-pwrup", &alarm_pwrup);
 		/* Drain any queued clock-12 update even if retention is forced. */
 		if (!alarmtimer_poweroff_should_persist(rtc_dd->rtc) &&
-		    !alarm_pwrup && !READ_ONCE(poweron_alarm)) {
-			ret = pm8xxx_rtc_alarm_irq_enable(&pdev->dev, 0);
+		    !rtc_dd->rtc_alarm_powerup && !READ_ONCE(poweron_alarm)) {
+			ret = qpnp_rtc_alarm_irq_enable(&pdev->dev, 0);
 			if (ret)
 				dev_warn(&pdev->dev, "failed to clear shutdown alarm: %d\n", ret);
 		}
@@ -763,6 +872,7 @@ static void pm8xxx_shutdown(struct platform_device *pdev)
 
 static struct platform_driver pm8xxx_rtc_driver = {
 	.probe		= pm8xxx_rtc_probe,
+	.remove		= pm8xxx_rtc_remove,
 	.shutdown	= pm8xxx_shutdown,
 	.driver	= {
 		.name		= "rtc-pm8xxx",

@@ -548,10 +548,7 @@ enum {
 #endif /* CONFIG_X86_X32_ABI */
 };
 
-/* The stock ASoC compat dispatcher used the generic PCM handler when
- * there was no component-specific 32-bit callback.  Never pass pointer-bearing
- * legacy U commands through a component's native ioctl handler.
- */
+/* Only a registered compat handler can consume the factory C/U payloads. */
 static int osborn_pcm_compat_ioctl(struct snd_pcm_substream *subs,
 				  unsigned int cmd, void __user *arg)
 {
@@ -566,9 +563,7 @@ static int osborn_pcm_compat_ioctl(struct snd_pcm_substream *subs,
 		return -ENXIO;
 	if (subs->ops->compat_ioctl)
 		return subs->ops->compat_ioctl(subs, cmd, arg);
-	if (subs->ops->ioctl && subs->ops->ioctl != snd_pcm_lib_ioctl)
-		return -ENOIOCTLCMD;
-	return snd_pcm_lib_ioctl(subs, cmd, (__force void *)arg);
+	return -ENOIOCTLCMD;
 }
 
 static long snd_pcm_ioctl_compat(struct file *file, unsigned int cmd, unsigned long arg)

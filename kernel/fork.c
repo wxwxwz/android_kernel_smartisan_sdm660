@@ -522,6 +522,9 @@ void free_task(struct task_struct *tsk)
 	if (tsk->flags & PF_KTHREAD)
 		free_kthread_struct(tsk);
 	bpf_task_storage_free(tsk);
+#ifdef CONFIG_OSBORN_RAVG
+	kfree(tsk->osborn_ravg);
+#endif
 	free_task_struct(tsk);
 }
 EXPORT_SYMBOL(free_task);
@@ -892,6 +895,10 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	err = arch_dup_task_struct(tsk, orig);
 	if (err)
 		goto free_tsk;
+#ifdef CONFIG_OSBORN_RAVG
+	/* The copied pointer belongs to the parent, including on fork failure. */
+	tsk->osborn_ravg = NULL;
+#endif
 
 	err = alloc_thread_stack_node(tsk, node);
 	if (err)
@@ -2059,6 +2066,10 @@ __latent_entropy struct task_struct *copy_process(
 		p->flags |= PF_IO_WORKER;
 
 	cpufreq_task_times_init(p);
+#ifdef CONFIG_OSBORN_RAVG
+	if (!args->idle)
+		p->osborn_ravg = osborn_ravg_alloc();
+#endif
 
 	if (args->name)
 		strscpy_pad(p->comm, args->name, sizeof(p->comm));

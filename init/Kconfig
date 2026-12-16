@@ -1108,6 +1108,19 @@ config SCHED_TUNE
 config CGROUP_SCHEDTUNE
 	bool "Osborn schedtune legacy cgroup controller"
 	depends on SCHED_TUNE
+	help
+	  Expose per-group CPU boost values in the schedtune v1 controller.
+	  The root group and its four direct children share five slots.
+	  Nested child groups are not supported.
+
+config OSBORN_RAVG
+	bool "Smartisan Osborn task demand windows"
+	depends on CGROUP_SCHEDTUNE && OSBORN_CPU_QOS
+	help
+	  Track runnable demand and predicted busy time in 10 ms windows on
+	  Osborn machines. Use the existing CPU frequency scale when OSM
+	  cannot supply a validated counter sample. Keep PELT available.
+	  Disable this option on systems without the Osborn task model.
 
 menuconfig CGROUP_SCHED
 	bool "CPU controller"
@@ -1134,6 +1147,7 @@ config CFS_BANDWIDTH
 	bool "CPU bandwidth provisioning for FAIR_GROUP_SCHED"
 	depends on FAIR_GROUP_SCHED
 	select GROUP_SCHED_BANDWIDTH
+	default y if OSBORN_CORE_COMPAT
 	default n
 	help
 	  This option allows users to define CPU bandwidth rates (limits) for

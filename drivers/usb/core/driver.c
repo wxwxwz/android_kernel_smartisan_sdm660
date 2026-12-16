@@ -1645,14 +1645,8 @@ int usb_suspend(struct device *dev, pm_message_t msg)
 	struct usb_device	*udev = to_usb_device(dev);
 	int r;
 
-	/*
-	 * Both Osborn xHCI buses keep the port's existing suspend and
-	 * remote-wakeup settings.  Do this before choose_wakeup(), which
-	 * could resume a sleeping device just to change the wakeup bit.
-	 * USB_STATE_SUSPENDED also covers a suspended port whose runtime
-	 * PM state has not caught up.  Resume has separate PM constraints.
-	 */
-	if (udev->state == USB_STATE_SUSPENDED && udev->bus->skip_resume)
+	/* Only preserve runtime sleep when the current wake policy agrees. */
+	if (msg.event == PM_EVENT_SUSPEND && usb_osborn_keep_suspended(udev))
 		return 0;
 
 	unbind_no_pm_drivers_interfaces(udev);

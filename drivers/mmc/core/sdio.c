@@ -1085,6 +1085,13 @@ remove:
 	return 0;
 }
 
+static bool mmc_sdio_gate_clock(struct mmc_host *host)
+{
+	/* A synchronous wake interrupt still needs the card clock. */
+	return mmc_card_and_host_support_async_int(host) ||
+	       (mmc_is_osborn && !mmc_card_wake_sdio_irq(host));
+}
+
 /*
  * SDIO suspend.  Suspend all functions separately.
  */
@@ -1104,8 +1111,7 @@ static int mmc_sdio_suspend(struct mmc_host *host)
 		sdio_disable_wide_bus(host->card);
 
 	/* Keep the requested rate for resume while stopping only SDCLK. */
-	if (mmc_card_keep_power(host) && host->ios.clock &&
-	    mmc_card_and_host_support_async_int(host)) {
+	if (mmc_card_keep_power(host) && host->ios.clock && mmc_sdio_gate_clock(host)) {
 		struct mmc_ios ios = host->ios;
 
 		ios.clock = 0;
@@ -1152,7 +1158,7 @@ static int mmc_sdio_resume(struct mmc_host *host)
 			pm_runtime_enable(&host->card->dev);
 		}
 		err = mmc_sdio_reinit_card(host);
-	} else if (mmc_card_and_host_support_async_int(host)) {
+	} else if (mmc_sdio_gate_clock(host)) {
 		host->ops->set_ios(host, &host->ios);
 	} else if (mmc_card_wake_sdio_irq(host)) {
 		/*

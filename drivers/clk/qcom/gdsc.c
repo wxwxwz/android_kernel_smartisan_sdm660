@@ -152,18 +152,25 @@ static int osborn_gdsc_poll(struct gdsc *sc, enum gdsc_status status)
 {
 	/* Hardware-mastered domains get a second ON window. */
 	int tries = status == GDSC_ON && sc->gds_hw_ctrl ? 2 : 1;
-	unsigned int i;
+	ktime_t start;
 	int ret;
 
 	while (tries--) {
-		for (i = 0; i < sc->osborn_poll_us; i++) {
+		start = ktime_get();
+		do {
 			ret = gdsc_check_status(sc, status);
 			if (ret)
 				return ret < 0 ? ret : 0;
 			udelay(1);
-		}
+		} while (ktime_us_delta(ktime_get(), start) < sc->osborn_poll_us);
 	}
-	return -ETIMEDOUT;
+
+	/* A transition may have completed during the last delay. */
+	ret = gdsc_check_status(sc, status);
+	if (ret < 0)
+		return ret;
+
+	return ret ? 0 : -ETIMEDOUT;
 }
 
 static int gdsc_poll_status(struct gdsc *sc, enum gdsc_status status)

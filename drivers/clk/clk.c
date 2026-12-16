@@ -114,6 +114,8 @@ struct clk_core {
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/clk.h>
+#undef CREATE_TRACE_POINTS
+#include <trace/events/power.h>
 
 struct clk {
 	struct clk_core	*core;
@@ -1290,6 +1292,8 @@ static void clk_core_disable(struct clk_core *core)
 		return;
 
 	trace_clk_disable(core);
+	if (trace_clock_disable_enabled() && of_machine_is_compatible("smartisan,osborn"))
+		trace_clock_disable(core->name, 0, raw_smp_processor_id());
 
 	if (core->ops->disable)
 		core->ops->disable(core->hw);
@@ -1349,11 +1353,14 @@ static int clk_core_enable(struct clk_core *core)
 			return ret;
 
 		trace_clk_enable(core);
+		if (trace_clock_enable_enabled() && of_machine_is_compatible("smartisan,osborn"))
+			trace_clock_enable(core->name, 1, raw_smp_processor_id());
 
 		if (core->ops->enable)
 			ret = core->ops->enable(core->hw);
 
 		trace_clk_enable_complete(core);
+		trace_clk_enable_result(core, ret);
 
 		if (ret) {
 			clk_core_disable(core->parent);
@@ -2391,6 +2398,8 @@ static int __clk_set_parent(struct clk_core *core, struct clk_core *parent,
 	}
 
 	__clk_set_parent_after(core, parent, old_parent);
+	if (trace_clock_set_parent_enabled() && of_machine_is_compatible("smartisan,osborn"))
+		trace_clock_set_parent(core->name, parent ? parent->name : "none");
 
 	return 0;
 }
@@ -2513,6 +2522,8 @@ static struct clk_core *clk_calc_new_rates(struct clk_core *core,
 	} else {
 		/* pass-through clock with adjustable parent */
 		top = clk_calc_new_rates(parent, rate);
+		if (!top)
+			return NULL;
 		new_rate = parent->new_rate;
 		goto out;
 	}
@@ -2540,6 +2551,13 @@ static struct clk_core *clk_calc_new_rates(struct clk_core *core,
 		top = clk_calc_new_rates(parent, best_parent_rate);
 
 out:
+	if (!top)
+		return NULL;
+	/* A pass-through clock also has its own consumer bounds. */
+	if (core->osborn_rate_errors &&
+	    (new_rate < min_rate || new_rate > max_rate))
+		return NULL;
+
 	clk_calc_subtree(core, new_rate, parent, p_index);
 
 	return top;
@@ -2603,11 +2621,13 @@ static int clk_change_rate(struct clk_core *core)
 	unsigned long best_parent_rate = 0;
 	bool skip_set_rate = false;
 	bool strict = core->osborn_rate_errors;
-	int ret, err = 0;
+	int ret, err = 0, provider_error = 0;
 	struct clk_core *old_parent;
 	struct clk_core *parent = NULL;
 
 	old_rate = core->rate;
+	if (trace_clock_set_rate_enabled() && of_machine_is_compatible("smartisan,osborn"))
+		trace_clock_set_rate(core->name, core->new_rate, raw_smp_processor_id());
 
 	if (core->new_parent) {
 		parent = core->new_parent;
@@ -2619,8 +2639,10 @@ static int clk_change_rate(struct clk_core *core)
 
 	ret = clk_pm_runtime_get(core);
 	if (ret) {
-		if (!strict)
+		if (!strict) {
+			trace_clk_set_rate_result(core, core->new_rate, core->rate, ret);
 			return 0;
+		}
 		goto abort;
 	}
 
@@ -2628,12 +2650,20 @@ static int clk_change_rate(struct clk_core *core)
 		ret = clk_core_prepare(core);
 		if (strict && ret)
 			goto put;
+		if (ret)
+			provider_error = ret;
 		ret = clk_core_enable_lock(core);
+		if (!provider_error)
+			provider_error = ret;
 		if (strict && ret) {
 			clk_core_unprepare(core);
 			goto put;
 		}
 	}
+
+	/* A combined set_rate_and_parent can change the rate during reparenting. */
+	if (strict)
+		trace_clk_set_rate(core, core->new_rate);
 
 	if (core->new_parent && core->new_parent != core->parent) {
 		old_parent = __clk_set_parent_before(core, core->new_parent);
@@ -2649,6 +2679,8 @@ static int clk_change_rate(struct clk_core *core)
 		}
 
 		trace_clk_set_parent_complete(core, core->new_parent);
+		if (!provider_error)
+			provider_error = ret;
 		if (strict && ret) {
 			/* Mirror __clk_set_parent() on a failed provider switch. */
 			unsigned long flags = clk_enable_lock();
@@ -2659,20 +2691,27 @@ static int clk_change_rate(struct clk_core *core)
 			goto ungate;
 		}
 		__clk_set_parent_after(core, core->new_parent, old_parent);
+		if (!ret && trace_clock_set_parent_enabled() &&
+		    of_machine_is_compatible("smartisan,osborn"))
+			trace_clock_set_parent(core->name, core->new_parent->name);
 	}
 
 	if (core->flags & CLK_OPS_PARENT_ENABLE) {
 		ret = clk_core_prepare_enable(parent);
+		if (!provider_error)
+			provider_error = ret;
 		if (strict && ret)
 			goto ungate;
 	}
 
-	trace_clk_set_rate(core, core->new_rate);
+	if (!strict)
+		trace_clk_set_rate(core, core->new_rate);
 
-	if (!skip_set_rate && core->ops->set_rate)
+	if (!skip_set_rate && core->ops->set_rate) {
 		ret = core->ops->set_rate(core->hw, core->new_rate, best_parent_rate);
-
-	trace_clk_set_rate_complete(core, core->new_rate);
+		if (!provider_error)
+			provider_error = ret;
+	}
 
 	if (strict && ret) {
 		if (core->flags & CLK_OPS_PARENT_ENABLE)
@@ -2680,7 +2719,12 @@ static int clk_change_rate(struct clk_core *core)
 		goto ungate;
 	}
 
+	trace_clk_set_rate_complete(core, core->new_rate);
 	core->rate = clk_recalc(core, best_parent_rate);
+	trace_clk_set_rate_result(core, core->new_rate, core->rate, provider_error);
+	if (!provider_error && trace_clock_set_rate_complete_enabled() &&
+	    of_machine_is_compatible("smartisan,osborn"))
+		trace_clock_set_rate_complete(core->name, core->rate, raw_smp_processor_id());
 
 	if (core->flags & CLK_SET_RATE_UNGATE) {
 		clk_core_disable_lock(core);
@@ -2723,6 +2767,7 @@ static int clk_change_rate(struct clk_core *core)
 	return err;
 
 ungate:
+	trace_clk_set_rate_complete(core, core->new_rate);
 	if (core->flags & CLK_SET_RATE_UNGATE) {
 		clk_core_disable_lock(core);
 		clk_core_unprepare(core);
@@ -2730,6 +2775,7 @@ ungate:
 put:
 	clk_pm_runtime_put(core);
 abort:
+	trace_clk_set_rate_result(core, core->new_rate, core->rate, ret);
 	/* Siblings may have already committed. Abort only the failed subtree. */
 	pr_err_ratelimited("clk: failed to set %s rate: %d\n", core->name, ret);
 	clk_propagate_rate_change(core, ABORT_RATE_CHANGE);
@@ -2852,6 +2898,7 @@ int clk_set_rate(struct clk *clk, unsigned long rate)
 		clk_core_rate_unprotect(clk->core);
 
 	ret = clk_core_set_rate_nolock(clk->core, rate);
+	trace_clk_set_rate_request_result(clk->core, rate, clk->core->rate, ret);
 
 	if (clk->exclusive_count)
 		clk_core_rate_protect(clk->core);
@@ -3707,6 +3754,44 @@ static int clk_summary_show(struct seq_file *s, void *data)
 }
 DEFINE_SHOW_ATTRIBUTE(clk_summary);
 
+static unsigned int clk_trace_subtree(struct clk_core *core)
+{
+	struct clk_core *child;
+	unsigned int count = 1, enabled;
+	unsigned long flags;
+
+	if (trace_clock_state_enabled()) {
+		flags = clk_enable_lock();
+		enabled = core->enable_count;
+		clk_enable_unlock(flags);
+		/* Generic CCF does not carry the factory VDD level. */
+		trace_clock_state(core->name, core->prepare_count, enabled,
+				  core->rate, UINT_MAX);
+	}
+
+	hlist_for_each_entry(child, &core->children, child_node)
+		count += clk_trace_subtree(child);
+
+	return count;
+}
+
+static int trace_clocks_show(struct seq_file *s, void *unused)
+{
+	struct hlist_head **lists = s->private;
+	struct clk_core *core;
+	unsigned int count = 0;
+
+	clk_prepare_lock();
+	for (; *lists; lists++)
+		hlist_for_each_entry(core, *lists, child_node)
+			count += clk_trace_subtree(core);
+	clk_prepare_unlock();
+
+	seq_printf(s, "Total clock count: %u\n", count);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(trace_clocks);
+
 static void clk_dump_one(struct seq_file *s, struct clk_core *c, int level)
 {
 	int phase;
@@ -4150,6 +4235,8 @@ static int __init clk_debug_init(void)
 	rootdir = debugfs_create_dir("clk", NULL);
 
 	if (of_machine_is_compatible("smartisan,osborn")) {
+		debugfs_create_file("trace_clocks", 0400, rootdir, &all_lists,
+				    &trace_clocks_fops);
 		debugfs_create_file("clk_enabled_list", 0444, rootdir, NULL,
 				    &osborn_clk_enabled_fops);
 		if (IS_ENABLED(CONFIG_PM_SLEEP)) {

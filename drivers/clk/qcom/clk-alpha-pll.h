@@ -85,6 +85,7 @@ struct pll_vco {
  * @config: array of pll settings
  * @vco_table: array of VCO settings
  * @num_vco: number of VCO settings in @vco_table
+ * @rate_max: platform VCO limit in Hz; zero leaves the VCO table unchanged
  * @flags: bitmask to indicate features supported by the hardware
  * @clkr: regmap clock handle
  */
@@ -102,6 +103,7 @@ struct clk_alpha_pll {
 	u8 flags;
 
 	struct clk_regmap clkr;
+	unsigned long rate_max;
 };
 
 /**

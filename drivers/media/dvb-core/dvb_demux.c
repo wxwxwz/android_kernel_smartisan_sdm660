@@ -19,9 +19,12 @@
 #include <linux/string.h>
 #include <linux/crc32.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <asm/div64.h>
 
 #include <media/dvb_demux.h>
+
+#include "dmxdev-osborn-stamp.h"
 
 static int dvb_demux_tscheck;
 module_param(dvb_demux_tscheck, int, 0644);
@@ -440,6 +443,30 @@ static int dvb_dmx_swfilter_section_one_packet(struct dvb_demux_feed *feed,
 	return 0;
 }
 
+int dvb_dmx_swfilter_section_packet(struct dvb_demux_feed *feed, const u8 *buf,
+				    int should_lock)
+{
+	struct dvb_demux *demux;
+	int ret;
+
+	if (!feed || !buf || feed->type != DMX_TYPE_SEC || buf[0] != 0x47)
+		return -EINVAL;
+
+	demux = feed->demux;
+	if (should_lock) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&demux->lock, flags);
+		ret = dvb_dmx_swfilter_section_one_packet(feed, buf);
+		spin_unlock_irqrestore(&demux->lock, flags);
+		return ret;
+	}
+
+	lockdep_assert_held(&demux->lock);
+	return dvb_dmx_swfilter_section_one_packet(feed, buf);
+}
+EXPORT_SYMBOL(dvb_dmx_swfilter_section_packet);
+
 static void dvb_dmx_swfilter_output_packet(struct dvb_demux_feed *feed,
 					    const u8 *buf, const u8 *stamp)
 {
@@ -457,10 +484,20 @@ static void dvb_dmx_swfilter_output_packet(struct dvb_demux_feed *feed,
 			memset(ts, 0, DVB_OSBORN_TIMESTAMP_LEN);
 		memcpy(packet + (head ? DVB_OSBORN_TIMESTAMP_LEN : 0), buf, 188);
 		/* Reserve the complete record in the ring before publishing it. */
+		if (stamp && !feed->osborn_secured &&
+		    dmxdev_osborn_output_stamped(feed, packet, sizeof(packet),
+						get_unaligned_le24(stamp) << 8))
+			return;
 		feed->cb.ts(packet, sizeof(packet), NULL, 0, &feed->feed.ts,
 			    &feed->buffer_flags);
 		return;
 	}
+
+	/* The software DVR uses the factory TCR format: LE24 at 27MHz/256. */
+	if (stamp && feed->demux->osborn && !feed->osborn_secured &&
+	    dmxdev_osborn_output_stamped(feed, buf, 188,
+					get_unaligned_le24(stamp) << 8))
+		return;
 #endif
 	feed->cb.ts(buf, 188, NULL, 0, &feed->feed.ts, &feed->buffer_flags);
 }
@@ -487,7 +524,7 @@ static inline void dvb_dmx_swfilter_packet_type(struct dvb_demux_feed *feed,
 	case DMX_TYPE_SEC:
 		if (!feed->feed.sec.is_filtering)
 			break;
-		if (dvb_dmx_swfilter_section_one_packet(feed, buf) < 0)
+		if (dvb_dmx_swfilter_section_packet(feed, buf, 0) < 0)
 			feed->feed.sec.seclen = feed->feed.sec.secbufp = 0;
 		break;
 
@@ -1711,12 +1748,26 @@ static int dvbdmx_write_cancel(struct dmx_demux *dmx)
 	guard(spinlock_irqsave)(&demux->lock);
 	WRITE_ONCE(demux->sw_filter_abort, true);
 	demux->tsbufp = 0;
+	demux->ts192_pos = 0;
 	if (demux->decoder_fullness_abort)
 		list_for_each_entry(feed, &demux->feed_list, list_head)
 			if (feed->state == DMX_STATE_GO && feed->type == DMX_TYPE_TS &&
 			    (feed->ts_type & TS_DECODER))
 				demux->decoder_fullness_abort(feed);
 	return 0;
+}
+
+/* The MPQ software frontend is persistent across reader/writer sessions. */
+void dvb_dmx_osborn_reset_input(struct dmx_demux *dmx)
+{
+	struct dvb_demux *demux = container_of(dmx, struct dvb_demux, dmx);
+
+	if (!demux->osborn)
+		return;
+	guard(spinlock_irqsave)(&demux->lock);
+	demux->tsbufp = 0;
+	demux->ts192_pos = 0;
+	WRITE_ONCE(demux->sw_filter_abort, false);
 }
 
 static int dvbdmx_set_playback_mode(struct dmx_demux *dmx, u32 mode,

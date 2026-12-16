@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/remoteproc/qcom_rproc.h>
@@ -45,6 +46,7 @@ struct qcom_sysmon {
 
 	bool ssr_ack;
 	bool shutdown_acked;
+	bool osborn_shutdown_irq_claimed;
 
 	struct qmi_handle qmi;
 	struct sockaddr_qrtr ssctl;
@@ -613,6 +615,16 @@ static irqreturn_t sysmon_shutdown_interrupt(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static void sysmon_release_osborn_shutdown_irq(struct qcom_sysmon *sysmon)
+{
+	if (!sysmon->osborn_shutdown_irq_claimed)
+		return;
+
+	/* Drain the threaded callback before its completion is freed. */
+	sysmon->osborn_shutdown_irq_claimed = false;
+	devm_free_irq(sysmon->dev, sysmon->shutdown_irq, sysmon);
+}
+
 /**
  * qcom_add_sysmon_subdev() - create a sysmon subdev for the given remoteproc
  * @rproc:	rproc context to associate the subdev with
@@ -667,12 +679,16 @@ struct qcom_sysmon *qcom_add_sysmon_subdev(struct rproc *rproc,
 			kfree(sysmon);
 			return ERR_PTR(ret);
 		}
+		sysmon->osborn_shutdown_irq_claimed =
+			of_machine_is_compatible("smartisan,osborn") &&
+			of_device_is_compatible(sysmon->dev->of_node, "qcom,sdm660-mss-pil");
 	}
 
 	ret = qmi_handle_init(&sysmon->qmi, SSCTL_MAX_MSG_LEN, &ssctl_ops,
 			      qmi_indication_handler);
 	if (ret < 0) {
 		dev_err(sysmon->dev, "failed to initialize qmi handle\n");
+		sysmon_release_osborn_shutdown_irq(sysmon);
 		kfree(sysmon);
 		return ERR_PTR(ret);
 	}
@@ -714,6 +730,7 @@ void qcom_remove_sysmon_subdev(struct qcom_sysmon *sysmon)
 
 	rproc_remove_subdev(sysmon->rproc, &sysmon->subdev);
 
+	sysmon_release_osborn_shutdown_irq(sysmon);
 	qmi_handle_release(&sysmon->qmi);
 
 	kfree(sysmon);

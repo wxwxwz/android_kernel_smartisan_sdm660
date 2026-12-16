@@ -642,6 +642,31 @@ static int qup_sg_set_buf(struct scatterlist *sg, void *buf,
 	return 0;
 }
 
+static int qup_i2c_bam_map(struct qup_i2c_dev *qup, struct qup_i2c_bam *bam,
+			   unsigned int *count, void *buf, unsigned int len,
+			   enum dma_data_direction dir)
+{
+	int ret;
+
+	if (!qup->osborn_bus_hz)
+		return qup_sg_set_buf(&bam->sg[(*count)++], buf, len, qup, dir);
+
+	ret = qup_sg_set_buf(&bam->sg[*count], buf, len, qup, dir);
+	if (!ret)
+		(*count)++;
+	return ret;
+}
+
+static void qup_i2c_bam_unmap_batch(struct qup_i2c_dev *qup,
+				    unsigned int tx_cnt, unsigned int rx_cnt)
+{
+	/* Match each one-entry dma_map_sg() once DMA no longer owns it. */
+	while (tx_cnt)
+		dma_unmap_sg(qup->dev, &qup->btx.sg[--tx_cnt], 1, DMA_TO_DEVICE);
+	while (rx_cnt)
+		dma_unmap_sg(qup->dev, &qup->brx.sg[--rx_cnt], 1, DMA_FROM_DEVICE);
+}
+
 static void qup_i2c_rel_dma(struct qup_i2c_dev *qup)
 {
 	if (qup->btx.dma)
@@ -700,26 +725,25 @@ static int qup_i2c_bam_make_desc(struct qup_i2c_dev *qup, struct i2c_msg *msg)
 			qup->blk.data_len -= tlen;
 
 			/* scratch buf to read the start and len tags */
-			ret = qup_sg_set_buf(&qup->brx.sg[qup->brx.sg_cnt++],
-					     &qup->brx.tag.start[0],
-					     2, qup, DMA_FROM_DEVICE);
+			ret = qup_i2c_bam_map(qup, &qup->brx, &qup->brx.sg_cnt,
+					      &qup->brx.tag.start[0], 2,
+					      DMA_FROM_DEVICE);
 
 			if (ret)
 				return ret;
 
-			ret = qup_sg_set_buf(&qup->brx.sg[qup->brx.sg_cnt++],
-					     &msg->buf[limit * i],
-					     tlen, qup,
-					     DMA_FROM_DEVICE);
+			ret = qup_i2c_bam_map(qup, &qup->brx, &qup->brx.sg_cnt,
+					      &msg->buf[limit * i], tlen,
+					      DMA_FROM_DEVICE);
 			if (ret)
 				return ret;
 
 			i++;
 			qup->blk.pos = i;
 		}
-		ret = qup_sg_set_buf(&qup->btx.sg[qup->btx.sg_cnt++],
-				     &qup->start_tag.start[qup->tag_buf_pos],
-				     len, qup, DMA_TO_DEVICE);
+		ret = qup_i2c_bam_map(qup, &qup->btx, &qup->btx.sg_cnt,
+				      &qup->start_tag.start[qup->tag_buf_pos], len,
+				      DMA_TO_DEVICE);
 		if (ret)
 			return ret;
 
@@ -731,16 +755,15 @@ static int qup_i2c_bam_make_desc(struct qup_i2c_dev *qup, struct i2c_msg *msg)
 			len = qup_i2c_set_tags(tags, qup, msg);
 			qup->blk.data_len -= tlen;
 
-			ret = qup_sg_set_buf(&qup->btx.sg[qup->btx.sg_cnt++],
-					     tags, len,
-					     qup, DMA_TO_DEVICE);
+			ret = qup_i2c_bam_map(qup, &qup->btx, &qup->btx.sg_cnt,
+					      tags, len, DMA_TO_DEVICE);
 			if (ret)
 				return ret;
 
 			tx_len += len;
-			ret = qup_sg_set_buf(&qup->btx.sg[qup->btx.sg_cnt++],
-					     &msg->buf[limit * i],
-					     tlen, qup, DMA_TO_DEVICE);
+			ret = qup_i2c_bam_map(qup, &qup->btx, &qup->btx.sg_cnt,
+					      &msg->buf[limit * i], tlen,
+					      DMA_TO_DEVICE);
 			if (ret)
 				return ret;
 			i++;
@@ -757,9 +780,9 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 {
 	struct dma_async_tx_descriptor *txd, *rxd = NULL;
 	int ret = 0;
-	dma_cookie_t cookie_rx, cookie_tx;
+	dma_cookie_t cookie_rx = 0, cookie_tx;
 	u32 len = 0;
-	u32 tx_cnt = qup->btx.sg_cnt, rx_cnt = qup->brx.sg_cnt;
+	unsigned int tx_cnt = qup->btx.sg_cnt, rx_cnt = qup->brx.sg_cnt;
 
 	/* schedule the EOT and FLUSH I2C tags */
 	len = 1;
@@ -768,18 +791,17 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 		len++;
 
 		/* scratch buf to read the BAM EOT FLUSH tags */
-		ret = qup_sg_set_buf(&qup->brx.sg[rx_cnt++],
-				     &qup->brx.tag.start[0],
-				     1, qup, DMA_FROM_DEVICE);
+		ret = qup_i2c_bam_map(qup, &qup->brx, &rx_cnt,
+				      &qup->brx.tag.start[0], 1, DMA_FROM_DEVICE);
 		if (ret)
-			return ret;
+			goto unsubmitted_err;
 	}
 
 	qup->btx.tag.start[len - 1] = QUP_BAM_FLUSH_STOP;
-	ret = qup_sg_set_buf(&qup->btx.sg[tx_cnt++], &qup->btx.tag.start[0],
-			     len, qup, DMA_TO_DEVICE);
+	ret = qup_i2c_bam_map(qup, &qup->btx, &tx_cnt, &qup->btx.tag.start[0],
+			      len, DMA_TO_DEVICE);
 	if (ret)
-		return ret;
+		goto unsubmitted_err;
 
 	txd = dmaengine_prep_slave_sg(qup->btx.dma, qup->btx.sg, tx_cnt,
 				      DMA_MEM_TO_DEV,
@@ -787,6 +809,8 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 	if (!txd) {
 		dev_err(qup->dev, "failed to get tx desc\n");
 		ret = -EINVAL;
+		if (qup->osborn_bus_hz)
+			goto unsubmitted_err;
 		goto desc_err;
 	}
 
@@ -851,6 +875,13 @@ static int qup_i2c_bam_schedule_desc(struct qup_i2c_dev *qup)
 			ret = -ETIMEDOUT;
 		else
 			ret = (qup->bus_err & QUP_I2C_NACK_FLAG) ? -ENXIO : -EIO;
+	} else if (qup->osborn_bus_hz &&
+		   dmaengine_tx_status(qup->btx.dma, cookie_tx, NULL) == DMA_COMPLETE &&
+		   (!rx_cnt ||
+		    dmaengine_tx_status(qup->brx.dma, cookie_rx, NULL) == DMA_COMPLETE)) {
+		/* A QUP interrupt can wake this wait independently of DMA. */
+		qup_i2c_bam_unmap_batch(qup, tx_cnt, rx_cnt);
+		return 0;
 	}
 
 desc_err:
@@ -860,6 +891,11 @@ desc_err:
 		dma_unmap_sg(qup->dev, qup->brx.sg, rx_cnt,
 			     DMA_FROM_DEVICE);
 
+	return ret;
+
+unsubmitted_err:
+	if (qup->osborn_bus_hz)
+		qup_i2c_bam_unmap_batch(qup, tx_cnt, rx_cnt);
 	return ret;
 }
 
@@ -909,8 +945,12 @@ static int qup_i2c_bam_xfer(struct i2c_adapter *adap, struct i2c_msg *msg,
 		qup->is_last = idx == (num - 1);
 
 		ret = qup_i2c_bam_make_desc(qup, qup->msg);
-		if (ret)
+		if (ret) {
+			if (qup->osborn_bus_hz)
+				qup_i2c_bam_unmap_batch(qup, qup->btx.sg_cnt,
+							    qup->brx.sg_cnt);
 			break;
+		}
 
 		/*
 		 * Make DMA descriptor and schedule the BAM transfer if its
@@ -2057,15 +2097,24 @@ static void qup_i2c_remove(struct platform_device *pdev)
 {
 	struct qup_i2c_dev *qup = platform_get_drvdata(pdev);
 
+	if (qup->osborn_bus_hz) {
+		/* Keep transfers usable while clients and adapter users leave. */
+		i2c_del_adapter(&qup->adap);
+		pm_runtime_disable(qup->dev);
+	}
+
 	if (qup->is_dma) {
 		dma_release_channel(qup->btx.dma);
 		dma_release_channel(qup->brx.dma);
 	}
 
 	disable_irq(qup->irq);
-	qup_i2c_disable_clocks(qup);
-	i2c_del_adapter(&qup->adap);
-	pm_runtime_disable(qup->dev);
+	if (!qup->osborn_bus_hz || !pm_runtime_status_suspended(qup->dev))
+		qup_i2c_disable_clocks(qup);
+	if (!qup->osborn_bus_hz) {
+		i2c_del_adapter(&qup->adap);
+		pm_runtime_disable(qup->dev);
+	}
 	pm_runtime_set_suspended(qup->dev);
 }
 

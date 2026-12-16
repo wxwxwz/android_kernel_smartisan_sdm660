@@ -51,7 +51,8 @@ struct config_sec_rules_args {
 	__u32 service_id;
 	__u32 instance_id;
 	unsigned reserved;
-	__kernel_gid_t group_id[0];
+	/* Android gid_t is 32 bits even on AArch32. */
+	__u32 group_id[0];
 };
 
 #define IPC_ROUTER_IOCTL_MAGIC (0xC3)

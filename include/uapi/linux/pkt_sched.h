@@ -148,7 +148,20 @@ struct tc_skbprio_qopt {
 struct tc_prio_qopt {
 	int	bands;			/* Number of bands */
 	__u8	priomap[TC_PRIO_MAX+1];	/* Map: logical priority -> PRIO band */
+#if defined(OSBORN44_PRIO_FLOW) && !defined(__KERNEL__)
+	/* Explicit source compatibility for factory PRIO clients only. */
+	__u8	enable_flow;
+#endif
 };
+
+#if !defined(OSBORN44_PRIO_FLOW) || defined(__KERNEL__)
+/* Do not change the size of modern PRIO or FQ attributes. */
+struct osborn_prio_qopt {
+	struct tc_prio_qopt standard;
+	__u8 enable_flow;
+	__u8 reserved[3];
+};
+#endif
 
 /* MULTIQ section */
 

@@ -25,6 +25,7 @@
 #include <linux/mmc/mmc.h>
 #include <linux/mmc/sd.h>
 
+#include "../../devfreq/governor.h"
 #include "core.h"
 #include "card.h"
 #include "host.h"
@@ -1708,20 +1709,287 @@ static int osborn_sd_init_card(struct mmc_host *host, u32 ocr,
 #define MMC_DEVFRQ_DEFAULT_DOWN_THRESHOLD	5
 #define MMC_DEVFRQ_DEFAULT_POLLING_MSEC	100
 
-/* One independent load sample and frequency table per removable SD card. */
+/* One independent load sample and frequency table per SD or MMC card. */
 struct mmc_devfeq_clk_scaling {
 	struct devfreq *devfreq;
 	struct devfreq_dev_profile devfreq_profile;
 	struct devfreq_simple_ondemand_data ondemand_gov_data;
 	unsigned long freq_table[2];
 	unsigned long target_freq;
+	struct mutex pm_lock;
 	spinlock_t lock;
 	ktime_t start_busy;
 	ktime_t measure_interval_start;
 	u64 total_busy_time_us;
 	bool is_busy_started;
 	bool suspended;
+	bool sysfs_disabled;
 };
+
+/* Host-class tuning persists across card replacement without changing KABI.
+ * The mutex protects the active card and devfreq lifetime, not clock I/O.
+ */
+struct mmc_clk_scaling_settings {
+	struct mutex lock;
+	struct mmc_card *active_card;
+	unsigned int up, down, interval;
+};
+
+/* Reject malformed or widened DT tables before publishing the host ABI.
+ * The factory tables for both Osborn SDCC hosts have exactly two rates.
+ */
+static bool mmc_osborn_clk_scaling_rates(struct mmc_host *host, u32 rates[2])
+{
+	struct device_node *node = mmc_dev(host)->of_node;
+	const char *prop = "qcom,devfreq,freq-table";
+
+	if (!mmc_is_osborn || !IS_REACHABLE(CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND) ||
+	    of_property_count_u32_elems(node, prop) != 2)
+		return false;
+	return !of_property_read_u32_array(node, prop, rates, 2) &&
+	       rates[0] && rates[0] < rates[1];
+}
+
+static void mmc_clk_scaling_settings_release(struct device *dev, void *data)
+{
+	struct mmc_clk_scaling_settings *settings = data;
+
+	mutex_destroy(&settings->lock);
+}
+
+static struct mmc_host *mmc_clk_sysfs_host(struct device *dev)
+{
+	return container_of(dev, struct mmc_host, class_dev);
+}
+
+static struct mmc_clk_scaling_settings *mmc_clk_scaling_settings(struct mmc_host *host)
+{
+	return devres_find(&host->class_dev, mmc_clk_scaling_settings_release, NULL, NULL);
+}
+
+static ssize_t enable_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mmc_clk_scaling_settings *settings =
+		mmc_clk_scaling_settings(mmc_clk_sysfs_host(dev));
+	struct mmc_card *card;
+	bool enabled = false;
+
+	mutex_lock(&settings->lock);
+	card = settings->active_card;
+	if (card)
+		enabled = !READ_ONCE(card->clk_scaling->sysfs_disabled);
+	mutex_unlock(&settings->lock);
+	return sysfs_emit(buf, "%d\n", enabled);
+}
+
+static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct mmc_host *host = mmc_clk_sysfs_host(dev);
+	struct mmc_clk_scaling_settings *settings = mmc_clk_scaling_settings(host);
+	struct mmc_devfeq_clk_scaling *scaling;
+	struct mmc_card *card;
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&settings->lock);
+	card = settings->active_card;
+	if (card)
+		get_device(&card->dev);
+	mutex_unlock(&settings->lock);
+	if (!card)
+		return -ENODEV;
+
+	ret = pm_runtime_resume_and_get(&card->dev);
+	if (ret < 0)
+		goto out_dev;
+	if (!mmc_try_claim_host(host, 100)) {
+		ret = -EBUSY;
+		goto out_pm;
+	}
+
+	mutex_lock(&settings->lock);
+	if (settings->active_card != card || host->card != card ||
+	    mmc_card_removed(card) || !mmc_can_scale_clk(host)) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	scaling = card->clk_scaling;
+	if (mmc_card_suspended(card) || (card->state & MMC_CARD_SDR104_BLOCKED)) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	ret = 0;
+	if (enable == !READ_ONCE(scaling->sysfs_disabled))
+		goto out_unlock;
+
+	WRITE_ONCE(scaling->sysfs_disabled, !enable);
+	WRITE_ONCE(scaling->target_freq, 0);
+#if IS_REACHABLE(CONFIG_PM_DEVFREQ)
+	/* Keep the core enabled for QoS and thermal ceilings even in fixed mode. */
+	mutex_lock(&scaling->devfreq->lock);
+	ret = devfreq_update_target(scaling->devfreq, 0);
+	if (ret)
+		WRITE_ONCE(scaling->sysfs_disabled, enable);
+	mutex_unlock(&scaling->devfreq->lock);
+#endif
+out_unlock:
+	mutex_unlock(&settings->lock);
+	mmc_release_host(host);
+out_pm:
+	pm_runtime_mark_last_busy(&card->dev);
+	pm_runtime_put_autosuspend(&card->dev);
+out_dev:
+	put_device(&card->dev);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(enable);
+
+static ssize_t up_threshold_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mmc_clk_scaling_settings *settings =
+		mmc_clk_scaling_settings(mmc_clk_sysfs_host(dev));
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(settings->up));
+}
+
+static ssize_t down_threshold_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mmc_clk_scaling_settings *settings =
+		mmc_clk_scaling_settings(mmc_clk_sysfs_host(dev));
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(settings->down));
+}
+
+static int mmc_clk_scaling_set_threshold(struct mmc_host *host,
+					 unsigned int threshold, bool up)
+{
+	struct mmc_clk_scaling_settings *settings = mmc_clk_scaling_settings(host);
+	unsigned int high, low;
+	int ret = 0;
+
+	mutex_lock(&settings->lock);
+	high = up ? threshold : settings->up;
+	low = up ? settings->down : threshold;
+
+	/* Zero margin is a governor sentinel for its default differential. */
+	if (high > 100 || low >= high) {
+		ret = -EINVAL;
+		goto out;
+	}
+	WRITE_ONCE(settings->up, high);
+	WRITE_ONCE(settings->down, low);
+	if (settings->active_card) {
+		struct mmc_devfeq_clk_scaling *scaling = settings->active_card->clk_scaling;
+
+		mutex_lock(&scaling->devfreq->lock);
+		scaling->ondemand_gov_data.upthreshold = high;
+		scaling->ondemand_gov_data.downdifferential = high - low;
+		mutex_unlock(&scaling->devfreq->lock);
+	}
+out:
+	mutex_unlock(&settings->lock);
+	return ret;
+}
+
+static ssize_t up_threshold_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	unsigned int value;
+	int ret = kstrtouint(buf, 0, &value);
+
+	if (!ret)
+		ret = mmc_clk_scaling_set_threshold(mmc_clk_sysfs_host(dev), value, true);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(up_threshold);
+
+static ssize_t down_threshold_store(struct device *dev, struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	unsigned int value;
+	int ret = kstrtouint(buf, 0, &value);
+
+	if (!ret)
+		ret = mmc_clk_scaling_set_threshold(mmc_clk_sysfs_host(dev), value, false);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(down_threshold);
+
+static ssize_t polling_interval_show(struct device *dev, struct device_attribute *attr,
+				     char *buf)
+{
+	struct mmc_clk_scaling_settings *settings =
+		mmc_clk_scaling_settings(mmc_clk_sysfs_host(dev));
+
+	return sysfs_emit(buf, "%u milliseconds\n", READ_ONCE(settings->interval));
+}
+
+static ssize_t polling_interval_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct mmc_clk_scaling_settings *settings =
+		mmc_clk_scaling_settings(mmc_clk_sysfs_host(dev));
+	unsigned int value;
+	int ret = kstrtouint(buf, 0, &value);
+
+	if (ret)
+		return ret;
+	mutex_lock(&settings->lock);
+	WRITE_ONCE(settings->interval, value);
+#if IS_REACHABLE(CONFIG_PM_DEVFREQ)
+	if (settings->active_card)
+		devfreq_update_interval(settings->active_card->clk_scaling->devfreq, &value);
+#endif
+	mutex_unlock(&settings->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(polling_interval);
+
+static struct attribute *clk_scaling_attrs[] = {
+	&dev_attr_enable.attr,
+	&dev_attr_up_threshold.attr,
+	&dev_attr_down_threshold.attr,
+	&dev_attr_polling_interval.attr,
+	NULL,
+};
+static const struct attribute_group clk_scaling_attr_grp = {
+	.name = "clk_scaling",
+	.attrs = clk_scaling_attrs,
+};
+
+int mmc_clk_scaling_sysfs_init(struct mmc_host *host)
+{
+	struct mmc_clk_scaling_settings *settings;
+	u32 rates[2];
+	int ret;
+
+	if (!mmc_osborn_clk_scaling_rates(host, rates))
+		return 0;
+	settings = devres_alloc(mmc_clk_scaling_settings_release, sizeof(*settings), GFP_KERNEL);
+	if (!settings)
+		return -ENOMEM;
+	mutex_init(&settings->lock);
+	settings->active_card = NULL;
+	settings->up = MMC_DEVFRQ_DEFAULT_UP_THRESHOLD;
+	settings->down = MMC_DEVFRQ_DEFAULT_DOWN_THRESHOLD;
+	settings->interval = MMC_DEVFRQ_DEFAULT_POLLING_MSEC;
+	devres_add(&host->class_dev, settings);
+	ret = sysfs_create_group(&host->class_dev.kobj, &clk_scaling_attr_grp);
+	if (ret)
+		devres_release(&host->class_dev, mmc_clk_scaling_settings_release, NULL, NULL);
+	return ret;
+}
+
+void mmc_clk_scaling_sysfs_exit(struct mmc_host *host)
+{
+	if (mmc_clk_scaling_settings(host))
+		sysfs_remove_group(&host->class_dev.kobj, &clk_scaling_attr_grp);
+}
 
 static int mmc_sd_change_bus_speed(struct mmc_host *host, unsigned long *freq)
 {
@@ -1773,26 +2041,70 @@ static bool mmc_is_data_request(struct mmc_request *mrq)
 	}
 }
 
+static void mmc_store_clk_vote(struct mmc_host *host,
+			       struct mmc_devfeq_clk_scaling *scaling, unsigned long freq)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&scaling->lock, flags);
+#ifdef CONFIG_MMC_RING_BUFFER
+	if (mmc_skip_clk_scale_freq_update(host))
+		freq = 0;
+#endif
+	if (READ_ONCE(scaling->suspended))
+		freq = 0;
+	WRITE_ONCE(scaling->target_freq, freq);
+	spin_unlock_irqrestore(&scaling->lock, flags);
+}
+
+#ifdef CONFIG_MMC_RING_BUFFER
+/* The caller holds the host claim while changing the skip flag. */
+void mmc_clk_scaling_clear_vote(struct mmc_host *host)
+{
+	struct mmc_card *card = host->card;
+
+	if (card && card->clk_scaling)
+		mmc_store_clk_vote(host, card->clk_scaling, 0);
+}
+#endif
+
 /* A busy host applies the pending vote at the next safe request boundary. */
 void mmc_deferred_scaling(struct mmc_host *host, struct mmc_request *mrq)
 {
+#if IS_REACHABLE(CONFIG_PM_DEVFREQ)
 	struct mmc_devfeq_clk_scaling *scaling;
-	unsigned long freq;
+	unsigned long freq, min_freq, max_freq;
+	struct devfreq *df;
+	int err;
 
 	if (!host->card || !mmc_is_data_request(mrq))
 		return;
 	scaling = host->card->clk_scaling;
 	if (!scaling || !READ_ONCE(scaling->target_freq) || host->ongoing_mrq ||
-	    !READ_ONCE(scaling->devfreq) || READ_ONCE(scaling->suspended))
+	    !mutex_trylock(&scaling->pm_lock))
 		return;
 
+	df = scaling->devfreq;
+	/* The governor may own df->lock and be trying to claim this host. */
+	if (!df || READ_ONCE(scaling->suspended) || !mutex_trylock(&df->lock))
+		goto out;
 	freq = xchg(&scaling->target_freq, 0);
+	devfreq_get_freq_range(df, &min_freq, &max_freq);
+	mutex_unlock(&df->lock);
 #ifdef CONFIG_MMC_RING_BUFFER
 	if (mmc_skip_clk_scale_freq_update(host))
-		return;
+		goto out;
 #endif
-	if (freq)
-		host->bus_ops->change_bus_speed(host, &freq);
+	if (!freq || freq < min_freq || freq > max_freq || !host->bus_ops ||
+	    !host->bus_ops->change_bus_speed)
+		goto out;
+
+	err = host->bus_ops->change_bus_speed(host, &freq);
+	if (err == -EAGAIN)
+		cmpxchg(&scaling->target_freq, 0, freq);
+out:
+	mutex_unlock(&scaling->pm_lock);
+#endif
 }
 
 void mmc_clk_scaling_start_busy(struct mmc_host *host, struct mmc_request *mrq)
@@ -1863,6 +2175,22 @@ static int mmc_devfreq_set_target(struct device *dev, unsigned long *freq, u32 f
 	*freq = scaling->freq_table[flags & DEVFREQ_FLAG_LEAST_UPPER_BOUND ?
 				   *freq >= scaling->freq_table[1] :
 				   *freq > scaling->freq_table[0]];
+#if IS_REACHABLE(CONFIG_PM_DEVFREQ)
+	if (READ_ONCE(scaling->sysfs_disabled)) {
+		struct devfreq *df = READ_ONCE(scaling->devfreq);
+		unsigned long min_freq, max_freq;
+
+		if (!df)
+			return -ENODEV;
+		/* Called with df->lock held, as in devfreq_update_target(). */
+		devfreq_get_freq_range(df, &min_freq, &max_freq);
+		*freq = scaling->freq_table[max_freq >= scaling->freq_table[1]];
+		if (*freq > max_freq) {
+			*freq = previous;
+			return -ERANGE;
+		}
+	}
+#endif
 #ifdef CONFIG_MMC_RING_BUFFER
 	if (mmc_skip_clk_scale_freq_update(host)) {
 		WRITE_ONCE(scaling->target_freq, 0);
@@ -1881,13 +2209,17 @@ static int mmc_devfreq_set_target(struct device *dev, unsigned long *freq, u32 f
 		return 0;
 	}
 	if (mmc_try_claim_host(host, 0)) {
-		WRITE_ONCE(scaling->target_freq, 0);
+		unsigned long desired = *freq;
+
+		mmc_store_clk_vote(host, scaling, 0);
 		if (host->card == card && host->bus_ops && host->bus_ops->change_bus_speed)
 			err = host->bus_ops->change_bus_speed(host, freq);
+		if (err == -EAGAIN)
+			mmc_store_clk_vote(host, scaling, desired);
 		*freq = host->ios.clock;
 		mmc_release_host(host);
 	} else {
-		WRITE_ONCE(scaling->target_freq, *freq);
+		mmc_store_clk_vote(host, scaling, *freq);
 		*freq = previous;
 	}
 	pm_runtime_put_autosuspend(dev);
@@ -1895,24 +2227,40 @@ static int mmc_devfreq_set_target(struct device *dev, unsigned long *freq, u32 f
 	return err == -EAGAIN ? 0 : err;
 }
 
-static int mmc_init_clk_scaling(struct mmc_host *host)
+bool mmc_can_scale_clk(struct mmc_host *host)
+{
+	u32 rates[2];
+
+	return host && host->bus_ops && host->bus_ops->change_bus_speed &&
+	       !host->cqe_enabled && mmc_osborn_clk_scaling_rates(host, rates);
+}
+
+unsigned long mmc_get_max_frequency(struct mmc_host *host)
+{
+	struct mmc_card *card = host->card;
+
+	if (card && mmc_card_sd(card))
+		return min(host->f_max, mmc_sd_get_max_clock(card));
+	return host->f_max;
+}
+
+int mmc_init_clk_scaling(struct mmc_host *host, unsigned int floor,
+			 unsigned int ceiling)
 {
 	struct mmc_card *card = host->card;
 	struct mmc_devfeq_clk_scaling *scaling;
+	struct mmc_clk_scaling_settings *settings = mmc_clk_scaling_settings(host);
 	struct devfreq *df;
 	unsigned int low, high;
 	u32 rates[2];
 
-	if (!mmc_is_osborn || !IS_REACHABLE(CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND) ||
-	    host->cqe_enabled || !host->bus_ops->change_bus_speed ||
-	    of_property_read_u32_array(mmc_dev(host)->of_node,
-				       "qcom,devfreq,freq-table", rates, 2))
+	if (!mmc_can_scale_clk(host) || !mmc_osborn_clk_scaling_rates(host, rates))
 		return 0;
 
-	high = min(host->f_max, mmc_sd_get_max_clock(card));
-	if (high <= host->f_min || !rates[0] || rates[0] >= rates[1])
+	high = min(host->f_max, ceiling);
+	if (high <= host->f_min)
 		return 0;
-	low = max(host->f_min, rates[0]);
+	low = max(floor, rates[0]);
 	high = min(high, rates[1]);
 	if (low >= high)
 		return 0;
@@ -1922,6 +2270,7 @@ static int mmc_init_clk_scaling(struct mmc_host *host)
 		return -ENOMEM;
 
 	spin_lock_init(&scaling->lock);
+	mutex_init(&scaling->pm_lock);
 	scaling->freq_table[0] = low;
 	scaling->freq_table[1] = high;
 	scaling->devfreq_profile.freq_table = scaling->freq_table;
@@ -1937,50 +2286,85 @@ static int mmc_init_clk_scaling(struct mmc_host *host)
 	scaling->measure_interval_start = ktime_get();
 	card->clk_scaling = scaling;
 
+	if (settings) {
+		mutex_lock(&settings->lock);
+		scaling->devfreq_profile.polling_ms = settings->interval;
+		scaling->ondemand_gov_data.upthreshold = settings->up;
+		scaling->ondemand_gov_data.downdifferential = settings->up - settings->down;
+	}
 	df = devfreq_add_device(&card->dev, &scaling->devfreq_profile,
 				DEVFREQ_GOV_SIMPLE_ONDEMAND, &scaling->ondemand_gov_data);
-	if (IS_ERR(df))
-		return PTR_ERR(df);
-	WRITE_ONCE(scaling->devfreq, df);
-	return 0;
+	if (!IS_ERR(df))
+		WRITE_ONCE(scaling->devfreq, df);
+	if (settings) {
+		if (!IS_ERR(df))
+			settings->active_card = card;
+		mutex_unlock(&settings->lock);
+	}
+	return PTR_ERR_OR_ZERO(df);
 }
 
-static void mmc_exit_clk_scaling(struct mmc_card *card)
+void mmc_exit_clk_scaling(struct mmc_card *card)
 {
 	struct mmc_devfeq_clk_scaling *scaling = card->clk_scaling;
+	struct mmc_clk_scaling_settings *settings;
 	struct devfreq *df;
 
 	if (!scaling)
 		return;
+	settings = mmc_clk_scaling_settings(card->host);
+	if (settings) {
+		mutex_lock(&settings->lock);
+		if (settings->active_card == card)
+			settings->active_card = NULL;
+	}
+	mutex_lock(&scaling->pm_lock);
+	WRITE_ONCE(scaling->suspended, true);
+	WRITE_ONCE(scaling->target_freq, 0);
 	df = xchg(&scaling->devfreq, NULL);
 	if (df)
 		devfreq_remove_device(df);
+	mutex_unlock(&scaling->pm_lock);
+	if (settings)
+		mutex_unlock(&settings->lock);
 }
 
-static int mmc_suspend_clk_scaling(struct mmc_card *card)
+int mmc_suspend_clk_scaling(struct mmc_card *card)
 {
 	struct mmc_devfeq_clk_scaling *scaling = card->clk_scaling;
-	int err;
+	int err = 0;
 
-	if (!scaling || !scaling->devfreq || scaling->suspended)
+	if (!scaling)
 		return 0;
+	mutex_lock(&scaling->pm_lock);
+	if (!scaling->devfreq || scaling->suspended)
+		goto out;
+
 	WRITE_ONCE(scaling->suspended, true);
+	WRITE_ONCE(scaling->target_freq, 0);
 	err = devfreq_suspend_device(scaling->devfreq);
 	if (err) {
-		devfreq_resume_device(scaling->devfreq);
+		/* devfreq increments suspend_count even when suspension fails. */
 		WRITE_ONCE(scaling->suspended, false);
+		devfreq_resume_device(scaling->devfreq);
 	}
+out:
+	mutex_unlock(&scaling->pm_lock);
 	return err;
 }
 
-static int mmc_resume_clk_scaling(struct mmc_card *card)
+int mmc_resume_clk_scaling(struct mmc_card *card)
 {
 	struct mmc_devfeq_clk_scaling *scaling = card->clk_scaling;
 	unsigned long flags;
+	int err = 0;
 
-	if (!scaling || !scaling->devfreq || !scaling->suspended ||
-	    (card->state & MMC_CARD_SDR104_BLOCKED))
+	if (!scaling)
 		return 0;
+	mutex_lock(&scaling->pm_lock);
+	if (!scaling->devfreq || !scaling->suspended ||
+	    (card->state & MMC_CARD_SDR104_BLOCKED))
+		goto out;
 	spin_lock_irqsave(&scaling->lock, flags);
 	scaling->measure_interval_start = ktime_get();
 	scaling->total_busy_time_us = 0;
@@ -1988,7 +2372,15 @@ static int mmc_resume_clk_scaling(struct mmc_card *card)
 	spin_unlock_irqrestore(&scaling->lock, flags);
 	WRITE_ONCE(scaling->target_freq, 0);
 	WRITE_ONCE(scaling->suspended, false);
-	return devfreq_resume_device(scaling->devfreq);
+	err = devfreq_resume_device(scaling->devfreq);
+	if (err) {
+		/* Preserve the pending suspension across a failed resume. */
+		WRITE_ONCE(scaling->suspended, true);
+		devfreq_suspend_device(scaling->devfreq);
+	}
+out:
+	mutex_unlock(&scaling->pm_lock);
+	return err;
 }
 
 /*
@@ -2329,7 +2721,7 @@ int mmc_attach_sd(struct mmc_host *host)
 		goto remove_card;
 
 	mmc_claim_host(host);
-	err = mmc_init_clk_scaling(host);
+	err = mmc_init_clk_scaling(host, host->f_min, mmc_get_max_frequency(host));
 	if (err) {
 		mmc_release_host(host);
 		goto remove_card;

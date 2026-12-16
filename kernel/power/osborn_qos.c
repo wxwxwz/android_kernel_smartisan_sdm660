@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Smartisan Osborn CPU and interrupt scoped DMA latency requests. */
+#include <linux/debugfs.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
 #include <linux/irq_work.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/osborn_qos.h>
 #include <linux/osborn_idle.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/sysctl.h>
 #include <linux/sched/idle.h>
 #include <linux/sched/isolation.h>
@@ -271,3 +275,46 @@ static int __init osborn_qos_init(void)
 	return 0;
 }
 arch_initcall(osborn_qos_init);
+
+#ifdef CONFIG_DEBUG_FS
+static int osborn_cpu_latency_qos_show(struct seq_file *m, void *unused)
+{
+	unsigned long flags;
+	s32 *limits;
+	int cpu;
+
+	limits = kcalloc(nr_cpu_ids, sizeof(*limits), GFP_KERNEL);
+	if (!limits)
+		return -ENOMEM;
+
+	/*
+	 * Report the scoped requests together, including possible offline CPUs.
+	 * This is not the effective cpuidle limit: global PM QoS, isolation
+	 * and CPU online state remain separate policy inputs.
+	 */
+	raw_spin_lock_irqsave(&vote_lock, flags);
+	for_each_possible_cpu(cpu)
+		limits[cpu] = per_cpu(latency_us, cpu);
+	raw_spin_unlock_irqrestore(&vote_lock, flags);
+
+	seq_puts(m, "cpu scoped_latency_us\n");
+	for_each_possible_cpu(cpu) {
+		if (limits[cpu] == S32_MAX)
+			seq_printf(m, "%d none\n", cpu);
+		else
+			seq_printf(m, "%d %d\n", cpu, limits[cpu]);
+	}
+	kfree(limits);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_cpu_latency_qos);
+
+static int __init osborn_cpu_latency_debugfs_init(void)
+{
+	if (osborn_enabled)
+		debugfs_create_file("osborn_cpu_latency_qos", 0400, NULL, NULL,
+				    &osborn_cpu_latency_qos_fops);
+	return 0;
+}
+late_initcall(osborn_cpu_latency_debugfs_init);
+#endif

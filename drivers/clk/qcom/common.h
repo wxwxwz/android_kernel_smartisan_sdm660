@@ -4,6 +4,8 @@
 #ifndef __QCOM_CLK_COMMON_H__
 #define __QCOM_CLK_COMMON_H__
 
+#include "clk-debug.h"
+
 struct platform_device;
 struct regmap_config;
 struct clk_regmap;

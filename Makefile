@@ -614,6 +614,15 @@ KBUILD_CFLAGS += -fno-common
 KBUILD_CFLAGS += -fno-PIE
 KBUILD_CFLAGS += -fno-strict-aliasing
 
+ifeq ($(SMARTISAN_BUILD_LINE),MOL)
+ifeq ($(TARGET_BUILD_VARIANT),user)
+KBUILD_CFLAGS += -D_BUILD_USER=1
+endif
+endif
+ifeq ($(SMARTISAN_BUILD_LINE),FACTORY)
+KBUILD_CFLAGS += -D_BUILD_FACTORY=1
+endif
+
 KBUILD_CPPFLAGS := -D__KERNEL__
 KBUILD_RUSTFLAGS := $(rust_common_flags) \
 		    -Cpanic=abort -Cembed-bitcode=n -Clto=n \

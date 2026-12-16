@@ -371,7 +371,7 @@ static void coresight_disable_helpers(struct coresight_device *csdev, void *data
 	int i;
 	struct coresight_device *helper;
 
-	for (i = 0; i < csdev->pdata->nr_outconns; ++i) {
+	for (i = csdev->pdata->nr_outconns; i-- > 0;) {
 		helper = csdev->pdata->out_conns[i]->dest_dev;
 		if (helper && coresight_is_helper(helper))
 			coresight_disable_helper(helper, data);
@@ -492,10 +492,18 @@ static int coresight_enable_helpers(struct coresight_device *csdev,
 
 		ret = coresight_enable_helper(helper, mode, data);
 		if (ret)
-			return ret;
+			goto unwind;
 	}
 
 	return 0;
+
+unwind:
+	while (i--) {
+		helper = csdev->pdata->out_conns[i]->dest_dev;
+		if (helper && coresight_is_helper(helper))
+			coresight_disable_helper(helper, data);
+	}
+	return ret;
 }
 
 int coresight_enable_path(struct coresight_path *path, enum cs_mode mode,
@@ -822,8 +830,10 @@ out:
 		return ret;
 
 	node = kzalloc(sizeof(struct coresight_node), GFP_KERNEL);
-	if (!node)
+	if (!node) {
+		coresight_drop_device(csdev);
 		return -ENOMEM;
+	}
 
 	node->csdev = csdev;
 	list_add(&node->link, &path->path_list);

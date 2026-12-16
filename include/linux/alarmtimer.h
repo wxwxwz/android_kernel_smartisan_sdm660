@@ -62,6 +62,7 @@ bool alarmtimer_poweroff_supported(void);
 bool alarmtimer_poweroff_should_persist(struct rtc_device *rtc);
 void set_power_on_alarm(void);
 void alarmtimer_poweroff_init(struct rtc_device *rtc);
+void alarmtimer_poweroff_exit(struct rtc_device *rtc);
 #else
 static inline struct rtc_device *alarmtimer_get_rtcdev(void) { return NULL; }
 static inline bool alarmtimer_poweroff_supported(void) { return false; }
@@ -71,6 +72,7 @@ static inline bool alarmtimer_poweroff_should_persist(struct rtc_device *rtc)
 }
 static inline void set_power_on_alarm(void) { }
 static inline void alarmtimer_poweroff_init(struct rtc_device *rtc) { }
+static inline void alarmtimer_poweroff_exit(struct rtc_device *rtc) { }
 #endif
 
 #endif

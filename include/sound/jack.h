@@ -24,6 +24,11 @@ struct input_dev;
  * @SND_JACK_AVOUT: AV (Audio Video) out
  * @SND_JACK_LINEIN:  Line in
  * @SND_JACK_USB: USB audio device
+ * @SND_JACK_OC_HPHL: Left headphone output overcurrent
+ * @SND_JACK_OC_HPHR: Right headphone output overcurrent
+ * @SND_JACK_UNSUPPORTED: Unsupported analog accessory
+ * @SND_JACK_MICROPHONE2: Second microphone
+ * @SND_JACK_ANC_HEADPHONE: Headset with a second microphone
  * @SND_JACK_BTN_0: Button 0
  * @SND_JACK_BTN_1: Button 1
  * @SND_JACK_BTN_2: Button 2
@@ -54,6 +59,13 @@ enum snd_jack_types {
 	SND_JACK_BTN_3		= 0x0800,
 	SND_JACK_BTN_4		= 0x0400,
 	SND_JACK_BTN_5		= 0x0200,
+
+	/* Independent ALSA controls, not legacy evdev position numbers. */
+	SND_JACK_OC_HPHL	= 0x10000,
+	SND_JACK_OC_HPHR	= 0x20000,
+	SND_JACK_UNSUPPORTED	= 0x40000,
+	SND_JACK_MICROPHONE2	= 0x80000,
+	SND_JACK_ANC_HEADPHONE	= SND_JACK_HEADSET | SND_JACK_MICROPHONE2,
 };
 
 /* Keep in sync with definitions above */
@@ -88,6 +100,7 @@ int snd_jack_set_key(struct snd_jack *jack, enum snd_jack_types type,
 		     int keytype);
 #endif
 void snd_jack_report(struct snd_jack *jack, int status);
+void snd_jack_report_aux_switch(struct snd_jack *jack, enum snd_jack_types type, bool active);
 
 #else
 static inline int snd_jack_new(struct snd_card *card, const char *id, int type,
@@ -105,6 +118,10 @@ static inline void snd_jack_report(struct snd_jack *jack, int status)
 {
 }
 
+static inline void snd_jack_report_aux_switch(struct snd_jack *jack,
+					      enum snd_jack_types type, bool active)
+{
+}
 #endif
 
 #if !defined(CONFIG_SND_JACK) || !defined(CONFIG_SND_JACK_INPUT_DEV)

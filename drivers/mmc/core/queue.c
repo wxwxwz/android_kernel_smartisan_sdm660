@@ -11,6 +11,7 @@
 #include <linux/scatterlist.h>
 #include <linux/dma-mapping.h>
 #include <linux/backing-dev.h>
+#include <linux/pm_runtime.h>
 
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
@@ -245,6 +246,29 @@ static void mmc_mq_exit_request(struct blk_mq_tag_set *set, struct request *req,
 	mq_rq->sg = NULL;
 }
 
+static int mmc_mq_get_card(struct mmc_queue *mq)
+{
+	struct mmc_card *card = mq->card;
+	unsigned int flags;
+	int ret;
+
+	if (!mq->osborn || !mmc_card_mmc(card) ||
+	    !(card->host->caps & MMC_CAP_NONREMOVABLE)) {
+		mmc_get_card(card, &mq->ctx);
+		return 0;
+	}
+
+	/* Initial partition reads may precede enabling card runtime PM. */
+	flags = mmc_card_suspended(card) ? 0 : RPM_TRANSPARENT;
+	ret = pm_runtime_get_active(&card->dev, flags);
+	if (ret)
+		return ret;
+
+	/* With no abort argument this always takes the host claim. */
+	__mmc_claim_host(card->host, &mq->ctx, NULL);
+	return 0;
+}
+
 static blk_status_t mmc_mq_queue_rq(struct blk_mq_hw_ctx *hctx,
 				    const struct blk_mq_queue_data *bd)
 {
@@ -312,8 +336,14 @@ static blk_status_t mmc_mq_queue_rq(struct blk_mq_hw_ctx *hctx,
 		req->rq_flags |= RQF_DONTPREP;
 	}
 
-	if (get_card)
-		mmc_get_card(card, &mq->ctx);
+	if (get_card && mmc_mq_get_card(mq)) {
+		/* No card reference or host claim was acquired on failure. */
+		spin_lock_irq(&mq->lock);
+		mq->in_flight[issue_type]--;
+		mq->busy = false;
+		spin_unlock_irq(&mq->lock);
+		return BLK_STS_IOERR;
+	}
 
 	if (host->cqe_enabled) {
 		host->retune_now = host->need_retune && cqe_retune_ok &&

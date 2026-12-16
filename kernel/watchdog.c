@@ -22,6 +22,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/nmi.h>
+#include <linux/of.h>
 #include <linux/stop_machine.h>
 #include <linux/sysctl.h>
 #include <linux/tick.h>
@@ -368,6 +369,8 @@ static DEFINE_PER_CPU(unsigned long, watchdog_touch_ts);
 /* Timestamp of the last softlockup report. */
 static DEFINE_PER_CPU(unsigned long, watchdog_report_ts);
 static DEFINE_PER_CPU(struct hrtimer, watchdog_hrtimer);
+static DEFINE_PER_CPU(unsigned int, watchdog_en);
+static bool osborn_watchdog __ro_after_init;
 static DEFINE_PER_CPU(bool, softlockup_touch_sync);
 static unsigned long soft_lockup_nmi_warn;
 
@@ -856,12 +859,20 @@ static enum hrtimer_restart watchdog_timer_fn(struct hrtimer *hrtimer)
 	return HRTIMER_RESTART;
 }
 
+static bool watchdog_configured(unsigned int cpu)
+{
+	/* Pair with the release stores after detector setup and teardown. */
+	return smp_load_acquire(per_cpu_ptr(&watchdog_en, cpu));
+}
+
 static void watchdog_enable(unsigned int cpu)
 {
 	struct hrtimer *hrtimer = this_cpu_ptr(&watchdog_hrtimer);
 	struct completion *done = this_cpu_ptr(&softlockup_completion);
 
 	WARN_ON_ONCE(cpu != smp_processor_id());
+	if (osborn_watchdog && watchdog_configured(cpu))
+		return;
 
 	init_completion(done);
 	complete(done);
@@ -879,6 +890,10 @@ static void watchdog_enable(unsigned int cpu)
 	/* Enable the hardlockup detector */
 	if (watchdog_enabled & WATCHDOG_HARDLOCKUP_ENABLED)
 		watchdog_hardlockup_enable(cpu);
+	if (osborn_watchdog) {
+		/* Publish the active state after both detectors are set up. */
+		smp_store_release(this_cpu_ptr(&watchdog_en), 1);
+	}
 }
 
 static void watchdog_disable(unsigned int cpu)
@@ -886,6 +901,8 @@ static void watchdog_disable(unsigned int cpu)
 	struct hrtimer *hrtimer = this_cpu_ptr(&watchdog_hrtimer);
 
 	WARN_ON_ONCE(cpu != smp_processor_id());
+	if (osborn_watchdog && !watchdog_configured(cpu))
+		return;
 
 	/*
 	 * Disable the hardlockup detector first. That prevents that a large
@@ -895,6 +912,10 @@ static void watchdog_disable(unsigned int cpu)
 	watchdog_hardlockup_disable(cpu);
 	hrtimer_cancel(hrtimer);
 	wait_for_completion(this_cpu_ptr(&softlockup_completion));
+	if (osborn_watchdog) {
+		/* Publish the inactive state after the last callback finishes. */
+		smp_store_release(this_cpu_ptr(&watchdog_en), 0);
+	}
 }
 
 static int softlockup_stop_fn(void *data)
@@ -1324,6 +1345,9 @@ late_initcall_sync(lockup_detector_check);
 
 void __init lockup_detector_init(void)
 {
+#ifdef CONFIG_SOFTLOCKUP_DETECTOR
+	osborn_watchdog = of_machine_is_compatible("smartisan,osborn");
+#endif
 	if (tick_nohz_full_enabled())
 		pr_info("Disabling watchdog on nohz_full cores by default\n");
 

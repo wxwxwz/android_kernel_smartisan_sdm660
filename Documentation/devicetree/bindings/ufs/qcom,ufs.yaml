@@ -44,18 +44,45 @@ properties:
       - const: qcom,ufshc
       - const: jedec,ufs-2.0
 
+  qcom,disable-lpm:
+    type: boolean
+    description: |
+      Opt in to disabling runtime autosuspend, automatic Hibern8, clock
+      gating, clock scaling and aggressive power collapse on Smartisan Osborn
+      hosts with the SDM660 UFS controller. This does not change gear, lane
+      count or power-mode negotiation, and does not bypass system suspend
+      and resume.
+
+  rpm-level:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 5
+    description: |
+      Osborn runtime power level. Levels 0 and 1 keep the device active,
+      2 and 3 put it to sleep, and 4 and 5 power it down. The link is
+      active at 0 and 2, in Hibern8 at 1, 3 and 4, and off at 5.
+
+  spm-level:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 5
+    description: Osborn system suspend level with the same encoding as rpm-level.
+
   qcom,ice:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: phandle to the Inline Crypto Engine node
 
   reg:
     minItems: 1
-    maxItems: 2
+    items:
+      - description: UFS host controller register space.
+      - description: |
+          Optional device reference clock control register on revision 1
+          MSM8994 hardware, or the ICE register space on platforms that
+          provide it as a host resource.
 
   reg-names:
     items:
       - const: std
-      - const: ice
+      - enum: [ice, dev_ref_clk_ctrl_mem]
 
 required:
   - compatible
@@ -63,6 +90,18 @@ required:
 
 allOf:
   - $ref: qcom,ufs-common.yaml
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,msm8994-ufshc
+    else:
+      properties:
+        reg-names:
+          items:
+            - const: std
+            - const: ice
 
   - if:
       properties:

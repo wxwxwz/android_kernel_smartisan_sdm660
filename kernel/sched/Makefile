@@ -35,6 +35,7 @@ endif
 #
 obj-y += core.o
 obj-$(CONFIG_SCHED_TUNE) += osborn_tune.o
+obj-$(CONFIG_OSBORN_RAVG) += osborn_ravg.o
 obj-y += fair.o
 obj-y += build_policy.o
 obj-y += build_utility.o

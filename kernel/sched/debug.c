@@ -1073,8 +1073,14 @@ do {									\
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", #x, SPLIT_NS(rq->x))
 
 	P(nr_running);
-	if (osborn_sched_active())
+	if (osborn_sched_active()) {
+		u64 demand;
+
 		P(cpu_capacity);
+		if (osborn_ravg_rq_read(rq, &demand))
+			SEQ_printf(m, "  .%-30s: %llu\n",
+				   "hmp_stats.cumulative_runnable_avg", demand);
+	}
 	P(nr_switches);
 	P(nr_uninterruptible);
 	PN(next_balance);
@@ -1191,6 +1197,9 @@ static int sched_debug_show(struct seq_file *m, void *v)
 void sysrq_sched_debug_show(void)
 {
 	int cpu;
+
+	if (!IS_ENABLED(CONFIG_SYSRQ_SCHED_DEBUG))
+		return;
 
 	sched_debug_header(NULL);
 	for_each_online_cpu(cpu) {
@@ -1375,12 +1384,25 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 	P(se.avg.util_avg);
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	if (osborn_sched_active()) {
-		/* Use the normalized PELT signal in place of the 4.4 WALT window. */
+		unsigned int load_avg;
 		unsigned long load_avg_pct_pelt;
+#if defined(CONFIG_OSBORN_RAVG) && defined(CONFIG_SCHEDSTATS)
+		u32 demand;
+		bool tracked = osborn_ravg_read(p, &demand, NULL);
+#endif
 
 		load_avg_pct_pelt = div_u64((u64)READ_ONCE(p->se.avg.util_avg) * 100,
 					    SCHED_CAPACITY_SCALE);
-
+		load_avg = load_avg_pct_pelt;
+#if defined(CONFIG_OSBORN_RAVG) && defined(CONFIG_SCHEDSTATS)
+		if (tracked)
+			load_avg = div_u64((u64)demand * 100, OSBORN_RAVG_WINDOW);
+#endif
+		__P(load_avg);
+#if defined(CONFIG_OSBORN_RAVG) && defined(CONFIG_SCHEDSTATS)
+		if (tracked)
+			__PS("ravg.demand", demand);
+#endif
 		__P(load_avg_pct_pelt);
 	}
 #endif

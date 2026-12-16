@@ -1269,9 +1269,11 @@ config QCOM_SPMI_RRADC
 
 	  This driver exposes the battery ID resistor, battery thermal, PMIC die
 	  temperature, charger USB in and DC in voltage and current.
+	  On Osborn, the PM660 also provides the legacy QCOM_RRADC channel
+	  labels and integer temperature, voltage and current readings.
 
 	  To compile this driver as a module, choose M here: the module will
-	  be called qcom-qpmi-rradc.
+	  be called qcom-spmi-rradc.
 
 config QCOM_SPMI_IADC
 	tristate "Qualcomm SPMI PMIC current ADC"

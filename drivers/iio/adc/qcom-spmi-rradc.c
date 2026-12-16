@@ -13,6 +13,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -252,6 +253,7 @@ struct rradc_chip {
 	u32 base;
 	int batt_id_delay;
 	u16 batt_id_data;
+	bool osborn;
 };
 
 static const int batt_id_delays[] = { 0, 1, 4, 12, 20, 40, 60, 80 };
@@ -298,8 +300,12 @@ static int rradc_read(struct rradc_chip *chip, u16 addr, __le16 *buf, int len)
 		break;
 	}
 
-	if (retry_cnt == RR_ADC_COHERENT_CHECK_RETRY)
+	if (retry_cnt == RR_ADC_COHERENT_CHECK_RETRY) {
 		dev_err(chip->dev, "Retry exceeded for coherency check\n");
+		/* Never use a torn triplet to identify an Osborn battery. */
+		if (chip->osborn)
+			return -EAGAIN;
+	}
 
 	return ret;
 }
@@ -364,7 +370,7 @@ static int rradc_post_process_gpio(struct rradc_chip *chip, u16 code, int *mv)
 	return 0;
 }
 
-static int rradc_post_process_chg_hot(struct rradc_chip *chip, u16 code, int *mc)
+static int rradc_post_process_chg_temp(struct rradc_chip *chip, u16 code, int *mc)
 {
 	s64 offset, slope, uv;
 	int ret;
@@ -373,10 +379,55 @@ static int rradc_post_process_chg_hot(struct rradc_chip *chip, u16 code, int *mc
 	if (ret)
 		return ret;
 
-	uv = (s64)code * RR_ADC_CHG_THRESHOLD_SCALE * RR_ADC_TEMP_FS_VOLTAGE_NUM;
+	uv = (s64)code * RR_ADC_TEMP_FS_VOLTAGE_NUM;
 	uv = div64_s64(uv, RR_ADC_TEMP_FS_VOLTAGE_DEN * RR_ADC_CHAN_MSB);
-	*mc = div64_s64((offset - uv) * MILLI, slope) + RR_ADC_CHG_TEMP_OFFSET_MILLI_DEGC;
+	*mc = div64_s64((offset - uv) * (s64)MILLI, slope) + RR_ADC_CHG_TEMP_OFFSET_MILLI_DEGC;
 	return 0;
+}
+
+static int rradc_post_process_chg_hot(struct rradc_chip *chip, u16 code, int *mc)
+{
+	return rradc_post_process_chg_temp(chip, code * RR_ADC_CHG_THRESHOLD_SCALE, mc);
+}
+
+/*
+ * The original PM660 IIO clients consume integer microvolts, microamps
+ * and millidegrees. Applying the rounded IIO offset before the scale
+ * does not reproduce the chip's die or charger temperature conversion.
+ */
+static int rradc_osborn_processed(struct rradc_chip *chip,
+				  enum rradc_channel_id id, u16 code, int *val)
+{
+	s64 uv;
+	int scale;
+
+	switch (id) {
+	case RR_ADC_SKIN_TEMP:
+		*val = (code / RR_ADC_BATT_THERM_LSB_K) * (int)MILLI +
+			ABSOLUTE_ZERO_MILLICELSIUS;
+		return 0;
+	case RR_ADC_USBIN_I:
+	case RR_ADC_DCIN_I:
+		scale = id == RR_ADC_USBIN_I ? RR_ADC_CURR_USBIN_INPUT_FACTOR_MIL :
+					       RR_ADC_CURR_INPUT_FACTOR;
+		*val = div_s64((s64)code * scale * RR_ADC_FS_VOLTAGE_MV, RR_ADC_CHAN_MSB);
+		return 0;
+	case RR_ADC_USBIN_V:
+	case RR_ADC_DCIN_V:
+		uv = (s64)code * RR_ADC_VOLT_INPUT_FACTOR * RR_ADC_FS_VOLTAGE_MV * MILLI;
+		*val = div_s64(uv, RR_ADC_CHAN_MSB);
+		return 0;
+	case RR_ADC_DIE_TEMP:
+		uv = div_s64((s64)code * RR_ADC_TEMP_FS_VOLTAGE_NUM,
+			     RR_ADC_TEMP_FS_VOLTAGE_DEN * RR_ADC_CHAN_MSB);
+		*val = div_s64(uv - RR_ADC_DIE_TEMP_OFFSET, RR_ADC_DIE_TEMP_SLOPE) +
+			RR_ADC_DIE_TEMP_OFFSET_MILLI_DEGC;
+		return 0;
+	case RR_ADC_CHG_TEMP:
+		return rradc_post_process_chg_temp(chip, code, val);
+	default:
+		return -EINVAL;
+	}
 }
 
 static int rradc_post_process_skin_hot(struct rradc_chip *chip, u16 code, int *mc)
@@ -453,12 +504,33 @@ static bool rradc_is_ready(struct rradc_chip *chip,
 	return true;
 }
 
+/* PM660: a valid reading needs both status bits, except for BATT_ID. */
+static int rradc_check_status_ready_with_retry(struct rradc_chip *chip,
+					      enum rradc_channel_id id)
+{
+	unsigned int mask = id == RR_ADC_BATT_ID ? RR_ADC_STS_CHANNEL_STS :
+						  RR_ADC_STS_CHANNEL_READING_MASK;
+	int i, ret;
+	__le16 status = 0;
+
+	for (i = 0; i < 50; i++) {
+		ret = rradc_read(chip, rradc_chans[id].status, &status, 1);
+		if (ret)
+			return ret;
+		if ((le16_to_cpu(status) & mask) == mask)
+			return 0;
+		usleep_range(50000, 51000);
+	}
+
+	return -ENODATA;
+}
+
 static int rradc_read_status_in_cont_mode(struct rradc_chip *chip,
 					  enum rradc_channel_id chan_address)
 {
 	const struct rradc_channel *chan = &rradc_chans[chan_address];
 	const struct iio_chan_spec *iio_chan = &rradc_iio_chans[chan_address];
-	int ret, i;
+	int ret, i, cleanup;
 
 	if (chan->trigger_mask == 0) {
 		dev_err(chip->dev, "Channel doesn't have a trigger mask\n");
@@ -477,6 +549,13 @@ static int rradc_read_status_in_cont_mode(struct rradc_chip *chip,
 	ret = rradc_enable_continuous_mode(chip);
 	if (ret < 0) {
 		dev_err(chip->dev, "Failed to switch to continuous mode\n");
+		goto disable_trigger;
+	}
+
+	if (chip->osborn) {
+		ret = rradc_check_status_ready_with_retry(chip, chan_address);
+		cleanup = rradc_disable_continuous_mode(chip);
+		ret = ret ?: cleanup;
 		goto disable_trigger;
 	}
 
@@ -500,23 +579,29 @@ static int rradc_read_status_in_cont_mode(struct rradc_chip *chip,
 	rradc_disable_continuous_mode(chip);
 
 disable_trigger:
-	regmap_clear_bits(chip->regmap, chip->base + chan->trigger_addr,
-			  chan->trigger_mask);
+	cleanup = regmap_clear_bits(chip->regmap, chip->base + chan->trigger_addr,
+				    chan->trigger_mask);
 
-	return ret;
+	return chip->osborn && !ret ? cleanup : ret;
 }
 
 static int rradc_prepare_batt_id_conversion(struct rradc_chip *chip,
 					    enum rradc_channel_id chan_address,
 					    u16 *data)
 {
-	int ret;
+	int ret, cleanup;
 
 	ret = regmap_set_bits(chip->regmap, chip->base + RR_ADC_BATT_ID_CTRL,
 			      RR_ADC_BATT_ID_CTRL_CHANNEL_CONV);
 	if (ret < 0) {
 		dev_err(chip->dev, "Enabling BATT ID channel failed:%d\n", ret);
 		return ret;
+	}
+
+	/* The continuous-mode helper owns the BATT_ID trigger bit. */
+	if (chip->osborn) {
+		ret = rradc_read_status_in_cont_mode(chip, chan_address);
+		goto out_disable_batt_id;
 	}
 
 	ret = regmap_set_bits(chip->regmap,
@@ -534,10 +619,10 @@ static int rradc_prepare_batt_id_conversion(struct rradc_chip *chip,
 			  RR_ADC_TRIGGER_CTL);
 
 out_disable_batt_id:
-	regmap_clear_bits(chip->regmap, chip->base + RR_ADC_BATT_ID_CTRL,
-			  RR_ADC_BATT_ID_CTRL_CHANNEL_CONV);
+	cleanup = regmap_clear_bits(chip->regmap, chip->base + RR_ADC_BATT_ID_CTRL,
+				    RR_ADC_BATT_ID_CTRL_CHANNEL_CONV);
 
-	return ret;
+	return chip->osborn && !ret ? cleanup : ret;
 }
 
 static int rradc_do_conversion(struct rradc_chip *chip,
@@ -567,8 +652,11 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 	case RR_ADC_SKIN_TOO_HOT_TEMP:
 		/* These registers contain thresholds, not live ADC samples. */
 		break;
-	case RR_ADC_USBIN_V:
 	case RR_ADC_DIE_TEMP:
+		if (chip->osborn)
+			goto wait_ready;
+		fallthrough;
+	case RR_ADC_USBIN_V:
 		ret = rradc_read_status_in_cont_mode(chip, chan_address);
 		if (ret < 0) {
 			dev_err(chip->dev,
@@ -577,6 +665,13 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		}
 		break;
 	default:
+wait_ready:
+		if (chip->osborn) {
+			ret = rradc_check_status_ready_with_retry(chip, chan_address);
+			if (ret)
+				goto unlock_out;
+			break;
+		}
 		if (!rradc_is_ready(chip, chan_address)) {
 			/*
 			 * Usually this means the channel isn't attached, for example
@@ -632,8 +727,12 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 	}
 
 	/* Keep the battery ID sample and its selected current source together. */
-	if (processed)
-		ret = chan->scale_fn(chip, *data, processed);
+	if (processed) {
+		if (chan->scale_fn)
+			ret = chan->scale_fn(chip, *data, processed);
+		else
+			ret = rradc_osborn_processed(chip, chan_address, *data, processed);
+	}
 
 unlock_out:
 	mutex_unlock(&chip->conversion_lock);
@@ -796,7 +895,8 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_PROCESSED:
 		chan = &rradc_chans[chan_spec->address];
-		if (!chan->scale_fn)
+		if (!chan->scale_fn &&
+		    (!chip->osborn || chan_spec->address == RR_ADC_BATT_THERM))
 			return -EINVAL;
 		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code, val);
 		return ret ?: IIO_VAL_INT;
@@ -809,7 +909,7 @@ static int rradc_read_label(struct iio_dev *indio_dev,
 			    struct iio_chan_spec const *chan, char *label)
 {
 	return snprintf(label, PAGE_SIZE, "%s\n",
-			rradc_chans[chan->address].label);
+			chan->datasheet_name ?: rradc_chans[chan->address].label);
 }
 
 static const struct iio_info rradc_info = {
@@ -1010,12 +1110,39 @@ static const struct iio_chan_spec rradc_iio_chans[RR_ADC_CHAN_MAX] = {
 	},
 };
 
+static int rradc_osborn_channels(struct rradc_chip *chip, struct iio_dev *indio_dev)
+{
+	struct iio_chan_spec *channels;
+	int i;
+
+	/* Keep the ACK indices and raw/scale interface on the same device. */
+	channels = devm_kmemdup(chip->dev, rradc_iio_chans, sizeof(rradc_iio_chans), GFP_KERNEL);
+	if (!channels)
+		return -ENOMEM;
+
+	for (i = 0; i < RR_ADC_CHAN_MAX; i++) {
+		channels[i].datasheet_name = rradc_chans[i].label;
+		channels[i].info_mask_separate |= BIT(IIO_CHAN_INFO_RAW);
+		if (i != RR_ADC_BATT_THERM)
+			channels[i].info_mask_separate |= BIT(IIO_CHAN_INFO_PROCESSED);
+	}
+	channels[RR_ADC_BATT_THERM].datasheet_name = "batt_therm";
+	channels[RR_ADC_SKIN_TEMP].datasheet_name = "skin_temp";
+	channels[RR_ADC_DIE_TEMP].datasheet_name = "die_temp";
+	channels[RR_ADC_CHG_TEMP].datasheet_name = "chg_temp";
+	indio_dev->channels = channels;
+	chip->osborn = true;
+
+	return 0;
+}
+
 static int rradc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct iio_dev *indio_dev;
 	struct rradc_chip *chip;
-	int ret, i, batt_id_delay;
+	u32 batt_id_delay;
+	int ret, i;
 
 	indio_dev = devm_iio_device_alloc(dev, sizeof(*chip));
 	if (!indio_dev)
@@ -1038,7 +1165,6 @@ static int rradc_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	batt_id_delay = -1;
 	ret = device_property_read_u32(dev, "qcom,batt-id-delay-ms",
 				       &batt_id_delay);
 	if (!ret) {
@@ -1046,19 +1172,16 @@ static int rradc_probe(struct platform_device *pdev)
 			if (batt_id_delay == batt_id_delays[i])
 				break;
 		}
-		if (i == RRADC_BATT_ID_DELAY_MAX)
-			batt_id_delay = -1;
-	}
 
-	if (batt_id_delay >= 0) {
-		batt_id_delay = FIELD_PREP(BATT_ID_SETTLE_MASK, batt_id_delay);
-		ret = regmap_set_bits(chip->regmap,
-				      chip->base + RR_ADC_BATT_ID_CFG,
-				      batt_id_delay);
-		if (ret < 0) {
-			dev_err(chip->dev,
-				"BATT_ID settling time config failed:%d\n",
-				ret);
+		if (i < RRADC_BATT_ID_DELAY_MAX) {
+			/* The field takes the table index, not milliseconds. */
+			ret = regmap_update_bits(chip->regmap,
+						 chip->base + RR_ADC_BATT_ID_CFG,
+						 BATT_ID_SETTLE_MASK,
+						 FIELD_PREP(BATT_ID_SETTLE_MASK, i));
+			if (ret)
+				return dev_err_probe(dev, ret,
+						     "BATT_ID settling time config failed\n");
 		}
 	}
 
@@ -1085,6 +1208,13 @@ static int rradc_probe(struct platform_device *pdev)
 	indio_dev->channels = rradc_iio_chans;
 	indio_dev->num_channels = chip->pmic->subtype == PM660_SUBTYPE ?
 				 ARRAY_SIZE(rradc_iio_chans) : RR_ADC_CHG_HOT_TEMP;
+
+	if (chip->pmic->subtype == PM660_SUBTYPE &&
+	    of_machine_is_compatible("smartisan,osborn")) {
+		ret = rradc_osborn_channels(chip, indio_dev);
+		if (ret)
+			return ret;
+	}
 
 	return devm_iio_device_register(dev, indio_dev);
 }

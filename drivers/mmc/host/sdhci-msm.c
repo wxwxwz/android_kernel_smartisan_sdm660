@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/delay.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mmc/ring_buffer.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_opp.h>
 #include <linux/slab.h>
@@ -1896,6 +1897,7 @@ static void sdhci_msm_set_clock(struct sdhci_host *host, unsigned int clock)
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
 	struct mmc_ios ios = host->mmc->ios;
+	unsigned int previous = host->mmc->actual_clock;
 
 	if (!clock) {
 		host->mmc->actual_clock = msm_host->clk_rate = 0;
@@ -1907,6 +1909,12 @@ static void sdhci_msm_set_clock(struct sdhci_host *host, unsigned int clock)
 	msm_set_clock_rate_for_bus_mode(host, ios.clock, ios.timing);
 out:
 	__sdhci_msm_set_clock(host, clock);
+	if ((host->flags & SDHCI_OSBORN_SDCC) &&
+	    (host->clock != clock || previous != host->mmc->actual_clock ||
+	     host->timing != ios.timing))
+		MMC_TRACE(host->mmc, "%s: req %u->%u actual %u->%u timing %u->%u",
+			  __func__, host->clock, clock, previous,
+			  host->mmc->actual_clock, host->timing, ios.timing);
 }
 
 /*****************************************************************************\
@@ -2866,14 +2874,32 @@ static void sdhci_msm_remove(struct platform_device *pdev)
 	struct sdhci_host *host = platform_get_drvdata(pdev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
-	int dead = (readl_relaxed(host->ioaddr + SDHCI_INT_STATUS) ==
-		    0xffffffff);
+	bool osborn = host->flags & SDHCI_OSBORN_SDCC;
+	int dead, ret = 0;
 
+	if (osborn) {
+		/* get_sync takes a usage reference even if resume fails. */
+		ret = pm_runtime_get_sync(&pdev->dev);
+		if (ret < 0)
+			dev_warn(&pdev->dev, "failed to resume for host removal: %d\n",
+				 ret);
+	}
+
+	dead = ret < 0 ||
+	       readl_relaxed(host->ioaddr + SDHCI_INT_STATUS) == 0xffffffff;
 	sdhci_remove_host(host, dead);
 
-	pm_runtime_get_sync(&pdev->dev);
+	if (!osborn)
+		pm_runtime_get_sync(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	pm_runtime_put_noidle(&pdev->dev);
+
+	/*
+	 * MMC removal can still need power IRQ completions. Once it has
+	 * finished, drain the threaded handler before dropping its clocks.
+	 */
+	if (host->flags & SDHCI_OSBORN_SDCC)
+		devm_free_irq(&pdev->dev, msm_host->pwr_irq, host);
 
 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
 				   msm_host->bulk_clks);
@@ -2886,7 +2912,16 @@ static int __sdhci_msm_runtime_suspend(struct device *dev)
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_msm_host *msm_host = sdhci_pltfm_priv(pltfm_host);
+	bool osborn = host->flags & SDHCI_OSBORN_SDCC;
 	unsigned long flags;
+	int ret;
+
+	/* Match the factory ordering while the host clocks are still on. */
+	if (osborn) {
+		ret = sdhci_msm_ice_suspend(msm_host);
+		if (ret)
+			return ret;
+	}
 
 	spin_lock_irqsave(&host->lock, flags);
 	host->runtime_suspended = true;
@@ -2897,7 +2932,7 @@ static int __sdhci_msm_runtime_suspend(struct device *dev)
 	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
 				   msm_host->bulk_clks);
 
-	return sdhci_msm_ice_suspend(msm_host);
+	return osborn ? 0 : sdhci_msm_ice_suspend(msm_host);
 }
 
 static int __sdhci_msm_runtime_resume(struct device *dev)
@@ -2919,20 +2954,37 @@ static int __sdhci_msm_runtime_resume(struct device *dev)
 	if (msm_host->restore_dll_config && msm_host->clk_rate) {
 		ret = sdhci_msm_restore_sdr_dll_config(host);
 		if (ret)
-			return ret;
+			goto disable_clks;
 	}
 
-	dev_pm_opp_set_rate(dev, msm_host->clk_rate);
+	ret = dev_pm_opp_set_rate(dev, msm_host->clk_rate);
+	if (ret && (host->flags & SDHCI_OSBORN_SDCC))
+		goto drop_opp;
 
 	ret = sdhci_msm_ice_resume(msm_host);
 	if (ret)
-		return ret;
+		goto drop_opp;
 
 	spin_lock_irqsave(&host->lock, flags);
 	host->runtime_suspended = false;
 	spin_unlock_irqrestore(&host->lock, flags);
 
+	return 0;
+
+drop_opp:
+	dev_pm_opp_set_rate(dev, 0);
+disable_clks:
+	clk_bulk_disable_unprepare(ARRAY_SIZE(msm_host->bulk_clks),
+				   msm_host->bulk_clks);
 	return ret;
+}
+
+static void sdhci_msm_trace_pm(struct sdhci_host *host, const char *op,
+			       int ret, s64 elapsed)
+{
+	if (host->flags & SDHCI_OSBORN_SDCC)
+		MMC_TRACE(host->mmc, "%s: ret=%d elapsed=%lld us suspended=%d",
+			  op, ret, elapsed, READ_ONCE(host->runtime_suspended));
 }
 
 static int sdhci_msm_runtime_suspend(struct device *dev)
@@ -2940,9 +2992,10 @@ static int sdhci_msm_runtime_suspend(struct device *dev)
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	ktime_t start = ktime_get();
 	int ret = __sdhci_msm_runtime_suspend(dev);
+	s64 elapsed = ktime_us_delta(ktime_get(), start);
 
-	trace_sdhci_msm_runtime_suspend(mmc_hostname(host->mmc), ret,
-					ktime_us_delta(ktime_get(), start));
+	trace_sdhci_msm_runtime_suspend(mmc_hostname(host->mmc), ret, elapsed);
+	sdhci_msm_trace_pm(host, __func__, ret, elapsed);
 	return ret;
 }
 
@@ -2951,9 +3004,10 @@ static int sdhci_msm_runtime_resume(struct device *dev)
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	ktime_t start = ktime_get();
 	int ret = __sdhci_msm_runtime_resume(dev);
+	s64 elapsed = ktime_us_delta(ktime_get(), start);
 
-	trace_sdhci_msm_runtime_resume(mmc_hostname(host->mmc), ret,
-				       ktime_us_delta(ktime_get(), start));
+	trace_sdhci_msm_runtime_resume(mmc_hostname(host->mmc), ret, elapsed);
+	sdhci_msm_trace_pm(host, __func__, ret, elapsed);
 	return ret;
 }
 
@@ -2962,9 +3016,10 @@ static int sdhci_msm_suspend(struct device *dev)
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	ktime_t start = ktime_get();
 	int ret = pm_runtime_force_suspend(dev);
+	s64 elapsed = ktime_us_delta(ktime_get(), start);
 
-	trace_sdhci_msm_suspend(mmc_hostname(host->mmc), ret,
-				ktime_us_delta(ktime_get(), start));
+	trace_sdhci_msm_suspend(mmc_hostname(host->mmc), ret, elapsed);
+	sdhci_msm_trace_pm(host, __func__, ret, elapsed);
 	return ret;
 }
 
@@ -2973,9 +3028,10 @@ static int sdhci_msm_resume(struct device *dev)
 	struct sdhci_host *host = dev_get_drvdata(dev);
 	ktime_t start = ktime_get();
 	int ret = pm_runtime_force_resume(dev);
+	s64 elapsed = ktime_us_delta(ktime_get(), start);
 
-	trace_sdhci_msm_resume(mmc_hostname(host->mmc), ret,
-			       ktime_us_delta(ktime_get(), start));
+	trace_sdhci_msm_resume(mmc_hostname(host->mmc), ret, elapsed);
+	sdhci_msm_trace_pm(host, __func__, ret, elapsed);
 	return ret;
 }
 

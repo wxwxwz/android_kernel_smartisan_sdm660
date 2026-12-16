@@ -167,13 +167,19 @@ static void event_release_buffer_ref(struct venus_core *core,
 	struct hfi_event_data event = {0};
 	struct hfi_msg_event_release_buffer_ref_pkt *data;
 
+	/* The packet contains three words; Osborn resolves the address field. */
+	if (!inst || inst->session_type != VIDC_SESSION_TYPE_DEC ||
+	    pkt->shdr.hdr.size < sizeof(*pkt) + sizeof(*data))
+		return;
+
 	data = (struct hfi_msg_event_release_buffer_ref_pkt *)
 		pkt->ext_event_data;
 
 	event.event_type = HFI_EVENT_RELEASE_BUFFER_REFERENCE;
 	event.packet_buffer = data->packet_buffer;
 	event.extradata_buffer = data->extradata_buffer;
-	event.tag = data->output_tag;
+	if (!core->is_osborn)
+		event.tag = data->output_tag;
 
 	inst->error = HFI_ERR_NONE;
 	inst->ops->event_notify(inst, EVT_SYS_EVENT_CHANGE, &event);
@@ -229,7 +235,7 @@ static void hfi_event_notify(struct venus_core *core, struct venus_inst *inst,
 {
 	struct hfi_msg_event_notify_pkt *pkt = packet;
 
-	if (!packet)
+	if (!packet || pkt->shdr.hdr.size < sizeof(*pkt))
 		return;
 
 	switch (pkt->event_id) {
@@ -528,20 +534,82 @@ static void hfi_session_flush_done(struct venus_core *core,
 {
 	struct hfi_msg_session_flush_done_pkt *pkt = packet;
 
+	if (pkt->shdr.hdr.size < sizeof(*pkt))
+		return;
+	if (core->is_osborn && inst->session_type == VIDC_SESSION_TYPE_ENC) {
+		/* Only FLUSH_ALL can answer the private encoder command. */
+		if (pkt->flush_type != HFI_FLUSH_ALL)
+			return;
+		/* Do not complete generic START/STOP waiters. */
+		if (atomic_xchg(&inst->osborn_encoder_flush_pending, 0) &&
+		    inst->ops->flush_done)
+			inst->ops->flush_done(inst, pkt->flush_type, pkt->error_type);
+		return;
+	}
+
+	if (core->is_osborn && inst->session_type == VIDC_SESSION_TYPE_DEC) {
+		bool notify;
+
+		spin_lock(&inst->osborn_decoder_flush_lock);
+		if (!inst->osborn_decoder_flush_type ||
+		    inst->osborn_decoder_flush_type != pkt->flush_type) {
+			spin_unlock(&inst->osborn_decoder_flush_lock);
+			return;
+		}
+		notify = inst->osborn_decoder_flush_notify;
+		inst->osborn_decoder_flush_notify = false;
+		WRITE_ONCE(inst->osborn_decoder_flush_error, pkt->error_type);
+		if (notify && pkt->error_type != HFI_ERR_NONE)
+			WRITE_ONCE(inst->session_error, true);
+		/* Publish the completion result before unblocking buffer submissions. */
+		smp_store_release(&inst->osborn_decoder_flush_type, 0);
+		if (inst->ops->osborn_decoder_flush_done)
+			inst->ops->osborn_decoder_flush_done(inst, pkt->flush_type,
+							     pkt->error_type, notify);
+		complete_all(&inst->osborn_decoder_flush_done);
+		spin_unlock(&inst->osborn_decoder_flush_lock);
+		return;
+	}
+
 	inst->error = pkt->error_type;
 	complete(&inst->done);
 	if (inst->ops->flush_done)
-		inst->ops->flush_done(inst);
+		inst->ops->flush_done(inst, pkt->flush_type, pkt->error_type);
 }
 
 static void hfi_session_etb_done(struct venus_core *core,
 				 struct venus_inst *inst, void *packet)
 {
 	struct hfi_msg_session_empty_buffer_done_pkt *pkt = packet;
+	u32 flags = 0;
+
+	/* Preserve the Osborn decoder's input completion status on DQBUF. */
+	if (core->is_osborn && inst->session_type == VIDC_SESSION_TYPE_DEC) {
+		switch (pkt->error_type) {
+		case HFI_ERR_SYS_INSUFFICIENT_RESOURCES:
+		case HFI_ERR_SYS_UNSUPPORTED_DOMAIN:
+		case HFI_ERR_SYS_UNSUPPORTED_CODEC:
+		case HFI_ERR_SESSION_UNSUPPORTED_PROPERTY:
+		case HFI_ERR_SESSION_UNSUPPORTED_SETTING:
+		case HFI_ERR_SESSION_INSUFFICIENT_RESOURCES:
+		case HFI_ERR_SESSION_UNSUPPORTED_STREAM:
+			flags = V4L2_QCOM_BUF_INPUT_UNSUPPORTED;
+			break;
+		case HFI_ERR_SESSION_STREAM_CORRUPT:
+		case HFI_ERR_SESSION_STREAM_CORRUPT_OUTPUT_STALLED:
+			flags = V4L2_QCOM_BUF_DATA_CORRUPT;
+			break;
+		case HFI_ERR_SESSION_START_CODE_NOT_FOUND:
+			flags = V4L2_MSM_VIDC_BUF_START_CODE_NOT_FOUND;
+			break;
+		default:
+			break;
+		}
+	}
 
 	inst->error = pkt->error_type;
 	inst->ops->buf_done(inst, HFI_BUFFER_INPUT, pkt->input_tag,
-			    pkt->filled_len, pkt->offset, 0, 0, 0);
+			    pkt->filled_len, pkt->offset, flags, 0, 0);
 }
 
 static void hfi_session_ftb_done(struct venus_core *core,
@@ -553,9 +621,15 @@ static void hfi_session_ftb_done(struct venus_core *core,
 	unsigned int error;
 	u32 flags = 0, hfi_flags = 0, offset = 0, filled_len = 0;
 	u32 pic_type = 0, buffer_type = 0, output_tag = -1;
+	/* Validate the fixed prefix for the codec session that owns the buffer. */
+	bool check_prefix = core->is_osborn &&
+			    core->res->hfi_version == HFI_VERSION_3XX;
 
 	if (session_type == VIDC_SESSION_TYPE_ENC) {
 		struct hfi_msg_session_fbd_compressed_pkt *pkt = packet;
+
+		if (check_prefix && pkt->shdr.hdr.size < sizeof(*pkt))
+			return;
 
 		timestamp_hi = pkt->time_stamp_hi;
 		timestamp_lo = pkt->time_stamp_lo;
@@ -570,6 +644,9 @@ static void hfi_session_ftb_done(struct venus_core *core,
 	} else if (session_type == VIDC_SESSION_TYPE_DEC) {
 		struct hfi_msg_session_fbd_uncompressed_plane0_pkt *pkt =
 			packet;
+
+		if (check_prefix && pkt->shdr.hdr.size < sizeof(*pkt))
+			return;
 
 		timestamp_hi = pkt->time_stamp_hi;
 		timestamp_lo = pkt->time_stamp_lo;
@@ -595,6 +672,25 @@ static void hfi_session_ftb_done(struct venus_core *core,
 
 	if (hfi_flags & HFI_BUFFERFLAG_EOS)
 		flags |= V4L2_BUF_FLAG_LAST;
+
+	/* Only copy vendor capture bits that do not overlap standard flags. */
+	if (core->is_osborn) {
+		if (hfi_flags & HFI_BUFFERFLAG_EOS)
+			flags |= V4L2_QCOM_BUF_FLAG_EOS;
+		if (hfi_flags & HFI_BUFFERFLAG_DATACORRUPT)
+			flags |= V4L2_QCOM_BUF_DATA_CORRUPT;
+		if (hfi_flags & HFI_BUFFERFLAG_DECODEONLY)
+			flags |= V4L2_QCOM_BUF_FLAG_DECODEONLY;
+		if (session_type == VIDC_SESSION_TYPE_DEC &&
+		    (hfi_flags & HFI_BUFFERFLAG_MBAFF))
+			flags |= V4L2_MSM_BUF_FLAG_MBAFF;
+
+		/* An ordinary I picture is not necessarily an IDR picture. */
+		if (error == HFI_ERR_NONE && filled_len &&
+		    (pic_type == HFI_PICTURE_IDR ||
+		     (!pic_type && (hfi_flags & HFI_BUFFERFLAG_SYNCFRAME))))
+			flags |= V4L2_QCOM_BUF_FLAG_IDRFRAME;
+	}
 
 	switch (pic_type) {
 	case HFI_PICTURE_IDR:
@@ -814,6 +910,10 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 	bool found = false;
 	unsigned int i;
 
+	/* The OEM batch acknowledgment has no completion consumer. */
+	if (core->is_osborn && hdr->pkt_type == HFI_MSG_SESSION_SYNC_DONE)
+		return hdr->pkt_type;
+
 	for (i = 0; i < ARRAY_SIZE(handlers); i++) {
 		handler = &handlers[i];
 		if (handler->pkt != hdr->pkt_type)
@@ -823,6 +923,12 @@ u32 hfi_process_msg_packet(struct venus_core *core, struct hfi_pkt_hdr *hdr)
 	}
 
 	if (!found)
+		return hdr->pkt_type;
+
+	/* HFI3 EBD fixed fields precede any optional picture data. */
+	if (core->is_osborn && core->res->hfi_version == HFI_VERSION_3XX &&
+	    hdr->pkt_type == HFI_MSG_SESSION_EMPTY_BUFFER &&
+	    hdr->size < sizeof(struct hfi_msg_session_empty_buffer_done_pkt))
 		return hdr->pkt_type;
 
 	if (hdr->size && hdr->size < handler->pkt_sz &&

@@ -1817,6 +1817,13 @@ static ssize_t tun_get_user(struct tun_struct *tun, struct tun_file *tfile,
 		goto free_skb;
 	}
 
+	/* Osborn encodes a validated checksum in the network-order PI flags. */
+	if (IS_ENABLED(CONFIG_IP_OSBORN_COMPAT) && !(tun->flags & IFF_NO_PI) &&
+	    (pi.flags & (__force u16)htons(CHECKSUM_UNNECESSARY)) &&
+	    skb->ip_summed == CHECKSUM_NONE &&
+	    ns_capable_noaudit(dev_net(tun->dev)->user_ns, CAP_NET_ADMIN))
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
+
 	switch (tun->flags & TUN_TYPE_MASK) {
 	case IFF_TUN:
 		if (tun->flags & IFF_NO_PI) {

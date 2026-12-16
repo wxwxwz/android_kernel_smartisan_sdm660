@@ -1518,6 +1518,7 @@ enqueue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 	update_stats_wait_start_rt(rt_rq_of_se(rt_se), rt_se);
 
 	enqueue_rt_entity(rt_se, flags);
+	osborn_ravg_enqueue(rq, p);
 
 	if (task_is_blocked(p))
 		return;
@@ -1533,6 +1534,7 @@ static bool dequeue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 
 	update_curr_rt(rq);
 	dequeue_rt_entity(rt_se, flags);
+	osborn_ravg_dequeue(rq, p);
 
 	dequeue_pushable_task(rq, p);
 
@@ -1916,27 +1918,58 @@ EXPORT_SYMBOL_GPL(pick_highest_pushable_task);
 
 static DEFINE_PER_CPU(cpumask_var_t, local_cpu_mask);
 
+struct osborn_rt_choice {
+	int cpu;
+	u64 load;
+};
+
+static void osborn_rt_choose(struct osborn_rt_choice *best, int cpu, int prev,
+			     u64 load, bool restricted)
+{
+	if (best->cpu >= 0) {
+#ifdef CONFIG_OSBORN_CPU_QOS
+		if (restricted) {
+			int order = osborn_rt_cluster_order(cpu, best->cpu);
+
+			if (order > 0)
+				return;
+			if (order < 0)
+				goto choose;
+		}
+#endif
+		if (load > best->load ||
+		    (load == best->load && cpu != prev &&
+		     (best->cpu == prev || !cpus_share_cache(prev, cpu))))
+			return;
+	}
+#ifdef CONFIG_OSBORN_CPU_QOS
+choose:
+#endif
+	best->cpu = cpu;
+	best->load = load;
+}
+
 /*
- * cpupri has already intersected priority and affinity, including proxy
- * execution constraints. Rank only those candidates, using capacity-scaled
- * PELT load in place of the factory per-rq runnable window.
+ * Keep the native priority/affinity/capacity mask. If any candidate
+ * cannot provide a coherent window, compare *all* candidates by PELT
+ * instead of mixing the two units.
  */
 static int osborn_lowest_rt_cpu(struct task_struct *p, const struct cpumask *mask)
 {
-	unsigned long best_load = ULONG_MAX;
-	int prev = task_cpu(p), best = -1, cpu;
-	bool big = osborn_full_boost();
+	struct osborn_rt_choice pelt = { .cpu = -1 };
+	struct osborn_rt_choice window = { .cpu = -1 };
+	bool all_windows = IS_ENABLED(CONFIG_OSBORN_RAVG);
+	bool restricted = false, big = osborn_full_boost();
+	int prev = task_cpu(p), cpu;
+
 #ifdef CONFIG_OSBORN_CPU_QOS
-	bool restricted = osborn_spill_restricted();
+	restricted = osborn_spill_restricted();
 #endif
 
 	for_each_cpu(cpu, mask) {
 		struct rq *rq = cpu_rq(cpu);
-		unsigned long capacity, load;
-#ifdef CONFIG_OSBORN_CPU_QOS
-		unsigned long irq;
-		int order;
-#endif
+		unsigned long capacity, irq;
+		u64 load;
 
 		if (!cpu_active(cpu) || osborn_sched_isolated(cpu) ||
 		    !sched_core_cookie_match(rq, p))
@@ -1946,32 +1979,28 @@ static int osborn_lowest_rt_cpu(struct task_struct *p, const struct cpumask *mas
 		if (!capacity || (big && capacity < SCHED_CAPACITY_SCALE))
 			continue;
 
-		load = cpu_util_cfs(cpu) + cpu_util_rt(rq) + cpu_util_dl(rq);
-#ifdef CONFIG_OSBORN_CPU_QOS
 		irq = cpu_util_irq(rq);
-		if (osborn_rt_high_irqload(irq))
+#ifdef CONFIG_OSBORN_CPU_QOS
+		if (osborn_rt_high_irqload(cpu, irq))
 			continue;
-		load += irq;
-		if (restricted) {
-			order = best < 0 ? -1 : osborn_rt_cluster_order(cpu, best);
-			if (order > 0)
-				continue;
-			if (order < 0)
-				best_load = ULONG_MAX;
-		} else {
-			load = (load << SCHED_CAPACITY_SHIFT) / capacity;
-		}
-#else
-		load = ((load + cpu_util_irq(rq)) << SCHED_CAPACITY_SHIFT) / capacity;
 #endif
-		if (load < best_load ||
-		    (load == best_load &&
-		     (cpu == prev || (best != prev && cpus_share_cache(prev, cpu))))) {
-			best_load = load;
-			best = cpu;
+
+		if (all_windows) {
+			all_windows = osborn_ravg_rq_read(rq, &load);
+			if (all_windows) {
+				if (!restricted)
+					load = mul_u64_u32_div(load, SCHED_CAPACITY_SCALE,
+							       capacity);
+				osborn_rt_choose(&window, cpu, prev, load, restricted);
+			}
 		}
+
+		load = cpu_util_cfs(cpu) + cpu_util_rt(rq) + cpu_util_dl(rq) + irq;
+		if (!restricted)
+			load = mul_u64_u32_div(load, SCHED_CAPACITY_SCALE, capacity);
+		osborn_rt_choose(&pelt, cpu, prev, load, restricted);
 	}
-	return best;
+	return all_windows ? window.cpu : pelt.cpu;
 }
 
 static int find_lowest_rq(struct task_struct *sched_ctx, struct task_struct *exec_ctx)

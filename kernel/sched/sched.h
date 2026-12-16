@@ -2826,14 +2826,38 @@ static inline int sched_tick_offload_init(void) { return 0; }
 static inline void sched_update_tick_dependency(struct rq *rq) { }
 #endif /* !CONFIG_NO_HZ_FULL */
 
+static inline bool sched_nr_running_trace_enabled(void)
+{
+#ifdef CONFIG_OSBORN_CPU_QOS
+	return trace_sched_nr_running_enabled();
+#else
+	return false;
+#endif
+}
+
+#ifdef CONFIG_OSBORN_RAVG
+void osborn_ravg_nr_change(struct rq *rq, unsigned int old);
+void osborn_ravg_iowait(struct rq *rq, bool inc);
+#else
+static inline void osborn_ravg_nr_change(struct rq *rq, unsigned int old) { }
+static inline void osborn_ravg_iowait(struct rq *rq, bool inc)
+{
+	if (inc)
+		atomic_inc(&rq->nr_iowait);
+	else
+		atomic_dec(&rq->nr_iowait);
+}
+#endif
+
 static inline void add_nr_running(struct rq *rq, unsigned count)
 {
 	unsigned prev_nr = rq->nr_running;
 
 	rq->nr_running = prev_nr + count;
-	if (trace_sched_update_nr_running_tp_enabled()) {
+	if (count)
+		osborn_ravg_nr_change(rq, prev_nr);
+	if (trace_sched_update_nr_running_tp_enabled() || sched_nr_running_trace_enabled())
 		call_trace_sched_update_nr_running(rq, count);
-	}
 
 	if (prev_nr < 2 && rq->nr_running >= 2)
 		set_rd_overloaded(rq->rd, 1);
@@ -2843,10 +2867,13 @@ static inline void add_nr_running(struct rq *rq, unsigned count)
 
 static inline void sub_nr_running(struct rq *rq, unsigned count)
 {
-	rq->nr_running -= count;
-	if (trace_sched_update_nr_running_tp_enabled()) {
+	unsigned int prev_nr = rq->nr_running;
+
+	rq->nr_running = prev_nr - count;
+	if (count)
+		osborn_ravg_nr_change(rq, prev_nr);
+	if (trace_sched_update_nr_running_tp_enabled() || sched_nr_running_trace_enabled())
 		call_trace_sched_update_nr_running(rq, -count);
-	}
 
 	/* Check if we still need preemption */
 	sched_update_tick_dependency(rq);
@@ -2858,7 +2885,7 @@ static inline void __block_task(struct rq *rq, struct task_struct *p)
 		rq->nr_uninterruptible++;
 
 	if (p->in_iowait) {
-		atomic_inc(&rq->nr_iowait);
+		osborn_ravg_iowait(rq, true);
 		delayacct_blkio_start();
 	}
 
@@ -3290,6 +3317,12 @@ extern void cfs_bandwidth_usage_dec(void);
 #define NOHZ_NEXT_KICK		BIT(NOHZ_NEXT_KICK_BIT)
 
 #define NOHZ_KICK_MASK		(NOHZ_BALANCE_KICK | NOHZ_STATS_KICK | NOHZ_NEXT_KICK)
+
+#ifdef CONFIG_OSBORN_CPU_QOS
+/* Idle balancer selection policy, separate from the NOHZ request bits. */
+#define NOHZ_KICK_ANY		0
+#define NOHZ_KICK_RESTRICT	1
+#endif
 
 #define nohz_flags(cpu)		(&cpu_rq(cpu)->nohz_flags)
 
@@ -3991,12 +4024,18 @@ static inline void init_sched_mm_cid(struct task_struct *t) { }
 
 extern u64 avg_vruntime(struct cfs_rq *cfs_rq);
 extern int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se);
+#ifdef CONFIG_OSBORN_RAVG
+void osborn_ravg_migrate_exec(struct rq *src, struct rq *dst, struct task_struct *p);
+#endif
 static inline
 void __move_queued_task_locked(struct rq *src_rq, struct rq *dst_rq, struct task_struct *task)
 {
 	lockdep_assert_rq_held(src_rq);
 	lockdep_assert_rq_held(dst_rq);
 
+#ifdef CONFIG_OSBORN_RAVG
+	osborn_ravg_migrate_exec(src_rq, dst_rq, task);
+#endif
 	deactivate_task(src_rq, task, 0);
 	set_task_cpu(task, dst_rq->cpu);
 	activate_task(dst_rq, task, 0);

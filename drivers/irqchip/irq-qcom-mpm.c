@@ -82,6 +82,7 @@ struct qcom_mpm_priv {
 	struct mbox_chan *mbox_chan;
 	struct mpm_gic_map *maps;
 	unsigned int map_cnt;
+	unsigned int pin_count;
 	unsigned int reg_stride;
 	struct irq_domain *domain;
 	struct generic_pm_domain genpd;
@@ -229,6 +230,8 @@ static int qcom_mpm_alloc(struct irq_domain *domain, unsigned int virq,
 
 	if (pin == GPIO_NO_WAKE_IRQ)
 		return irq_domain_disconnect_hierarchy(domain, virq);
+	if (pin >= priv->pin_count)
+		return -EINVAL;
 
 	ret = irq_domain_set_hwirq_and_chip(domain, virq, pin,
 					    &qcom_mpm_chip, priv);
@@ -279,11 +282,17 @@ static irqreturn_t qcom_mpm_handler(int irq, void *dev_id)
 
 		for_each_set_bit(j, &pending, 32) {
 			unsigned int pin = 32 * i + j;
-			struct irq_desc *desc = irq_resolve_mapping(priv->domain, pin);
-			struct irq_data *d = &desc->irq_data;
+			struct irq_desc *desc;
 
-			if (!irqd_is_level_type(d))
-				irq_set_irqchip_state(d->irq,
+			if (pin >= priv->pin_count)
+				continue;
+			desc = irq_resolve_mapping(priv->domain, pin);
+			/* A pin can be unmapped while a wake event is pending. */
+			if (!desc)
+				continue;
+
+			if (!irqd_is_level_type(&desc->irq_data))
+				irq_set_irqchip_state(desc->irq_data.irq,
 						IRQCHIP_STATE_PENDING, true);
 			ret = IRQ_HANDLED;
 		}
@@ -331,7 +340,8 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 	struct device_node *msgram_np;
 	struct qcom_mpm_priv *priv;
 	unsigned int pin_cnt;
-	struct resource res;
+	struct resource res, *mem;
+	resource_size_t regs_size;
 	int i, irq;
 	int ret;
 
@@ -345,7 +355,13 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 		return ret;
 	}
 
-	priv->reg_stride = DIV_ROUND_UP(pin_cnt, 32);
+	if (!pin_cnt)
+		return -EINVAL;
+
+	priv->pin_count = pin_cnt;
+	priv->reg_stride = DIV_ROUND_UP_ULL(pin_cnt, 32);
+	/* Two timer words, then contiguous banks through MPM_REG_STATUS. */
+	regs_size = (2 + (MPM_REG_STATUS + 1) * priv->reg_stride) * sizeof(u32);
 
 	ret = of_property_count_u32_elems(np, "qcom,mpm-pin-map");
 	if (ret < 0) {
@@ -370,6 +386,9 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 		of_property_read_u32_index(np, "qcom,mpm-pin-map", i * 2, &pin);
 		of_property_read_u32_index(np, "qcom,mpm-pin-map", i * 2 + 1, &hwirq);
 
+		if (pin >= priv->pin_count)
+			return dev_err_probe(dev, -EINVAL, "invalid MPM pin %u\n", pin);
+
 		if (gic_hwirq_is_mapped(priv->maps, i, hwirq)) {
 			dev_warn(dev, "failed to map pin %d as GIC hwirq %d is already mapped\n",
 				 pin, hwirq);
@@ -386,19 +405,23 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 	msgram_np = of_parse_phandle(np, "qcom,rpm-msg-ram", 0);
 	if (msgram_np) {
 		ret = of_address_to_resource(msgram_np, 0, &res);
-		if (ret) {
-			of_node_put(msgram_np);
+		of_node_put(msgram_np);
+		if (ret)
 			return ret;
-		}
+		if (resource_size(&res) < regs_size)
+			return dev_err_probe(dev, -EINVAL, "MPM message RAM is too small\n");
 
 		/* Don't use devm_ioremap_resource, as we're accessing a shared region. */
 		priv->base = devm_ioremap(dev, res.start, resource_size(&res));
-		of_node_put(msgram_np);
 		if (!priv->base)
 			return -ENOMEM;
 	} else {
 		/* Otherwise, fall back to simple MMIO. */
-		priv->base = devm_platform_ioremap_resource(pdev, 0);
+		mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		if (!mem || resource_size(mem) < regs_size)
+			return dev_err_probe(dev, -EINVAL, "missing or short MPM MMIO resource\n");
+
+		priv->base = devm_ioremap_resource(dev, mem);
 		if (IS_ERR(priv->base))
 			return PTR_ERR(priv->base);
 	}
@@ -429,19 +452,13 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 		return ret;
 	}
 
-	ret = of_genpd_add_provider_simple(np, genpd);
-	if (ret) {
-		dev_err(dev, "failed to add genpd provider: %d\n", ret);
-		goto remove_genpd;
-	}
-
 	priv->mbox_client.dev = dev;
 	priv->mbox_client.knows_txdone = true;
 	priv->mbox_chan = mbox_request_channel(&priv->mbox_client, 0);
 	if (IS_ERR(priv->mbox_chan)) {
-		ret = PTR_ERR(priv->mbox_chan);
-		dev_err(dev, "failed to acquire IPC channel: %d\n", ret);
-		return ret;
+		ret = dev_err_probe(dev, PTR_ERR(priv->mbox_chan),
+				    "failed to acquire IPC channel\n");
+		goto remove_genpd;
 	}
 
 	parent_domain = irq_find_host(parent);
@@ -469,8 +486,17 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
 		goto remove_domain;
 	}
 
+	/* Do not expose power_off until the mailbox and wake IRQ are ready. */
+	ret = of_genpd_add_provider_simple(np, genpd);
+	if (ret) {
+		dev_err(dev, "failed to add genpd provider: %d\n", ret);
+		goto free_irq;
+	}
+
 	return 0;
 
+free_irq:
+	devm_free_irq(dev, irq, priv);
 remove_domain:
 	irq_domain_remove(priv->domain);
 free_mbox:

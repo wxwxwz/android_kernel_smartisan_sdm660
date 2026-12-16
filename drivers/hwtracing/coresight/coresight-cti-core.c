@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/spinlock.h>
@@ -147,13 +148,19 @@ cti_hp_not_enabled:
 }
 
 /* disable hardware */
-static int cti_disable_hw(struct cti_drvdata *drvdata)
+static int cti_disable_hw(struct cti_drvdata *drvdata, bool manual)
 {
 	struct cti_config *config = &drvdata->config;
 	struct coresight_device *csdev = drvdata->csdev;
 	int ret = 0;
 
 	raw_spin_lock(&drvdata->spinlock);
+
+	/* A direct sysfs disable must not consume an active sink's reference. */
+	if (manual && cti_osborn_route_busy(config)) {
+		ret = -EBUSY;
+		goto cti_not_disabled;
+	}
 
 	/* don't allow negative refcounts, return an error */
 	if (!drvdata->config.enable_req_count) {
@@ -370,6 +377,12 @@ int cti_channel_trig_op(struct device *dev, enum cti_chan_op op,
 		      CTIOUTEN(trigger_idx));
 
 	raw_spin_lock(&drvdata->spinlock);
+	if (op != CTI_CHAN_ATTACH && !channel_idx &&
+	    (direction == CTI_TRIG_IN ? config->osborn_in_users[trigger_idx] :
+	     config->osborn_out_users[trigger_idx])) {
+		raw_spin_unlock(&drvdata->spinlock);
+		return -EBUSY;
+	}
 
 	/* read - modify write - the trigger / channel enable value */
 	reg_value = direction == CTI_TRIG_IN ? config->ctiinen[trigger_idx] :
@@ -414,6 +427,10 @@ int cti_channel_gate_op(struct device *dev, enum cti_chan_gate_op op,
 		break;
 
 	case CTI_GATE_CHAN_DISABLE:
+		if (!channel_idx && cti_osborn_route_busy(config)) {
+			err = -EBUSY;
+			break;
+		}
 		reg_value &= ~chan_bitmask;
 		break;
 
@@ -798,19 +815,129 @@ static void cti_pm_release(struct cti_drvdata *drvdata)
 	}
 }
 
+/*
+ * Only use the legacy routing for the nominated Osborn sink, not generic
+ * CTI connections. ETR flushes on output 3, ETF/ETB on output 1, and
+ * the reset signal always enters trigger 2. All use CTM channel 0.
+ */
+static int cti_osborn_sink_trigger(struct coresight_device *csdev, void *data,
+				   bool *input)
+{
+	struct coresight_path *path = data;
+	struct coresight_device *sink;
+	struct device_node *np, *target;
+	int i;
+
+	if (!path || !of_machine_is_compatible("smartisan,osborn"))
+		return -ENOENT;
+
+	sink = coresight_get_sink(path);
+	if (!sink)
+		return -ENOENT;
+	np = sink->dev.parent->of_node;
+	for (i = 0; np && i < 2; i++) {
+		bool matched;
+
+		target = of_parse_phandle(np, "coresight-ctis", i);
+		matched = target && target == csdev->dev.parent->of_node;
+		of_node_put(target);
+		if (!matched)
+			continue;
+		*input = i == 1;
+		if (*input)
+			return 2;
+		return sink->subtype.sink_subtype == CORESIGHT_DEV_SUBTYPE_SINK_SYSMEM ?
+		       3 : 1;
+	}
+	return -ENOENT;
+}
+
+static int cti_osborn_sink_route(struct cti_drvdata *drvdata, bool input,
+				 unsigned int trigger, bool enable)
+{
+	struct cti_config *config = &drvdata->config;
+	unsigned int *users;
+	u32 *value, *owned, mask;
+	unsigned long flags;
+	int offset, ret = 0;
+
+	if (!config->nr_ctm_channels || trigger >= config->nr_trig_max)
+		return -EINVAL;
+
+	mask = BIT(trigger);
+	users = input ? &config->osborn_in_users[trigger] : &config->osborn_out_users[trigger];
+	owned = input ? &config->osborn_in_owned : &config->osborn_out_owned;
+	value = input ? &config->ctiinen[trigger] : &config->ctiouten[trigger];
+	offset = input ? CTIINEN(trigger) : CTIOUTEN(trigger);
+
+	raw_spin_lock_irqsave(&drvdata->spinlock, flags);
+	if (enable) {
+		if (!(config->ctigate & BIT(0))) {
+			ret = -EBUSY;
+			goto out;
+		}
+		if (!((input ? config->trig_in_use : config->trig_out_use) & mask) ||
+		    (!input && config->trig_filter_enable && (config->trig_out_filter & mask))) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (*users == UINT_MAX) {
+			ret = -EOVERFLOW;
+			goto out;
+		}
+		if ((*users)++)
+			goto out;
+		/* Leave an existing mapping alone when the last sink stops. */
+		if (!(*value & BIT(0)))
+			*owned |= mask;
+		*value |= BIT(0);
+	} else {
+		if (!*users || --(*users) || !(*owned & mask))
+			goto out;
+		*owned &= ~mask;
+		*value &= ~BIT(0);
+	}
+	if (cti_active(config))
+		cti_write_single_reg(drvdata, offset, *value);
+out:
+	raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
+	return ret;
+}
+
 /** cti ect operations **/
 int cti_enable(struct coresight_device *csdev, enum cs_mode mode, void *data)
 {
 	struct cti_drvdata *drvdata = csdev_to_cti_drvdata(csdev);
+	bool input = false;
+	int ret, trigger = cti_osborn_sink_trigger(csdev, data, &input);
 
-	return cti_enable_hw(drvdata);
+	if (trigger < 0)
+		return cti_enable_hw(drvdata);
+	/* Factory bindings are used by the SYSFS sink, not PERF. */
+	if (mode != CS_MODE_SYSFS)
+		return 0;
+	ret = cti_osborn_sink_route(drvdata, input, trigger, true);
+	if (ret)
+		return ret;
+	ret = cti_enable_hw(drvdata);
+	if (ret)
+		cti_osborn_sink_route(drvdata, input, trigger, false);
+	return ret;
 }
 
 int cti_disable(struct coresight_device *csdev, void *data)
 {
 	struct cti_drvdata *drvdata = csdev_to_cti_drvdata(csdev);
+	struct coresight_path *path = data;
+	bool input = false;
+	int trigger = cti_osborn_sink_trigger(csdev, path, &input);
 
-	return cti_disable_hw(drvdata);
+	if (trigger >= 0) {
+		if (path->handle)
+			return 0;
+		cti_osborn_sink_route(drvdata, input, trigger, false);
+	}
+	return cti_disable_hw(drvdata, !path);
 }
 
 static const struct coresight_ops_helper cti_ops_ect = {

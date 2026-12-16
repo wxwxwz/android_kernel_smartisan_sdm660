@@ -9,6 +9,7 @@
 #include <linux/device.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <sound/msm-dai-q6-v2.h>
 #include <sound/pcm.h>
 #include <sound/soc.h>
 #include <sound/pcm_params.h>
@@ -1113,6 +1114,9 @@ static const struct snd_soc_component_driver q6afe_dai_component = {
 static void of_q6afe_parse_dai_data(struct device *dev,
 				    struct q6afe_dai_data *data)
 {
+	static const u32 sd_lines[] = {
+		MSM_MI2S_SD0, MSM_MI2S_SD1, MSM_MI2S_SD2, MSM_MI2S_SD3,
+	};
 	struct device_node *node;
 	int ret;
 
@@ -1145,8 +1149,15 @@ static void of_q6afe_parse_dai_data(struct device *dev,
 
 			priv->sd_line_mask = 0;
 
-			for (i = 0; i < num_lines; i++)
-				priv->sd_line_mask |= BIT(lines[i]);
+			for (i = 0; i < num_lines; i++) {
+				if (lines[i] >= ARRAY_SIZE(sd_lines)) {
+					dev_err(dev, "%pOF: invalid MI2S line %u\n",
+						node, lines[i]);
+					priv->sd_line_mask = 0;
+					break;
+				}
+				priv->sd_line_mask |= sd_lines[lines[i]];
+			}
 
 			break;
 		case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:

@@ -176,9 +176,11 @@ struct dmxdev_filter {
 	struct osborn_dmx_secure_mode sec_mode;
 	struct osborn_dmx_decoder_buffers decoder_buffers;
 	struct osborn_event_queue *osborn_events;
+	struct osborn_index_queue *osborn_idx;
 	struct list_head osborn_insertions;
 	struct osborn_dmx_output osborn;
 	u32 osborn_out_format;
+	u32 rec_chunk_size;
 	u32 video_codec;
 #endif
 };
@@ -226,6 +228,15 @@ struct dmxdev {
 	spinlock_t lock;
 #ifdef CONFIG_DVB_OSBORN_COMPAT
 	struct osborn_dmx_output osborn_dvr;
+	/* Bytes already reported by GET_EVENT but not yet read or released. */
+	u32 dvr_notified;
+	u32 dvr_chunk_size;
+	struct osborn_dvr_events *dvr_events;
+	struct osborn_dvr_index *dvr_index;
+	u64 dvr_produced;
+	u64 dvr_consumed;
+	bool dvr_eos;
+	bool dvr_reader_shutdown;
 	struct mutex osborn_read;
 	/* Nonzero only for the corresponding MPQ memory input (DVR0..3). */
 	u32 osborn_source;
@@ -241,7 +252,11 @@ struct dmxdev {
 };
 
 #ifdef CONFIG_DVB_OSBORN_COMPAT
+#ifdef CONFIG_DVB_MPQ_DEMUX
+#define OSBORN_MPQ_DEMUX_COUNT CONFIG_DVB_MPQ_NUM_DMX_DEVICES
+#else
 #define OSBORN_MPQ_DEMUX_COUNT 4
+#endif
 #define OSBORN_MPQ_FILTER_COUNT 128
 extern struct dvb_adapter osborn_mpq_adapter;
 #endif

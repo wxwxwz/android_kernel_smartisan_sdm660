@@ -934,6 +934,14 @@ static int arm_smmu_alloc_context_bank(struct arm_smmu_domain *smmu_domain,
 	return __arm_smmu_alloc_bitmap(smmu->context_map, start, smmu->num_context_banks);
 }
 
+static void arm_smmu_clear_context_ids(struct arm_smmu_cfg *cfg)
+{
+	cfg->cbndx = U8_MAX;
+	cfg->irptndx = ARM_SMMU_INVALID_IRPTNDX;
+	/* ASID and VMID share the same storage. */
+	cfg->asid = U16_MAX;
+}
+
 static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 					struct arm_smmu_device *smmu,
 					struct device *dev)
@@ -1140,6 +1148,8 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 
 out_clear_smmu:
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
+	if (smmu->osborn_v2)
+		arm_smmu_clear_context_ids(cfg);
 	smmu_domain->smmu = NULL;
 out_unlock:
 	mutex_unlock(&smmu_domain->init_mutex);
@@ -1185,8 +1195,14 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 		devm_free_irq(smmu->dev, irq, smmu_domain);
 	}
 
+	/* free_io_pgtable_ops() flushes the context while clocks are on. */
 	free_io_pgtable_ops(smmu_domain->pgtbl_ops);
 	__arm_smmu_free_bitmap(smmu->context_map, cfg->cbndx);
+	if (smmu->osborn_v2) {
+		smmu_domain->pgtbl_ops = NULL;
+		smmu_domain->smmu = NULL;
+		arm_smmu_clear_context_ids(cfg);
+	}
 
 	arm_smmu_rpm_put(smmu);
 }
@@ -1206,6 +1222,8 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 	if (!smmu_domain)
 		return NULL;
 
+	if (smmu->osborn_v2)
+		arm_smmu_clear_context_ids(&smmu_domain->cfg);
 	mutex_init(&smmu_domain->init_mutex);
 	spin_lock_init(&smmu_domain->cb_lock);
 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
@@ -1931,6 +1949,8 @@ struct arm_smmu_device *arm_smmu_get_by_fwnode(struct fwnode_handle *fwnode)
 	return dev ? dev_get_drvdata(dev) : NULL;
 }
 
+#define MAX_MASTER_STREAMIDS	45
+
 static struct iommu_device *arm_smmu_probe_device(struct device *dev)
 {
 	struct arm_smmu_device *smmu = NULL;
@@ -1951,6 +1971,21 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
 			goto out_free;
 	} else {
 		smmu = arm_smmu_get_by_fwnode(fwspec->iommu_fwnode);
+	}
+
+	if (!smmu) {
+		ret = -ENODEV;
+		goto out_free;
+	}
+	if (smmu->osborn_v2 && dev_iommu_priv_get(dev)) {
+		ret = -EBUSY;
+		goto out_free;
+	}
+	if (smmu->osborn_v2 && fwspec->num_ids > MAX_MASTER_STREAMIDS) {
+		dev_err(dev, "too many stream IDs for master (%u > %u)\n",
+			fwspec->num_ids, MAX_MASTER_STREAMIDS);
+		ret = -ENOSPC;
+		goto out_free;
 	}
 
 	ret = -EINVAL;
@@ -1997,6 +2032,7 @@ static struct iommu_device *arm_smmu_probe_device(struct device *dev)
 	return &smmu->iommu;
 
 out_cfg_free:
+	dev_iommu_priv_set(dev, NULL);
 	kfree(cfg);
 out_free:
 	return ERR_PTR(ret);
@@ -2021,7 +2057,6 @@ static void arm_smmu_release_device(struct device *dev)
 	}
 
 	arm_smmu_rpm_put(cfg->smmu);
-
 	kfree(cfg);
 }
 
@@ -2694,12 +2729,16 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		return PTR_ERR(smmu);
 
 	num_irqs = platform_irq_count(pdev);
+	if (num_irqs < 0)
+		return dev_err_probe(dev, num_irqs, "failed to count interrupts\n");
+
+	/* Leave at least one context IRQ and avoid adding untrusted counts. */
+	if (global_irqs >= num_irqs || pmu_irqs >= num_irqs - global_irqs)
+		return dev_err_probe(dev, -ENODEV,
+				     "found %d interrupts, no context IRQ after %u global and %u PMU IRQs\n",
+				     num_irqs, global_irqs, pmu_irqs);
 
 	smmu->num_context_irqs = num_irqs - global_irqs - pmu_irqs;
-	if (smmu->num_context_irqs <= 0)
-		return dev_err_probe(dev, -ENODEV,
-				"found %d interrupts but expected at least %d\n",
-				num_irqs, global_irqs + pmu_irqs + 1);
 
 	smmu->irqs = devm_kcalloc(dev, smmu->num_context_irqs,
 				  sizeof(*smmu->irqs), GFP_KERNEL);

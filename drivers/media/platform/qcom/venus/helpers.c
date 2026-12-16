@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 #include <linux/kernel.h>
 #include <media/videobuf2-dma-contig.h>
+#include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 #include <asm/div64.h>
 
@@ -566,6 +567,32 @@ static bool is_dynamic_bufmode(struct venus_inst *inst)
 	return caps->cap_bufs_mode_dynamic;
 }
 
+static void venus_remove_reg_buf(struct venus_inst *inst, struct venus_buffer *buf)
+{
+	spin_lock(&inst->registeredbufs_lock);
+	if (buf->reg_list.next)
+		list_del_init(&buf->reg_list);
+	spin_unlock(&inst->registeredbufs_lock);
+}
+
+void venus_helper_remove_reg_buf(struct venus_inst *inst, struct vb2_buffer *vb)
+{
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		venus_remove_reg_buf(inst, to_venus_buffer(to_vb2_v4l2_buffer(vb)));
+}
+EXPORT_SYMBOL_GPL(venus_helper_remove_reg_buf);
+
+void venus_helper_reset_reg_bufs(struct venus_inst *inst)
+{
+	struct venus_buffer *buf, *n;
+
+	spin_lock(&inst->registeredbufs_lock);
+	list_for_each_entry_safe(buf, n, &inst->registeredbufs, reg_list)
+		list_del_init(&buf->reg_list);
+	spin_unlock(&inst->registeredbufs_lock);
+}
+EXPORT_SYMBOL_GPL(venus_helper_reset_reg_bufs);
+
 int venus_helper_unregister_bufs(struct venus_inst *inst)
 {
 	struct venus_buffer *buf, *n;
@@ -578,7 +605,7 @@ int venus_helper_unregister_bufs(struct venus_inst *inst)
 	list_for_each_entry_safe(buf, n, &inst->registeredbufs, reg_list) {
 		fill_buffer_desc(buf, &bd, true);
 		ret = hfi_session_unset_buffers(inst, &bd);
-		list_del_init(&buf->reg_list);
+		venus_remove_reg_buf(inst, buf);
 	}
 
 	return ret;
@@ -1382,6 +1409,10 @@ static void delayed_process_buf_func(struct work_struct *work)
 
 	if (!(inst->streamon_out & inst->streamon_cap))
 		goto unlock;
+	/* Pair with flush completion before releasing delayed buffers. */
+	if (inst->core->is_osborn && (smp_load_acquire(&inst->osborn_decoder_flush_type) ||
+				      READ_ONCE(inst->session_error)))
+		goto unlock;
 
 	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list) {
 		if (buf->flags & HFI_BUFFERFLAG_READONLY)
@@ -1397,17 +1428,36 @@ unlock:
 	mutex_unlock(&inst->lock);
 }
 
-void venus_helper_release_buf_ref(struct venus_inst *inst, unsigned int idx)
+void venus_helper_release_buf_ref(struct venus_inst *inst, unsigned int idx,
+				  u32 packet_buffer)
 {
-	struct venus_buffer *buf;
+	struct venus_buffer *buf, *ref = NULL;
+
+	spin_lock(&inst->registeredbufs_lock);
+	if (inst->registeredbufs_closing || READ_ONCE(inst->session_error) ||
+	    test_bit(0, &inst->core->sys_error))
+		goto unlock;
 
 	list_for_each_entry(buf, &inst->registeredbufs, reg_list) {
-		if (buf->vb.vb2_buf.index == idx) {
-			buf->flags &= ~HFI_BUFFERFLAG_READONLY;
-			schedule_work(&inst->delayed_process_work);
+		bool match = inst->core->is_osborn ?
+			packet_buffer && buf->dma_addr == packet_buffer :
+			buf->vb.vb2_buf.index == idx;
+
+		if (!match || !(buf->flags & HFI_BUFFERFLAG_READONLY))
+			continue;
+		/* A legacy address match cannot distinguish duplicate imports. */
+		if (ref)
+			goto unlock;
+		ref = buf;
+		if (!inst->core->is_osborn)
 			break;
-		}
 	}
+	if (ref) {
+		ref->flags &= ~HFI_BUFFERFLAG_READONLY;
+		schedule_work(&inst->delayed_process_work);
+	}
+unlock:
+	spin_unlock(&inst->registeredbufs_lock);
 }
 EXPORT_SYMBOL_GPL(venus_helper_release_buf_ref);
 
@@ -1471,8 +1521,11 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
 
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		spin_lock(&inst->registeredbufs_lock);
 		list_add_tail(&buf->reg_list, &inst->registeredbufs);
+		spin_unlock(&inst->registeredbufs_lock);
+	}
 
 	return 0;
 }
@@ -1586,7 +1639,7 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 		venus_helper_free_dpb_bufs(inst);
 
 		venus_pm_load_scale(inst);
-		INIT_LIST_HEAD(&inst->registeredbufs);
+		venus_helper_reset_reg_bufs(inst);
 	}
 
 	venus_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
@@ -1607,6 +1660,32 @@ void venus_helper_vb2_stop_streaming(struct vb2_queue *q)
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_stop_streaming);
 
+/* Report the legacy event without changing firmware or vb2 error handling. */
+static void venus_osborn_queue_error_event(struct venus_inst *inst)
+{
+	struct v4l2_event event = {};
+
+	switch (READ_ONCE(inst->error)) {
+	case HFI_ERR_SYS_MAX_SESSIONS_REACHED:
+		event.type = V4L2_EVENT_MSM_VIDC_MAX_CLIENTS;
+		break;
+	case HFI_ERR_SYS_INSUFFICIENT_RESOURCES:
+	case HFI_ERR_SYS_UNSUPPORTED_DOMAIN:
+	case HFI_ERR_SYS_UNSUPPORTED_CODEC:
+	case HFI_ERR_SESSION_UNSUPPORTED_PROPERTY:
+	case HFI_ERR_SESSION_UNSUPPORTED_SETTING:
+	case HFI_ERR_SESSION_INSUFFICIENT_RESOURCES:
+	case HFI_ERR_SESSION_UNSUPPORTED_STREAM:
+		event.type = V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED;
+		break;
+	default:
+		event.type = V4L2_EVENT_MSM_VIDC_SYS_ERROR;
+		break;
+	}
+
+	v4l2_event_queue_fh(&inst->fh, &event);
+}
+
 void venus_helper_vb2_queue_error(struct venus_inst *inst)
 {
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
@@ -1616,6 +1695,8 @@ void venus_helper_vb2_queue_error(struct venus_inst *inst)
 	vb2_queue_error(q);
 	q = v4l2_m2m_get_dst_vq(m2m_ctx);
 	vb2_queue_error(q);
+	if (inst->core->is_osborn)
+		venus_osborn_queue_error_event(inst);
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_queue_error);
 

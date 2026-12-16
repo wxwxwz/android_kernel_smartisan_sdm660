@@ -7,6 +7,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
+#include <linux/fs.h>
 #include <linux/idr.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
@@ -2181,7 +2182,8 @@ static const struct file_operations fastrpc_fops = {
 	.open = fastrpc_device_open,
 	.release = fastrpc_device_release,
 	.unlocked_ioctl = fastrpc_device_ioctl,
-	.compat_ioctl = fastrpc_device_ioctl,
+	/* Fixed-width UAPI, with a compat pointer at the ioctl boundary. */
+	.compat_ioctl = compat_ptr_ioctl,
 };
 
 static int fastrpc_cb_probe(struct platform_device *pdev)

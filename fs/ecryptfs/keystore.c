@@ -1141,6 +1141,7 @@ decrypt_pki_encrypted_session_key(struct ecryptfs_auth_tok *auth_tok,
 	struct ecryptfs_message *msg = NULL;
 	char *auth_tok_sig;
 	char *payload = NULL;
+	size_t key_size;
 	size_t payload_len = 0;
 	int rc;
 
@@ -1186,6 +1187,13 @@ decrypt_pki_encrypted_session_key(struct ecryptfs_auth_tok *auth_tok,
 					 crypt_stat->cipher_mode);
 	if (rc)
 		goto out;
+	key_size = ecryptfs_get_key_size_to_restore_key(
+			auth_tok->session_key.decrypted_key_size, crypt_stat);
+	if (!key_size) {
+		rc = -EINVAL;
+		goto out;
+	}
+	/* Never mark an ICE key valid without a hardware transform. */
 	if (ecryptfs_osborn && !strcmp(full_cipher, "aes_xts")) {
 		rc = -EOPNOTSUPP;
 		goto out;
@@ -1193,7 +1201,7 @@ decrypt_pki_encrypted_session_key(struct ecryptfs_auth_tok *auth_tok,
 	auth_tok->session_key.flags |= ECRYPTFS_CONTAINS_DECRYPTED_KEY;
 	memcpy(crypt_stat->key, auth_tok->session_key.decrypted_key,
 	       auth_tok->session_key.decrypted_key_size);
-	crypt_stat->key_size = auth_tok->session_key.decrypted_key_size;
+	crypt_stat->key_size = key_size;
 	crypt_stat->flags |= ECRYPTFS_KEY_VALID;
 	if (ecryptfs_verbosity > 0)
 		ecryptfs_printk(KERN_DEBUG, "Recovered file key (%zu bytes)\n",
@@ -1467,15 +1475,9 @@ parse_tag_3_packet(struct ecryptfs_crypt_stat *crypt_stat,
 		crypt_stat->key_size = 24;
 		break;
 	default:
-		crypt_stat->key_size =
-			(*new_auth_tok)->session_key.encrypted_key_size;
-	}
-	if (crypt_stat->cipher_mode[0]) {
-		/* Verify the private record length before selecting any transform. */
-		crypt_stat->key_size = 32;
-		if (!ecryptfs_record_bytes(crypt_stat) ||
-		    ecryptfs_record_bytes(crypt_stat) !=
-		    (*new_auth_tok)->session_key.encrypted_key_size) {
+		crypt_stat->key_size = ecryptfs_get_key_size_to_restore_key(
+				(*new_auth_tok)->session_key.encrypted_key_size, crypt_stat);
+		if (!crypt_stat->key_size) {
 			rc = -EINVAL;
 			goto out_free;
 		}

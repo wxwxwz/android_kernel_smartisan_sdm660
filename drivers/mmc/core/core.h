@@ -123,6 +123,15 @@ static inline void mmc_record_sdio_pm(struct mmc_host *host, bool resume,
 #endif
 
 extern bool mmc_is_osborn;
+bool mmc_can_scale_clk(struct mmc_host *host);
+int mmc_clk_scaling_sysfs_init(struct mmc_host *host);
+void mmc_clk_scaling_sysfs_exit(struct mmc_host *host);
+unsigned long mmc_get_max_frequency(struct mmc_host *host);
+int mmc_init_clk_scaling(struct mmc_host *host, unsigned int floor,
+			 unsigned int ceiling);
+void mmc_exit_clk_scaling(struct mmc_card *card);
+int mmc_suspend_clk_scaling(struct mmc_card *card);
+int mmc_resume_clk_scaling(struct mmc_card *card);
 void mmc_clk_scaling_start_busy(struct mmc_host *host, struct mmc_request *mrq);
 void mmc_clk_scaling_stop_busy(struct mmc_host *host, struct mmc_request *mrq);
 void mmc_deferred_scaling(struct mmc_host *host, struct mmc_request *mrq);
@@ -132,7 +141,7 @@ int mmc_osborn_fallback_sdr104(struct mmc_card *card);
 #ifdef CONFIG_DEBUG_FS
 #ifdef CONFIG_MMC_RING_BUFFER
 bool mmc_skip_clk_scale_freq_update(struct mmc_host *host);
-void mmc_osborn_log_init(struct mmc_host *host);
+void mmc_clk_scaling_clear_vote(struct mmc_host *host);
 void mmc_osborn_clock_change(struct mmc_host *host);
 unsigned int mmc_osborn_last_clock(struct mmc_host *host);
 void mmc_osborn_record(struct mmc_host *host, struct mmc_request *mrq, bool done);

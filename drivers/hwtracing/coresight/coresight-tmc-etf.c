@@ -689,7 +689,7 @@ static int tmc_panic_sync_etf(struct coresight_device *csdev)
 
 	dev_dbg(&csdev->dev, "%s: success\n", __func__);
 out:
-	CS_UNLOCK(drvdata->base);
+	CS_LOCK(drvdata->base);
 	return 0;
 }
 
@@ -808,6 +808,7 @@ int tmc_read_unprepare_etb(struct tmc_drvdata *drvdata)
 	char *buf = NULL;
 	enum tmc_mode mode;
 	unsigned long flags;
+	int ret = 0;
 
 	/* config types are set a boot time and never change */
 	if (WARN_ON_ONCE(drvdata->config_type != TMC_CONFIG_TYPE_ETB &&
@@ -816,19 +817,16 @@ int tmc_read_unprepare_etb(struct tmc_drvdata *drvdata)
 
 	raw_spin_lock_irqsave(&drvdata->spinlock, flags);
 
-	if (drvdata->aborting) {
-		drvdata->reading = false;
-		raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
-		return 0;
-	}
+	if (drvdata->aborting)
+		goto out;
 
 	/* Re-enable the TMC if need be */
 	if (coresight_get_mode(drvdata->csdev) == CS_MODE_SYSFS) {
 		/* There is no point in reading a TMC in HW FIFO mode */
 		mode = readl_relaxed(drvdata->base + TMC_MODE);
 		if (mode != TMC_MODE_CIRCULAR_BUFFER) {
-			raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
-			return -EINVAL;
+			ret = -EINVAL;
+			goto out;
 		}
 		/*
 		 * The trace run will continue with the same allocated trace
@@ -853,6 +851,7 @@ int tmc_read_unprepare_etb(struct tmc_drvdata *drvdata)
 		drvdata->buf = NULL;
 	}
 
+out:
 	drvdata->reading = false;
 	raw_spin_unlock_irqrestore(&drvdata->spinlock, flags);
 
@@ -862,5 +861,5 @@ int tmc_read_unprepare_etb(struct tmc_drvdata *drvdata)
 	 */
 	kfree(buf);
 
-	return 0;
+	return ret;
 }

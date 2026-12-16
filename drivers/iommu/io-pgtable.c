@@ -7,10 +7,15 @@
  * Author: Will Deacon <will.deacon@arm.com>
  */
 
+#define pr_fmt(fmt) "io-pgtable: " fmt
+
+#include <linux/atomic.h>
 #include <linux/bug.h>
 #include <linux/debugfs.h>
 #include <linux/init.h>
+#include <linux/module.h>
 #include <linux/of.h>
+#include <linux/seq_file.h>
 #include <linux/io-pgtable.h>
 #include <linux/kernel.h>
 #include <linux/types.h>
@@ -31,6 +36,13 @@ static int __init osborn_lpae_stats_init(void)
 }
 early_initcall(osborn_lpae_stats_init);
 
+static int osborn_lpae_pages_show(struct seq_file *s, void *unused)
+{
+	seq_printf(s, "%d\n", atomic_read(&osborn_lpae_pages));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(osborn_lpae_pages);
+
 static int __init osborn_lpae_debugfs_init(void)
 {
 	struct dentry *root, *dir;
@@ -44,7 +56,7 @@ static int __init osborn_lpae_debugfs_init(void)
 
 	dir = debugfs_create_dir("io-pgtable", root);
 	if (!IS_ERR_OR_NULL(dir))
-		debugfs_create_atomic_t("pages", 0600, dir, &osborn_lpae_pages);
+		debugfs_create_file("pages", 0400, dir, NULL, &osborn_lpae_pages_fops);
 	return 0;
 }
 postcore_initcall(osborn_lpae_debugfs_init);
@@ -128,11 +140,8 @@ struct io_pgtable_ops *alloc_io_pgtable_ops(enum io_pgtable_fmt fmt,
 	if (fmt >= IO_PGTABLE_NUM_FMTS)
 		return NULL;
 
-	if (check_custom_allocator(fmt, cfg))
-		return NULL;
-
 	fns = io_pgtable_init_table[fmt];
-	if (!fns)
+	if (!fns || check_custom_allocator(fmt, cfg))
 		return NULL;
 
 	iop = fns->alloc(cfg, cookie);

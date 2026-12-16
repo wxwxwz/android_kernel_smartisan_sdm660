@@ -4,6 +4,16 @@
  */
 #include <linux/dma-map-ops.h>
 
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+static void *dma_dummy_alloc(struct device *dev, size_t size, dma_addr_t *dma_handle,
+			     gfp_t flags, unsigned long attrs)
+{
+	*dma_handle = DMA_MAPPING_ERROR;
+	dev_WARN_ONCE(dev, 1, "DMA allocation failed, check arch_setup_dma_ops\n");
+	return NULL;
+}
+#endif
+
 static int dma_dummy_mmap(struct device *dev, struct vm_area_struct *vma,
 		void *cpu_addr, dma_addr_t dma_addr, size_t size,
 		unsigned long attrs)
@@ -50,6 +60,9 @@ static int dma_dummy_supported(struct device *hwdev, u64 mask)
 }
 
 const struct dma_map_ops dma_dummy_ops = {
+#ifdef CONFIG_OSBORN_CORE_COMPAT
+	.alloc			= dma_dummy_alloc,
+#endif
 	.mmap                   = dma_dummy_mmap,
 	.map_page               = dma_dummy_map_page,
 	.unmap_page             = dma_dummy_unmap_page,

@@ -5,6 +5,7 @@
 #include <linux/sched/cputime.h>
 #include <linux/tsacct_kern.h>
 #include "sched.h"
+#include "osborn.h"
 #include <linux/cpufreq_times.h>
 #include <trace/hooks/sched.h>
 #undef TRACE_INCLUDE_PATH
@@ -53,6 +54,54 @@ static void irqtime_account_delta(struct irqtime *irqtime, u64 delta,
 	u64_stats_update_end(&irqtime->sync);
 }
 
+#ifdef CONFIG_OSBORN_CPU_QOS
+/*
+ * The factory scheduler uses 100 Hz jiffies for the IRQ history. The
+ * target HZ may differ; keep the 10 ms period without changing its tick.
+ * Only the owning CPU updates the sample, with local IRQs disabled.
+ */
+struct osborn_irq_sample {
+	u64 sum;
+	u64 avg;
+	u64 stamp;
+};
+
+static DEFINE_PER_CPU(struct osborn_irq_sample, osborn_irq_samples);
+
+static void osborn_account_irqtime(s64 delta, u64 wallclock)
+{
+	struct osborn_irq_sample *s = this_cpu_ptr(&osborn_irq_samples);
+	u64 tick = div_u64(wallclock, 10 * NSEC_PER_MSEC);
+	u64 gap = tick - s->stamp;
+
+	if (unlikely(delta < 0 || (s64)gap < 0))
+		return;
+	if (gap) {
+		/* OEM scales both numerator and denominator by the gap. */
+		u64 prev = gap < 10 ? s->avg * 3 / 4 : 0;
+
+		WRITE_ONCE(s->avg, prev + s->sum);
+		s->sum = 0;
+		/* Publish the completed average before its new timestamp. */
+		smp_store_release(&s->stamp, tick);
+	}
+	s->sum += delta;
+}
+
+u64 osborn_irqload(int cpu)
+{
+	struct osborn_irq_sample *s = &per_cpu(osborn_irq_samples, cpu);
+	u64 tick = div_u64(local_clock(), 10 * NSEC_PER_MSEC);
+	u64 stamp;
+
+	/* Pair with the timestamp release before reading the average. */
+	stamp = smp_load_acquire(&s->stamp);
+
+	/* A simultaneous IRQ can advance the stamp past our time sample. */
+	return (s64)(tick - stamp) < 3 ? READ_ONCE(s->avg) : 0;
+}
+#endif
+
 /*
  * Called after incrementing preempt_count on {soft,}irq_enter
  * and before decrementing preempt_count on {soft,}irq_exit.
@@ -63,14 +112,16 @@ void irqtime_account_irq(struct task_struct *curr, unsigned int offset)
 	unsigned int pc;
 	s64 delta;
 	int cpu;
-	bool irq_start = true;
+	u64 wallclock;
+	bool account = true;
 
 	if (!irqtime_enabled())
 		return;
 
 	cpu = smp_processor_id();
-	delta = sched_clock_cpu(cpu) - irqtime->irq_start_time;
-	irqtime->irq_start_time += delta;
+	wallclock = sched_clock_cpu(cpu);
+	delta = wallclock - irqtime->irq_start_time;
+	irqtime->irq_start_time = wallclock;
 	pc = irq_count() - offset;
 
 	/*
@@ -81,13 +132,17 @@ void irqtime_account_irq(struct task_struct *curr, unsigned int offset)
 	 */
 	if (pc & HARDIRQ_MASK) {
 		irqtime_account_delta(irqtime, delta, CPUTIME_IRQ);
-		irq_start = false;
 	} else if ((pc & SOFTIRQ_OFFSET) && curr != this_cpu_ksoftirqd()) {
 		irqtime_account_delta(irqtime, delta, CPUTIME_SOFTIRQ);
-		irq_start = false;
+	} else {
+		account = false;
 	}
 
-	trace_android_rvh_account_irq(curr, cpu, delta, irq_start);
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (account && osborn_sched_active())
+		osborn_account_irqtime(delta, wallclock);
+#endif
+	trace_android_rvh_account_irq(curr, cpu, delta, !account);
 }
 
 static u64 irqtime_tick_accounted(u64 maxtime)

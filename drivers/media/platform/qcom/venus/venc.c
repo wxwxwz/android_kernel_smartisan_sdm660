@@ -289,9 +289,11 @@ static int venc_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	inst->width = format.fmt.pix_mp.width;
 	inst->height = format.fmt.pix_mp.height;
 
-	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		inst->fmt_out = fmt;
-	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		if (inst->core->is_osborn)
+			inst->input_buf_size = pixmp->plane_fmt[0].sizeimage;
+	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		inst->fmt_cap = fmt;
 		inst->output_buf_size = pixmp->plane_fmt[0].sizeimage;
 	}
@@ -327,6 +329,12 @@ static int venc_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	}
 
 	venc_try_fmt_common(inst, f);
+	if (inst->core->is_osborn) {
+		u32 size = f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ?
+			inst->output_buf_size : inst->input_buf_size;
+
+		pixmp->plane_fmt[0].sizeimage = max(pixmp->plane_fmt[0].sizeimage, size);
+	}
 
 	return 0;
 }
@@ -513,7 +521,16 @@ static int venc_enum_frameintervals(struct file *file, void *fh,
 static int venc_subscribe_event(struct v4l2_fh *fh,
 				const struct v4l2_event_subscription *sub)
 {
+	struct venus_inst *inst = container_of(fh, struct venus_inst, fh);
+
 	switch (sub->type) {
+	case V4L2_EVENT_MSM_VIDC_FLUSH_DONE:
+	case V4L2_EVENT_MSM_VIDC_SYS_ERROR:
+	case V4L2_EVENT_MSM_VIDC_MAX_CLIENTS:
+	case V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED:
+		if (!inst->core->is_osborn || sub->id)
+			return -EINVAL;
+		return v4l2_event_subscribe(fh, sub, 30, NULL);
 	case V4L2_EVENT_EOS:
 		return v4l2_event_subscribe(fh, sub, 2, NULL);
 	case V4L2_EVENT_CTRL:
@@ -523,6 +540,35 @@ static int venc_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
+static int venc_try_encoder_cmd(struct file *file, void *fh,
+				struct v4l2_encoder_cmd *cmd)
+{
+	struct venus_inst *inst = to_inst(file);
+
+	if (inst->core->is_osborn && cmd->cmd == V4L2_ENC_QCOM_CMD_FLUSH)
+		return cmd->flags & ~(V4L2_QCOM_CMD_FLUSH_OUTPUT |
+				      V4L2_QCOM_CMD_FLUSH_CAPTURE) ? -EINVAL : 0;
+
+	return v4l2_m2m_ioctl_try_encoder_cmd(file, fh, cmd);
+}
+
+static int venc_osborn_flush(struct venus_inst *inst, u32 flags)
+{
+	int ret = -EBUSY;
+	/* Factory encoders accepted input-only without sending a command. */
+	if (flags == V4L2_QCOM_CMD_FLUSH_OUTPUT)
+		return 0;
+
+	mutex_lock(&inst->lock);
+	if (!inst->streamon_out || !inst->streamon_cap ||
+	    inst->enc_state != VENUS_ENC_STATE_ENCODING || inst->state != INST_START)
+		goto unlock;
+	ret = hfi_session_osborn_encoder_flush(inst);
+unlock:
+	mutex_unlock(&inst->lock);
+	return ret;
+}
+
 static int
 venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 {
@@ -530,9 +576,11 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 	struct hfi_frame_data fdata = {0};
 	int ret = 0;
 
-	ret = v4l2_m2m_ioctl_try_encoder_cmd(file, fh, cmd);
+	ret = venc_try_encoder_cmd(file, fh, cmd);
 	if (ret)
 		return ret;
+	if (inst->core->is_osborn && cmd->cmd == V4L2_ENC_QCOM_CMD_FLUSH)
+		return venc_osborn_flush(inst, cmd->flags);
 
 	mutex_lock(&inst->lock);
 
@@ -595,7 +643,7 @@ static const struct v4l2_ioctl_ops venc_ioctl_ops = {
 	.vidioc_enum_frameintervals = venc_enum_frameintervals,
 	.vidioc_subscribe_event = venc_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
-	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
+	.vidioc_try_encoder_cmd = venc_try_encoder_cmd,
 	.vidioc_encoder_cmd = venc_encoder_cmd,
 };
 
@@ -1085,6 +1133,8 @@ static int venc_queue_setup(struct vb2_queue *q,
 			    unsigned int sizes[], struct device *alloc_devs[])
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
+	struct hfi_buffer_requirements bufreq;
+	const bool osborn = inst->core->is_osborn;
 	unsigned int num, min = 4;
 	int ret;
 
@@ -1138,16 +1188,31 @@ static int venc_queue_setup(struct vb2_queue *q,
 		sizes[0] = venus_helper_get_framesz(inst->fmt_out->pixfmt,
 						    inst->out_width,
 						    inst->out_height);
+		if (osborn)
+			sizes[0] = max(sizes[0], inst->input_buf_size);
 		inst->input_buf_size = sizes[0];
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		*num_planes = inst->fmt_cap->num_planes;
+		if (osborn) {
+			ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq);
+			if (ret)
+				break;
+			min = max3(min, bufreq.count_actual,
+				   hfi_bufreq_get_count_min(&bufreq, inst->core->res->hfi_version));
+			if (min > VB2_MAX_FRAME) {
+				ret = -EINVAL;
+				break;
+			}
+		}
 		*num_buffers = max(*num_buffers, min);
 		inst->num_output_bufs = *num_buffers;
 		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
 						    inst->width,
 						    inst->height);
 		sizes[0] = max(sizes[0], inst->output_buf_size);
+		if (osborn)
+			sizes[0] = max(sizes[0], bufreq.size);
 		inst->output_buf_size = sizes[0];
 		break;
 	default:
@@ -1186,7 +1251,7 @@ static void venc_release_session(struct venus_inst *inst)
 	mutex_unlock(&inst->lock);
 
 	venus_pm_load_scale(inst);
-	INIT_LIST_HEAD(&inst->registeredbufs);
+	venus_helper_reset_reg_bufs(inst);
 	venus_pm_release_core(inst);
 
 	venc_pm_put(inst, false);
@@ -1195,13 +1260,9 @@ static void venc_release_session(struct venus_inst *inst)
 static void venc_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
-	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	mutex_lock(&inst->lock);
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-		if (!list_empty(&inst->registeredbufs))
-			list_del_init(&buf->reg_list);
+	venus_helper_remove_reg_buf(inst, vb);
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
@@ -1223,7 +1284,8 @@ static int venc_verify_conf(struct venus_inst *inst)
 		return ret;
 
 	if (inst->num_output_bufs < bufreq.count_actual ||
-	    inst->num_output_bufs < hfi_bufreq_get_count_min(&bufreq, ver))
+	    inst->num_output_bufs < hfi_bufreq_get_count_min(&bufreq, ver) ||
+	    (inst->core->is_osborn && inst->output_buf_size < bufreq.size))
 		return -EINVAL;
 
 	ret = venus_helper_get_bufreq(inst, HFI_BUFFER_INPUT, &bufreq);
@@ -1390,9 +1452,25 @@ static void venc_event_notify(struct venus_inst *inst, u32 event,
 	}
 }
 
+static void venc_osborn_flush_done(struct venus_inst *inst, u32 type, u32 error)
+{
+	struct v4l2_event event = {};
+	u32 flags = V4L2_QCOM_CMD_FLUSH_OUTPUT | V4L2_QCOM_CMD_FLUSH_CAPTURE;
+
+	if (type == HFI_FLUSH_ALL && error == HFI_ERR_NONE) {
+		event.type = V4L2_EVENT_MSM_VIDC_FLUSH_DONE;
+		memcpy(event.u.data, &flags, sizeof(flags));
+	} else {
+		event.type = V4L2_EVENT_MSM_VIDC_SYS_ERROR;
+	}
+
+	v4l2_event_queue_fh(&inst->fh, &event);
+}
+
 static const struct hfi_inst_ops venc_hfi_ops = {
 	.buf_done = venc_buf_done,
 	.event_notify = venc_event_notify,
+	.flush_done = venc_osborn_flush_done,
 };
 
 static const struct v4l2_m2m_ops venc_m2m_ops = {
@@ -1463,6 +1541,7 @@ static int venc_open(struct file *file)
 
 	INIT_LIST_HEAD(&inst->dpbbufs);
 	INIT_LIST_HEAD(&inst->registeredbufs);
+	spin_lock_init(&inst->registeredbufs_lock);
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);
@@ -1529,6 +1608,7 @@ static int venc_close(struct file *file)
 	struct venus_inst *inst = to_inst(file);
 
 	venc_pm_get(inst);
+	atomic_set(&inst->osborn_encoder_flush_pending, 0);
 	venus_close_common(inst, file);
 	inst->enc_state = VENUS_ENC_STATE_DEINIT;
 	venc_pm_put(inst, false);

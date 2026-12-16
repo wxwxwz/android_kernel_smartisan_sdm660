@@ -4,6 +4,8 @@
 #ifndef __AUDIO_NOTIFIER_H_
 #define __AUDIO_NOTIFIER_H_
 
+#include <linux/errno.h>
+#include <linux/kconfig.h>
 #include <linux/notifier.h>
 
 /* State of the notifier domain */
@@ -35,7 +37,20 @@ struct audio_notifier_cb_data {
 	int domain;
 };
 
+#if IS_REACHABLE(CONFIG_SND_SOC_OSBORN)
 int audio_notifier_register(char *client_name, int domain, struct notifier_block *nb);
 int audio_notifier_deregister(char *client_name);
+#else
+static inline int audio_notifier_register(char *client_name, int domain,
+					  struct notifier_block *nb)
+{
+	return -ENODEV;
+}
+
+static inline int audio_notifier_deregister(char *client_name)
+{
+	return 0;
+}
+#endif
 
 #endif

@@ -267,5 +267,6 @@ struct max98927_priv {
 	unsigned int provider;
 	unsigned int digital_gain;
 	bool tdm_mode;
+	bool reset_after_component;
 };
 #endif

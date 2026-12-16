@@ -18,7 +18,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 
-#include "../clk.h"
+#include "clk-debug.h"
 #include "clk-branch.h"
 
 static bool osborn_voted_delay __ro_after_init;

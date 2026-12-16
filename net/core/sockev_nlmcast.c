@@ -40,7 +40,7 @@ void sockev_notify(unsigned long event, struct socket *sock)
 }
 
 /* Protocol 22 is also reserved for SMC. Never register over that transport. */
-#if !IS_ENABLED(CONFIG_SMC)
+#ifdef CONFIG_SOCKEV_NLMCAST
 #include <uapi/linux/sockev.h>
 
 static_assert(sizeof(struct sknlsockevmsg) == 56);
@@ -117,7 +117,7 @@ static int __init sockev_init(void)
 	if (!of_machine_is_compatible("smartisan,osborn"))
 		return 0;
 	sockev_enabled = true;
-#if !IS_ENABLED(CONFIG_SMC)
+#ifdef CONFIG_SOCKEV_NLMCAST
 	return sockev_client_init();
 #else
 	return 0;

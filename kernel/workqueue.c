@@ -3381,7 +3381,8 @@ __acquires(&pool->lock)
 static void process_scheduled_works(struct worker *worker)
 {
 	struct work_struct *work;
-	bool first = true;
+	/* Osborn rescuers already account for progress at the pool head. */
+	bool first = !osborn_retry_delay || !worker->rescue_wq;
 
 	while ((work = list_first_entry_or_null(&worker->scheduled,
 						struct work_struct, entry))) {
@@ -3507,7 +3508,17 @@ static bool assign_rescuer_work(struct pool_workqueue *pwq, struct worker *rescu
 
 	/* find the next work item to rescue */
 	list_for_each_entry_safe_from(work, n, &pool->worklist, entry) {
-		if (get_work_pwq(work) == pwq && assign_work(work, rescuer, &n)) {
+		if (get_work_pwq(work) != pwq)
+			continue;
+
+		/* Removing work behind a stalled head is not progress for it. */
+		if (osborn_retry_delay &&
+		    (list_is_first(&work->entry, &pool->worklist) ||
+		     (work->entry.prev == &cursor->entry &&
+		      list_is_first(&cursor->entry, &pool->worklist))))
+			pool->watchdog_ts = jiffies;
+
+		if (assign_work(work, rescuer, &n)) {
 			pwq->stats[PWQ_STAT_RESCUED]++;
 			/* put the cursor for next search */
 			list_move_tail(&cursor->entry, &n->entry);

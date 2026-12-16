@@ -961,6 +961,7 @@ void update_rq_clock(struct rq *rq)
 		return;
 	rq->clock += delta;
 
+	osborn_ravg_exec_clock(rq);
 	update_rq_clock_task(rq, delta);
 }
 EXPORT_SYMBOL_GPL(update_rq_clock);
@@ -2223,9 +2224,11 @@ static __always_inline void osborn_trace_queue(struct rq *rq,
 					       struct task_struct *p, bool enqueue)
 {
 #ifdef CONFIG_OSBORN_CPU_QOS
-	if (trace_sched_enq_deq_task_enabled() && osborn_track_idle)
+	if (trace_sched_enq_deq_task_enabled() && osborn_track_idle) {
+		osborn_ravg_trace_exec(rq, p);
 		trace_sched_enq_deq_task(p, enqueue, rq->nr_running,
 					 rq->cfs.avg.load_avg, rq->rt.rt_nr_running);
+	}
 #endif
 }
 
@@ -2244,6 +2247,10 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 	trace_android_rvh_enqueue_task(rq, p, flags);
 	rq->queue_mask |= p->sched_class->queue_mask;
 	p->sched_class->enqueue_task(rq, p, flags);
+	/* RT, DL and stop own their class queue edges. */
+	if (p->sched_class == &fair_sched_class && p->se.on_rq && !p->se.sched_delayed)
+		osborn_ravg_enqueue(rq, p);
+	osborn_ravg_finish_migrate(rq, p, flags & ENQUEUE_MIGRATED);
 	osborn_st_enqueue(p, cpu_of(rq));
 	osborn_trace_queue(rq, p, true);
 	trace_android_rvh_after_enqueue_task(rq, p, flags);
@@ -2278,6 +2285,8 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	 * Must be before ->dequeue_task() because ->dequeue_task() can 'fail'
 	 * and mark the task ->sched_delayed.
 	 */
+	if (p->sched_class == &fair_sched_class)
+		osborn_ravg_dequeue(rq, p);
 	osborn_st_dequeue(p, cpu_of(rq));
 	uclamp_rq_dec(rq, p);
 	rq->queue_mask |= p->sched_class->queue_mask;
@@ -2386,6 +2395,7 @@ EXPORT_SYMBOL_GPL(deactivate_task);
 
 static void block_task(struct rq *rq, struct task_struct *p, unsigned long task_state)
 {
+	bool dequeued;
 	int flags = DEQUEUE_NOCLOCK;
 
 	p->sched_contributes_to_load =
@@ -2407,7 +2417,9 @@ static void block_task(struct rq *rq, struct task_struct *p, unsigned long task_
 	 *
 	 * After this, schedule() must not care about p->state any more.
 	 */
-	if (dequeue_task(rq, p, DEQUEUE_SLEEP | flags))
+	dequeued = dequeue_task(rq, p, DEQUEUE_SLEEP | flags);
+	osborn_ravg_block(rq, p);
+	if (dequeued)
 		__block_task(rq, p);
 }
 
@@ -2745,6 +2757,7 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
 	if (detached)
 		goto attach;
 
+	osborn_ravg_stage_migrate(rq, new_cpu, p);
 	deactivate_task(rq, p, DEQUEUE_NOCLOCK);
 	set_task_cpu(p, new_cpu);
 
@@ -4103,7 +4116,7 @@ static void do_activate_blocked_waiter(struct rq *target_rq, struct task_struct 
 		 */
 		if (p->in_iowait) {
 			delayacct_blkio_end(p);
-			atomic_dec(&task_rq(p)->nr_iowait);
+			osborn_ravg_iowait(task_rq(p), false);
 		}
 
 		if (task_cpu(p) != target_cpu) {
@@ -4383,7 +4396,7 @@ static inline void _trace_sched_pe_return_migration(struct task_struct *p)
 
 static void
 ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
-		 struct rq_flags *rf)
+		 struct rq_flags *rf, const struct osborn_ravg_wake *history)
 {
 	int en_flags = ENQUEUE_WAKEUP | ENQUEUE_NOCLOCK;
 
@@ -4402,10 +4415,13 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 	else
 	if (p->in_iowait) {
 		delayacct_blkio_end(p);
-		atomic_dec(&task_rq(p)->nr_iowait);
+		osborn_ravg_iowait(task_rq(p), false);
 	}
 
+	osborn_ravg_waking(rq, p);
 	activate_task(rq, p, en_flags);
+	if (history)
+		osborn_ravg_wake_finish(rq, p, history);
 	wakeup_preempt(rq, p, wake_flags);
 
 	ttwu_do_wakeup(p);
@@ -4471,6 +4487,7 @@ static int ttwu_runnable(struct task_struct *p, int wake_flags)
 	update_rq_clock(rq);
 	if (p->se.sched_delayed) {
 		proxy_remove_from_sleeping_owner(p);
+		osborn_ravg_waking(rq, p);
 		enqueue_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_DELAYED);
 	}
 	if (proxy_needs_return(rq, p)) {
@@ -4506,15 +4523,19 @@ void sched_ttwu_pending(void *arg)
 	update_rq_clock(rq);
 
 	llist_for_each_entry_safe(p, t, llist, wake_entry.llist) {
+		struct osborn_ravg_wake history = { };
 		int wake_flags;
+
 		if (WARN_ON_ONCE(p->on_cpu))
 			smp_cond_load_acquire(&p->on_cpu, !VAL);
 
+		/* Reject a history handoff before repairing native CPU placement. */
+		osborn_ravg_wakelist_take(rq, p, &history);
 		if (WARN_ON_ONCE(task_cpu(p) != cpu_of(rq)))
 			set_task_cpu(p, cpu_of(rq));
 
 		wake_flags = p->sched_remote_wakeup ? WF_MIGRATED : 0;
-		ttwu_do_activate(rq, p, wake_flags, &rf);
+		ttwu_do_activate(rq, p, wake_flags, &rf, &history);
 		rq_unlock(rq, &rf);
 		activate_blocked_waiters(rq, p, wake_flags);
 		rq_lock(rq, &rf);
@@ -4662,15 +4683,21 @@ static inline bool ttwu_queue_cond(struct task_struct *p, int cpu)
 	return false;
 }
 
-static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
+static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags,
+				int src_cpu, bool account_remote)
 {
-	bool cond = false;
+	bool cond = false, native;
 
 	trace_android_rvh_ttwu_cond(cpu, &cond);
 
-	if ((sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu)) ||
-			cond) {
+	native = sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu);
+	if (native || cond) {
 		sched_clock_cpu(cpu); /* Sync clocks across CPUs */
+		if (account_remote) {
+			if (cond || !(wake_flags & WF_MIGRATED))
+				src_cpu = -1;
+			osborn_ravg_wakelist_publish(p, cpu, src_cpu);
+		}
 		__ttwu_queue_wakelist(p, cpu, wake_flags);
 		return true;
 	}
@@ -4678,17 +4705,21 @@ static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 	return false;
 }
 
-static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags)
+static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags, int src_cpu,
+			bool account_remote)
 {
+	struct osborn_ravg_wake history = { };
 	struct rq *rq = cpu_rq(cpu);
 	struct rq_flags rf;
 
-	if (ttwu_queue_wakelist(p, cpu, wake_flags))
+	if (ttwu_queue_wakelist(p, cpu, wake_flags, src_cpu, account_remote))
 		return;
 
 	rq_lock(rq, &rf);
 	update_rq_clock(rq);
-	ttwu_do_activate(rq, p, wake_flags, &rf);
+	if (wake_flags & WF_MIGRATED)
+		osborn_ravg_wake_prepare(rq, p, src_cpu, &history);
+	ttwu_do_activate(rq, p, wake_flags, &rf, &history);
 	rq_unlock(rq, &rf);
 }
 
@@ -4905,6 +4936,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 * in set_current_state() that the waiting thread does.
 	 */
 	scoped_guard (raw_spinlock_irqsave, &p->pi_lock) {
+		int src_cpu;
+
 		smp_mb__after_spinlock();
 
 		if (!ttwu_state_match(p, state, &success))
@@ -5002,7 +5035,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 * scheduling.
 		 */
 		if (smp_load_acquire(&p->on_cpu) &&
-		    ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
+		    ttwu_queue_wakelist(p, task_cpu(p), wake_flags, -1,
+					!(state & TASK_WAKING)))
 			break;
 
 		/*
@@ -5019,10 +5053,11 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		trace_android_rvh_try_to_wake_up(p);
 
 		cpu = select_task_rq(p, p->wake_cpu, &wake_flags);
-		if (task_cpu(p) != cpu) {
+		src_cpu = task_cpu(p);
+		if (src_cpu != cpu) {
 			if (p->in_iowait) {
 				delayacct_blkio_end(p);
-				atomic_dec(&task_rq(p)->nr_iowait);
+				osborn_ravg_iowait(task_rq(p), false);
 			}
 
 			wake_flags |= WF_MIGRATED;
@@ -5040,7 +5075,8 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 			p->wake_cpu = cpu;
 		}
 
-		ttwu_queue(p, cpu, wake_flags);
+		/* A wildcard wake mask may include an already-published wake. */
+		ttwu_queue(p, cpu, wake_flags, src_cpu, !(state & TASK_WAKING));
 	}
 out:
 	activate_blocked_waiters(cpu_rq(task_cpu(p)), p, wake_flags);
@@ -5616,7 +5652,13 @@ void wake_up_new_task(struct task_struct *p)
 	post_init_entity_util_avg(p);
 	trace_android_rvh_new_task_stats(p);
 
+#ifdef CONFIG_OSBORN_RAVG
+	osborn_ravg_start(rq, p);
+#endif
 	activate_task(rq, p, ENQUEUE_NOCLOCK | ENQUEUE_INITIAL);
+#ifdef CONFIG_OSBORN_RAVG
+	osborn_ravg_cancel_start(rq, p);
+#endif
 	trace_sched_wakeup_new(p);
 	wakeup_preempt(rq, p, wake_flags);
 	if (p->sched_class->task_woken) {
@@ -6408,6 +6450,12 @@ void sched_tick(void)
 	struct rq_flags rf;
 	unsigned long hw_pressure;
 	u64 resched_latency;
+#ifdef CONFIG_OSBORN_RAVG
+	struct osborn_cycle_sample sample = { };
+
+	if (osborn_sched_active() && !is_idle_task(current))
+		osborn_ravg_sample(cpu, &sample);
+#endif
 
 	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE))
 		arch_scale_freq_tick();
@@ -6428,6 +6476,10 @@ void sched_tick(void)
 		resched_curr(rq);
 
 	donor->sched_class->task_tick(rq, donor, 0);
+#ifdef CONFIG_OSBORN_RAVG
+	if (osborn_sched_active())
+		osborn_ravg_tick(rq, &sample);
+#endif
 	if (sched_feat(LATENCY_WARN))
 		resched_latency = cpu_resched_latency(rq);
 	calc_global_load_tick(rq);
@@ -7945,6 +7997,13 @@ keep_resched:
 	rq->last_seen_need_resched_ns = 0;
 
 	trace_android_rvh_schedule(prev, next, rq);
+#ifdef CONFIG_OSBORN_RAVG
+	if (osborn_sched_active() || prev->osborn_ravg || next->osborn_ravg) {
+		u64 wallclock = ktime_get_mono_fast_ns();
+
+		osborn_ravg_switch(rq, prev, next, wallclock);
+	}
+#endif
 	is_switch = prev != next;
 	if (likely(is_switch)) {
 		rq->nr_switches++;
@@ -9699,6 +9758,9 @@ void __init sched_init(void)
 #endif
 
 	wait_bit_init();
+#ifdef CONFIG_OSBORN_RAVG
+	osborn_ravg_init();
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	ptr += 2 * nr_cpu_ids * sizeof(void **);
@@ -11482,7 +11544,12 @@ EXPORT_SYMBOL_GPL(sched_prio_to_wmult);
 
 void call_trace_sched_update_nr_running(struct rq *rq, int count)
 {
-        trace_sched_update_nr_running_tp(rq, count);
+	trace_sched_update_nr_running_tp(rq, count);
+#ifdef CONFIG_OSBORN_CPU_QOS
+	if (count && trace_sched_nr_running_enabled() && osborn_sched_active())
+		trace_sched_nr_running(cpu_of(rq), count, rq->nr_running,
+				       rq->clock_task);
+#endif
 }
 
 #ifdef CONFIG_SCHED_MM_CID

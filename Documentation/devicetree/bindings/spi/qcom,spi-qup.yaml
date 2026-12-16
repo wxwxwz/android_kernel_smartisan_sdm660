@@ -50,6 +50,10 @@ properties:
   interrupts:
     maxItems: 1
 
+  qcom,rt-priority:
+    type: boolean
+    description: Run the SPI message pump with real-time scheduling priority.
+
   operating-points-v2: true
 
   power-domains:

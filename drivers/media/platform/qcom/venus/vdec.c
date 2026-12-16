@@ -562,8 +562,12 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	int ret;
 
 	switch (sub->type) {
+	case V4L2_EVENT_MSM_VIDC_FLUSH_DONE:
 	case V4L2_EVENT_MSM_VIDC_PORT_SETTINGS_CHANGED_SUFFICIENT:
 	case V4L2_EVENT_MSM_VIDC_PORT_SETTINGS_CHANGED_INSUFFICIENT:
+	case V4L2_EVENT_MSM_VIDC_SYS_ERROR:
+	case V4L2_EVENT_MSM_VIDC_MAX_CLIENTS:
+	case V4L2_EVENT_MSM_VIDC_HW_UNSUPPORTED:
 		if (!inst->core->is_osborn || sub->id)
 			return -EINVAL;
 		return v4l2_event_subscribe(fh, sub, 30, NULL);
@@ -582,6 +586,53 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
+static int vdec_try_decoder_cmd(struct file *file, void *fh,
+				struct v4l2_decoder_cmd *cmd)
+{
+	struct venus_inst *inst = to_inst(file);
+
+	if (inst->core->is_osborn && cmd->cmd == V4L2_DEC_QCOM_CMD_FLUSH)
+		return cmd->flags & ~(V4L2_QCOM_CMD_FLUSH_OUTPUT |
+				      V4L2_QCOM_CMD_FLUSH_CAPTURE) ? -EINVAL : 0;
+	return v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
+}
+
+static int vdec_osborn_flush(struct venus_inst *inst, u32 flags)
+{
+	u32 type = HFI_FLUSH_ALL;
+	int ret = -EBUSY;
+
+	if (flags == V4L2_QCOM_CMD_FLUSH_OUTPUT)
+		return 0;
+
+	mutex_lock(&inst->lock);
+	if (!inst->streamon_out || !inst->streamon_cap || inst->state != INST_START)
+		goto unlock;
+	if (inst->codec_state == VENUS_DEC_STATE_DRC &&
+	    flags == V4L2_QCOM_CMD_FLUSH_CAPTURE)
+		type = HFI_FLUSH_OUTPUT;
+	else if (inst->codec_state != VENUS_DEC_STATE_DECODING)
+		goto unlock;
+	ret = hfi_session_osborn_decoder_flush(inst, type);
+unlock:
+	mutex_unlock(&inst->lock);
+	return ret;
+}
+
+static int vdec_qbuf(struct file *file, void *fh, struct v4l2_buffer *b)
+{
+	struct venus_inst *inst = to_inst(file);
+
+	if (inst->core->is_osborn) {
+		/* Pair with the acknowledgment before accepting new buffers. */
+		if (smp_load_acquire(&inst->osborn_decoder_flush_type))
+			return -EBUSY;
+		if (READ_ONCE(inst->session_error))
+			return -EIO;
+	}
+	return v4l2_m2m_ioctl_qbuf(file, fh, b);
+}
+
 static int
 vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 {
@@ -590,11 +641,23 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 	struct hfi_frame_data fdata = {0};
 	int ret;
 
-	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
+	/* The factory decoder reserves this command without implementing it. */
+	if (inst->core->is_osborn && cmd->cmd == V4L2_DEC_QCOM_CMD_RECONFIG_HINT)
+		return -ENOTSUPP;
+
+	ret = vdec_try_decoder_cmd(file, fh, cmd);
 	if (ret)
 		return ret;
+	if (inst->core->is_osborn && cmd->cmd == V4L2_DEC_QCOM_CMD_FLUSH)
+		return vdec_osborn_flush(inst, cmd->flags);
 
 	mutex_lock(&inst->lock);
+
+	/* Observe the completed flush before starting another command. */
+	if (inst->core->is_osborn && smp_load_acquire(&inst->osborn_decoder_flush_type)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 
 	if (cmd->cmd == V4L2_DEC_CMD_STOP) {
 		/*
@@ -652,7 +715,7 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
 	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
-	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
+	.vidioc_qbuf = vdec_qbuf,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
@@ -661,7 +724,7 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_enum_framesizes = vdec_enum_framesizes,
 	.vidioc_subscribe_event = vdec_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
-	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
+	.vidioc_try_decoder_cmd = vdec_try_decoder_cmd,
 	.vidioc_decoder_cmd = vdec_decoder_cmd,
 };
 
@@ -1376,7 +1439,7 @@ static void vdec_session_release(struct venus_inst *inst)
 
 	venus_helper_free_dpb_bufs(inst);
 	venus_pm_load_scale(inst);
-	INIT_LIST_HEAD(&inst->registeredbufs);
+	venus_helper_reset_reg_bufs(inst);
 	mutex_unlock(&inst->lock);
 
 	venus_pm_release_core(inst);
@@ -1395,13 +1458,9 @@ static int vdec_buf_init(struct vb2_buffer *vb)
 static void vdec_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(vb->vb2_queue);
-	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
-	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	mutex_lock(&inst->lock);
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-		if (!list_empty(&inst->registeredbufs))
-			list_del_init(&buf->reg_list);
+	venus_helper_remove_reg_buf(inst, vb);
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
@@ -1418,6 +1477,14 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 	vdec_pm_get_put(inst);
 
 	mutex_lock(&inst->lock);
+
+	/* Close the race with a flush starting after the ioctl's busy check. */
+	if (inst->core->is_osborn && (smp_load_acquire(&inst->osborn_decoder_flush_type) ||
+				      READ_ONCE(inst->session_error))) {
+		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+		mutex_unlock(&inst->lock);
+		return;
+	}
 
 	if (inst->next_buf_last && V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
 	    inst->codec_state == VENUS_DEC_STATE_DRC) {
@@ -1495,7 +1562,9 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 		vbuf->sequence = inst->sequence_out++;
 	}
 
-	venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
+	/* Empty-buffer completions have no timestamp for a decoded frame. */
+	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || !inst->core->is_osborn)
+		venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
 
 	if (hfi_flags & HFI_BUFFERFLAG_READONLY)
 		venus_helper_acquire_buf_ref(vbuf);
@@ -1684,7 +1753,7 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
 			vdec_event_change(inst, data, false);
 			break;
 		case HFI_EVENT_RELEASE_BUFFER_REFERENCE:
-			venus_helper_release_buf_ref(inst, data->tag);
+			venus_helper_release_buf_ref(inst, data->tag, data->packet_buffer);
 			break;
 		default:
 			break;
@@ -1695,15 +1764,42 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
 	}
 }
 
-static void vdec_flush_done(struct venus_inst *inst)
+static void vdec_flush_done(struct venus_inst *inst, u32 type, u32 error)
 {
 	dev_dbg(inst->core->dev_dec, VDBGH "flush done\n");
+}
+
+static void vdec_osborn_flush_done(struct venus_inst *inst, u32 type, u32 error, bool notify)
+{
+	struct v4l2_event event = {};
+	u32 flags = V4L2_QCOM_CMD_FLUSH_CAPTURE;
+
+	spin_lock(&inst->registeredbufs_lock);
+	if (inst->registeredbufs_closing)
+		goto unlock;
+	if (error == HFI_ERR_NONE)
+		schedule_work(&inst->delayed_process_work);
+	if (!notify)
+		goto unlock;
+
+	if (error == HFI_ERR_NONE) {
+		if (type == HFI_FLUSH_ALL)
+			flags |= V4L2_QCOM_CMD_FLUSH_OUTPUT;
+		event.type = V4L2_EVENT_MSM_VIDC_FLUSH_DONE;
+		memcpy(event.u.data, &flags, sizeof(flags));
+	} else {
+		event.type = V4L2_EVENT_MSM_VIDC_SYS_ERROR;
+	}
+	v4l2_event_queue_fh(&inst->fh, &event);
+unlock:
+	spin_unlock(&inst->registeredbufs_lock);
 }
 
 static const struct hfi_inst_ops vdec_hfi_ops = {
 	.buf_done = vdec_buf_done,
 	.event_notify = vdec_event_notify,
 	.flush_done = vdec_flush_done,
+	.osborn_decoder_flush_done = vdec_osborn_flush_done,
 };
 
 static void vdec_inst_init(struct venus_inst *inst)
@@ -1782,6 +1878,7 @@ static int vdec_open(struct file *file)
 
 	INIT_LIST_HEAD(&inst->dpbbufs);
 	INIT_LIST_HEAD(&inst->registeredbufs);
+	spin_lock_init(&inst->registeredbufs_lock);
 	INIT_LIST_HEAD(&inst->internalbufs);
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);
@@ -1857,6 +1954,9 @@ static int vdec_close(struct file *file)
 	struct venus_inst *inst = to_inst(file);
 
 	vdec_pm_get(inst);
+	spin_lock(&inst->registeredbufs_lock);
+	inst->registeredbufs_closing = true;
+	spin_unlock(&inst->registeredbufs_lock);
 	cancel_work_sync(&inst->delayed_process_work);
 	venus_close_common(inst, file);
 	ida_destroy(&inst->dpb_ids);

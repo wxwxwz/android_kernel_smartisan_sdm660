@@ -429,6 +429,12 @@ enum sdhci_cookie {
 	COOKIE_MAPPED,		/* mapped by sdhci_prepare_data() */
 };
 
+enum sdhci_power_policy {
+	SDHCI_PERFORMANCE_MODE,
+	SDHCI_POWER_SAVE_MODE,
+	SDHCI_POWER_POLICY_NUM,
+};
+
 struct sdhci_osborn_diag {
 	ktime_t data_start;
 	struct ratelimit_state dump_rs;

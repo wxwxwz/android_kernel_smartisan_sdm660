@@ -40,6 +40,16 @@ properties:
     description:
       Indicates that the setting of RTC time is allowed by the host CPU.
 
+  qcom,qpnp-rtc-write:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Legacy Osborn policy permitting a direct hardware time write.
+    enum: [0, 1]
+
+  qcom,qpnp-rtc-alarm-pwrup:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Retain a programmed PMIC alarm during shutdown on Osborn.
+    enum: [0, 1]
+
   nvmem-cells:
     items:
       - description:
@@ -62,6 +72,16 @@ properties:
       variable 882f8c2b-9646-435f-8de5-f208ff80c1bd-RTCInfo
 
   wakeup-source: true
+
+if:
+  properties:
+    compatible:
+      contains:
+        const: qcom,pm8941-rtc
+else:
+  properties:
+    qcom,qpnp-rtc-write: false
+    qcom,qpnp-rtc-alarm-pwrup: false
 
 required:
   - compatible

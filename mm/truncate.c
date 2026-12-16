@@ -500,10 +500,6 @@ EXPORT_SYMBOL(truncate_inode_pages_range);
 
 /* Osborn compatibility entry points for explicit page-cache scrubbing. */
 void truncate_inode_pages_range_fill_zero(struct address_space *mapping,
-					  loff_t lstart, loff_t lend);
-void truncate_inode_pages_fill_zero(struct address_space *mapping, loff_t lstart);
-
-void truncate_inode_pages_range_fill_zero(struct address_space *mapping,
 					  loff_t lstart, loff_t lend)
 {
 	do_truncate_inode_pages_range(mapping, lstart, lend, true);

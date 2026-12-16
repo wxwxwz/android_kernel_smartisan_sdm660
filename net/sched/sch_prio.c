@@ -19,11 +19,9 @@
 #include <net/pkt_cls.h>
 
 /* Factory tc appends a byte to the standard 20-byte PRIO attribute. */
-struct osborn_prio_qopt {
-	struct tc_prio_qopt standard;
-	u8 enable_flow;
-	u8 reserved[3];
-};
+static_assert(sizeof(struct tc_prio_qopt) == 20);
+static_assert(offsetof(struct osborn_prio_qopt, enable_flow) == 20);
+static_assert(sizeof(struct osborn_prio_qopt) == 24);
 
 struct prio_sched_data {
 	int bands;

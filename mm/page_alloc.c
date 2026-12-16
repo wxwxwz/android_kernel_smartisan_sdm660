@@ -2211,10 +2211,16 @@ static __always_inline struct page *__rmqueue_cma_fallback(struct zone *zone,
 					unsigned int order)
 {
 	atomic_t *users = osborn_cma_users(zone);
+	struct page *page = NULL;
 
-	if (users && atomic_read(users))
-		return NULL;
-	return __rmqueue_smallest(zone, order, MIGRATE_CMA);
+	if (!users || !atomic_read(users))
+		page = __rmqueue_smallest(zone, order, MIGRATE_CMA);
+
+	/* Successful allocations were traced by __rmqueue_smallest(). */
+	if (users && !page)
+		trace_mm_page_alloc_zone_locked(NULL, order, MIGRATE_CMA, false);
+
+	return page;
 }
 #else
 static inline struct page *__rmqueue_cma_fallback(struct zone *zone,

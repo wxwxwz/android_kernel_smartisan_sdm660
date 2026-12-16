@@ -8,6 +8,7 @@
 #include <linux/export.h>
 #include <linux/debugfs.h>
 #include <linux/fs.h>
+#include <linux/kstrtox.h>
 #include <linux/of.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -19,6 +20,7 @@
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mmc/ring_buffer.h>
 #include <linux/mmc/sd.h>
 
 #include "../sdhci-log.h"
@@ -363,12 +365,13 @@ DEFINE_DEBUGFS_ATTRIBUTE(mmc_caps2_fops, mmc_caps_get, mmc_caps2_set,
 
 #ifdef CONFIG_MMC_RING_BUFFER
 /* Same history depth as the factory four-page, 256-byte text ring. */
-#define MMC_LOG_DEPTH (4 * PAGE_SIZE / 256)
+#define MMC_LOG_DEPTH MMC_TRACE_RBUF_NUM_EVENTS
 
 struct mmc_log_entry {
 	u64 stamp;
-	bool sdhci, freeze;
+	bool sdhci, freeze, text_event;
 	union {
+		char text[MMC_TRACE_EVENT_SZ];
 		struct {
 			u32 clock, opcode, arg, blocks, bytes, response;
 			int tag, error;
@@ -384,6 +387,7 @@ struct mmc_log_entry {
 };
 
 struct mmc_osborn_log {
+	struct mmc_host *host;
 	unsigned long clk_ts;
 	unsigned int old_rate, last_clock;
 	unsigned int max_frequency;
@@ -392,18 +396,39 @@ struct mmc_osborn_log {
 	u64 bkops[8];
 	bool bkops_enabled, stopped, err_occurred;
 	spinlock_t lock;
-	unsigned int next, count;
+	unsigned int next, count, generation;
 	struct mmc_log_entry entries[MMC_LOG_DEPTH];
 };
 
-void mmc_osborn_log_init(struct mmc_host *host)
+void mmc_trace_init(struct mmc_host *host)
 {
 	struct mmc_osborn_log *log = kvzalloc(sizeof(*log), GFP_KERNEL);
 
-	if (log)
+	if (log) {
 		spin_lock_init(&log->lock);
+		log->host = host;
+	}
 	host->osborn_log = log;
 }
+
+void mmc_trace_free(struct mmc_host *host)
+{
+	kvfree(host->osborn_log);
+	host->osborn_log = NULL;
+}
+
+void mmc_stop_tracing(struct mmc_host *host)
+{
+	struct mmc_osborn_log *log = host->osborn_log;
+	unsigned long flags;
+
+	if (!log)
+		return;
+	spin_lock_irqsave(&log->lock, flags);
+	WRITE_ONCE(log->stopped, true);
+	spin_unlock_irqrestore(&log->lock, flags);
+}
+EXPORT_SYMBOL_GPL(mmc_stop_tracing);
 
 /*
  * set_ios is serialized by the core. Preserve the last non-zero rate
@@ -449,15 +474,36 @@ static void mmc_log_append(struct mmc_osborn_log *log, struct mmc_log_entry entr
 	/* Commit the final register snapshot and freeze under the same lock. */
 	if (log->stopped)
 		goto out;
-	log->stopped = entry.freeze;
-	entry.stamp = ktime_get_ns();
+	WRITE_ONCE(log->stopped, entry.freeze);
+	if (!entry.stamp)
+		entry.stamp = ktime_get_ns();
 	log->entries[log->next] = entry;
+	log->generation++;
 	log->next = (log->next + 1) % MMC_LOG_DEPTH;
 	if (log->count < MMC_LOG_DEPTH)
 		log->count++;
 out:
 	spin_unlock_irqrestore(&log->lock, flags);
 }
+
+void mmc_trace_write(struct mmc_host *host, const char *fmt, ...)
+{
+	struct mmc_osborn_log *log = host->osborn_log;
+	struct mmc_log_entry entry = { .text_event = true };
+	va_list args;
+	int len;
+
+	if (!log || READ_ONCE(log->stopped))
+		return;
+	entry.stamp = ktime_get_ns();
+	len = scnprintf(entry.text, sizeof(entry.text), "<%u> %llu: %s: ",
+			(unsigned int)raw_smp_processor_id(), entry.stamp, mmc_hostname(host));
+	va_start(args, fmt);
+	vscnprintf(entry.text + len, sizeof(entry.text) - len, fmt, args);
+	va_end(args);
+	mmc_log_append(log, entry);
+}
+EXPORT_SYMBOL_GPL(mmc_trace_write);
 
 /* Only called with static __func__ strings from the MMC core. */
 void mmc_record_card_pm(struct mmc_host *host, const char *func, bool done, int err)
@@ -516,6 +562,65 @@ void mmc_osborn_record(struct mmc_host *host, struct mmc_request *mrq, bool done
 	mmc_log_append(log, entry);
 }
 
+static __printf(2, 3) void mmc_trace_print(struct seq_file *s, const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	if (s)
+		seq_vprintf(s, fmt, args);
+	else
+		vprintk(fmt, args);
+	va_end(args);
+}
+
+static void mmc_trace_emit(struct seq_file *s, const struct mmc_log_entry *e,
+			   bool latest)
+{
+	char text[MMC_TRACE_EVENT_SZ + 64], *msg = text;
+	unsigned int j;
+	int left = sizeof(text);
+
+	if (latest) {
+		int n = scnprintf(msg, left, "latest_event: ");
+
+		msg += n;
+		left -= n;
+	}
+	if (e->text_event) {
+		size_t len = strlen(e->text);
+
+		while (len && e->text[len - 1] == '\n')
+			len--;
+		scnprintf(msg, left, "%.*s", (int)len, e->text);
+	} else if (e->sdhci) {
+		int n = scnprintf(msg, left, "%llu sdhci %s", e->stamp, e->label);
+
+		msg += n;
+		left -= n;
+		for (j = 0; j < e->nr_values; j++) {
+			n = scnprintf(msg, left, " %08x", e->values[j]);
+			msg += n;
+			left -= n;
+		}
+	} else if (e->pm_func) {
+		scnprintf(msg, left, "%llu %s: %s clk=%u err=%d",
+			  e->stamp, e->pm_func, e->done ? "Exit" : "Enter",
+			  e->clock, e->error);
+	} else if (e->sdio_pm) {
+		scnprintf(msg, left, "%llu mmc_sdio_%s: %s clk=%u err=%d",
+			  e->stamp, e->resume ? "resume" : "suspend",
+			  e->done ? "Exit" : "Enter", e->clock, e->error);
+	} else {
+		scnprintf(msg, left,
+			  "%llu %s tag=%d cmd=%d arg=%08x clk=%u %c blocks=%u bytes=%u resp=%08x err=%d",
+			  e->stamp, e->done ? "done" : "start", e->tag, (int)e->opcode,
+			  e->arg, e->clock, !e->blocks ? '-' : e->write ? 'W' : 'R',
+			  e->blocks, e->bytes, e->response, e->error);
+	}
+	mmc_trace_print(s, "%s\n", text);
+}
+
 static int mmc_ring_buffer_show(struct seq_file *s, void *unused)
 {
 	const struct mmc_osborn_log *copy = s->private;
@@ -523,38 +628,37 @@ static int mmc_ring_buffer_show(struct seq_file *s, void *unused)
 
 	for (i = 0; i < copy->count; i++) {
 		unsigned int idx = (copy->next + MMC_LOG_DEPTH - copy->count + i) % MMC_LOG_DEPTH;
-		const struct mmc_log_entry *e = &copy->entries[idx];
 
-		if (i + 1 == copy->count)
-			seq_printf(s, "latest_event: ");
-		if (e->sdhci) {
-			unsigned int j;
-
-			seq_printf(s, "%llu sdhci %s", e->stamp, e->label);
-			for (j = 0; j < e->nr_values; j++)
-				seq_printf(s, " %08x", e->values[j]);
-			seq_printf(s, "\n");
-			continue;
-		}
-		if (e->pm_func) {
-			seq_printf(s, "%llu %s: %s clk=%u err=%d\n",
-				   e->stamp, e->pm_func, e->done ? "Exit" : "Enter",
-				   e->clock, e->error);
-			continue;
-		}
-		if (e->sdio_pm) {
-			seq_printf(s, "%llu mmc_sdio_%s: %s clk=%u err=%d\n",
-				   e->stamp, e->resume ? "resume" : "suspend",
-				   e->done ? "Exit" : "Enter", e->clock, e->error);
-			continue;
-		}
-		seq_printf(s, "%llu %s tag=%d cmd=%d arg=%08x clk=%u %c blocks=%u bytes=%u resp=%08x err=%d\n",
-			   e->stamp, e->done ? "done" : "start", e->tag, (int)e->opcode,
-			   e->arg, e->clock, !e->blocks ? '-' : e->write ? 'W' : 'R',
-			   e->blocks, e->bytes, e->response, e->error);
+		mmc_trace_emit(s, &copy->entries[idx], i + 1 == copy->count);
 	}
 	return 0;
 }
+
+void mmc_dump_trace_buffer(struct mmc_host *host, struct seq_file *s)
+{
+	struct mmc_osborn_log *log = host->osborn_log;
+	unsigned int count, start, i, generation;
+	struct mmc_log_entry entry;
+	unsigned long flags;
+
+	if (!log)
+		return;
+
+	spin_lock_irqsave(&log->lock, flags);
+	count = log->count;
+	start = (log->next + MMC_LOG_DEPTH - count) % MMC_LOG_DEPTH;
+	generation = log->generation;
+	for (i = 0; i < count; i++) {
+		if (generation != log->generation)
+			break;
+		entry = log->entries[(start + i) % MMC_LOG_DEPTH];
+		spin_unlock_irqrestore(&log->lock, flags);
+		mmc_trace_emit(s, &entry, i + 1 == count);
+		spin_lock_irqsave(&log->lock, flags);
+	}
+	spin_unlock_irqrestore(&log->lock, flags);
+}
+EXPORT_SYMBOL_GPL(mmc_dump_trace_buffer);
 
 static int mmc_ring_buffer_open(struct inode *inode, struct file *file)
 {
@@ -581,6 +685,33 @@ bool mmc_skip_clk_scale_freq_update(struct mmc_host *host)
 {
 	return host->osborn_log && READ_ONCE(host->osborn_log->skip_clk_scale_freq_update);
 }
+
+static ssize_t mmc_skip_clk_scale_write(struct file *file, const char __user *buf,
+					size_t count, loff_t *ppos)
+{
+	struct mmc_osborn_log *log = container_of(file->private_data,
+						  struct mmc_osborn_log,
+						  skip_clk_scale_freq_update);
+	bool skip;
+
+	/* Match debugfs_create_bool(): malformed writes leave the value alone. */
+	if (kstrtobool_from_user(buf, count, &skip))
+		return count;
+
+	mmc_claim_host(log->host);
+	WRITE_ONCE(log->skip_clk_scale_freq_update, skip);
+	mmc_clk_scaling_clear_vote(log->host);
+	mmc_release_host(log->host);
+	return count;
+}
+
+static const struct file_operations mmc_skip_clk_scale_fops = {
+	.owner		= THIS_MODULE,
+	.open		= simple_open,
+	.read		= debugfs_read_file_bool,
+	.write		= mmc_skip_clk_scale_write,
+	.llseek		= default_llseek,
+};
 
 static int mmc_scale_set(struct mmc_host *host, u64 val, bool limit)
 {
@@ -717,8 +848,9 @@ void mmc_add_host_debugfs(struct mmc_host *host)
 		log->max_frequency = host->f_max;
 		debugfs_create_file_unsafe("max_clock", 0600, root, host, &mmc_max_clock_fops);
 		debugfs_create_file_unsafe("scale", 0600, root, host, &mmc_scale_fops);
-		debugfs_create_bool("skip_clk_scale_freq_update", 0600, root,
-				    &log->skip_clk_scale_freq_update);
+		debugfs_create_file("skip_clk_scale_freq_update", 0600, root,
+				    &log->skip_clk_scale_freq_update,
+				    &mmc_skip_clk_scale_fops);
 		debugfs_create_bool("cmdq_task_history", 0600, root, &log->cmdq_thist_enabled);
 	} else {
 		debugfs_create_u32("max_clock", 0400, root, &host->f_max);
@@ -880,11 +1012,12 @@ void mmc_add_card_debugfs(struct mmc_card *card)
 
 	root = debugfs_create_dir(mmc_card_id(card), host->debugfs_root);
 	card->debugfs_root = root;
-	if (card->osborn)
+	if (card->osborn && mmc_card_mmc(card) && card->ext_csd.rev >= 6 &&
+	    card->osborn->max_packed_writes >= 3 && card->osborn->max_packed_reads >= 5)
 		debugfs_create_file("wr_pack_stats", 0600, root, card->osborn,
 				    &mmc_pack_stats_fops);
 #ifdef CONFIG_MMC_RING_BUFFER
-	if (host->osborn_log && mmc_card_mmc(card) &&
+	if (host->osborn_log && mmc_card_mmc(card) && card->ext_csd.rev >= 5 &&
 	    (card->ext_csd.man_bkops_en || card->ext_csd.auto_bkops_en)) {
 		mmc_osborn_stats_enable(host->osborn_log, false);
 		debugfs_create_file("bkops_stats", 0600, root, host,

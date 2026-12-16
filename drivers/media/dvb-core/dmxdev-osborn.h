@@ -22,6 +22,7 @@ static void osborn_replace_output(struct dmxdev *dev, struct dvb_ringbuffer *rin
 	if (owner == &dev->osborn_dvr) {
 		struct dmxdev_feed *feed;
 
+		osborn_dvr_record_reset(dev);
 		list_for_each_entry(feed, &dev->dvr_feeds, dvr_node)
 			feed->ts->buffer.priv_handle = next.buf;
 	}
@@ -37,6 +38,8 @@ static void osborn_replace_output(struct dmxdev *dev, struct dvb_ringbuffer *rin
 	} else {
 		vfree(prev);
 	}
+	if (owner == &dev->osborn_dvr && dev->osborn_source)
+		wake_up_all(&ring->queue);
 }
 
 static int osborn_import_output(struct dmxdev *dev, struct dvb_ringbuffer *ring,
@@ -94,6 +97,10 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 	unsigned long count = (unsigned long)arg;
 	int ret = 0;
 
+	lockdep_assert_held(&dev->mutex);
+	if (!filter)
+		lockdep_assert_held(&dev->osborn_read);
+
 	if (cmd == OSBORN_DMX_SET_BUFFER_MODE || cmd == OSBORN_DMX_SET_BUFFER) {
 		struct osborn_dmx_output next = {};
 		size_t size = filter ? 8192 : DVR_BUFFER_SIZE;
@@ -102,6 +109,15 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 
 		if (filter && filter->state >= DMXDEV_STATE_GO)
 			return -EBUSY;
+		if (filter && filter->osborn_idx)
+			return -EOPNOTSUPP;
+		if (!filter) {
+			osborn_dvr_index_retire_empty(dev);
+			if (osborn_dvr_index_active(dev) &&
+			    (cmd == OSBORN_DMX_SET_BUFFER ||
+			     *(u32 *)arg != OSBORN_DMX_BUFFER_MODE_INTERNAL))
+				return -EOPNOTSUPP;
+		}
 		if (cmd == OSBORN_DMX_SET_BUFFER)
 			return osborn_import_output(dev, ring, owner, arg);
 		mode = *(u32 *)arg;
@@ -136,8 +152,11 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 		ring->error = 0;
 		if (status->error == -EOVERFLOW && dvb_dmxdev_auto_flush_buffer(dev)) {
 			dvb_ringbuffer_flush(ring);
+			if (!filter)
+				osborn_dvr_record_reset(dev);
 			if (filter) {
 				osborn_events_reset(filter->osborn_events);
+				osborn_record_index_reset(filter, false);
 				filter->todo = 0;
 			}
 		}
@@ -150,6 +169,8 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 		DVB_RINGBUFFER_SKIP(ring, count);
 		if (filter)
 			osborn_events_consume(filter->osborn_events, count, ring->size);
+		else
+			osborn_dvr_record_consumed(dev, count);
 		break;
 	case OSBORN_DMX_FLUSH_BUFFER:
 		if (filter && filter->state != DMXDEV_STATE_GO) {
@@ -157,8 +178,11 @@ static int osborn_ring_ioctl(struct dmxdev *dev, struct dmxdev_filter *filter,
 			break;
 		}
 		dvb_ringbuffer_flush(ring);
+		if (!filter)
+			osborn_dvr_record_reset(dev);
 		if (filter) {
 			osborn_events_reset(filter->osborn_events);
+			osborn_record_index_reset(filter, false);
 			filter->todo = 0;
 		}
 		break;
@@ -255,6 +279,7 @@ struct osborn_insertion {
 	struct dmxdev_filter *filter;
 	u32 id, interval;
 	size_t size;
+	bool fixed_188;
 	u8 packets[];
 };
 
@@ -265,6 +290,30 @@ static bool osborn_insertion_valid(struct dmxdev_filter *f, size_t size)
 	       (f->params.pes.output == DMX_OUT_TS_TAP ||
 		f->params.pes.output == DMX_OUT_TSDEMUX_TAP) &&
 	       size && !(size % (f->osborn_out_format ? 192 : 188));
+}
+
+static bool osborn_dvr_index_insertions_ok(struct dmxdev_filter *f)
+{
+	struct osborn_insertion *ins;
+
+	if (f->osborn_out_format != OSBORN_DMX_TSP_FORMAT_188)
+		return list_empty(&f->osborn_insertions);
+	list_for_each_entry(ins, &f->osborn_insertions, node)
+		if (!ins->fixed_188)
+			return false;
+	return true;
+}
+
+static bool osborn_insertion_fixed_188(const u8 *data, size_t size)
+{
+	size_t i;
+
+	if (size > OSBORN_DVR_INDEX_INSERT_MAX || size % OSBORN_TS_PACKET_SIZE)
+		return false;
+	for (i = 0; i < size; i += OSBORN_TS_PACKET_SIZE)
+		if (data[i] != 0x47)
+			return false;
+	return true;
 }
 
 static void osborn_insert_packets(struct work_struct *work)
@@ -284,8 +333,22 @@ static void osborn_insert_packets(struct work_struct *work)
 	ring = f->params.pes.output == DMX_OUT_TS_TAP ? &dev->dvr_buffer : &f->buffer;
 	/* No partial packet writes, including when DVR is closed or replaced. */
 	if (ring->data && !ring->error && ins->size < dvb_ringbuffer_free(ring)) {
-		dvb_ringbuffer_write(ring, ins->packets, ins->size);
-		written = true;
+		if (ring == &dev->dvr_buffer) {
+			if (!dev->dvr_eos &&
+			    (!osborn_dvr_index_active(dev) ||
+			     (osborn_dvr_index_format(dev) == OSBORN_DMX_TSP_FORMAT_188 &&
+			      ins->fixed_188))) {
+				int ret = osborn_dvr_record_commit(dev, ins->packets, ins->size,
+								   NULL, 0);
+
+				if (ret)
+					ring->error = ret;
+				written = true;
+			}
+		} else {
+			dvb_ringbuffer_write(ring, ins->packets, ins->size);
+			written = true;
+		}
 	}
 	spin_unlock_irq(&dev->lock);
 	if (written)
@@ -329,6 +392,12 @@ static int osborn_set_insertion(struct dmxdev_filter *f,
 	if (copy_from_user(ins->packets, (const u8 __user *)arg->ts_packets, arg->size)) {
 		kvfree(ins);
 		return -EFAULT;
+	}
+	ins->fixed_188 = osborn_insertion_fixed_188(ins->packets, arg->size);
+	if (f->params.pes.output == DMX_OUT_TS_TAP && osborn_dvr_index_active(f->dev) &&
+	    (osborn_dvr_index_format(f->dev) != OSBORN_DMX_TSP_FORMAT_188 || !ins->fixed_188)) {
+		kvfree(ins);
+		return -EOPNOTSUPP;
 	}
 	ins->id = arg->identifier;
 	ins->interval = arg->repetition_time ? max(arg->repetition_time, 25U) : 0;

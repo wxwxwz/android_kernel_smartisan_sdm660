@@ -63,6 +63,8 @@ static DEFINE_SPINLOCK(freezer_delta_lock);
 static struct rtc_timer		rtctimer;
 static struct rtc_device	*rtcdev;
 static DEFINE_SPINLOCK(rtcdev_lock);
+static struct platform_device *factory_rtc_pdev;
+static bool factory_rtc_detaching;
 
 /**
  * alarmtimer_get_rtcdev - Return selected rtcdevice
@@ -95,11 +97,8 @@ static atomic_t factory_boot_replace = ATOMIC_INIT(0);
 
 bool alarmtimer_poweroff_supported(void)
 {
-	struct rtc_device *rtc = alarmtimer_get_rtcdev();
-
-	return rtc && of_machine_is_compatible("smartisan,osborn") &&
-	       rtc->dev.parent &&
-	       of_device_is_compatible(rtc->dev.parent->of_node, "qcom,pm8941-rtc");
+	guard(spinlock_irqsave)(&rtcdev_lock);
+	return factory_rtc_pdev != NULL;
 }
 EXPORT_SYMBOL_GPL(alarmtimer_poweroff_supported);
 
@@ -115,6 +114,8 @@ static bool factory_poweroff_next(ktime_t *deadline)
 	*deadline = next->expires;
 	return true;
 }
+
+static void factory_poweroff_queue(void);
 
 /* The RTC core has already imported the hardware alarm before registering it.
  * Call after RTC registration (including hctosys), not from class add_dev.
@@ -133,8 +134,13 @@ void alarmtimer_poweroff_init(struct rtc_device *rtc)
 
 	guard(mutex)(&factory_poweroff_lock);
 	if (factory_poweroff_armed || factory_boot_alarm_initialized ||
-	    atomic_read(&factory_boot_replace) || factory_poweroff_next(&deadline))
+	    atomic_read(&factory_boot_replace))
 		return;
+	/* A userspace timer can outlive an unbind/rebind of the PMIC. */
+	if (factory_poweroff_next(&deadline)) {
+		factory_poweroff_queue();
+		return;
+	}
 	if (rtc_read_alarm(rtc, &alarm) || !alarm.enabled ||
 	    rtc_valid_tm(&alarm.time) || rtc_read_time(rtc, &now))
 		return;
@@ -247,29 +253,34 @@ fail:
 static struct workqueue_struct *factory_poweroff_wq;
 static DECLARE_DELAYED_WORK(factory_poweroff_work, factory_poweroff_program);
 
+/* Publish the request under the same lock that withdraws the provider. */
+static bool factory_poweroff_schedule(bool replace)
+{
+	guard(spinlock_irqsave)(&rtcdev_lock);
+	if (!factory_rtc_pdev)
+		return false;
+	if (replace)
+		atomic_set(&factory_boot_replace, 1);
+	queue_delayed_work(factory_poweroff_wq, &factory_poweroff_work, 0);
+	return true;
+}
+
 /* This entry is called from the sleepable timerfd_settime path. */
 void set_power_on_alarm(void)
 {
-	if (!alarmtimer_poweroff_supported())
-		return;
-	atomic_set(&factory_boot_replace, 1);
-	queue_delayed_work(factory_poweroff_wq, &factory_poweroff_work, 0);
-	flush_delayed_work(&factory_poweroff_work);
+	if (factory_poweroff_schedule(true))
+		flush_delayed_work(&factory_poweroff_work);
 }
 
 static void factory_poweroff_queue(void)
 {
-	if (alarmtimer_poweroff_supported())
-		queue_delayed_work(factory_poweroff_wq, &factory_poweroff_work, 0);
+	factory_poweroff_schedule(false);
 }
 
 /* POSIX timer_set holds it_lock and cannot flush a sleepable RTC work item. */
 static void factory_poweroff_replace_queue(void)
 {
-	if (alarmtimer_poweroff_supported()) {
-		atomic_set(&factory_boot_replace, 1);
-		queue_delayed_work(factory_poweroff_wq, &factory_poweroff_work, 0);
-	}
+	factory_poweroff_schedule(true);
 }
 
 
@@ -286,13 +297,51 @@ bool alarmtimer_poweroff_should_persist(struct rtc_device *rtc)
 }
 EXPORT_SYMBOL_GPL(alarmtimer_poweroff_should_persist);
 
+/*
+ * Called by the PMIC provider before RTC devres unregisters the class
+ * device. The class remove callback itself runs with rtc->ops_lock held;
+ * draining RTC work there would deadlock against rtc_set_alarm().
+ */
+void alarmtimer_poweroff_exit(struct rtc_device *rtc)
+{
+	struct platform_device *pdev;
+
+	scoped_guard(spinlock_irqsave, &rtcdev_lock) {
+		if (!factory_rtc_pdev || rtc != rtcdev)
+			return;
+		factory_rtc_detaching = true;
+		pdev = factory_rtc_pdev;
+		factory_rtc_pdev = NULL;
+		rtcdev = NULL;
+	}
+
+	cancel_delayed_work_sync(&factory_poweroff_work);
+	platform_device_unregister(pdev);
+	rtc_timer_cancel(rtc, &rtctimer);
+	scoped_guard(mutex, &factory_poweroff_lock) {
+		if (factory_boot_alarm_initialized)
+			alarm_cancel(&factory_boot_alarm);
+		factory_boot_alarm_initialized = false;
+		factory_poweroff_armed = false;
+		factory_poweroff_rtc_seconds = 0;
+		atomic_set(&factory_boot_replace, 0);
+	}
+	module_put(rtc->owner);
+	put_device(&rtc->dev);
+
+	guard(spinlock_irqsave)(&rtcdev_lock);
+	factory_rtc_detaching = false;
+}
+EXPORT_SYMBOL_GPL(alarmtimer_poweroff_exit);
+
 static int alarmtimer_rtc_add_device(struct device *dev)
 {
 	struct rtc_device *rtc = to_rtc_device(dev);
 	struct platform_device *pdev;
+	bool factory;
 	int ret = 0;
 
-	if (rtcdev)
+	if (alarmtimer_get_rtcdev())
 		return -EBUSY;
 
 	if (!test_bit(RTC_FEATURE_ALARM, rtc->features))
@@ -300,14 +349,19 @@ static int alarmtimer_rtc_add_device(struct device *dev)
 	if (!device_may_wakeup(rtc->dev.parent))
 		return -1;
 
+	factory = factory_poweroff_wq && rtc->dev.parent &&
+		  of_device_is_compatible(rtc->dev.parent->of_node, "qcom,pm8941-rtc");
 	pdev = platform_device_register_data(dev, "alarmtimer",
 					     PLATFORM_DEVID_AUTO, NULL, 0);
 	if (!IS_ERR(pdev))
 		device_init_wakeup(&pdev->dev, true);
 
 	scoped_guard(spinlock_irqsave, &rtcdev_lock) {
-		if (!IS_ERR(pdev) && !rtcdev && try_module_get(rtc->owner)) {
+		if (!IS_ERR(pdev) && !rtcdev && !factory_rtc_detaching &&
+		    try_module_get(rtc->owner)) {
 			rtcdev = rtc;
+			if (factory)
+				factory_rtc_pdev = pdev;
 			/* hold a reference so it doesn't go away */
 			get_device(dev);
 			pdev = NULL;
@@ -316,7 +370,8 @@ static int alarmtimer_rtc_add_device(struct device *dev)
 		}
 	}
 
-	platform_device_unregister(pdev);
+	if (!IS_ERR_OR_NULL(pdev))
+		platform_device_unregister(pdev);
 	return ret;
 }
 

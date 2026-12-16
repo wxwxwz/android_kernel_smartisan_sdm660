@@ -847,6 +847,8 @@ static void ufshcd_device_reset(struct ufs_hba *hba)
 	int err;
 
 	err = ufshcd_vops_device_reset(hba);
+	if (err && err != -EOPNOTSUPP && to_hba_priv(hba)->osborn)
+		dev_warn(hba->dev, "%s: device reset failed: %d\n", __func__, err);
 
 	if (!err) {
 		ufshcd_set_ufs_dev_active(hba);
@@ -8927,6 +8929,14 @@ static int ufshcd_reset_and_restore(struct ufs_hba *hba)
 		spin_lock_irqsave(hba->host->host_lock, flags);
 		if (err)
 			continue;
+		/* Osborn recovery requires both the host and the link. */
+		if (to_hba_priv(hba)->osborn &&
+		    (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL ||
+		     !ufshcd_is_link_active(hba))) {
+			err = -EIO;
+			continue;
+		}
+
 		/* Do not exit unless operational or dead */
 		if (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL &&
 		    hba->ufshcd_state != UFSHCD_STATE_ERROR &&
@@ -10581,7 +10591,55 @@ static int ufshcd_init_hba_vreg(struct ufs_hba *hba)
 	return ufshcd_get_vreg(hba->dev, info->vdd_hba);
 }
 
-static int __ufshcd_setup_clocks(struct ufs_hba *hba, bool on, bool *gated)
+/*
+ * Publish only after the controller and variant have both enabled their
+ * clocks. On failure, the unmarked prefix identifies the references taken
+ * by this attempt; clocks already enabled on entry keep their references.
+ */
+static int ufshcd_osborn_enable_clocks(struct ufs_hba *hba, bool *changed)
+{
+	struct list_head *head = &hba->clk_list_head;
+	bool link_active = ufshcd_is_link_active(hba);
+	struct ufs_clk_info *clki;
+	int ret;
+
+	list_for_each_entry(clki, head, list) {
+		if (IS_ERR_OR_NULL(clki->clk) || clki->enabled ||
+		    (link_active && clki->keep_link_active))
+			continue;
+
+		ret = clk_prepare_enable(clki->clk);
+		if (ret) {
+			dev_err(hba->dev, "failed to enable %s: %d\n",
+				clki->name, ret);
+			goto rollback;
+		}
+		*changed = true;
+	}
+
+	ret = ufshcd_vops_setup_clocks(hba, true, POST_CHANGE);
+	if (ret)
+		goto rollback;
+
+	list_for_each_entry(clki, head, list)
+		if (!IS_ERR_OR_NULL(clki->clk) &&
+		    !(link_active && clki->keep_link_active))
+			clki->enabled = true;
+
+	return 0;
+
+rollback:
+	/* clki is the failed clock, or the list head after a POST failure. */
+	list_for_each_entry_continue_reverse(clki, head, list)
+		if (!IS_ERR_OR_NULL(clki->clk) && !clki->enabled &&
+		    !(link_active && clki->keep_link_active))
+			clk_disable_unprepare(clki->clk);
+
+	return ret;
+}
+
+static int __ufshcd_setup_clocks(struct ufs_hba *hba, bool on, bool *gated,
+				 bool unwind_on_error)
 {
 	int ret = 0;
 	struct ufs_clk_info *clki;
@@ -10595,6 +10653,16 @@ static int __ufshcd_setup_clocks(struct ufs_hba *hba, bool on, bool *gated)
 	ret = ufshcd_vops_setup_clocks(hba, on, PRE_CHANGE);
 	if (ret)
 		return ret;
+
+	if (on && unwind_on_error && to_hba_priv(hba)->osborn &&
+	    of_device_is_compatible(hba->dev->of_node, "qcom,sdm660-ufshc")) {
+		ret = ufshcd_osborn_enable_clocks(hba, &clk_state_changed);
+		if (ret)
+			goto trace;
+		if (gated)
+			*gated = false;
+		goto enabled;
+	}
 
 	list_for_each_entry(clki, head, list) {
 		if (!IS_ERR_OR_NULL(clki->clk)) {
@@ -10629,6 +10697,7 @@ static int __ufshcd_setup_clocks(struct ufs_hba *hba, bool on, bool *gated)
 	if (ret)
 		return ret;
 
+enabled:
 	if (!ufshcd_is_clkscaling_supported(hba))
 		ufshcd_pm_qos_update(hba, on);
 out:
@@ -10650,6 +10719,7 @@ out:
 					hba->clk_gating.state);
 	}
 
+trace:
 	if (clk_state_changed)
 		trace_ufshcd_profile_clk_gating(hba,
 			(on ? "on" : "off"),
@@ -10659,7 +10729,7 @@ out:
 
 static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 {
-	return __ufshcd_setup_clocks(hba, on, NULL);
+	return __ufshcd_setup_clocks(hba, on, NULL, false);
 }
 
 static enum ufs_ref_clk_freq ufshcd_parse_ref_clk_property(struct ufs_hba *hba)
@@ -11250,10 +11320,8 @@ vops_suspend:
 	 * host clocks are ON.
 	 */
 	ret = ufshcd_vops_suspend(hba, pm_op, POST_CHANGE);
-	if (ret) {
-		osborn_ufs_error(hba, OSB_VOPS_SUSPEND);
+	if (ret)
 		goto set_link_active;
-	}
 
 	goto out;
 
@@ -11267,10 +11335,12 @@ set_link_active:
 		ufshcd_device_reset(hba);
 		WARN_ON(!ufshcd_is_link_off(hba));
 	}
-	if (ufshcd_is_link_hibern8(hba) && !ufshcd_uic_hibern8_exit(hba))
+	if (ufshcd_is_link_hibern8(hba) && !ufshcd_uic_hibern8_exit(hba)) {
 		ufshcd_set_link_active(hba);
-	else if (ufshcd_is_link_off(hba))
+	} else if (ufshcd_is_link_off(hba)) {
+		osborn_ufs_error(hba, OSB_VOPS_SUSPEND);
 		ufshcd_host_reset_and_restore(hba);
+	}
 set_dev_active:
 	/* Can also get here needing to exit DeepSleep */
 	if (ufshcd_is_ufs_dev_deepsleep(hba)) {
@@ -11348,8 +11418,11 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		 * ufshcd_reset_and_restore() should have already
 		 * set the link state as active
 		 */
-		if (ret || !ufshcd_is_link_active(hba))
+		if (ret || !ufshcd_is_link_active(hba)) {
+			if (!ret && to_hba_priv(hba)->osborn)
+				ret = -EIO;
 			goto vendor_suspend;
+		}
 	}
 
 	if (!ufshcd_is_ufs_dev_active(hba)) {
@@ -11519,11 +11592,11 @@ static int ufshcd_suspend(struct ufs_hba *hba)
 	 * host controller transaction expected till resume.
 	 */
 	ufshcd_disable_irq(hba);
-	ret = __ufshcd_setup_clocks(hba, false, &gated);
+	ret = __ufshcd_setup_clocks(hba, false, &gated, false);
 	if (ret) {
 		/* An ICC release can fail after PHY and clocks are already off. */
 		if (gated && to_hba_priv(hba)->osborn) {
-			int restore = ufshcd_setup_clocks(hba, true);
+			int restore = __ufshcd_setup_clocks(hba, true, NULL, true);
 
 			if (restore) {
 				dev_err(hba->dev, "suspend clock rollback failed: %d\n",
@@ -11574,7 +11647,7 @@ static int ufshcd_resume(struct ufs_hba *hba)
 		goto out;
 
 	/* Make sure clocks are enabled before accessing controller */
-	ret = ufshcd_setup_clocks(hba, true);
+	ret = __ufshcd_setup_clocks(hba, true, NULL, true);
 	if (ret)
 		goto disable_vreg;
 

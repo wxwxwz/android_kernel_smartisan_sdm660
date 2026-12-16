@@ -232,10 +232,13 @@ static ssize_t nq_read(struct file *file, char __user *buf, size_t count,
 		}
 		nq_arm(nq);
 		/* Check level a second time after arming to close the race. */
-		if (gpiod_get_value_cansleep(nq->irq) > 0) {
+		ret = gpiod_get_value_cansleep(nq->irq);
+		if (ret < 0) {
 			nq_disarm(nq);
-			break;
+			goto unlock;
 		}
+		if (ret > 0)
+			break;
 		mutex_unlock(&nq->io_lock);
 		ret = wait_event_interruptible(nq->readq,
 			READ_ONCE(nq->dead) || !atomic_read(&nq->armed));
@@ -495,12 +498,19 @@ static int nq_probe(struct i2c_client *client)
 	nq->misc.name = "nq-nci";
 	nq->misc.fops = &nq_fops;
 	nq->misc.parent = dev;
+	ret = device_init_wakeup(dev, true);
+	if (ret)
+		goto err_disable_wakeup;
 	ret = misc_register(&nq->misc);
 	if (ret)
-		return ret;
+		goto err_disable_wakeup;
 	i2c_set_clientdata(client, nq);
-	device_init_wakeup(dev, true);
 	return 0;
+
+err_disable_wakeup:
+	/* Failed enable may still have set the wakeup-capable bit. */
+	device_init_wakeup(dev, false);
+	return ret;
 }
 
 static void nq_remove(struct i2c_client *client)
@@ -517,8 +527,12 @@ static void nq_remove(struct i2c_client *client)
 	mutex_unlock(&nq->io_lock);
 	synchronize_irq(client->irq);
 	if (nq->irq_wake) {
-		disable_irq_wake(client->irq);
-		nq->irq_wake = false;
+		int ret = disable_irq_wake(client->irq);
+
+		if (ret)
+			dev_warn(&client->dev, "failed to release IRQ wake: %d\n", ret);
+		else
+			nq->irq_wake = false;
 	}
 	device_init_wakeup(&client->dev, false);
 }
@@ -532,8 +546,8 @@ static int nq_suspend(struct device *dev)
 	ret = pinctrl_select_state(nq->pins, nq->sleep);
 	if (ret)
 		return ret;
-	if (device_may_wakeup(dev) && atomic_read(&nq->armed) &&
-	    !enable_irq_wake(nq->client->irq))
+	if (!nq->irq_wake && device_may_wakeup(dev) &&
+	    atomic_read(&nq->armed) && !enable_irq_wake(nq->client->irq))
 		nq->irq_wake = true;
 	return 0;
 }
@@ -546,8 +560,14 @@ static int nq_resume(struct device *dev)
 	guard(mutex)(&nq->io_lock);
 	ret = pinctrl_select_state(nq->pins, nq->active);
 	if (nq->irq_wake) {
-		disable_irq_wake(nq->client->irq);
-		nq->irq_wake = false;
+		int wake_ret = disable_irq_wake(nq->client->irq);
+
+		/* A failed disable leaves the genirq wake reference held. */
+		if (!wake_ret)
+			nq->irq_wake = false;
+		else
+			dev_warn_ratelimited(dev, "failed to release IRQ wake: %d\n",
+					     wake_ret);
 	}
 	return ret;
 }

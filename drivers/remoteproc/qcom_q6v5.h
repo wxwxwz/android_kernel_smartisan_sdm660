@@ -5,12 +5,20 @@
 
 #include <linux/kernel.h>
 #include <linux/completion.h>
+#include <linux/spinlock.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 
 struct icc_path;
 struct rproc;
 struct qcom_smem_state;
 struct qcom_sysmon;
+
+enum qcom_q6v5_stop_event {
+	Q6V5_STOP_IDLE,
+	Q6V5_STOP_PENDING,
+	Q6V5_STOP_ACK,
+	Q6V5_STOP_WATCHDOG,
+};
 
 struct qcom_q6v5 {
 	struct device *dev;
@@ -33,6 +41,11 @@ struct qcom_q6v5 {
 
 	struct completion start_done;
 	struct completion stop_done;
+
+	/* Osborn ADSP: distinguish the active stop window and its wake source. */
+	spinlock_t stop_lock;
+	enum qcom_q6v5_stop_event stop_event;
+	bool osborn_adsp_stop;
 
 	int crash_reason;
 

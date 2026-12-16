@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/kernel.h>
+#include <linux/bug.h>
 #include <linux/string.h>
 #include <linux/mm.h>
 #include <linux/mmdebug.h>
@@ -8,7 +9,9 @@
 #include <linux/ratelimit.h>
 #include <linux/kasan.h>
 
-bool _page_poisoning_enabled_early;
+static const u8 poison_byte = IS_ENABLED(CONFIG_PAGE_POISONING_ZERO) ? 0 : PAGE_POISON;
+
+bool _page_poisoning_enabled_early = IS_ENABLED(CONFIG_PAGE_POISONING_ENABLE_DEFAULT);
 EXPORT_SYMBOL(_page_poisoning_enabled_early);
 DEFINE_STATIC_KEY_FALSE(_page_poisoning_enabled);
 EXPORT_SYMBOL(_page_poisoning_enabled);
@@ -25,7 +28,7 @@ static void poison_page(struct page *page)
 
 	/* KASAN still think the page is in-use, so skip it. */
 	kasan_disable_current();
-	memset(kasan_reset_tag(addr), PAGE_POISON, PAGE_SIZE);
+	memset(kasan_reset_tag(addr), poison_byte, PAGE_SIZE);
 	kasan_enable_current();
 	kunmap_local(addr);
 }
@@ -50,25 +53,29 @@ static void check_poison_mem(struct page *page, unsigned char *mem, size_t bytes
 	static DEFINE_RATELIMIT_STATE(ratelimit, 5 * HZ, 10);
 	unsigned char *start;
 	unsigned char *end;
+	phys_addr_t phys = page_to_phys(page);
 
-	start = memchr_inv(mem, PAGE_POISON, bytes);
+	start = memchr_inv(mem, poison_byte, bytes);
 	if (!start)
 		return;
 
 	for (end = mem + bytes - 1; end > start; end--) {
-		if (*end != PAGE_POISON)
+		if (*end != poison_byte)
 			break;
 	}
 
 	if (!__ratelimit(&ratelimit))
 		return;
-	else if (start == end && single_bit_flip(*start, PAGE_POISON))
-		pr_err("pagealloc: single bit error\n");
+	else if (start == end && single_bit_flip(*start, poison_byte))
+		pr_err("pagealloc: single bit error on page at %pa\n", &phys);
 	else
-		pr_err("pagealloc: memory corruption\n");
+		pr_err("pagealloc: memory corruption on page at %pa\n", &phys);
 
 	print_hex_dump(KERN_ERR, "", DUMP_PREFIX_ADDRESS, 16, 1, start,
 			end - start + 1, 1);
+	/* Retain the factory fatal policy only with the ACK opt-in. */
+	if (IS_ENABLED(CONFIG_OSBORN_CORE_COMPAT))
+		BUG_ON(IS_ENABLED(CONFIG_BUG_ON_DATA_CORRUPTION));
 	dump_stack();
 	dump_page(page, "pagealloc: corrupted page details");
 }
@@ -92,6 +99,9 @@ static void unpoison_page(struct page *page)
 void __kernel_unpoison_pages(struct page *page, int n)
 {
 	int i;
+
+	if (IS_ENABLED(CONFIG_PAGE_POISONING_NO_SANITY))
+		return;
 
 	for (i = 0; i < n; i++)
 		unpoison_page(page + i);

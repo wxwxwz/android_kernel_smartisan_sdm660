@@ -20,6 +20,7 @@
 #include <linux/slab.h>
 
 #include <linux/mmc/host.h>
+#include <linux/mmc/ring_buffer.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/slot-gpio.h>
 
@@ -77,9 +78,7 @@ static void mmc_host_classdev_release(struct device *dev)
 	wakeup_source_unregister(host->ws);
 	if (of_alias_get_id(host->parent->of_node, "mmc") < 0)
 		ida_free(&mmc_host_ida, host->index);
-#ifdef CONFIG_MMC_RING_BUFFER
-	kvfree(host->osborn_log);
-#endif
+	mmc_trace_free(host);
 	kfree(host->latency_hist);
 	kfree(host);
 }
@@ -742,9 +741,7 @@ struct mmc_host *mmc_alloc_host(int extra, struct device *dev)
 	}
 
 	spin_lock_init(&host->lock);
-#ifdef CONFIG_MMC_RING_BUFFER
-	mmc_osborn_log_init(host);
-#endif
+	mmc_trace_init(host);
 #ifdef CONFIG_MMC_PERF_PROFILING
 	spin_lock_init(&host->factory_perf_lock);
 	host->latency_hist = kzalloc(sizeof(*host->latency_hist), GFP_KERNEL);
@@ -844,6 +841,9 @@ int mmc_add_host(struct mmc_host *host)
 	led_trigger_register_simple(dev_name(&host->class_dev), &host->led);
 
 	mmc_add_host_debugfs(host);
+	err = mmc_clk_scaling_sysfs_init(host);
+	if (err)
+		dev_warn(&host->class_dev, "failed to create clk_scaling controls: %d\n", err);
 
 	mmc_start_host(host);
 	return 0;
@@ -861,6 +861,7 @@ EXPORT_SYMBOL(mmc_add_host);
  */
 void mmc_remove_host(struct mmc_host *host)
 {
+	mmc_clk_scaling_sysfs_exit(host);
 	mmc_stop_host(host);
 
 	mmc_remove_host_debugfs(host);

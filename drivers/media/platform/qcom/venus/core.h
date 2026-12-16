@@ -471,6 +471,8 @@ struct venus_inst {
 	struct list_head dpbbufs;
 	struct list_head internalbufs;
 	struct list_head registeredbufs;
+	spinlock_t registeredbufs_lock;
+	bool registeredbufs_closing;
 	struct list_head delayed_process;
 	struct work_struct delayed_process_work;
 	bool nonblock;
@@ -522,6 +524,13 @@ struct venus_inst {
 	unsigned int state;
 	struct completion done;
 	unsigned int error;
+	atomic_t osborn_encoder_flush_pending;
+	/* Decoder flush ownership is shared by DRC, streamoff and private ioctl. */
+	spinlock_t osborn_decoder_flush_lock;
+	struct completion osborn_decoder_flush_done;
+	u32 osborn_decoder_flush_type;
+	u32 osborn_decoder_flush_error;
+	bool osborn_decoder_flush_notify;
 	bool session_error;
 	const struct hfi_inst_ops *ops;
 	u32 session_type;

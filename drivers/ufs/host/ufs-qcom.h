@@ -193,6 +193,8 @@ enum {
 
 /* bit definition for UFS Shared ICE config */
 #define UFS_QCOM_CAP_ICE_CONFIG BIT(0)
+#define UFS_QCOM_CAP_QUNIPRO_CLK_GATING BIT(2)
+#define UFS_QCOM_CAP_SVS2 BIT(3)
 
 #define REG_UFS_CFG2_CGC_EN_ALL (UAWM_HW_CGC_EN | UARM_HW_CGC_EN |\
 				 TXUC_HW_CGC_EN | RXUC_HW_CGC_EN |\
@@ -329,6 +331,8 @@ struct ufs_qcom_host {
 
 	struct icc_path *icc_ddr;
 	struct icc_path *icc_cpu;
+	struct mutex icc_lock;
+	u32 icc_mem_bw;
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 	struct qcom_ice *ice;
@@ -336,11 +340,16 @@ struct ufs_qcom_host {
 	u32 caps;
 	void __iomem *dev_ref_clk_ctrl_mmio;
 	bool is_dev_ref_clk_enabled;
+	bool dev_ref_clk_state_valid;
+	struct mutex dev_ref_clk_lock;
 	struct ufs_hw_version hw_ver;
 
 	u32 dev_ref_clk_en_mask;
 
 	struct ufs_qcom_testbus testbus;
+	struct mutex testbus_lock;
+	spinlock_t debug_cfg1_lock;
+	struct dentry *qcom_debugfs_root;
 
 	/* Reset control of HCI */
 	struct reset_control *core_reset;
@@ -363,6 +372,16 @@ struct ufs_qcom_host {
 	u32 saved_tx_eq_g1_setting;
 };
 
+static inline bool ufs_qcom_cap_qunipro_clk_gating(struct ufs_qcom_host *host)
+{
+	return !!(host->caps & UFS_QCOM_CAP_QUNIPRO_CLK_GATING);
+}
+
+static inline bool ufs_qcom_cap_svs2(struct ufs_qcom_host *host)
+{
+	return !!(host->caps & UFS_QCOM_CAP_SVS2);
+}
+
 struct ufs_qcom_drvdata {
 	enum ufshcd_quirks quirks;
 	bool no_phy_retention;
@@ -383,6 +402,8 @@ ufs_qcom_get_debug_reg_offset(struct ufs_qcom_host *host, u32 reg)
 #define ceil(freq, div) ((freq) % (div) == 0 ? ((freq)/(div)) : ((freq)/(div) + 1))
 
 #define UFS_QCOM_DBG_PRINT_REGS_EN BIT(0)
+#define UFS_QCOM_DBG_PRINT_TEST_BUS_EN BIT(2)
+#define UFS_QCOM_DBG_PRINT_SUPPORTED (UFS_QCOM_DBG_PRINT_REGS_EN | UFS_QCOM_DBG_PRINT_TEST_BUS_EN)
 void ufs_qcom_print_hw_debug_reg_all(struct ufs_hba *hba, void *priv,
 		void (*print_fn)(struct ufs_hba *hba, int offset, int num_regs,
 				 char *str, void *priv));

@@ -1341,6 +1341,7 @@ static s64 update_se(struct rq *rq, struct sched_entity *se)
 		 */
 		running->se.exec_start = now;
 		running->se.sum_exec_runtime += delta_exec;
+		osborn_ravg_exec(rq, running, delta_exec);
 
 		trace_sched_stat_runtime(running, delta_exec);
 		account_group_exec_runtime(running, delta_exec);
@@ -6316,6 +6317,24 @@ static int tg_throttle_down(struct task_group *tg, void *data)
 	return 0;
 }
 
+static inline void trace_osborn_cfs_bandwidth(struct cfs_rq *cfs_rq)
+{
+#ifdef CONFIG_OSBORN_CPU_QOS
+	struct cgroup *cgrp;
+	struct rq *rq;
+
+	if (!trace_sched_cfs_bandwidth_enabled() || !osborn_sched_active())
+		return;
+
+	rq = rq_of(cfs_rq);
+	cgrp = cfs_rq->tg->css.cgroup;
+	trace_sched_cfs_bandwidth(cpu_of(rq), cgrp ? cgroup_id(cgrp) : 0,
+				  cfs_rq->throttled, cfs_rq->runtime_remaining,
+				  rq->nr_running, cfs_rq->h_nr_runnable,
+				  cfs_rq->avg.runnable_avg);
+#endif
+}
+
 static bool throttle_cfs_rq(struct cfs_rq *cfs_rq)
 {
 	struct rq *rq = rq_of(cfs_rq);
@@ -6354,6 +6373,7 @@ static bool throttle_cfs_rq(struct cfs_rq *cfs_rq)
 	 */
 	cfs_rq->throttled = 1;
 	WARN_ON_ONCE(cfs_rq->throttled_clock);
+	trace_osborn_cfs_bandwidth(cfs_rq);
 	return true;
 }
 
@@ -6389,6 +6409,7 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
 
 	/* update hierarchical throttle state */
 	walk_tg_tree_from(cfs_rq->tg, tg_nop, tg_unthrottle_up, (void *)rq);
+	trace_osborn_cfs_bandwidth(cfs_rq);
 
 	if (!cfs_rq->load.weight) {
 		if (!cfs_rq->on_list)
@@ -7285,7 +7306,7 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		util_est_enqueue(&rq->cfs, p);
 #ifdef CONFIG_CGROUP_SCHEDTUNE
 		if (p->osborn_group_id)
-			osborn_group_account(p, p->se.avg.util_avg);
+			osborn_group_account(p, true);
 #endif
 	}
 
@@ -7521,7 +7542,7 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 #ifdef CONFIG_CGROUP_SCHEDTUNE
 	if (p->osborn_group_id)
-		osborn_group_account(p, 0);
+		osborn_group_account(p, false);
 #endif
 	if (!p->se.sched_delayed)
 		util_est_dequeue(&rq->cfs, p);
@@ -10066,6 +10087,7 @@ static void detach_task(struct task_struct *p, struct lb_env *env)
 	WARN_ON(task_current(env->src_rq, p));
 	WARN_ON(task_current_donor(env->src_rq, p));
 
+	osborn_ravg_stage_migrate(env->src_rq, env->dst_cpu, p);
 	deactivate_task(env->src_rq, p, DEQUEUE_NOCLOCK);
 	set_task_cpu(p, env->dst_cpu);
 }
@@ -10467,6 +10489,7 @@ static void sched_balance_update_blocked_averages(int cpu)
  * sg_lb_stats - stats of a sched_group required for load-balancing:
  */
 struct sg_lb_stats {
+	unsigned long max_capacity;		/* Peak capacity in the eligible mask */
 	unsigned long avg_load;			/* Avg load            over the CPUs of the group */
 	unsigned long group_load;		/* Total load          over the CPUs of the group */
 	unsigned long group_capacity;		/* Capacity            over the CPUs of the group */
@@ -10901,15 +10924,20 @@ static void osborn_lb_capacity(struct sg_lb_stats *sgs, struct sched_group *grou
 
 	if (!osborn_sched_active() || cpumask_subset(sched_group_span(group), cpus)) {
 		sgs->group_capacity = group->sgc->capacity;
+		sgs->max_capacity = READ_ONCE(group->sgc->max_capacity);
 		sgs->group_weight = group->group_weight;
 		return;
 	}
 
 	sgs->group_capacity = 0;
+	sgs->max_capacity = 0;
 	sgs->group_weight = 0;
 	for_each_cpu_and(cpu, sched_group_span(group), cpus) {
+		unsigned long capacity = max(capacity_of(cpu), 1UL);
+
 		sgs->group_weight++;
-		sgs->group_capacity += max(capacity_of(cpu), 1UL);
+		sgs->group_capacity += capacity;
+		sgs->max_capacity = max(sgs->max_capacity, capacity);
 	}
 }
 
@@ -11040,7 +11068,7 @@ static bool update_sd_pick_busiest(struct lb_env *env,
 	 */
 	if ((env->sd->flags & SD_ASYM_CPUCAPACITY) &&
 	    (sgs->group_type == group_misfit_task) &&
-	    (!capacity_greater(capacity_of(env->dst_cpu), sg->sgc->max_capacity) ||
+	    (!capacity_greater(capacity_of(env->dst_cpu), sgs->max_capacity) ||
 	     sds->local_stat.group_type != group_has_spare))
 		return false;
 
@@ -11262,10 +11290,14 @@ static inline void update_sg_wakeup_stats(struct sched_domain *sd,
 
 		/* Match the HMP search mask without altering shared topology. */
 		if (osborn) {
+			unsigned long capacity;
+
 			if (!cpu_active(i) || osborn_sched_isolated(i))
 				continue;
+			capacity = max(capacity_of(i), 1UL);
 			sgs->group_weight++;
-			sgs->group_capacity += max(capacity_of(i), 1UL);
+			sgs->group_capacity += capacity;
+			sgs->max_capacity = max(sgs->max_capacity, capacity);
 		}
 
 		sgs->group_load += cpu_load_without(rq, p);
@@ -11293,6 +11325,7 @@ static inline void update_sg_wakeup_stats(struct sched_domain *sd,
 
 	if (!osborn) {
 		sgs->group_capacity = group->sgc->capacity;
+		sgs->max_capacity = READ_ONCE(group->sgc->max_capacity);
 		sgs->group_weight = group->group_weight;
 	} else if (!sgs->group_weight) {
 		return;
@@ -11310,9 +11343,7 @@ static inline void update_sg_wakeup_stats(struct sched_domain *sd,
 				sgs->group_capacity;
 }
 
-static bool update_pick_idlest(struct sched_group *idlest,
-			       struct sg_lb_stats *idlest_sgs,
-			       struct sched_group *group,
+static bool update_pick_idlest(struct sg_lb_stats *idlest_sgs,
 			       struct sg_lb_stats *sgs)
 {
 	if (sgs->group_type < idlest_sgs->group_type)
@@ -11342,7 +11373,7 @@ static bool update_pick_idlest(struct sched_group *idlest,
 
 	case group_misfit_task:
 		/* Select group with the highest max capacity */
-		if (idlest->sgc->max_capacity >= group->sgc->max_capacity)
+		if (idlest_sgs->max_capacity >= sgs->max_capacity)
 			return false;
 		break;
 
@@ -11402,7 +11433,7 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
 		if (local_group)
 			local = group;
 
-		if (!local_group && update_pick_idlest(idlest, &idlest_sgs, group, sgs)) {
+		if (!local_group && update_pick_idlest(&idlest_sgs, sgs)) {
 			idlest = group;
 			idlest_sgs = *sgs;
 		}
@@ -11472,7 +11503,7 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
 
 	case group_misfit_task:
 		/* Select group with the highest max capacity */
-		if (local->sgc->max_capacity >= idlest->sgc->max_capacity)
+		if (local_sgs.max_capacity >= idlest_sgs.max_capacity)
 			return NULL;
 		break;
 
@@ -11950,11 +11981,16 @@ bool osborn_spill_restricted(void)
 	return READ_ONCE(osborn_restrict_spill);
 }
 
-/* Project ACK IRQ utilization onto the factory default 10 ms window. */
-bool osborn_rt_high_irqload(unsigned long irq_util)
+bool osborn_rt_high_irqload(int cpu, unsigned long irq_util)
 {
-	return (u64)irq_util * (10 * NSEC_PER_MSEC) >=
-	       (u64)READ_ONCE(osborn_high_irqload) * SCHED_CAPACITY_SCALE;
+	u64 threshold = READ_ONCE(osborn_high_irqload);
+
+#ifdef CONFIG_IRQ_TIME_ACCOUNTING
+	if (irqtime_enabled())
+		return osborn_irqload(cpu) >= threshold;
+#endif
+	/* Preserve the previous PELT estimate if IRQ accounting is off. */
+	return (u64)irq_util * (10 * NSEC_PER_MSEC) >= threshold * SCHED_CAPACITY_SCALE;
 }
 
 /* U3Pro sorts clusters by power first, then by decreasing capacity. */
@@ -11997,11 +12033,10 @@ static bool osborn_restrict_pull(struct lb_env *env, struct sd_lb_stats *sds)
 #endif
 
 /* HMP's margin here is additive, unlike the ratio in capacity_greater(). */
-static inline bool osborn_smaller_group(struct sched_group *src,
-					struct sched_group *dst)
+static inline bool osborn_smaller_group(const struct sg_lb_stats *src,
+					const struct sg_lb_stats *dst)
 {
-	return READ_ONCE(src->sgc->max_capacity) + SCHED_CAPACITY_SCALE / 4 <
-	       READ_ONCE(dst->sgc->max_capacity);
+	return src->max_capacity + SCHED_CAPACITY_SCALE / 4 < dst->max_capacity;
 }
 
 static inline bool idle_groups_balanced(struct lb_env *env,
@@ -12012,7 +12047,7 @@ static inline bool idle_groups_balanced(struct lb_env *env,
 	if (sds->local_stat.idle_cpus > busiest->idle_cpus + 1)
 		return false;
 	if (osborn_sched_active() && env->idle == CPU_IDLE)
-		return !osborn_smaller_group(sds->busiest, sds->local);
+		return !osborn_smaller_group(busiest, &sds->local_stat);
 	return busiest->group_weight > 1;
 }
 
@@ -13144,20 +13179,20 @@ static int osborn_find_ilb(int cpu, const struct cpumask *hk_mask)
 {
 	struct sched_domain *sd;
 #ifdef CONFIG_OSBORN_CPU_QOS
-	bool limited;
+	int type;
 #endif
 	int i;
 
 	guard(rcu)();
 #ifdef CONFIG_OSBORN_CPU_QOS
-	limited = osborn_restrict_ilb(cpu);
+	type = osborn_restrict_ilb(cpu) ? NOHZ_KICK_RESTRICT : NOHZ_KICK_ANY;
 #endif
 	for_each_domain(cpu, sd) {
 		for_each_cpu_and(i, nohz.idle_cpus_mask, sched_domain_span(sd)) {
 			if (i != cpu && cpumask_test_cpu(i, hk_mask) && cpu_active(i) &&
 			    !osborn_sched_isolated(i) && idle_cpu(i)) {
 #ifdef CONFIG_OSBORN_CPU_QOS
-				if (limited && osborn_higher_power(i, cpu))
+				if (type == NOHZ_KICK_RESTRICT && osborn_higher_power(i, cpu))
 					continue;
 #endif
 				return i;

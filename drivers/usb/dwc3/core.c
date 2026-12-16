@@ -112,7 +112,7 @@ static int dwc3_get_dr_mode(struct dwc3 *dwc)
 	return 0;
 }
 
-void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
+void dwc3_usb3_phy_suspend(struct dwc3 *dwc, bool enable)
 {
 	u32 reg;
 	int i;
@@ -126,6 +126,14 @@ void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
 
 		dwc3_writel(dwc, DWC3_GUSB3PIPECTL(i), reg);
 	}
+}
+
+void dwc3_enable_susphy(struct dwc3 *dwc, bool enable)
+{
+	u32 reg;
+	int i;
+
+	dwc3_usb3_phy_suspend(dwc, enable);
 
 	for (i = 0; i < dwc->num_usb2_ports; i++) {
 		reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(i));
@@ -287,13 +295,21 @@ static void __dwc3_set_mode(struct work_struct *work)
 	desired_dr_role = dwc->desired_dr_role;
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
+	if (dwc->is_osborn) {
+		ret = pm_runtime_resume_and_get(dwc->dev);
+		if (ret < 0)
+			goto unlock;
+	}
+
 	recover = atomic_xchg(&dwc->host_death_pending, 0) &&
 		  dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST &&
 		  desired_dr_role == DWC3_GCTL_PRTCAP_HOST &&
 		  dwc->xhci && !dwc->host_recovery_attempted;
-	ret = pm_runtime_get_sync(dwc->dev);
-	if (recover && ret < 0)
-		goto out;
+	if (!dwc->is_osborn) {
+		ret = pm_runtime_get_sync(dwc->dev);
+		if (recover && ret < 0)
+			goto out;
+	}
 
 	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_OTG)
 		dwc3_otg_update(dwc, 0);
@@ -416,6 +432,7 @@ static void __dwc3_set_mode(struct work_struct *work)
 out:
 	pm_runtime_mark_last_busy(dwc->dev);
 	pm_runtime_put_autosuspend(dwc->dev);
+unlock:
 	mutex_unlock(&dwc->mutex);
 }
 
@@ -2411,7 +2428,7 @@ static void dwc3_vbus_draw_work(struct work_struct *work)
 	union power_supply_propval val = {0};
 	int ret;
 
-	val.intval = 1000 * (dwc->current_limit);
+	val.intval = 1000 * READ_ONCE(dwc->current_limit);
 	ret = power_supply_set_property(dwc->usb_psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);
 
 	if (ret < 0)

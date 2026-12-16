@@ -1389,6 +1389,13 @@ static int qca_set_baudrate(struct hci_dev *hdev, uint8_t baudrate)
 	return 0;
 }
 
+static bool qca_is_osborn_uart(const struct hci_uart *hu)
+{
+	return hu->serdev &&
+	       of_device_is_compatible(hu->serdev->dev.of_node,
+				       "smartisan,osborn-wcn3990-bt");
+}
+
 static inline void host_set_baudrate(struct hci_uart *hu, unsigned int speed)
 {
 	if (hu->serdev)
@@ -1419,6 +1426,8 @@ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
 	hci_uart_set_flow_control(hu, true);
 	ret = serdev_device_write_buf(hu->serdev, &cmd, sizeof(cmd));
 	if (ret < 0) {
+		if (qca_is_osborn_uart(hu))
+			hci_uart_set_flow_control(hu, false);
 		bt_dev_err(hu->hdev, "failed to send power pulse %02x", cmd);
 		return ret;
 	}
@@ -1553,11 +1562,13 @@ error:
 
 		switch (soc_type) {
 		case QCA_WCN3990:
-			/* Wait for the controller to send the vendor event
-			 * for the baudrate change command.
+			/*
+			 * A local Osborn failure returned before queuing the
+			 * command, so there is no vendor event to wait for.
 			 */
-			if (!wait_for_completion_timeout(&qca->drop_ev_comp,
-						 msecs_to_jiffies(100))) {
+			if ((!ret || !qca_is_osborn_uart(hu)) &&
+			    !wait_for_completion_timeout(&qca->drop_ev_comp,
+							 msecs_to_jiffies(100))) {
 				bt_dev_err(hu->hdev,
 					   "Failed to change controller baudrate\n");
 				ret = -ETIMEDOUT;

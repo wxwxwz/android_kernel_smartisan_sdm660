@@ -1777,7 +1777,9 @@ static int wled_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	mutex_init(&wled->lock);
+	rc = devm_mutex_init(&pdev->dev, &wled->lock);
+	if (rc)
+		return rc;
 	rc = wled_configure(wled);
 	if (rc)
 		return rc;
@@ -1826,11 +1828,11 @@ static int wled_probe(struct platform_device *pdev)
 
 	rc = wled_configure_short_irq(wled, pdev);
 	if (rc < 0)
-		return rc;
+		goto stop_work;
 
 	rc = wled_configure_ovp_irq(wled, pdev);
 	if (rc < 0)
-		return rc;
+		goto stop_work;
 
 	val = WLED_DEFAULT_BRIGHTNESS;
 	of_property_read_u32(pdev->dev.of_node, "default-brightness", &val);
@@ -1842,17 +1844,28 @@ static int wled_probe(struct platform_device *pdev)
 	bl = devm_backlight_device_register(&pdev->dev, wled->name,
 					    &pdev->dev, wled,
 					    &wled_ops, &props);
-	return PTR_ERR_OR_ZERO(bl);
-};
+	rc = PTR_ERR_OR_ZERO(bl);
+	if (rc)
+		goto stop_work;
+
+	platform_set_drvdata(pdev, wled);
+	return 0;
+
+stop_work:
+	/* OVP work uses its IRQ until the devres unwind starts. */
+	disable_delayed_work_sync(&wled->ovp_work);
+	return rc;
+}
 
 static void wled_remove(struct platform_device *pdev)
 {
 	struct wled *wled = platform_get_drvdata(pdev);
 
-	mutex_destroy(&wled->lock);
-	cancel_delayed_work_sync(&wled->ovp_work);
-	disable_irq(wled->short_irq);
-	disable_irq(wled->ovp_irq);
+	/*
+	 * Block requeue before devres drops the backlight and IRQs.
+	 * The managed mutex stays alive until those users are gone.
+	 */
+	disable_delayed_work_sync(&wled->ovp_work);
 }
 
 static const struct of_device_id wled_match_table[] = {

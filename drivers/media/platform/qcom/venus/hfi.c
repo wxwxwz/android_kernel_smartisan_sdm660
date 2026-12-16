@@ -169,6 +169,9 @@ int hfi_session_create(struct venus_inst *inst, const struct hfi_inst_ops *ops)
 
 	inst->state = INST_UNINIT;
 	init_completion(&inst->done);
+	atomic_set(&inst->osborn_encoder_flush_pending, 0);
+	spin_lock_init(&inst->osborn_decoder_flush_lock);
+	init_completion(&inst->osborn_decoder_flush_done);
 	inst->ops = ops;
 
 	mutex_lock(&core->lock);
@@ -423,6 +426,66 @@ int hfi_session_unload_res(struct venus_inst *inst)
 }
 EXPORT_SYMBOL_GPL(hfi_session_unload_res);
 
+static int hfi_osborn_decoder_flush(struct venus_inst *inst, u32 type,
+				    bool block, bool notify)
+{
+	int ret;
+
+	lockdep_assert_held(&inst->lock);
+	spin_lock(&inst->osborn_decoder_flush_lock);
+	if (inst->osborn_decoder_flush_type) {
+		/* A capture-only request may join the existing DRC output flush. */
+		if (notify && type == HFI_FLUSH_OUTPUT &&
+		    inst->osborn_decoder_flush_type == type &&
+		    !inst->osborn_decoder_flush_notify) {
+			inst->osborn_decoder_flush_notify = true;
+			spin_unlock(&inst->osborn_decoder_flush_lock);
+			return 0;
+		}
+		spin_unlock(&inst->osborn_decoder_flush_lock);
+		if (!block)
+			return -EBUSY;
+		if (!wait_for_completion_timeout(&inst->osborn_decoder_flush_done,
+						 venus_response_timeout(inst->core)))
+			return -ETIMEDOUT;
+		spin_lock(&inst->osborn_decoder_flush_lock);
+	}
+
+	reinit_completion(&inst->osborn_decoder_flush_done);
+	WRITE_ONCE(inst->osborn_decoder_flush_type, type);
+	inst->osborn_decoder_flush_error = HFI_ERR_NONE;
+	inst->osborn_decoder_flush_notify = notify;
+	spin_unlock(&inst->osborn_decoder_flush_lock);
+
+	ret = inst->core->ops->session_flush(inst, type);
+	if (ret) {
+		spin_lock(&inst->osborn_decoder_flush_lock);
+		inst->osborn_decoder_flush_notify = false;
+		WRITE_ONCE(inst->osborn_decoder_flush_type, 0);
+		spin_unlock(&inst->osborn_decoder_flush_lock);
+		return ret;
+	}
+
+	if (!block)
+		return 0;
+	if (!wait_for_completion_timeout(&inst->osborn_decoder_flush_done,
+					 venus_response_timeout(inst->core)))
+		return -ETIMEDOUT;
+	return READ_ONCE(inst->osborn_decoder_flush_error) == HFI_ERR_NONE ? 0 : -EIO;
+}
+
+int hfi_session_osborn_decoder_flush(struct venus_inst *inst, u32 type)
+{
+	if (!inst->core->is_osborn || inst->session_type != VIDC_SESSION_TYPE_DEC)
+		return -EOPNOTSUPP;
+	if (type != HFI_FLUSH_ALL && type != HFI_FLUSH_OUTPUT)
+		return -EINVAL;
+	if (READ_ONCE(inst->session_error) || test_bit(0, &inst->core->sys_error))
+		return -EIO;
+	return hfi_osborn_decoder_flush(inst, type, false, true);
+}
+EXPORT_SYMBOL_GPL(hfi_session_osborn_decoder_flush);
+
 int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
 {
 	const struct hfi_ops *ops = inst->core->ops;
@@ -430,6 +493,8 @@ int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
 
 	if (test_bit(0, &inst->core->sys_error))
 		return -EIO;
+	if (inst->core->is_osborn && inst->session_type == VIDC_SESSION_TYPE_DEC)
+		return hfi_osborn_decoder_flush(inst, type, block, false);
 
 	reinit_completion(&inst->done);
 
@@ -446,6 +511,27 @@ int hfi_session_flush(struct venus_inst *inst, u32 type, bool block)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(hfi_session_flush);
+
+int hfi_session_osborn_encoder_flush(struct venus_inst *inst)
+{
+	const struct hfi_ops *ops = inst->core->ops;
+	int ret;
+
+	lockdep_assert_held(&inst->lock);
+	if (!inst->core->is_osborn || inst->session_type != VIDC_SESSION_TYPE_ENC)
+		return -EOPNOTSUPP;
+	if (READ_ONCE(inst->session_error) || test_bit(0, &inst->core->sys_error))
+		return -EIO;
+	if (atomic_cmpxchg(&inst->osborn_encoder_flush_pending, 0, 1))
+		return -EBUSY;
+
+	/* Firmware reports completion as a V4L2 event, not an ioctl waiter. */
+	ret = ops->session_flush(inst, HFI_FLUSH_ALL);
+	if (ret)
+		atomic_set(&inst->osborn_encoder_flush_pending, 0);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(hfi_session_osborn_encoder_flush);
 
 int hfi_session_set_buffers(struct venus_inst *inst, struct hfi_buffer_desc *bd)
 {

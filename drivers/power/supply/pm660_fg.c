@@ -15,6 +15,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_batterydata.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -666,7 +667,18 @@ static struct fwnode_handle *pm660_fg_match_pack(struct fwnode_handle *packs, in
 	unsigned int best_delta = UINT_MAX;
 	u32 percent;
 
-	if (ohms < 0 || fwnode_property_read_u32(packs, "qcom,batt-id-range-pct", &percent))
+	if (!packs || ohms < 0)
+		return NULL;
+
+	if (is_of_node(packs)) {
+		struct device_node *node;
+
+		node = of_batterydata_get_best_profile(to_of_node(packs), ohms / 1000, NULL);
+		/* The caller drops the returned node through fwnode_handle_put(). */
+		return IS_ERR_OR_NULL(node) ? NULL : of_fwnode_handle(node);
+	}
+
+	if (fwnode_property_read_u32(packs, "qcom,batt-id-range-pct", &percent))
 		return NULL;
 
 	fwnode_for_each_available_child_node_scoped(packs, pack) {

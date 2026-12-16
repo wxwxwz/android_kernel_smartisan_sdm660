@@ -5,6 +5,15 @@
 
 menu "Misc devices"
 
+config QPNP_MISC
+	tristate "QPNP Misc Peripheral"
+	depends on MFD_SPMI_PMIC
+	help
+	  Read revision and factory calibration data from the QPNP MISC
+	  peripheral. Consumers can query interrupt support by revision
+	  or obtain the trim byte used for haptics clock correction.
+	  If built as a module, the driver is called qpnp-misc.
+
 config SENSORS_LIS3LV02D
 	tristate
 	depends on INPUT

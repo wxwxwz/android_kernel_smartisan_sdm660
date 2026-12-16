@@ -68,6 +68,8 @@
 #define EXTCON_JACK_VIDEO_OUT	25
 #define EXTCON_JACK_SPDIF_IN	26	/* Sony Philips Digital InterFace */
 #define EXTCON_JACK_SPDIF_OUT	27
+#define EXTCON_USB_CC			28	/* CC1 or CC2 */
+#define EXTCON_USB_SPEED		29	/* High or SuperSpeed */
 
 /* Display external connector */
 #define EXTCON_DISP_HDMI	40	/* High-Definition Multimedia Interface */

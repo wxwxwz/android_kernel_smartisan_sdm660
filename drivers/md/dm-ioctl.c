@@ -2331,7 +2331,10 @@ int __init dm_early_create(struct dm_ioctl *dmi,
 	}
 
 	/* Set new map */
-	dm_suspend(md, 0);
+	r = dm_suspend(md, 0);
+	if (r)
+		goto err_destroy_table;
+
 	old_map = dm_swap_table(md, t);
 	if (IS_ERR(old_map)) {
 		r = PTR_ERR(old_map);
@@ -2339,10 +2342,10 @@ int __init dm_early_create(struct dm_ioctl *dmi,
 	}
 	set_disk_ro(dm_disk(md), !!(dmi->flags & DM_READONLY_FLAG));
 
-	/* resume device */
+	/* The mapped device owns the new table after a successful swap. */
 	r = dm_resume(md);
 	if (r)
-		goto err_destroy_table;
+		goto err_hash_remove;
 
 	/* Publish the boot mapping only after all targets are live. */
 	if (of_machine_is_compatible("smartisan,osborn"))

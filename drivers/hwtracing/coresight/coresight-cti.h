@@ -158,6 +158,11 @@ struct cti_config {
 	u8 ctiinout_sel;
 	u32 ctiinen[CTIINOUTEN_MAX];
 	u32 ctiouten[CTIINOUTEN_MAX];
+	/* Osborn sink leases on channel 0, shared by multiple SYSFS paths. */
+	unsigned int osborn_in_users[CTIINOUTEN_MAX];
+	unsigned int osborn_out_users[CTIINOUTEN_MAX];
+	u32 osborn_in_owned;
+	u32 osborn_out_owned;
 	u32 ctigate;
 	u32 asicctl;
 };
@@ -232,6 +237,17 @@ int cti_create_cons_sysfs(struct device *dev, struct cti_drvdata *drvdata);
 struct coresight_platform_data *
 coresight_cti_get_platform_data(struct device *dev);
 const char *cti_plat_get_node_name(struct fwnode_handle *fwnode);
+
+/* Caller serializes CTI configuration with the driver's spinlock. */
+static inline bool cti_osborn_route_busy(const struct cti_config *config)
+{
+	int i;
+
+	for (i = 0; i < CTIINOUTEN_MAX; i++)
+		if (config->osborn_in_users[i] || config->osborn_out_users[i])
+			return true;
+	return false;
+}
 
 /* cti powered and enabled */
 static inline bool cti_active(struct cti_config *cfg)

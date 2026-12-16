@@ -1237,16 +1237,33 @@ void msm_gpu_retire(struct msm_gpu *gpu)
 }
 
 /* add bo's to gpu's ring, and kick gpu: */
-void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+int msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit,
+		   bool check_power)
 {
 	struct msm_ringbuffer *ring = submit->ring;
+	struct device *dev = &gpu->pdev->dev;
 	unsigned long flags;
+	int ret;
 
 	WARN_ON(!mutex_is_locked(&gpu->lock));
 
-	pm_runtime_get_sync(&gpu->pdev->dev);
+	if (check_power) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			return ret;
 
-	msm_gpu_hw_init(gpu);
+		ret = msm_gpu_hw_init(gpu);
+		if (ret) {
+			pm_runtime_put(dev);
+			return ret;
+		}
+
+		/* A failed start must not reserve a hardware sequence number. */
+		msm_fence_init(submit->hw_fence, ring->fctx);
+	} else {
+		pm_runtime_get_sync(dev);
+		msm_gpu_hw_init(gpu);
+	}
 
 	submit->seqno = submit->hw_fence->seqno;
 
@@ -1274,8 +1291,10 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 	gpu->funcs->submit(gpu, submit);
 	submit->ring->cur_ctx_seqno = submit->queue->ctx->seqno;
 
-	pm_runtime_put(&gpu->pdev->dev);
+	pm_runtime_put(dev);
 	hangcheck_timer_reset(gpu);
+
+	return 0;
 }
 
 /*

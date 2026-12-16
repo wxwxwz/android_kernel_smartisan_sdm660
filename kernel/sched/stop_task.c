@@ -8,6 +8,7 @@
  * See kernel/stop_machine.c
  */
 #include "sched.h"
+#include "osborn.h"
 
 static int
 select_task_rq_stop(struct task_struct *p, int cpu, int flags)
@@ -44,12 +45,14 @@ static void
 enqueue_task_stop(struct rq *rq, struct task_struct *p, int flags)
 {
 	add_nr_running(rq, 1);
+	osborn_ravg_enqueue(rq, p);
 }
 
 static bool
 dequeue_task_stop(struct rq *rq, struct task_struct *p, int flags)
 {
 	sub_nr_running(rq, 1);
+	osborn_ravg_dequeue(rq, p);
 	return true;
 }
 

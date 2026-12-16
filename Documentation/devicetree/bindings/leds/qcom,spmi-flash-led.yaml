@@ -34,6 +34,32 @@ properties:
   reg:
     maxItems: 1
 
+  interrupts:
+    items:
+      - description: LED short/open or supply fault
+      - description: All active channels have ramped down
+      - description: All active channels have ramped up
+
+  interrupt-names:
+    items:
+      - const: led-fault-irq
+      - const: all-ramp-down-done-irq
+      - const: all-ramp-up-done-irq
+
+dependencies:
+  interrupts: [interrupt-names]
+  interrupt-names: [interrupts]
+
+if:
+  properties:
+    compatible:
+      contains:
+        const: qcom,pm660l-flash-led
+else:
+  properties:
+    interrupts: false
+    interrupt-names: false
+
 patternProperties:
   "^led-[0-3]$":
     type: object

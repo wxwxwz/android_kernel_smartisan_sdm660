@@ -92,22 +92,16 @@ static int selected_cmp(const void *a, const void *b)
 	return (x->tasksize > y->tasksize) - (x->tasksize < y->tasksize);
 }
 
-struct reclaim_param {
-	unsigned long nr_scanned;
-	unsigned long nr_reclaimed;
-	unsigned long target;
-};
-
 static int reclaim_pmd(pmd_t *pmd, unsigned long addr, unsigned long end,
 		       struct mm_walk *walk)
 {
-	struct vm_area_struct *vma = walk->vma;
 	struct reclaim_param *rp = walk->private;
+	struct vm_area_struct *vma = rp->vma;
 	LIST_HEAD(batch);
 
 	walk->action = ACTION_CONTINUE;
 	split_huge_pmd(vma, pmd, addr);
-	while (addr < end && rp->nr_reclaimed < rp->target) {
+	while (addr < end && rp->nr_to_reclaim) {
 		unsigned long isolated = 0;
 		spinlock_t *ptl;
 		pte_t *start, *pte;
@@ -142,11 +136,15 @@ static int reclaim_pmd(pmd_t *pmd, unsigned long addr, unsigned long end,
 		}
 		pte_unmap_unlock(start, ptl);
 		if (isolated) {
+			unsigned long reclaimed;
+
 			rp->nr_scanned += isolated;
 			if (osborn_reclaim)
-				rp->nr_reclaimed += osborn_reclaim_pages(&batch, vma);
+				reclaimed = osborn_reclaim_pages(&batch, vma);
 			else
-				rp->nr_reclaimed += reclaim_pages(&batch);
+				reclaimed = reclaim_pages(&batch);
+			rp->nr_reclaimed += reclaimed;
+			rp->nr_to_reclaim -= min(rp->nr_to_reclaim, reclaimed);
 		}
 		cond_resched();
 	}
@@ -173,7 +171,7 @@ static int reclaim_mm_range(struct mm_struct *mm, enum reclaim_kind kind,
 	if (mmap_read_lock_killable(mm))
 		return -EINTR;
 	for_each_vma_range(vmi, vma, end) {
-		if (rp->nr_reclaimed >= rp->target)
+		if (!rp->nr_to_reclaim)
 			break;
 		if (is_vm_hugetlb_page(vma) ||
 		    (vma->vm_flags & (VM_LOCKED | VM_PFNMAP | VM_IO)))
@@ -181,8 +179,10 @@ static int reclaim_mm_range(struct mm_struct *mm, enum reclaim_kind kind,
 		if ((kind == RECLAIM_ANON && vma->vm_file) ||
 		    (kind == RECLAIM_FILE && !vma->vm_file))
 			continue;
+		rp->vma = vma;
 		ret = walk_page_range_vma(vma, max(start, vma->vm_start),
 					  min(end, vma->vm_end), &reclaim_ops, rp);
+		rp->vma = NULL;
 		if (ret)
 			break;
 	}
@@ -244,7 +244,7 @@ static int parse_reclaim(char *cmd, enum reclaim_kind *kind,
 
 int process_reclaim_write(struct mm_struct *mm, char *command)
 {
-	struct reclaim_param rp = { .target = ULONG_MAX };
+	struct reclaim_param rp = { .nr_to_reclaim = ULONG_MAX };
 	enum reclaim_kind kind;
 	unsigned long start, end;
 	int ret;
@@ -255,11 +255,16 @@ int process_reclaim_write(struct mm_struct *mm, char *command)
 	return reclaim_mm_range(mm, kind, start, end, &rp);
 }
 
-static struct reclaim_param reclaim_task_anon(struct task_struct *task, int target)
+struct reclaim_param reclaim_task_anon(struct task_struct *task, int nr_to_reclaim)
 {
-	struct reclaim_param rp = { .target = target };
-	struct mm_struct *mm = get_task_mm(task);
+	struct reclaim_param rp = {};
+	struct mm_struct *mm;
 
+	if (nr_to_reclaim <= 0)
+		return rp;
+
+	rp.nr_to_reclaim = nr_to_reclaim;
+	mm = get_task_mm(task);
 	if (mm) {
 		reclaim_mm_range(mm, RECLAIM_ANON, 0, ULONG_MAX, &rp);
 		mmput(mm);

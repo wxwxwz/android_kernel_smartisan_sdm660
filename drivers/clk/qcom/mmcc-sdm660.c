@@ -833,17 +833,26 @@ static struct clk_rcg2 dp_pixel_clk_src = {
 	},
 };
 
+static struct clk_init_data esc0_clk_src_init = {
+	.name = "esc0_clk_src",
+	.parent_data = mmcc_xo_dsibyte,
+	.num_parents = ARRAY_SIZE(mmcc_xo_dsibyte),
+	.ops = &clk_rcg2_ops,
+};
+
 static struct clk_rcg2 esc0_clk_src = {
 	.cmd_rcgr = 0x2160,
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = mmcc_xo_dsibyte_map,
-	.clkr.hw.init = &(struct clk_init_data){
-		.name = "esc0_clk_src",
-		.parent_data = mmcc_xo_dsibyte,
-		.num_parents = ARRAY_SIZE(mmcc_xo_dsibyte),
-		.ops = &clk_rcg2_ops,
-	},
+	.clkr.hw.init = &esc0_clk_src_init,
+};
+
+static struct clk_init_data esc1_clk_src_init = {
+	.name = "esc1_clk_src",
+	.parent_data = mmcc_xo_dsibyte,
+	.num_parents = ARRAY_SIZE(mmcc_xo_dsibyte),
+	.ops = &clk_rcg2_ops,
 };
 
 static struct clk_rcg2 esc1_clk_src = {
@@ -851,12 +860,7 @@ static struct clk_rcg2 esc1_clk_src = {
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = mmcc_xo_dsibyte_map,
-	.clkr.hw.init = &(struct clk_init_data){
-		.name = "esc1_clk_src",
-		.parent_data = mmcc_xo_dsibyte,
-		.num_parents = ARRAY_SIZE(mmcc_xo_dsibyte),
-		.ops = &clk_rcg2_ops,
-	},
+	.clkr.hw.init = &esc1_clk_src_init,
 };
 
 static const struct freq_tbl ftbl_jpeg0_clk_src[] = {
@@ -2851,6 +2855,8 @@ static int mmcc_660_probe(struct platform_device *pdev)
 		return PTR_ERR(regmap);
 
 	if (of_machine_is_compatible("smartisan,osborn")) {
+		esc0_clk_src_init.ops = &clk_esc_ops;
+		esc1_clk_src_init.ops = &clk_esc_ops;
 		ahb_clk_src_init.ops = &clk_osborn_ahb_ops;
 		video_core_clk_src_init.ops = &clk_osborn_video_ops;
 		/* Hold ROOT_EN for consumers and temporary rate changes. */

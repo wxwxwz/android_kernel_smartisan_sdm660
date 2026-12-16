@@ -4,12 +4,16 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/debugfs.h>
 #include <linux/interrupt.h>
 #include <linux/mailbox_client.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
+#include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/regmap.h>
 #include <linux/soc/qcom/smem.h>
@@ -92,6 +96,9 @@ struct qcom_smsm {
 	struct smsm_host *hosts;
 
 	struct mbox_client mbox_client;
+#ifdef CONFIG_DEBUG_FS
+	struct dentry *debugfs;
+#endif
 };
 
 /**
@@ -507,6 +514,80 @@ static int smsm_get_size_info(struct qcom_smsm *smsm)
 	return 0;
 }
 
+#ifdef CONFIG_DEBUG_FS
+static int debug_read_smsm_state_show(struct seq_file *s, void *unused)
+{
+	struct qcom_smsm *smsm = s->private;
+	u32 *states, entry;
+	size_t size;
+
+	states = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_SMSM_SHARED_STATE, &size);
+	if (IS_ERR(states))
+		return PTR_ERR(states);
+	if (size / sizeof(*states) < smsm->num_entries)
+		return -EINVAL;
+
+	for (entry = 0; entry < smsm->num_entries; entry++)
+		seq_printf(s, "entry %u: 0x%08x\n", entry, readl(states + entry));
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(debug_read_smsm_state);
+
+static int debug_read_intr_mask_show(struct seq_file *s, void *unused)
+{
+	struct qcom_smsm *smsm = s->private;
+	u32 *masks, entry, host;
+	size_t size, words;
+
+	if (check_mul_overflow((size_t)smsm->num_entries,
+			       (size_t)smsm->num_hosts, &words))
+		return -EINVAL;
+
+	masks = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_SMSM_CPU_INTR_MASK, &size);
+	if (IS_ERR(masks))
+		return PTR_ERR(masks);
+	if (size / sizeof(*masks) < words)
+		return -EINVAL;
+
+	for (entry = 0; entry < smsm->num_entries; entry++) {
+		seq_printf(s, "entry %u:", entry);
+		for (host = 0; host < smsm->num_hosts; host++)
+			seq_printf(s, "   host %u: 0x%08x", host,
+				   readl(masks + (size_t)entry * smsm->num_hosts + host));
+		seq_putc(s, '\n');
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(debug_read_intr_mask);
+
+static void smsm_debugfs_init(struct qcom_smsm *smsm)
+{
+	if (!of_machine_is_compatible("smartisan,osborn"))
+		return;
+
+	smsm->debugfs = debugfs_create_dir("smsm", NULL);
+	if (IS_ERR_OR_NULL(smsm->debugfs)) {
+		smsm->debugfs = NULL;
+		return;
+	}
+
+	debugfs_create_file("state", 0400, smsm->debugfs, smsm,
+			    &debug_read_smsm_state_fops);
+	debugfs_create_file("intr_mask", 0400, smsm->debugfs, smsm,
+			    &debug_read_intr_mask_fops);
+}
+
+static void smsm_debugfs_remove(struct qcom_smsm *smsm)
+{
+	debugfs_remove_recursive(smsm->debugfs);
+}
+#else
+static inline void smsm_debugfs_init(struct qcom_smsm *smsm) { }
+static inline void smsm_debugfs_remove(struct qcom_smsm *smsm) { }
+#endif
+
 static int qcom_smsm_probe(struct platform_device *pdev)
 {
 	struct device_node *local_node;
@@ -640,6 +721,7 @@ static int qcom_smsm_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, smsm);
+	smsm_debugfs_init(smsm);
 	of_node_put(local_node);
 
 	return 0;
@@ -664,6 +746,7 @@ static void qcom_smsm_remove(struct platform_device *pdev)
 	struct qcom_smsm *smsm = platform_get_drvdata(pdev);
 	unsigned id;
 
+	smsm_debugfs_remove(smsm);
 	for (id = 0; id < smsm->num_entries; id++)
 		if (smsm->entries[id].domain)
 			irq_domain_remove(smsm->entries[id].domain);

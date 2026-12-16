@@ -217,7 +217,7 @@ void *dma_direct_alloc(struct device *dev, size_t size,
 	    !force_dma_unencrypted(dev) && !is_swiotlb_for_alloc(dev))
 		return dma_direct_alloc_no_mapping(dev, size, dma_handle, gfp);
 
-	if (!dev_is_dma_coherent(dev)) {
+	if (!dma_direct_is_coherent(dev, attrs)) {
 		if (IS_ENABLED(CONFIG_ARCH_HAS_DMA_ALLOC) &&
 		    !is_swiotlb_for_alloc(dev))
 			return arch_dma_alloc(dev, size, dma_handle, gfp,
@@ -322,14 +322,14 @@ void dma_direct_free(struct device *dev, size_t size,
 	}
 
 	if (IS_ENABLED(CONFIG_ARCH_HAS_DMA_ALLOC) &&
-	    !dev_is_dma_coherent(dev) &&
+	    !dma_direct_is_coherent(dev, attrs) &&
 	    !is_swiotlb_for_alloc(dev)) {
 		arch_dma_free(dev, size, cpu_addr, dma_addr, attrs);
 		return;
 	}
 
 	if (IS_ENABLED(CONFIG_DMA_GLOBAL_POOL) &&
-	    !dev_is_dma_coherent(dev)) {
+	    !dma_direct_is_coherent(dev, attrs)) {
 		if (!dma_release_from_global_coherent(page_order, cpu_addr))
 			WARN_ON_ONCE(1);
 		return;
@@ -460,7 +460,7 @@ void dma_direct_unmap_sg(struct device *dev, struct scatterlist *sgl,
 					      sg_dma_len(sg), dir, attrs, false);
 		}
 	}
-	if (need_sync && !dev_is_dma_coherent(dev))
+	if (need_sync && !dma_direct_is_coherent(dev, attrs))
 		arch_sync_dma_flush();
 }
 #endif
@@ -504,7 +504,7 @@ int dma_direct_map_sg(struct device *dev, struct scatterlist *sgl, int nents,
 		sg_dma_len(sg) = sg->length;
 	}
 
-	if (need_sync && !dev_is_dma_coherent(dev))
+	if (need_sync && !dma_direct_is_coherent(dev, attrs))
 		arch_sync_dma_flush();
 	return nents;
 

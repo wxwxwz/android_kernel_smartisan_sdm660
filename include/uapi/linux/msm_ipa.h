@@ -1,12 +1,6 @@
 #ifndef _UAPI_MSM_IPA_H_
 #define _UAPI_MSM_IPA_H_
 
-
-#ifndef __KERNEL__
-
-
-
-#endif
 #include <linux/ioctl.h>
 #include <linux/types.h>
 #include <linux/if_ether.h>

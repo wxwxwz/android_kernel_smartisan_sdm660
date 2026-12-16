@@ -14,8 +14,6 @@
 #include <linux/of.h>
 #include <linux/seq_file.h>
 
-#include "../clk.h"
-
 #include "common.h"
 #include "clk-alpha-pll.h"
 #include "clk-branch.h"
@@ -73,7 +71,7 @@ static void list_registers(struct seq_file *s, struct clk_hw *hw,
 	} else if (ops == &clk_rcg2_ops || ops == &clk_rcg2_floor_ops ||
 		   ops == &clk_osborn_ahb_ops || ops == &clk_osborn_video_ops ||
 		   ops == &clk_osborn_gfx3d_ops || ops == &clk_byte2_ops ||
-		   ops == &clk_pixel_ops || ops == &clk_dp_ops) {
+		   ops == &clk_pixel_ops || ops == &clk_dp_ops || ops == &clk_esc_ops) {
 		static const char * const names[] = {
 			"CMD_RCGR", "CFG_RCGR", "M_VAL", "N_VAL", "D_VAL",
 		};
@@ -310,17 +308,27 @@ int qcom_cc_register_sleep_clk(struct device *dev)
 EXPORT_SYMBOL_GPL(qcom_cc_register_sleep_clk);
 
 /* Drop 'protected-clocks' from the list of clocks to register */
-static void qcom_cc_drop_protected(struct device *dev, struct qcom_cc *cc)
+static int qcom_cc_drop_protected(struct device *dev, struct qcom_cc *cc)
 {
 	struct device_node *np = dev->of_node;
+	struct clk_regmap **rclks;
 	u32 i;
 
-	of_property_for_each_u32(np, "protected-clocks", i) {
-		if (i >= cc->num_rclks)
-			continue;
+	if (!cc->num_rclks || !of_property_present(np, "protected-clocks"))
+		return 0;
 
-		cc->rclks[i] = NULL;
+	rclks = devm_kmemdup_array(dev, cc->rclks, cc->num_rclks,
+				  sizeof(*rclks), GFP_KERNEL);
+	if (!rclks)
+		return -ENOMEM;
+
+	of_property_for_each_u32(np, "protected-clocks", i) {
+		if (i < cc->num_rclks)
+			rclks[i] = NULL;
 	}
+	cc->rclks = rclks;
+
+	return 0;
 }
 
 static struct clk_hw *qcom_cc_clk_hw_get(struct of_phandle_args *clkspec,
@@ -485,12 +493,21 @@ int qcom_cc_really_probe(struct device *dev,
 	cc->rclks = rclks;
 	cc->num_rclks = num_clks;
 
-	qcom_cc_drop_protected(dev, cc);
+	ret = qcom_cc_drop_protected(dev, cc);
+	if (ret)
+		goto put_rpm;
+
+	rclks = cc->rclks;
 
 	for (i = 0; i < num_clk_hws; i++) {
+		if (!clk_hws[i])
+			continue;
+
 		ret = devm_clk_hw_register(dev, clk_hws[i]);
 		if (ret)
 			goto put_rpm;
+		dev_dbg(dev, "Index for hw_clocks %d added %s\n", i,
+			clk_hw_get_name(clk_hws[i]));
 	}
 
 	for (i = 0; i < num_clks; i++) {
@@ -500,6 +517,8 @@ int qcom_cc_really_probe(struct device *dev,
 		ret = devm_clk_register_regmap(dev, rclks[i]);
 		if (ret)
 			goto put_rpm;
+		dev_dbg(dev, "Index for Regmap clocks %d added %s\n", i,
+			clk_hw_get_name(&rclks[i]->hw));
 		clk_debug_set_registers(&rclks[i]->hw, list_registers);
 	}
 

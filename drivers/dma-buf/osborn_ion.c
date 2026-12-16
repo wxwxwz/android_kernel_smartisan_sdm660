@@ -9,6 +9,7 @@
 #include <linux/fs.h>
 #include <linux/idr.h>
 #include <linux/ion.h>
+#include <linux/list_sort.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -564,6 +565,72 @@ static void osborn_ion_show_clients(struct seq_file *s)
 	}
 }
 
+/* System buffers are scattered. Group shared handles by DMA-BUF inode. */
+struct mem_map_data {
+	struct list_head node;
+	unsigned long ino;
+	size_t size;
+	char client_name[sizeof_field(struct osborn_client, name)];
+};
+
+static int mem_map_cmp(void *priv, const struct list_head *a, const struct list_head *b)
+{
+	const struct mem_map_data *x = list_entry(a, struct mem_map_data, node);
+	const struct mem_map_data *y = list_entry(b, struct mem_map_data, node);
+
+	if (x->ino != y->ino)
+		return x->ino > y->ino;
+	return x->size > y->size;
+}
+
+static int ion_debug_mem_map_create(struct list_head *mem_map)
+{
+	struct osborn_client_debug *d;
+
+	guard(mutex)(&osborn_clients_lock);
+	list_for_each_entry(d, &osborn_clients, node) {
+		struct osborn_client *client = d->client;
+		struct osborn_handle *h;
+		int id;
+
+		guard(mutex)(&client->lock);
+		idr_for_each_entry(&client->handles, h, id) {
+			struct mem_map_data *data;
+
+			if (!h->users)
+				continue;
+			data = kmalloc(sizeof(*data), GFP_KERNEL_ACCOUNT);
+			if (!data)
+				return -ENOMEM;
+			data->ino = file_inode(h->buf->file)->i_ino;
+			data->size = h->buf->size;
+			strscpy(data->client_name, client->name);
+			list_add_tail(&data->node, mem_map);
+		}
+	}
+
+	return 0;
+}
+
+static void ion_heap_print_debug(struct seq_file *s)
+{
+	struct mem_map_data *data, *tmp;
+	LIST_HEAD(mem_map);
+
+	if (seq_has_overflowed(s))
+		return;
+	if (ion_debug_mem_map_create(&mem_map))
+		seq_puts(s, "ERROR: out of memory. Partial memory map\n");
+	list_sort(NULL, &mem_map, mem_map_cmp);
+	seq_printf(s, "%16s %16s %16s\n", "client", "buffer inode", "size");
+	list_for_each_entry_safe(data, tmp, &mem_map, node) {
+		seq_printf(s, "%16s %16lu %16zu\n", data->client_name,
+			   data->ino, data->size);
+		list_del(&data->node);
+		kfree(data);
+	}
+}
+
 static int osborn_ion_heap_show(struct seq_file *s, void *unused)
 {
 	struct osborn_ion_totals stats;
@@ -573,6 +640,7 @@ static int osborn_ion_heap_show(struct seq_file *s, void *unused)
 	seq_printf(s, "%16s %16llu\n", "total orphaned",
 		   stats.allocated - stats.held);
 	seq_printf(s, "%16s %16llu\n", "total", stats.allocated);
+	ion_heap_print_debug(s);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(osborn_ion_heap);
